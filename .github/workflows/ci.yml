@@ -26,6 +26,7 @@ jobs:
         run: cargo +stable test --locked --manifest-path vendor/librqbit-utp/Cargo.toml --target-dir target --lib
       - run: cargo +stable test --locked -p shardis-engine --all-targets -- --include-ignored
       - run: python -B -W error -m unittest discover -s docs/engine-2b/lab
+      - run: python -B -W error -m unittest discover -s .github/scripts
 
   windows:
     runs-on: windows-latest
@@ -88,6 +89,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Check engine versions for the release label
+        run: python -B .github/scripts/engines.py
       - name: Compare plain and joined writes in release on loopback
         timeout-minutes: 8
         shell: pwsh

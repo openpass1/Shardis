@@ -15,7 +15,10 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --no-self-update
-      - name: Match the tag to the version embedded in the updater
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check the release tag and identify the locked desktop engines
         shell: pwsh
         run: |
           $metadata = cargo +stable metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
@@ -23,7 +26,10 @@ jobs:
           if (!$version -or $version.Contains('+') -or $env:GITHUB_REF_NAME -cne "v$version") {
             throw 'Tag must match v<Cargo version> without build metadata'
           }
+          $engines = python -B .github/scripts/engines.py
+          if ($LASTEXITCODE -or !$engines) { throw 'Check engine pins before packaging' }
           "VERSION=$version" >> $env:GITHUB_ENV
+          "ENGINES=$engines" >> $env:GITHUB_ENV
       - uses: ./.github/actions/libtorrent
       - run: cargo +stable build -p shardis --locked --release
       - uses: ./.github/actions/installer
@@ -40,4 +46,5 @@ jobs:
           $flags = @('--draft', '--verify-tag', '--generate-notes')
           if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
           $setup = "target/installer/Shardis-$env:VERSION-Setup-x64.exe"
-          gh release create $env:GITHUB_REF_NAME $asset $compat $setup @flags
+          # gh uses the text after '#' as the label, leaving asset names and URLs unchanged.
+          gh release create $env:GITHUB_REF_NAME "$asset#$asset ($env:ENGINES)" $compat $setup @flags

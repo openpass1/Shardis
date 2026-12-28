@@ -27,6 +27,74 @@ struct Asset {
     name: String,
     size: u64,
     digest: Option<String>,
+    // A missing, null or malformed label must not break release discovery.
+    #[serde(default)]
+    label: serde_json::Value,
+}
+
+#[derive(Debug, Clone)]
+struct Engines {
+    rqbit: String,
+    libtorrent: String,
+}
+
+impl Engines {
+    fn installed() -> Self {
+        let mut libtorrent = shardis_libtorrent::version();
+        // libtorrent reports a fourth revision component, e.g. 2.0.16.0.
+        if libtorrent.split('.').count() == 4 && libtorrent.ends_with(".0") {
+            libtorrent.truncate(libtorrent.len() - 2);
+        }
+        Self {
+            rqbit: librqbit::version().to_owned(),
+            libtorrent,
+        }
+    }
+
+    fn from_asset(asset: &Asset) -> Option<Self> {
+        fn numeric(input: &str) -> Option<String> {
+            // Four versions and both arrows fit in 73 characters.
+            if input.len() > 10 {
+                return None;
+            }
+            let v = Version::parse(input).ok()?;
+            (v.pre.is_empty() && v.build.is_empty() && v.major.max(v.minor).max(v.patch) <= 999)
+                .then(|| v.to_string())
+        }
+
+        // Only accept the exact display label emitted by release.yml.
+        let label = asset.label.as_str()?;
+        if label.len() > 128 {
+            return None;
+        }
+        let (rqbit, libtorrent) = label
+            .strip_prefix(&asset.name)?
+            .strip_prefix(" (librqbit ")?
+            .strip_suffix(')')?
+            .split_once(", libtorrent ")?;
+        Some(Self {
+            rqbit: numeric(rqbit)?,
+            libtorrent: numeric(libtorrent)?,
+        })
+    }
+
+    fn summary(&self, previous: Option<&Self>) -> String {
+        fn change(new: &str, old: Option<&str>) -> String {
+            match old {
+                Some(old) if old != new => format!("{old} → {new}"),
+                _ => new.to_owned(),
+            }
+        }
+        format!(
+            "librqbit {}   ·   libtorrent {}",
+            change(&self.rqbit, previous.map(|p| p.rqbit.as_str())),
+            change(&self.libtorrent, previous.map(|p| p.libtorrent.as_str())),
+        )
+    }
+}
+
+pub fn installed_engines() -> String {
+    Engines::installed().summary(None)
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +103,7 @@ pub struct Update {
     pub preview: bool,
     size: u64,
     digest: String,
+    engines: Option<Engines>,
 }
 
 fn select(releases: Vec<Release>, channel: UpdateChannel, current: &Version) -> Option<Update> {
@@ -54,7 +123,11 @@ fn select(releases: Vec<Release>, channel: UpdateChannel, current: &Version) -> 
                 .assets
                 .into_iter()
                 .find(|a| a.name == filename(&version))?;
-            let digest = asset.digest?.strip_prefix("sha256:")?.to_ascii_lowercase();
+            let digest = asset
+                .digest
+                .as_deref()?
+                .strip_prefix("sha256:")?
+                .to_ascii_lowercase();
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit())
                 || !(1..=MAX_SIZE).contains(&asset.size)
@@ -66,6 +139,7 @@ fn select(releases: Vec<Release>, channel: UpdateChannel, current: &Version) -> 
                 preview,
                 size: asset.size,
                 digest,
+                engines: Engines::from_asset(&asset),
             })
         })
         .max_by(|a, b| a.version.cmp(&b.version))
@@ -96,6 +170,13 @@ pub async fn check(channel: UpdateChannel) -> Result<Option<Update>> {
 }
 
 impl Update {
+    pub fn engine_summary(&self) -> String {
+        match &self.engines {
+            Some(engines) => engines.summary(Some(&Engines::installed())),
+            None => "Версии движков в выпуске не указаны".to_owned(),
+        }
+    }
+
     fn verify(&self, len: u64, hash: Sha256) -> Result<()> {
         ensure!(
             len == self.size && format!("{:x}", hash.finalize()) == self.digest,
@@ -205,7 +286,85 @@ mod tests {
                 name: filename(&ver.parse().unwrap()),
                 size: 3,
                 digest: Some(format!("sha256:{:x}", Sha256::digest(b"abc"))),
+                label: serde_json::Value::Null,
             }],
+        }
+    }
+
+    #[test]
+    fn engine_labels_compare_the_exact_executable_with_the_linked_versions() {
+        let current = Engines::installed();
+        assert_eq!(current.rqbit, librqbit::version());
+        assert_eq!(
+            format!("{}.0", current.libtorrent),
+            shardis_libtorrent::version()
+        );
+        let mut next = release("1.2.3");
+        next.assets[0].label = format!(
+            "Shardis-1.2.3-windows-x64.exe (librqbit {}, libtorrent {})",
+            current.rqbit, current.libtorrent
+        )
+        .into();
+        let update = select(vec![next], UpdateChannel::Stable, &Version::new(1, 0, 0)).unwrap();
+        assert_eq!(update.engine_summary(), installed_engines());
+        assert!(!update.engine_summary().contains('→'));
+
+        let mut next = release("1.2.3");
+        next.assets[0].label =
+            "Shardis-1.2.3-windows-x64.exe (librqbit 9.1.10, libtorrent 2.0.16)".into();
+        let engines = Engines::from_asset(&next.assets[0]).unwrap();
+        let mut old = Engines {
+            rqbit: "9.1.9".into(),
+            libtorrent: "2.0.16".into(),
+        };
+        assert_eq!(
+            engines.summary(Some(&old)),
+            "librqbit 9.1.9 → 9.1.10   ·   libtorrent 2.0.16"
+        );
+        old.libtorrent = "2.0.17".into();
+        assert_eq!(
+            engines.summary(Some(&old)),
+            "librqbit 9.1.9 → 9.1.10   ·   libtorrent 2.0.17 → 2.0.16"
+        );
+    }
+
+    #[test]
+    fn absent_or_invalid_labels_do_not_block_verified_updates_or_supply_display_text() {
+        let mut asset = serde_json::json!({
+            "name": "Shardis-1.2.3-windows-x64.exe",
+            "size": 3,
+            "digest": format!("sha256:{:x}", Sha256::digest(b"abc"))
+        });
+        for label in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!({"unexpected": "field"})),
+            Some("Shardis-1.2.4-windows-x64.exe (librqbit 9.1.0, libtorrent 2.0.16)".into()),
+            Some("Shardis-1.2.3-windows-x64.exe (librqbit 09.1.0, libtorrent 2.0.16)".into()),
+            Some("Shardis-1.2.3-windows-x64.exe (librqbit 1.0.0-rc, libtorrent 2.0.16)".into()),
+            Some("Shardis-1.2.3-windows-x64.exe (librqbit 9.1.0, libtorrent 2.0.16+1)".into()),
+            Some("Shardis-1.2.3-windows-x64.exe (librqbit 9.1.0, libtorrent 2.0.16)\ntext".into()),
+            Some("Shardis-1.2.3-windows-x64.exe (librqbit 1000.1.0, libtorrent 2.0.16)".into()),
+            Some("Shardis-1.2.3-windows-x64.exe (librqbit 9.1.0, libtorrent 999.999.999)".into()),
+            Some("Shardis-1.2.3-windows-x64.exe (librqbit 9.1.0, libtorrent 2.0)".into()),
+            Some("x".repeat(1024).into()),
+        ] {
+            if let Some(label) = label {
+                asset["label"] = label;
+            }
+            let mut next = release("1.2.3");
+            // Metadata on a different file is not a fallback for the updater.
+            next.assets[0].name = "Shardis-1.2.3-Setup-x64.exe".into();
+            next.assets[0].label =
+                "Shardis-1.2.3-Setup-x64.exe (librqbit 9.1.0, libtorrent 2.0.16)".into();
+            next.assets
+                .push(serde_json::from_value(asset.clone()).unwrap());
+            let update = select(vec![next], UpdateChannel::Stable, &Version::new(1, 0, 0)).unwrap();
+            assert_eq!(
+                update.engine_summary(),
+                "Версии движков в выпуске не указаны"
+            );
+            assert!(update.verify(3, Sha256::new().chain_update(b"abc")).is_ok());
         }
     }
 
@@ -266,6 +425,7 @@ mod tests {
                 preview: false,
                 digest: format!("{:x}", Sha256::digest(&bytes)),
                 size: bytes.len() as u64,
+                engines: None,
             };
             return install(Package {
                 file: tempfile::TempPath::try_from_path(candidate)?,
