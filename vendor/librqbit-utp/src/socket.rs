@@ -1,4 +1,4 @@
-// Modified by Shardis. Bound incoming datagrams and validate the SYN-ACK connection ID.
+// Modified by Shardis. Bound and filter incoming datagrams and validate SYN-ACKs.
 use std::{
     collections::{VecDeque, hash_map::Entry},
     io::IoSlice,
@@ -82,6 +82,11 @@ impl CongestionConfig {
 
 #[derive(Debug, Default, Clone)]
 pub struct SocketOpts {
+    /// Optional listener policy applied to every datagram before parsing.
+    /// A filtered listener only queues SYNs for available slots and never
+    /// retransmits its SYN-ACK before the peer confirms the return path.
+    pub accept_from: Option<fn(SocketAddr) -> bool>,
+
     pub link_mtu: Option<NonZeroUsize>,
 
     /// Virtual socket read buffer. Serves several purposes:
@@ -155,6 +160,7 @@ impl SocketOpts {
         }
 
         Ok(ValidatedSocketOpts {
+            accept_from: self.accept_from,
             link_mtu,
             vsock_rx_bufsize: max_user_rx_buffered_bytes,
             nagle: !self.disable_nagle,
@@ -182,6 +188,7 @@ impl SocketOpts {
 
 #[derive(Clone)]
 pub(crate) struct ValidatedSocketOpts {
+    pub accept_from: Option<fn(SocketAddr) -> bool>,
     pub link_mtu: u16,
     pub vsock_rx_bufsize: NonZeroUsize,
     pub vsock_tx_bufsize_bytes_initial: NonZeroUsize,
@@ -374,30 +381,44 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 self.on_control(control).await;
             },
             recv = self.socket.transport.recv_from(read_buf) => {
-                let (len, addr) = match recv {
-                    Ok(packet) => packet,
-                    // Winsock reports WSAEMSGSIZE for a truncated datagram.
-                    #[cfg(windows)]
-                    Err(e) if e.raw_os_error() == Some(10040) => return Ok(()),
-                    Err(e) => return Err(Error::Recv(e)),
-                };
-                // Keep the 16 KiB receive buffer larger than the admission limit.
-                // A full buffer can be a truncated prefix, never parse it.
-                if len > MAX_DATAGRAM_BYTES || len >= read_buf.len() {
-                    return Ok(());
-                }
-                let message = match UtpMessage::deserialize(&read_buf[..len]) {
-                    Some(msg) => msg,
-                    None => {
-                        trace!(len, ?addr, "error deserializing and validating UTP message");
-                        return Ok(())
-                    }
-                };
-                self.on_recv(addr, message).await?;
+                self.on_datagram(recv, read_buf).await?;
             }
         }
 
         Ok(())
+    }
+
+    async fn on_datagram(
+        &mut self,
+        recv: std::io::Result<(usize, SocketAddr)>,
+        read_buf: &[u8],
+    ) -> crate::Result<()> {
+        let filter = self.socket.opts.accept_from;
+        let (len, addr) = match recv {
+            Ok(packet) => packet,
+            // Winsock can report a closed peer's UDP port as WSAECONNRESET
+            // on the next receive from the shared, unconnected socket.
+            Err(e) if filter.is_some() && e.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Ok(());
+            }
+            // Winsock reports WSAEMSGSIZE for a truncated datagram.
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(10040) => return Ok(()),
+            Err(e) => return Err(Error::Recv(e)),
+        };
+        if filter.is_some_and(|allow| !allow(addr)) {
+            return Ok(());
+        }
+        // Keep the 16 KiB receive buffer larger than the admission limit.
+        // A full buffer can be a truncated prefix, never parse it.
+        if len > MAX_DATAGRAM_BYTES || len >= read_buf.len() {
+            return Ok(());
+        }
+        let Some(message) = UtpMessage::deserialize(&read_buf[..len]) else {
+            trace!(len, ?addr, "error deserializing and validating UTP message");
+            return Ok(());
+        };
+        self.on_recv(addr, message).await
     }
 
     // Get into a state where we can't match acceptors with cached SYNs anymore.
@@ -631,6 +652,23 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
             remote,
             header: msg.header,
         };
+        let filtered = self.socket.opts.accept_from.is_some();
+        if filtered {
+            // A SYN can arrive before accept() is polled. Reserve at most
+            // one queue entry per free stream slot and per connection ID.
+            let id = syn.header.connection_id;
+            if self.streams.len() + self.accept_queue.syns.len()
+                >= self.socket.opts.max_active_streams.get()
+                || self.streams.contains_key(&(remote, id + 1))
+                || self
+                    .accept_queue
+                    .syns
+                    .iter()
+                    .any(|pending| pending.remote == remote && pending.header.connection_id == id)
+            {
+                return Ok(());
+            }
+        }
         while let Some(acceptor) = self.accept_queue.try_next_acceptor() {
             match self.match_syn_with_accept(syn, acceptor) {
                 MatchSynWithAccept::Matched => return Ok(()),
@@ -651,7 +689,9 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
             Some(syn) => {
                 debug!("dropping SYN, no more space to cache them and no acceptors available");
                 METRICS.cant_accept_syn.increment(1);
-                self.try_send_rst(syn).await;
+                if !filtered {
+                    self.try_send_rst(syn).await;
+                }
                 Ok(())
             }
         }

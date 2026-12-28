@@ -20,6 +20,18 @@ Shardis comment. Only `shardis-engine` selects this copy by path.
   `WSAEMSGSIZE`. This permits the default link MTU of 1500 bytes.
 - An outgoing connection accepts a SYN-ACK only when the remote address,
   acknowledgment number and connection ID match the pending SYN.
+- `SocketOpts::accept_from` defaults to `None`. When set on a listener, the
+  dispatcher checks every datagram's source before parsing or routing it.
+  Rejected addresses receive no response. A receive-side connection reset
+  from a closed UDP port leaves the shared listener running. A send failure
+  still fails the affected stream. Outgoing sockets keep their error handling.
+- A filtered listener queues at most one SYN per remote address and
+  connection ID, up to 32 entries and the number of free stream slots.
+  Overflow is silent. The listener sends one SYN-ACK on acceptance. Until
+  a DATA or STATE packet acknowledges the expected sequence number, it
+  suppresses retransmissions, payload and close replies. Timeout or dropping
+  both stream halves releases an unconfirmed stream. Confirmed connections
+  retain the usual data retransmission budget.
 - The optional `per-connection-metrics` code uses the data packet's header
   and payload lengths in place of an undefined variable in the release.
   Shardis leaves this feature off.
@@ -42,4 +54,6 @@ cargo test --locked --manifest-path vendor/librqbit-utp/Cargo.toml --target-dir 
 ```
 
 The tests in `src/socket/shardis_tests.rs` cover overflow, closed receivers,
-other active streams, datagram boundaries and invalid SYN-ACKs.
+datagram boundaries, invalid SYN-ACKs, source filtering and isolated socket
+errors. The tests in `src/stream_dispatch/tests/listener.rs` use a virtual
+clock to check pre-confirmation behavior and normal data retransmissions.

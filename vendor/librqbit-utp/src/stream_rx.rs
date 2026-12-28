@@ -1,3 +1,4 @@
+// Modified by Shardis. Wake a pending listener when the last half drops.
 /// The receiving side of uTP stream abstraction.
 ///
 /// Users read from UtpStreamReadHalf. When there's nothing more to read
@@ -335,6 +336,14 @@ impl UserRx {
 
     pub fn is_reader_dropped(&self) -> bool {
         self.shared.locked.lock().reader_dropped
+    }
+
+    pub(crate) fn reader_dropped_or_register(&self, cx: &std::task::Context<'_>) -> bool {
+        let mut g = self.shared.locked.lock();
+        if !g.reader_dropped {
+            update_optional_waker(&mut g.dispatcher_waker, cx);
+        }
+        g.reader_dropped
     }
 
     /// How many bytes does the user half have available. If the user is not reading, and the buffer is filled up,
