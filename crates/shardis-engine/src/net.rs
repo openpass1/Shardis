@@ -1,11 +1,14 @@
 //! One bounded, outbound BEP 3 connection per swarm peer.
 //! Request ownership, per-block deadlines and retries live in the scheduler.
 
+#[path = "net_peer.rs"]
+mod peer;
+
+use peer::Connection;
 use std::{io, net::SocketAddr, sync::Arc};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, tcp::ReadHalf, tcp::WriteHalf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc},
     task::JoinHandle,
     time::{Instant, timeout},
@@ -17,7 +20,7 @@ use super::{
     invalid,
 };
 use crate::{
-    network::{Network, Scope},
+    network::{Network, PeerTransport, Scope},
     pex,
 };
 
@@ -90,18 +93,23 @@ pub(super) fn spawn(
             .and_then(|m| m.memory_budget())
             .map(|budget| budget.blocks.clone()),
     };
-    let (pex, peer_id) = (network.pex, network.peer_id);
+    let (pex, peer_id, policy) = (network.pex, network.peer_id, network.transport);
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         let result = tokio::select! {
             _ = events.closed() => return,
             result = async {
-                let connect = connect(addr, geometry, incoming.scope, pex, peer_id);
+                let connect = connect(addr, geometry, incoming.scope, pex, peer_id, policy);
                 let (socket, exchange) = timeout(IDLE, connect).await??;
                 if events.send((id, Event::Connected)).await.is_err() {
                     return Ok(());
                 }
-                session(id, socket, geometry, &events, commands, exchange, incoming).await
+                match socket {
+                    Connection::Tcp(mut stream) =>
+                        session(id, stream.split(), geometry, &events, commands, exchange, incoming).await,
+                    Connection::Utp(stream, _guard) =>
+                        session(id, stream.split(), geometry, &events, commands, exchange, incoming).await,
+                }
             } => result,
         };
         if let Err(error) = result {
@@ -117,25 +125,33 @@ async fn connect(
     scope: Scope,
     pex: bool,
     peer_id: Option<[u8; 20]>,
-) -> io::Result<(TcpStream, Option<Exchange>)> {
-    scope.check(addr)?;
-    let mut socket = TcpStream::connect(addr).await?;
-    let local = socket.local_addr()?;
-    let remote_addr = socket.peer_addr()?;
-    codec::endpoints(scope, local, remote_addr)?;
-    if addr != remote_addr {
-        return Err(invalid("unexpected TCP endpoint"));
-    }
-    socket.set_nodelay(true)?;
+    policy: PeerTransport,
+) -> io::Result<(Connection, Option<Exchange>)> {
     let mut hello = geometry.handshake(peer_id)?;
     if pex {
         hello[25] = 0x10;
     }
+    let (mut connection, local, first) = peer::start(scope, policy, addr, &hello).await?;
+    let exchange = match &mut connection {
+        Connection::Tcp(s) => handshake(s, &hello, first, scope, local, addr).await?,
+        Connection::Utp(s, _) => handshake(s, &hello, first, scope, local, addr).await?,
+    };
+    Ok((connection, exchange))
+}
+
+async fn handshake(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    hello: &[u8; 68],
+    first: u8,
+    scope: Scope,
+    local: SocketAddr,
+    remote_addr: SocketAddr,
+) -> io::Result<Option<Exchange>> {
     let mut remote = [0; 68];
-    socket.write_all(&hello).await?;
-    socket.read_exact(&mut remote).await?;
-    codec::check_handshake(&hello, &remote)?;
-    let exchange = if pex && remote[25] & 0x10 != 0 {
+    remote[0] = first;
+    socket.read_exact(&mut remote[1..]).await?;
+    codec::check_handshake(hello, &remote)?;
+    let exchange = if hello[25] & remote[25] & 0x10 != 0 {
         socket
             .write_all(&codec::extension(0, pex::HANDSHAKE))
             .await?;
@@ -144,12 +160,12 @@ async fn connect(
         None
     };
     socket.write_all(codec::INTERESTED).await?;
-    Ok((socket, exchange))
+    Ok(exchange)
 }
 
 async fn session(
     id: usize,
-    mut socket: TcpStream,
+    (reader, writer): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     geometry: Geometry,
     events: &Events,
     commands: mpsc::Receiver<Command>,
@@ -157,7 +173,6 @@ async fn session(
     policy: Incoming,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
-    let (reader, writer) = socket.split();
     // Keep a single continuous reader. Selecting on each read_exact separately
     // would lose a partial prefix or payload when a command becomes ready.
     let incoming = receive(reader, geometry, id, events, receiver, policy);
@@ -179,7 +194,7 @@ async fn session(
 }
 
 async fn receive(
-    mut reader: ReadHalf<'_>,
+    mut reader: impl AsyncRead + Unpin,
     geometry: Geometry,
     id: usize,
     events: &Events,
@@ -271,7 +286,7 @@ async fn receive(
 }
 
 async fn transmit(
-    mut writer: WriteHalf<'_>,
+    mut writer: impl AsyncWrite + Unpin,
     geometry: Geometry,
     mut commands: mpsc::Receiver<Command>,
     mut pex: Option<pex::Publisher>,
@@ -319,7 +334,7 @@ async fn transmit(
 mod tests {
     use super::*;
     use std::{io::ErrorKind, net::Ipv4Addr, time::Duration};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     struct Pair {
         peer: TcpStream,
@@ -523,7 +538,16 @@ mod tests {
                     scope: Scope::Loopback,
                     blocks: None,
                 };
-                session(7, local, geometry, &sender, receiver, None, incoming).await
+                session(
+                    7,
+                    local.split(),
+                    geometry,
+                    &sender,
+                    receiver,
+                    None,
+                    incoming,
+                )
+                .await
             });
             peer.write_all(&[0, 0, 0, 1, 1]).await?;
             peer.write_all(&[0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, 42, 24])

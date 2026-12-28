@@ -1,4 +1,4 @@
-//! Network boundaries shared by discovery, metadata, TCP and peer exchange.
+//! Network boundaries shared by discovery, metadata, peer transports and peer exchange.
 //! The default is still a self-contained lab. Public mode never falls back
 //! to local addresses, including in the presence of DNS rebinding.
 pub(crate) mod cancel;
@@ -293,9 +293,21 @@ pub struct Peer {
     pub received: u64,
 }
 
+/// Connection policy for outbound peer traffic only. Metadata lookups and
+/// tracker, DHT and incoming connections have separate transports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerTransport {
+    #[default]
+    Tcp,
+    /// Fall back on TCP connect timeout, refusal or close before the first reply byte.
+    TcpThenUtp,
+    Utp,
+}
+
 #[derive(Clone, Default)]
 pub struct Network {
     pub scope: Scope,
+    pub transport: PeerTransport,
     pub pex: bool,
     pub peer_id: Option<[u8; 20]>,
     pub monitor: Option<Arc<dyn Monitor>>,
@@ -305,6 +317,7 @@ impl fmt::Debug for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Network")
             .field("scope", &self.scope)
+            .field("transport", &self.transport)
             .field("pex", &self.pex)
             .finish_non_exhaustive()
     }
