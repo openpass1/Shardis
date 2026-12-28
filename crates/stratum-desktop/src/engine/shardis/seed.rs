@@ -86,7 +86,6 @@ pub(super) fn serve(
     thread::scope(|workers| {
         let mut active: Vec<Upload<'_>> = Vec::with_capacity(MAX_UPLOADS);
         let mut result = runtime.block_on(async {
-            let tcp = tokio::net::TcpListener::from_std(listener.try_clone()?)?;
             // UDP may be unavailable on the TCP port. Keep TCP serving
             // on the exact port already announced to the trackers.
             let mut utp = UtpListener::bind(listener.local_addr()?, scope, MAX_UPLOADS).ok();
@@ -96,50 +95,61 @@ pub(super) fn serve(
                         active.swap_remove(i).finish(state)?;
                     }
                 }
-                let (peer, addr, socket) = tokio::select! {
-                    _ = tokio::time::sleep(POLL) => continue,
-                    result = tcp.accept() => {
-                        let (stream, addr) = match result {
-                            Ok(pair) => pair,
-                            Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted
-                                | ErrorKind::ConnectionReset | ErrorKind::Interrupted) => continue,
-                            Err(e) => return Err(e),
-                        };
-                        if active.len() == MAX_UPLOADS || !scope.allows(addr) {
+                let mut admit = |peer: Peer, addr: SocketAddr| -> io::Result<()> {
+                    // Per-peer statistics are keyed by endpoint across both
+                    // protocols. Do not let a duplicate replace a live entry.
+                    if active.len() == MAX_UPLOADS
+                        || state.stopped()
+                        || !scope.allows(addr)
+                        || active.iter().any(|u| u.addr == addr)
+                    {
+                        return Ok(());
+                    }
+                    let socket = match &peer {
+                        Peer::Tcp(stream) => Some(stream.try_clone()?),
+                        Peer::Utp(_) => None,
+                    };
+                    let worker = thread::Builder::new()
+                        .name("shardis-upload".into())
+                        .spawn_scoped(workers, move || upload(peer, addr, transfer, state))?;
+                    active.push(Upload {
+                        addr,
+                        socket,
+                        worker,
+                    });
+                    Ok(())
+                };
+
+                // Accept directly on the original nonblocking listener.
+                // The upload worker's interruptible mio poller is the only
+                // reactor ever to register the accepted Winsock socket.
+                // Bound the batch even if the TCP backlog never empties.
+                for _ in 0..MAX_UPLOADS {
+                    match listener.accept() {
+                        Ok((stream, addr)) => admit(Peer::Tcp(stream), addr)?,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::ConnectionAborted
+                                    | ErrorKind::ConnectionReset
+                                    | ErrorKind::Interrupted
+                            ) =>
+                        {
                             continue;
                         }
-                        let stream = stream.into_std()?;
-                        stream.set_nonblocking(false)?;
-                        let socket = stream.try_clone()?;
-                        (Peer::Tcp(stream), addr, Some(socket))
-                    },
-                    result = next_utp(&mut utp) => {
-                        let Ok(stream) = result else {
-                            // Lost UDP dispatcher. Its cancellation wakes
-                            // the UDP workers while TCP remains available.
-                            utp = None;
-                            continue;
-                        };
-                        let addr = stream.remote_addr();
-                        (Peer::Utp(stream), addr, None)
+                        Err(e) => return Err(e),
                     }
-                };
-                // Per-peer statistics are keyed by endpoint across both
-                // protocols. Do not let a duplicate replace a live entry.
-                if active.len() == MAX_UPLOADS
-                    || state.stop.load(Ordering::Acquire)
-                    || active.iter().any(|u| u.addr == addr)
-                {
-                    continue;
                 }
-                let worker = thread::Builder::new()
-                    .name("shardis-upload".into())
-                    .spawn_scoped(workers, move || upload(peer, addr, transfer, state))?;
-                active.push(Upload {
-                    addr,
-                    socket,
-                    worker,
-                });
+                // Keep driving UDP and its timers even with all workers busy.
+                match tokio::time::timeout(POLL, next_utp(&mut utp)).await {
+                    Ok(Ok(stream)) => {
+                        let addr = stream.remote_addr();
+                        admit(Peer::Utp(stream), addr)?;
+                    }
+                    Ok(Err(_)) => utp = None,
+                    Err(_) => {}
+                }
             }
             Ok(())
         });

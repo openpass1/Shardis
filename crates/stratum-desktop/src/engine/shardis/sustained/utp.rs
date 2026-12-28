@@ -221,3 +221,43 @@ async fn busy_udp(engine: &mut Engine, folder: &Path) -> Result<()> {
 async fn occupied_udp_port_keeps_tcp_seeding() -> Result<()> {
     run(busy_udp).await
 }
+
+// No UDP traffic at all. After each successful TCP accept the backlog is
+// empty again. A blocking second accept would prevent Stop from
+// reaching the worker join even with a deadline on the test future.
+async fn idle_listeners(engine: &mut Engine, folder: &Path) -> Result<()> {
+    let (_, seeds) = prepare(engine, folder, MBPS).await?;
+    let mut receivers = JoinSet::new();
+    for seed in &seeds {
+        let (address, hash) = (seed.address, seed.hash);
+        receivers.spawn(async move {
+            let tcp = receiver(address, hash, 0xff).await?;
+            let mut partial = TcpStream::connect(address).await?;
+            partial.write_all(b"\x13Bit").await?;
+            // A later full hello proves that the partial one was admitted
+            // and the listener is still accepting new peers.
+            let next = receiver(address, hash, 0xff).await?;
+            Ok::<_, anyhow::Error>((tcp, partial, next))
+        });
+    }
+    let mut held = Vec::new();
+    while let Some(done) = receivers.join_next().await {
+        held.push(done??);
+    }
+    for seed in &seeds {
+        assert_eq!(seed.state.connected().len(), 2);
+    }
+    timeout(Duration::from_secs(3), engine.shutdown()).await??;
+    for seed in &seeds {
+        assert!(seed.state.stopped() && seed.state.connected().is_empty());
+        assert_eq!(seed.state.uploaded.load(Ordering::Acquire), 0);
+        let _rebound = UdpSocket::bind(seed.address).await?;
+    }
+    drop(held);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_udp_and_partial_tcp_do_not_prevent_five_listener_joins() -> Result<()> {
+    run(idle_listeners).await
+}
