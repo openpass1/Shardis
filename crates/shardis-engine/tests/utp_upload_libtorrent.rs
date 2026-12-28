@@ -85,25 +85,43 @@ fn upload(peer: UtpPeer, root: &Path, source: &Source) -> io::Result<()> {
 
     let mut reserved = Vec::new();
     let mut events = Vec::new();
-    let sent = live.serve_utp(
-        peer,
-        |bytes| {
-            // Hold the first block until libtorrent has inspected the live
-            // peer. Otherwise a fast transfer could finish between polls.
-            if reserved.is_empty() {
-                let start = Instant::now();
-                while !root.join("transport-ok").try_exists()? {
-                    if start.elapsed() >= Duration::from_secs(5) {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "uTP not confirmed"));
+    let sent = live
+        .serve_utp(
+            peer,
+            |bytes| {
+                // Hold the first block until libtorrent has inspected the live
+                // peer. Otherwise a fast transfer could finish between polls.
+                if reserved.is_empty() {
+                    let start = Instant::now();
+                    while !root.join("transport-ok").try_exists()? {
+                        if start.elapsed() >= Duration::from_secs(5) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "uTP not confirmed",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(10));
                     }
-                    thread::sleep(Duration::from_millis(10));
                 }
-            }
-            reserved.push(bytes);
-            Ok(())
-        },
-        |event| events.push(event),
-    )?;
+                reserved.push(bytes);
+                Ok(())
+            },
+            |event| events.push(event),
+        )
+        .inspect_err(|error| {
+            eprintln!(
+                "uTP upload failed after {} events, {} reserved bytes and {} sent bytes ({error})",
+                events.len(),
+                reserved.iter().sum::<u32>(),
+                events
+                    .iter()
+                    .map(|e| match e {
+                        UploadEvent::Connected => 0,
+                        UploadEvent::Sent(n) => *n,
+                    })
+                    .sum::<u32>()
+            );
+        })?;
     assert_eq!(sent, TOTAL as u64);
     assert_eq!(reserved.iter().copied().map(u64::from).sum::<u64>(), sent);
     assert_eq!(events.first(), Some(&UploadEvent::Connected));
@@ -146,6 +164,7 @@ fn libtorrent_downloads_over_one_incoming_utp_connection() -> io::Result<()> {
                     sleep(Duration::from_millis(10)).await;
                 }
                 worker.join().unwrap()?;
+                fs::write(root.join("upload-closed"), [])?;
                 receiver.wait().await
             })
             .await?
