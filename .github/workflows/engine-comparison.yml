@@ -22,7 +22,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -B -W error -m unittest discover -s docs/engine-2b/lab
+      - run: python -B -W error -m unittest discover -v -s docs/engine-2b/lab
+        timeout-minutes: 3
       - uses: ./.github/actions/libtorrent
       - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
       - uses: Swatinem/rust-cache@v2

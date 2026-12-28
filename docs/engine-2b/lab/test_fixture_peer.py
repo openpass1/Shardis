@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from fixture_peer import FixturePeer
 
@@ -191,6 +192,28 @@ class FixtureTests(unittest.TestCase):
                 for index in (3, 0, 2, 0):
                     self.fetch(client, index)
         with self.assertRaisesRegex(ValueError, "missing payload at byte 262144"):
+            peer.verify(self.files)
+
+    def test_live_timeout_is_an_error_even_if_the_server_later_closes(self):
+        with FixturePeer(self.root, 1, 1, "full") as peer:
+            with patch.object(peer, "_exchange", side_effect=TimeoutError("live read")):
+                peer._serve(MagicMock(), None, peer)
+        with self.assertRaisesRegex(RuntimeError, "live read"):
+            peer.verify(self.files)
+
+    def test_winsock_timeout_only_ends_an_interrupted_read(self):
+        stream = MagicMock()
+        stream.read.side_effect = TimeoutError("partial receive")
+        with FixturePeer(self.root, 1, 1, "full") as peer:
+            with patch("fixture_peer.sys.platform", "win32"):
+                with self.assertRaises(TimeoutError):
+                    peer._read(stream, 13)
+        with patch("fixture_peer.sys.platform", "win32"):
+            with self.assertRaises(EOFError):
+                peer._read(stream, 13)
+            with patch.object(peer, "_exchange", side_effect=TimeoutError("send")):
+                peer._serve(MagicMock(), None, peer)
+        with self.assertRaisesRegex(RuntimeError, "send"):
             peer.verify(self.files)
 
     def test_shutdown_unblocks_idle_session(self):

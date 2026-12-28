@@ -3,6 +3,7 @@
 import hashlib
 import socket
 import struct
+import sys
 import threading
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -63,13 +64,6 @@ class _Case:
         return payload, repeated
 
 
-def _read(stream, size: int) -> bytes:
-    data = stream.read(size)
-    if len(data) != size:
-        raise EOFError
-    return data
-
-
 class FixturePeer(ThreadingTCPServer):
     """Create torrents before timing the client. Verify after leaving the context."""
 
@@ -85,6 +79,7 @@ class FixturePeer(ThreadingTCPServer):
         self._lock = threading.Lock()
         self._errors = []
         self._sockets = []
+        self._closing = threading.Event()
         self._closed = False
         digest = hashlib.sha256()
         for i in range(jobs):
@@ -112,6 +107,7 @@ class FixturePeer(ThreadingTCPServer):
     def __exit__(self, *exc):
         self.shutdown()
         self._listener.join()
+        self._closing.set()
         # A stopped client can leave a partial frame or a live idle socket.
         for sock in self._sockets:
             with suppress(OSError):
@@ -123,6 +119,10 @@ class FixturePeer(ThreadingTCPServer):
     def _serve(sock, _address, server):
         try:
             partial = server._partial and not server._resume.exists()
+            # Winsock shutdown can leave an already posted blocking recv
+            # pending until the TCP timeout, even on a local connection.
+            if sys.platform == "win32":
+                sock.settimeout(10)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with sock.makefile("rb") as stream:
                 server._exchange(sock, stream, partial)
@@ -132,8 +132,23 @@ class FixturePeer(ThreadingTCPServer):
             with server._lock:
                 server._errors.append(error)
 
+    def _read(self, stream, size: int) -> bytes:
+        try:
+            data = stream.read(size)
+        except OSError as error:
+            # Only an interrupted receive on Winsock during shutdown is
+            # equivalent to EOF. Never mask a send timeout or a live failure.
+            if sys.platform == "win32" and self._closing.is_set() and (
+                isinstance(error, TimeoutError) or getattr(error, "winerror", None) == 10058
+            ):
+                raise EOFError from error
+            raise
+        if len(data) != size:
+            raise EOFError
+        return data
+
     def _exchange(self, sock, stream, partial: bool):
-        hello = _read(stream, 68)
+        hello = self._read(stream, 68)
         info_hash = hello[28:48]
         case = self._cases.get(info_hash)
         if not hello.startswith(PROTOCOL) or case is None:
@@ -149,12 +164,12 @@ class FixturePeer(ThreadingTCPServer):
         repairing = self._changed and not partial
         unchoked = False
         while True:
-            (length,) = struct.unpack(">I", _read(stream, 4))
+            (length,) = struct.unpack(">I", self._read(stream, 4))
             if length == 0:
                 continue
             if length > max(13, size + 1):
                 raise ValueError("oversized message")
-            frame = _read(stream, length)
+            frame = self._read(stream, length)
             if frame == b"\x02":
                 if not unchoked:
                     sock.sendall(b"\0\0\0\1\1")
