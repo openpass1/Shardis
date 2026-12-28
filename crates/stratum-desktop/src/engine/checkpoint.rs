@@ -65,6 +65,7 @@ mod tests {
     #[test]
     fn checkpoint_excludes_padding_and_rejects_partial_or_inconsistent_snapshots() {
         let meta = Meta {
+            private: false,
             name: "test".into(),
             key: "fixture".into(),
             multi: true,

@@ -96,6 +96,7 @@ async fn stopped_and_failed_repairs_display_file_progress_after_reopening() -> R
         engine.meta.insert(
             KEY.into(),
             Meta {
+                private: false,
                 key: KEY.into(),
                 name: "fixture".into(),
                 files,

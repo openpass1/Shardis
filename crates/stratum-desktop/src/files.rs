@@ -27,7 +27,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use stratum_core::Torrent;
 
-use crate::metainfo::{Meta, Preview};
+use crate::metainfo::{Meta, Preview, metadata_digest, private_digest};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
@@ -167,15 +167,18 @@ fn legacy(t: &Torrent) -> bool {
 }
 
 pub fn check_source(t: &Torrent, cache: &Path) -> Result<()> {
+    let path = Path::new(&t.source);
     ensure!(
         t.key.len() == 40
             && t.key.bytes().all(|c| c.is_ascii_hexdigit())
-            && (Path::new(&t.source) == cache.join(format!("{}.v2.torrent", t.key))
-                || Path::new(&t.source) == cache.join(format!("{}.torrent", t.key))),
+            && path.parent() == Some(cache)
+            && (legacy(t)
+                || path == cache.join(format!("{}.v2.torrent", t.key))
+                || private_digest(t).is_some()),
         "Неверная папка метаданных"
     );
     check_directory(cache)?;
-    inspect_file(Path::new(&t.source))?;
+    inspect_file(path)?;
     Ok(())
 }
 
@@ -207,6 +210,34 @@ fn validate_files(meta: &Meta, files: &mut Vec<u32>) -> Result<()> {
         "Выберите файлы для загрузки"
     );
     Ok(())
+}
+
+fn cache_path(preview: &Preview, cache: &Path) -> Result<PathBuf> {
+    let key = &preview.meta.key;
+    if !preview.meta.private {
+        return Ok(cache.join(format!("{key}.v2.torrent")));
+    }
+    // A previous attempt can leave any subset of these three paths behind.
+    // Treat even dangling links as occupied without following them.
+    check_directory(cache)?;
+    let digest = metadata_digest(&preview.bytes);
+    'candidate: for index in 0..=u16::MAX {
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!(".{index}")
+        };
+        let path = cache.join(format!("{key}.{digest}{suffix}.private.torrent"));
+        for ext in ["torrent", "targets", "parts"] {
+            match path.with_extension(ext).symlink_metadata() {
+                Ok(_) => continue 'candidate,
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(path);
+    }
+    bail!("Нет свободного имени для метаданных приватной раздачи")
 }
 
 /// Snapshot of the *specific* files to which an overwrite prompt applies.
@@ -268,7 +299,7 @@ impl Plan {
                 existing.insert(f.id, stamp);
             }
         }
-        let path = cache.join(format!("{}.v2.torrent", meta.key));
+        let path = cache_path(preview, cache)?;
         let torrent = Torrent {
             key: meta.key.clone(),
             source: path.to_string_lossy().into_owned(),
@@ -292,6 +323,11 @@ impl Plan {
     // verify before overwriting incomplete or corrupt pieces.
     pub fn reserve(&self, preview: &Preview, cache: &Path) -> Result<Reservations> {
         let root = output(&self.torrent)?;
+        let source = Path::new(&self.torrent.source);
+        ensure!(
+            source == cache_path(preview, cache)?,
+            "Метаданные или папка кэша изменились. Повторите добавление"
+        );
         check_directory(cache)?;
         fs::create_dir_all(cache)?;
         let mut guard = Reservations::default();
@@ -323,8 +359,21 @@ impl Plan {
             };
             ownership.files.insert(f.id, stamp);
         }
-        atomic_write(Path::new(&self.torrent.source), &preview.bytes)?;
-        ownership.save(&self.torrent)?;
+        if preview.meta.private {
+            // Reserve the scratch directory exclusively too. A directory
+            // created after the preflight cannot supply someone else's data.
+            let scratch = source.with_extension("parts");
+            fs::create_dir(&scratch)?;
+            guard.folders.insert(scratch);
+            guard.write_new(source, &preview.bytes)?;
+            guard.write_new(
+                &Ownership::path(&self.torrent),
+                &serde_json::to_vec(&ownership)?,
+            )?;
+        } else {
+            atomic_write(source, &preview.bytes)?;
+            ownership.save(&self.torrent)?;
+        }
         Ok(guard)
     }
 }
@@ -352,6 +401,41 @@ pub struct Reservations {
 }
 
 impl Reservations {
+    // Track both private cache files until SQLite commits the job. A failed
+    // second write or a queue rollback must not leave the passkey behind.
+    fn write_new(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(path.parent().context("Нет папки метаданных")?)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        // Keep a reader on the original object through the rename. Closing
+        // the writer first lets Windows finalize LastWriteTime. NTFS can
+        // then inherit CreationTime from a previously deleted destination
+        // name (file system tunneling). Never adopt a stamp from a new path.
+        let reader = fs::File::open(tmp.path())?;
+        let written = read_stamp(tmp.path(), &tmp.as_file().metadata()?, Some(tmp.as_file()))?;
+        let tmp = tmp.into_temp_path();
+        let before = read_stamp(&tmp, &reader.metadata()?, Some(&reader))?;
+        ensure!(
+            written.same_file(&before) && before.size == bytes.len() as u64,
+            "Временный файл метаданных изменился"
+        );
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
+        // Keep a rollback entry even if querying the published handle fails.
+        self.created.push((path.to_owned(), before.clone()));
+        let stamp = read_stamp(path, &reader.metadata()?, Some(&reader))?;
+        ensure!(
+            stamp.size == before.size && stamp.modified == before.modified,
+            "Файл метаданных изменился при сохранении"
+        );
+        self.created.last_mut().unwrap().1 = stamp.clone();
+        ensure!(
+            inspect_file(path)?.as_ref() == Some(&stamp),
+            "После сохранения файл метаданных заменён"
+        );
+        Ok(())
+    }
+
     fn create(&mut self, root: &Path, path: &Path) -> Result<Stamp> {
         let parent = path.parent().context("Не указан каталог файла")?;
         for dir in parent.ancestors().take_while(|d| *d != root) {
@@ -802,7 +886,7 @@ impl TorrentStorage for CheckedStorage {
 }
 
 pub fn forget(cache: &Path, t: &Torrent, meta: Option<&Meta>) {
-    if check_source(t, cache).is_err() {
+    if check_source(t, cache).is_err() || (private_digest(t).is_some() && Meta::load(t).is_err()) {
         return;
     }
     let path = Path::new(&t.source);
@@ -832,6 +916,7 @@ mod tests {
             selected: vec![0, 1],
             meta: Meta {
                 name: "collection".into(),
+                private: false,
                 key: "a".repeat(40),
                 files: vec![
                     File {
@@ -1132,6 +1217,29 @@ mod tests {
         remove_selected(t, &preview.meta, &HashSet::new())?;
         assert!(!last.exists());
         assert_eq!(fs::read(first)?, b"edited after confirmation");
+        Ok(())
+    }
+
+    #[test]
+    fn private_cache_rollback_tracks_the_published_file_on_reused_names() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        for ext in ["torrent", "targets"] {
+            let path = home.path().join(format!("job.private.{ext}"));
+            fs::write(&path, b"old")?;
+            fs::remove_file(&path)?;
+            let mut guard = Reservations::default();
+            guard.write_new(&path, b"new")?;
+            assert_eq!(inspect_file(&path)?.as_ref(), Some(&guard.created[0].1));
+            drop(guard);
+            assert!(!path.try_exists()?);
+
+            let mut guard = Reservations::default();
+            guard.write_new(&path, b"new")?;
+            fs::rename(&path, path.with_extension(format!("{ext}.moved")))?;
+            fs::write(&path, b"own")?;
+            drop(guard);
+            assert_eq!(fs::read(&path)?, b"own");
+        }
         Ok(())
     }
 

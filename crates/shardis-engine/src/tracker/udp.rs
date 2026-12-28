@@ -93,7 +93,7 @@ fn receive(
         }
         if buffer[..4] == 3_u32.to_be_bytes() {
             // Trackers can echo credentials in arbitrary error strings.
-            return Err(invalid("UDP tracker rejected request"));
+            return Err(super::rejected());
         }
         if buffer[..4] != packet[8..12] {
             return Err(invalid("unexpected UDP tracker action"));

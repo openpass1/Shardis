@@ -157,7 +157,7 @@ async fn only_the_expected_syn_ack_address_ack_and_connection_id_finish_connect(
 fn listener(interface: &Arc<MockInterface>, max: usize) -> crate::test_util::MockDispatcher {
     let (_, mut listener) = interface.create_socket_with_dispatcher(ADDR_1);
     Arc::get_mut(&mut listener.socket).unwrap().opts = SocketOpts {
-        accept_from: Some(|addr| addr == ADDR_2),
+        accept_from: Some(AddressFilter::new(|addr| addr == ADDR_2)),
         max_live_vsocks: NonZeroUsize::new(max),
         ..Default::default()
     }
@@ -318,4 +318,60 @@ async fn failed_syn_ack_send_releases_only_that_stream() {
         .unwrap();
     syn(&mut listener, ADDR_2, 22).await;
     assert!(next.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn revoked_address_cannot_consume_an_acceptor_or_send_a_queued_reply() {
+    use std::sync::atomic::AtomicBool;
+    let interface = MockInterface::new();
+    let mut listener = listener(&interface, 1);
+    let allowed = Arc::new(AtomicBool::new(true));
+    let policy = allowed.clone();
+    Arc::get_mut(&mut listener.socket).unwrap().opts.accept_from =
+        Some(AddressFilter::new(move |addr| {
+            addr == ADDR_2 && policy.load(Ordering::Acquire)
+        }));
+    syn(&mut listener, ADDR_2, 17).await;
+    assert_eq!(listener.accept_queue.syns.len(), 1);
+    allowed.store(false, Ordering::Release);
+    let (dial, mut response) = oneshot::channel();
+    listener
+        .on_control(ControlRequest::ConnectRequest(
+            ADDR_2,
+            1,
+            ConnectRequest::new(dial),
+        ))
+        .await;
+    assert!(
+        matches!(response.try_recv(), Ok(Err(Error::ErrorSendingSyn(e))) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+    assert!(listener.connecting.is_empty());
+    let (tx, mut accepted) = oneshot::channel();
+    listener
+        .socket
+        .accept_requests
+        .try_send(Acceptor::new(tx))
+        .unwrap();
+    listener.cleanup_accept_queue().unwrap();
+    assert!(listener.streams.is_empty() && listener.accept_queue.syns.is_empty());
+    assert!(matches!(
+        accepted.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for result in [
+        listener.socket.try_poll_send_to(&mut cx, &[0; 20], ADDR_2),
+        listener
+            .socket
+            .try_poll_send_to_vectored(&mut cx, &[], ADDR_2, 0),
+    ] {
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+    allowed.store(true, Ordering::Release);
+    syn(&mut listener, ADDR_2, 18).await;
+    let _starter = accepted.try_recv().unwrap();
+    assert!(listener.streams.contains_key(&(ADDR_2, 19.into())));
 }

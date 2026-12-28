@@ -149,9 +149,21 @@ fn counters(request: &mut Announce, state: &State) {
     request.uploaded = state.uploaded.load(Ordering::Acquire);
 }
 
+// A private run has no DHT timer, even on a public interface with no
+// reachable trackers. Check this before DNS and before opening a socket.
+fn dht_start(
+    scope: Scope,
+    torrent: &TorrentFile,
+    start: Instant,
+    has_tracker: bool,
+) -> Option<Instant> {
+    (scope == Scope::Public && !torrent.info.is_private())
+        .then(|| if has_tracker { start + POLL } else { start })
+}
+
 pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announce, state: &State) {
-    // TorrentFile has already rejected private metadata, before discovery.
-    if request.info_hash != torrent.hash || request.port == 0 {
+    let private = torrent.info.is_private();
+    if request.info_hash != torrent.hash || request.port == 0 || state.private != private {
         return;
     }
     let start = Instant::now();
@@ -165,11 +177,7 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
         .take(32)
         .map(|(index, _)| Source::new(index, start))
         .collect();
-    let mut dht_at = if sources.is_empty() {
-        start
-    } else {
-        start + POLL
-    };
+    let mut dht_at = dht_start(scope, torrent, start, !sources.is_empty());
     let mut had_left = false;
     let mut completed = false;
     let mut previous = None;
@@ -183,10 +191,11 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
             state.totals(current);
             previous = Some(current);
         }
+        let allow_fallback = private && sources.len() > 1;
         let next = next_tracker(&mut sources, now, completion_pending);
         // DHT only provides outbound candidates. The current seeder accepts
         // incoming requests on IPv4 and never advertises a dual-stack port.
-        let query_dht = scope == Scope::Public && request.left > 0 && now >= dht_at;
+        let query_dht = request.left > 0 && dht_at.is_some_and(|due| now >= due);
         if (query_dht || next.is_some())
             && let Some(_slot) = Permit::take(false)
         {
@@ -195,7 +204,7 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
                     dht::lookup(scope, torrent.hash, &[], None, REQUEST_TIMEOUT, &state.stop);
                 state.discovery(Discovery::Dht, peers.as_deref().ok());
                 let found = peers.is_ok_and(|peers| !peers.is_empty());
-                dht_at = Instant::now() + Duration::from_secs(if found { 900 } else { 300 });
+                dht_at = Some(Instant::now() + Duration::from_secs(if found { 900 } else { 300 }));
             } else if let Some((source, event)) = next {
                 request.event = event;
                 source.tried = true;
@@ -208,12 +217,42 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
                 ) {
                     Ok(reply) => {
                         source.success(Instant::now(), scope, &reply);
+                        // Pin the first private tracker that answers, even
+                        // when it returns zero peers. No later error can
+                        // introduce a second tracker into this live swarm.
+                        if private {
+                            sources.truncate(1);
+                        }
                         completed |= event == Event::Completed;
                         state.discovery(Discovery::Tracker, Some(&reply.peers));
+                    }
+                    Err(error) if private && tracker::is_rejection(&error) => {
+                        // A tracker explicitly denied this client. Revoke
+                        // the entire run, including any live uploaders.
+                        state.discovery(Discovery::Tracker, None);
+                        state.fail("Shardis · Приватный трекер отклонил запрос".into());
+                        state.stop.store(true, Ordering::Release);
+                        return;
                     }
                     Err(_) => {
                         source.failure(Instant::now());
                         state.discovery(Discovery::Tracker, None);
+                        // No private peers have been authorized yet. Retire
+                        // this attempt before starting the next endpoint.
+                        // Never send a late Stopped to it on another session.
+                        if allow_fallback && !state.stopped() {
+                            let mut retiring = request.clone();
+                            retiring.event = Event::Stopped;
+                            retiring.num_want = 0;
+                            let _ = tracker::announce_in_with_stop(
+                                scope,
+                                &torrent.trackers[source.index],
+                                &retiring,
+                                STOP_BUDGET,
+                                &state.stop,
+                            );
+                            source.tried = false;
+                        }
                     }
                 }
             }
@@ -282,6 +321,24 @@ mod tests {
             complete,
             incomplete,
             peers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn private_tracker_failure_cannot_arm_public_dht() {
+        let private = TorrentFile::parse_for_session(
+            b"d8:announce24:https://a.example.org/tr4:infod4:name1:x6:lengthi8e12:piece lengthi16384e6:pieces20:123456789012345678907:privatei1eee",
+            Scope::Public,
+        ).unwrap();
+        let public = TorrentFile::parse(
+            b"d4:infod4:name1:x6:lengthi8e12:piece lengthi16384e6:pieces20:12345678901234567890ee",
+        )
+        .unwrap();
+        let now = Instant::now();
+        for available in [false, true] {
+            assert!(dht_start(Scope::Public, &private, now, available).is_none());
+            assert!(dht_start(Scope::Public, &public, now, available).is_some());
+            assert!(dht_start(Scope::Loopback, &public, now, available).is_none());
         }
     }
 

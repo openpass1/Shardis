@@ -146,6 +146,7 @@ impl Engine {
         let released = entry.run_id();
         files::check_source(&t, &self.cache)?;
         let (meta, bytes) = Meta::load(&t)?;
+        self.backend.check_private(&meta)?;
         let selection = files::Selection::plan(&t, &meta, ids, &self.cache, &self.occupied(key)?)?;
         if selection.files == t.files {
             return Ok(());
@@ -219,9 +220,7 @@ impl Engine {
         let t = self.transfer(&key)?;
         files::check_source(&t, &self.cache)?;
         let (meta, bytes) = Meta::load(&t)?;
-        if matches!(self.backend, super::Backend::Shardis(_)) {
-            super::shardis::validated(&meta, &bytes)?;
-        }
+        self.backend.validate(&meta, &bytes)?;
         let file = if let Some(id) = file {
             ensure!(
                 files::selected(&t.files, id) && meta.files.iter().any(|f| f.id == id),

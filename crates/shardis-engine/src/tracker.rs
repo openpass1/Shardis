@@ -155,6 +155,20 @@ fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("tracker rejected request")]
+struct Rejected;
+
+fn rejected() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Rejected)
+}
+
+/// Distinguish an explicit refusal from a temporary network failure.
+/// Never expose the tracker's arbitrary response text to the caller.
+pub fn is_rejection(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Rejected>())
+}
+
 fn compact(data: &[u8], v6: bool) -> io::Result<Vec<SocketAddr>> {
     let size = if v6 { 18 } else { 6 };
     if !data.len().is_multiple_of(size) || data.len() / size > 2048 {

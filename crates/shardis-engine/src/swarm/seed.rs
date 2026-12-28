@@ -13,7 +13,7 @@ use std::{
 
 use super::{FileIo, Layout, Part, Progress, Storage, SwarmOptions, SwarmStats, V1, invalid};
 use crate::{
-    network::Scope,
+    network::Network,
     wire::{
         Availability, MemoryBudget, PieceLog, UploadEvent,
         codec::{self, Connection},
@@ -48,8 +48,7 @@ pub struct DiskVerified<'a> {
 pub(super) struct Uploader<'a> {
     meta: V1<'a>,
     memory: Option<MemoryBudget>,
-    scope: Scope,
-    peer_id: Option<[u8; 20]>,
+    network: Network,
     timeout: Duration,
     stop: Option<Arc<AtomicBool>>,
 }
@@ -187,8 +186,12 @@ impl<'a> Uploader<'a> {
                 .as_ref()
                 .and_then(|monitor| monitor.memory_budget())
                 .cloned(),
-            scope: options.network.scope,
-            peer_id: options.network.peer_id,
+            // Offline verification confers no private peer permissions.
+            network: Network {
+                scope: options.network.scope,
+                peer_id: options.network.peer_id,
+                ..Network::default()
+            },
             timeout: codec::TRANSFER_LIMIT,
             stop: None,
         }
@@ -206,8 +209,7 @@ impl<'a> Uploader<'a> {
             stream,
             &self.meta,
             self.timeout,
-            self.scope,
-            self.peer_id,
+            &self.network,
             self.stop.clone(),
         )?;
         // A new connection must recheck the source, even if another peer
@@ -253,6 +255,8 @@ pub struct LiveStorage<'a, 's> {
 }
 
 impl<'a, 's> LiveStorage<'a, 's> {
+    /// Private torrents require the original tracker scope, disabled PEX
+    /// and an opted-in monitor that authorizes each peer separately.
     pub fn new(
         meta: V1<'a>,
         layout: &'s Layout,
@@ -261,8 +265,12 @@ impl<'a, 's> LiveStorage<'a, 's> {
         upload_timeout: Duration,
     ) -> io::Result<Self> {
         check_timeout(upload_timeout)?;
+        if let Some(scope) = meta.private_scope {
+            options.network.private_session(scope)?;
+        }
         layout.validate(meta.info_hash, meta.length, io)?;
         let mut upload = Uploader::new(meta, options);
+        upload.network = options.network.clone();
         upload.stop = Some(options.stop.clone());
         upload.timeout = upload_timeout;
         Ok(Self {
@@ -278,6 +286,7 @@ impl<'a, 's> LiveStorage<'a, 's> {
     /// Check and fetch selected pieces exactly once. Failure interrupts all
     /// incoming transfers through the shared stop flag. A successful call
     /// leaves the verified data available to existing and future peers.
+    /// Private sessions require empty initial peers and use monitor offers only.
     pub fn download(
         &self,
         peers: &[SocketAddr],

@@ -1,3 +1,4 @@
+// Modified by Shardis. Simplify the drop guard per Clippy.
 use std::{cmp::Ordering, task::Waker};
 
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
@@ -78,10 +79,10 @@ impl<Msg> DropGuardSendBeforeDeath<Msg> {
 
 impl<Msg> Drop for DropGuardSendBeforeDeath<Msg> {
     fn drop(&mut self) {
-        if let Some(msg) = self.msg.take() {
-            if let Some(tx) = self.tx.upgrade() {
-                let _ = tx.send(msg);
-            }
+        if let Some(msg) = self.msg.take()
+            && let Some(tx) = self.tx.upgrade()
+        {
+            let _ = tx.send(msg);
         }
     }
 }

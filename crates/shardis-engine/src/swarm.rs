@@ -35,6 +35,7 @@ const MAX_PEERS: usize = u32::BITS as usize;
 // Bound the scan as well as the socket count. A stale, denied or duplicate
 // candidate must not consume one of the group's 32 actual connection slots.
 fn extend_candidates(
+    meta: &V1<'_>,
     net: &Network,
     known: &mut Vec<SocketAddr>,
     offers: Vec<SocketAddr>,
@@ -46,7 +47,7 @@ fn extend_candidates(
         if known.len() >= end {
             break;
         }
-        if net.scope.allows(addr)
+        if net.check_peer(meta.private_scope, addr).is_ok()
             && net
                 .monitor
                 .as_ref()
@@ -332,6 +333,21 @@ impl<'a> V1<'a> {
         clock.check()?;
         let check_only = peers.is_none();
         let peers = peers.unwrap_or_default();
+        if let Some(scope) = self.private_scope
+            && !check_only
+        {
+            // Only a live session may discover private peers. Empty file
+            // transfers remain offline checks. Never accept initial hints.
+            if !peers.is_empty() {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if let disk::Target::Host { live, .. } = &storage {
+                if live.is_none() {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                options.network.private_session(scope)?;
+            }
+        }
         if peers.len() > MAX_PEERS || options.request_timeout.is_zero() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -413,6 +429,7 @@ impl<'a> V1<'a> {
                 initial = {
                     let mut addresses = Vec::new();
                     extend_candidates(
+                        self,
                         &options.network,
                         &mut addresses,
                         monitor.candidates(),

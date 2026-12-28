@@ -188,9 +188,18 @@ impl Engine {
             Backend::Libtorrent(_) => (None, None),
             Backend::Shardis(s) => (None, Some(s.scope)),
         };
+        // Check the durable queue, not the metadata cache. Even a missing
+        // .torrent must not expose a known hash in a fresh magnet lookup.
+        let preflight = match &source {
+            crate::metainfo::Source::Magnet(url) => {
+                crate::metainfo::magnet_key(url, own).and_then(|key| self.ensure_new(&key))
+            }
+            crate::metainfo::Source::File(_) => Ok(()),
+        };
         let cache = self.cache.clone();
         async move {
             use crate::metainfo::{Source, inspect, inspect_file};
+            preflight?;
             if let Some(scope) = own {
                 return shardis::preview(scope, source).await;
             }
@@ -309,6 +318,18 @@ impl Engine {
         Ok(names)
     }
 
+    fn ensure_new(&self, key: &str) -> Result<()> {
+        ensure!(
+            !self
+                .queue
+                .entries()
+                .iter()
+                .any(|e| e.torrent().key.eq_ignore_ascii_case(key)),
+            "Торрент уже в списке"
+        );
+        Ok(())
+    }
+
     pub fn plan(
         &self,
         preview: &Preview,
@@ -316,14 +337,7 @@ impl Engine {
         ids: Vec<u32>,
         subfolder: bool,
     ) -> Result<Plan> {
-        ensure!(
-            !self
-                .queue
-                .entries()
-                .iter()
-                .any(|e| e.torrent().key == preview.meta.key),
-            "Торрент уже в списке"
-        );
+        self.ensure_new(&preview.meta.key)?;
         Plan::new(
             preview,
             &self.cache,
@@ -342,9 +356,7 @@ impl Engine {
                 && !self.queue.entries().iter().any(|e| &e.torrent().key == key),
             "Список изменился, повторите добавление"
         );
-        if matches!(self.backend, Backend::Shardis(_)) {
-            shardis::validated(&preview.meta, &preview.bytes)?;
-        }
+        self.backend.validate(&preview.meta, &preview.bytes)?;
         self.checkpoints.take(key);
         let mut reserved = plan.reserve(preview, &self.cache)?;
         let effects = self.queue.apply(
@@ -358,7 +370,9 @@ impl Engine {
         reserved.committed = true;
         self.default_ssd = Self::default_ssd(&self.queue);
         self.meta.insert(key.clone(), preview.meta.clone());
-        self.peers.insert(key.clone(), preview.peers.clone());
+        if !preview.meta.private {
+            self.peers.insert(key.clone(), preview.peers.clone());
+        }
         self.effects(effects).await?;
         self.drain().await
     }
@@ -426,6 +440,7 @@ impl Engine {
         let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
+        self.backend.check_private(&meta)?;
         if let Some(active) = self.resume_paused(t, &meta, repair).await? {
             self.meta.insert(t.key.clone(), Arc::new(meta));
             return Ok(active);
@@ -667,7 +682,7 @@ impl Engine {
                         .meta
                         .get(&torrent.key)
                         .map(|m| m.name.clone())
-                        .unwrap_or_else(|| torrent.key.clone());
+                        .unwrap_or_else(|| crate::metainfo::fallback_name(&torrent).to_owned());
                     let repair = self
                         .queue
                         .entries()
@@ -814,6 +829,7 @@ mod tests {
     #[cfg(feature = "engine-lab")]
     mod comparison;
     mod hash_pause;
+    mod private;
     mod resume;
     mod selection;
     use super::*;

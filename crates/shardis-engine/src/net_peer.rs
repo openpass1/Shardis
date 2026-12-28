@@ -7,50 +7,66 @@ use std::{
 };
 
 use librqbit_dualstack_sockets::{BindOpts, UdpSocket};
-use librqbit_utp::{UtpSocketUdp, UtpStream};
+use librqbit_utp::{AddressFilter, UtpSocketUdp, UtpStream};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::TcpStream,
     time::timeout,
 };
 use tokio_util::sync::DropGuard;
 
-use super::{PeerTransport, Scope, codec, invalid};
+use super::{Policy, Scope, codec, invalid};
+use crate::network::PeerTransport;
 
 const TCP_HEAD_START: Duration = Duration::from_secs(4);
+const UTP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) enum Connection {
     Tcp(TcpStream),
-    // The dispatcher retains an Arc to its socket even if connect() is
-    // interrupted. Cancel both its tasks when this peer is dropped.
-    Utp(UtpStream, DropGuard),
+    // Cancel only an isolated dispatcher on drop. A shared private
+    // dispatcher belongs to the listener and may serve other streams.
+    Utp(UtpStream, Option<DropGuard>),
 }
 
 async fn first_byte(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     hello: &[u8; 68],
+    policy: &Policy,
 ) -> io::Result<u8> {
-    stream.write_all(hello).await?;
+    policy.write(stream, hello).await?;
     stream.read_u8().await
 }
 
 pub(super) async fn start(
-    scope: Scope,
-    policy: PeerTransport,
-    remote: SocketAddr,
+    policy: &Policy,
     hello: &[u8; 68],
 ) -> io::Result<(Connection, SocketAddr, u8)> {
-    scope.check(remote)?;
-    if policy != PeerTransport::Utp {
-        let fallback = policy == PeerTransport::TcpThenUtp;
-        match tcp(scope, remote, fallback, hello).await {
+    let (network, private, remote) = (&policy.network, policy.private, policy.addr);
+    if network.transport != PeerTransport::Utp {
+        network.check_peer(private, remote)?;
+        let fallback = network.transport == PeerTransport::TcpThenUtp;
+        match tcp(policy, fallback, hello).await {
             Ok(connected) => return Ok(connected),
             Err(e) if fallback && unavailable(e.kind()) => {}
             Err(e) => return Err(e),
         }
     }
-    let (mut stream, guard, local) = dial_utp(scope, remote).await?;
-    let first = first_byte(&mut stream, hello).await?;
+    // The tracker can withdraw an address while TCP or µTP is connecting.
+    network.check_peer(private, remote)?;
+    let (mut stream, guard, local) = if let Some(scope) = private
+        && remote.is_ipv4()
+        && let Some(connector) = network.private_session(scope)?.private_connector()
+    {
+        let (stream, local) = timeout(UTP_TIMEOUT, connector.connect(network, remote)).await??;
+        (stream, None, local)
+    } else {
+        let (stream, guard, local) = dial_utp(policy).await?;
+        (stream, Some(guard), local)
+    };
+    if stream.remote_addr() != remote {
+        return Err(invalid("unexpected uTP endpoint"));
+    }
+    let first = first_byte(&mut stream, hello, policy).await?;
     Ok((Connection::Utp(stream, guard), local, first))
 }
 
@@ -71,11 +87,11 @@ fn unavailable(kind: ErrorKind) -> bool {
 }
 
 async fn tcp(
-    scope: Scope,
-    remote: SocketAddr,
+    policy: &Policy,
     fallback: bool,
     hello: &[u8; 68],
 ) -> io::Result<(Connection, SocketAddr, u8)> {
+    let remote = policy.addr;
     let mut tcp = if fallback {
         timeout(TCP_HEAD_START, TcpStream::connect(remote)).await??
     } else {
@@ -83,19 +99,17 @@ async fn tcp(
     };
     let local = tcp.local_addr()?;
     let actual = tcp.peer_addr()?;
-    codec::endpoints(scope, local, actual)?;
+    codec::endpoints(policy.network.scope, local, actual)?;
     if actual != remote {
         return Err(invalid("unexpected TCP endpoint"));
     }
     tcp.set_nodelay(true)?;
-    let first = first_byte(&mut tcp, hello).await?;
+    let first = first_byte(&mut tcp, hello, policy).await?;
     Ok((Connection::Tcp(tcp), local, first))
 }
 
-async fn dial_utp(
-    scope: Scope,
-    remote: SocketAddr,
-) -> io::Result<(UtpStream, DropGuard, SocketAddr)> {
+async fn dial_utp(policy: &Policy) -> io::Result<(UtpStream, DropGuard, SocketAddr)> {
+    let (scope, remote) = (policy.network.scope, policy.addr);
     let bind = match (scope, remote) {
         (Scope::Loopback, SocketAddr::V4(_)) => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         (Scope::Loopback, SocketAddr::V6(_)) => SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
@@ -120,16 +134,21 @@ async fn dial_utp(
         return Err(invalid("unexpected UDP endpoint"));
     }
 
-    let options = super::super::utp::options(1);
+    let mut options = super::super::utp::options(1);
+    if let Some(private) = policy.private {
+        // Even a connected socket can have retransmissions outstanding
+        // when this endpoint disappears from the private tracker reply.
+        let network = policy.network.clone();
+        options.accept_from = Some(AddressFilter::new(move |addr| {
+            addr == remote && network.check_peer(Some(private), addr).is_ok()
+        }));
+    }
     let guard = options.cancellation_token.clone().drop_guard();
     let socket =
         UtpSocketUdp::new_with_opts(udp, Default::default(), options).map_err(io::Error::other)?;
-    let stream = timeout(Duration::from_secs(3), socket.connect(remote))
+    let stream = timeout(UTP_TIMEOUT, socket.connect(remote))
         .await?
         .map_err(io::Error::other)?;
-    if stream.remote_addr() != remote {
-        return Err(invalid("unexpected uTP endpoint"));
-    }
     Ok((stream, guard, local))
 }
 

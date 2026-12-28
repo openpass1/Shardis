@@ -137,6 +137,12 @@ async fn exchange(
     {
         return Err(invalid("unexpected tracker endpoint"));
     }
+    if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        return Err(super::rejected());
+    }
     if response.status() != StatusCode::OK {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -195,7 +201,7 @@ fn listed(peer: &Value<'_>) -> io::Result<SocketAddr> {
 fn decode(data: &[u8]) -> io::Result<Reply> {
     let root = parse(data)?;
     if root.get(b"failure reason").is_some() {
-        return Err(invalid("tracker rejected announce"));
+        return Err(super::rejected());
     }
     let value = |key: &[u8]| root.get(key).map(number).transpose();
     let seconds = value(b"interval")?

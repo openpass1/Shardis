@@ -46,12 +46,16 @@ fn response(value: Option<u32>, failed: bool) -> SharedString {
 }
 
 fn sources(s: Sources) -> String {
-    let mut text = format!(
-        "Трекер  {}   ·   DHT  {}   ·   PEX за сеанс  {}",
-        response(s.tracker, s.tracker_failed),
-        response(s.dht, s.dht_failed),
-        s.pex
-    );
+    let tracker = response(s.tracker, s.tracker_failed);
+    let mut text = if s.private {
+        format!("Приватная раздача   ·   Трекер  {tracker}   ·   DHT и PEX отключены")
+    } else {
+        format!(
+            "Трекер  {tracker}   ·   DHT  {}   ·   PEX за сеанс  {}",
+            response(s.dht, s.dht_failed),
+            s.pex
+        )
+    };
     if s.quarantined > 0 {
         text.push_str(&format!("   ·   Исключено  {}", s.quarantined));
     }
@@ -356,6 +360,17 @@ mod tests {
         );
         assert!(row.peer_sources.is_empty());
         assert!(row.peer_integrity.is_empty());
+    }
+
+    #[test]
+    fn private_transfer_shows_only_tracker_discovery() {
+        let info = sources(Sources {
+            private: true,
+            tracker: Some(3),
+            ..Default::default()
+        });
+        assert!(info.contains("Трекер  3") && info.contains("DHT и PEX отключены"));
+        assert!(!info.contains("PEX за сеанс"));
     }
 
     #[test]

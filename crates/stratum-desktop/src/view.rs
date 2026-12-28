@@ -385,7 +385,8 @@ impl View {
                 0.0
             };
             let movable = eligible(&entry);
-            let name = meta.map_or(t.key.as_str(), |m| m.name.as_str());
+            let name =
+                meta.map_or_else(|| shardis::metainfo::fallback_name(t), |m| m.name.as_str());
             let rank = match self.column {
                 1 => Some(SortValue::Text(name.to_lowercase())),
                 2 => Some(SortValue::Number(total.into())),

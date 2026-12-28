@@ -13,7 +13,7 @@ mod net;
 mod swarm;
 #[path = "utp.rs"]
 mod utp;
-pub use utp::{UtpListener, UtpPeer};
+pub use utp::{PrivateConnector, UtpListener, UtpPeer};
 
 pub(crate) use availability::{Availability, PieceLog};
 pub use memory::MemoryBudget;
@@ -29,7 +29,7 @@ use std::{
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
-use crate::network::Scope;
+use crate::network::{Network, Scope};
 use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 use codec::{Connection, Event, FRAME_CAPACITY};
 
@@ -48,6 +48,7 @@ fn invalid(message: &'static str) -> io::Error {
 #[derive(Clone, Copy, Debug)]
 pub struct V1<'a> {
     pub(crate) info_hash: [u8; 20],
+    pub(crate) private_scope: Option<Scope>,
     length: u64,
     pub(crate) piece_size: u32,
     hashes: &'a [[u8; 20]],
@@ -92,6 +93,7 @@ impl<'a> V1<'a> {
         }
         Ok(Self {
             info_hash,
+            private_scope: None,
             length,
             piece_size,
             hashes,
@@ -304,8 +306,7 @@ impl Verified<'_> {
             stream,
             &self.meta,
             codec::TRANSFER_LIMIT,
-            Scope::Loopback,
-            None,
+            &Network::default(),
             None,
         )?;
         self.meta.serve(

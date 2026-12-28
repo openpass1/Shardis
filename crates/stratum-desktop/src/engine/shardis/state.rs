@@ -9,7 +9,7 @@ mod fair_tests;
 use anyhow::{Result, bail};
 use shardis_engine::{
     network::{self, Monitor, Scope},
-    wire::{MemoryBudget, Progress},
+    wire::{MemoryBudget, PrivateConnector, Progress},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -17,7 +17,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroU32,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -277,6 +277,9 @@ pub(super) struct State {
     pub left: AtomicU64,
     activity: Mutex<Activity>,
     scope: Scope,
+    pub(super) private: bool,
+    // Initialized before discovery. None if our UDP port was busy.
+    pub(super) connector: OnceLock<Option<PrivateConnector>>,
     pool: Mutex<Pool>,
     // The engine caps each piece at 4 MiB or 256 blocks. Count a block
     // towards the idle deadline at most once across corrupt retries.
@@ -296,8 +299,20 @@ impl State {
         std::mem::take(&mut *self.activity.lock().unwrap())
     }
 
+    #[cfg(test)]
     pub fn new(scope: Scope, limits: Arc<Limits>, length: u64) -> Self {
+        Self::for_torrent(scope, limits, length, false)
+    }
+
+    pub(super) fn for_torrent(
+        scope: Scope,
+        limits: Arc<Limits>,
+        length: u64,
+        private: bool,
+    ) -> Self {
         Self {
+            private,
+            connector: OnceLock::new(),
             stop: Arc::default(),
             started: false.into(),
             awaiting_seed: false.into(),
@@ -403,6 +418,7 @@ impl State {
         let pool = self.pool.lock().unwrap();
         stats.discovered = pool.addresses.len() as u32;
         stats.sources = Some(Sources {
+            private: self.private,
             hash_failures: last.hash_failures,
             unrecovered_pieces: last.unrecovered.len() as u32,
             connecting: last.outgoing.iter().filter(|p| p.connecting).count() as u32,
@@ -471,10 +487,17 @@ impl State {
         );
     }
     pub fn extend(&self, addrs: &[SocketAddr]) {
-        self.pool.lock().unwrap().remember(self.scope, addrs, true);
+        // Initial peers, including hints from a magnet, never constitute
+        // a tracker authorization. A new private run always starts empty.
+        if !self.private {
+            self.pool.lock().unwrap().remember(self.scope, addrs, true);
+        }
     }
 
     pub fn discovery(&self, source: Discovery, peers: Option<&[SocketAddr]>) {
+        if self.private && !matches!(source, Discovery::Tracker) {
+            return;
+        }
         let mut pool = self.pool.lock().unwrap();
         let sources = &mut pool.sources;
         let (count, failed) = match source {
@@ -575,6 +598,23 @@ impl State {
 }
 
 impl Monitor for State {
+    fn private_connector(&self) -> Option<PrivateConnector> {
+        self.connector
+            .get()
+            .cloned()
+            .flatten()
+            .filter(|socket| !socket.is_closed())
+    }
+    fn allows_private_session(&self) -> bool {
+        self.private
+    }
+    fn allows_private_peer(&self, addr: SocketAddr) -> bool {
+        self.private
+            && self.started.load(Ordering::Acquire)
+            && !self.stopped()
+            && self.allows_candidate(addr)
+    }
+
     fn memory_budget(&self) -> Option<&MemoryBudget> {
         Some(&self.limits.memory)
     }
@@ -585,6 +625,9 @@ impl Monitor for State {
         pool.retry_at = None;
     }
     fn pex_added(&self, count: usize) {
+        if self.private {
+            return;
+        }
         let mut pool = self.pool.lock().unwrap();
         pool.sources.pex = pool
             .sources
@@ -640,12 +683,13 @@ impl Monitor for State {
         result
     }
     fn allows_candidate(&self, addr: SocketAddr) -> bool {
-        self.pool
-            .lock()
-            .unwrap()
-            .quarantine
-            .get(&addr)
-            .is_none_or(|until| *until <= Instant::now())
+        let pool = self.pool.lock().unwrap();
+        // A shared public IP does not authorize another source port.
+        (!self.private || pool.addresses.contains(&addr))
+            && pool
+                .quarantine
+                .get(&addr)
+                .is_none_or(|until| *until <= Instant::now())
     }
     fn hash_failed(&self, index: u32) {
         let mut last = self.latest.lock().unwrap();
@@ -671,6 +715,9 @@ impl Monitor for State {
         Some(delay)
     }
     fn peer_connected(&self, address: SocketAddr) {
+        if self.private {
+            return;
+        }
         self.pool
             .lock()
             .unwrap()

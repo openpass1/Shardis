@@ -14,7 +14,7 @@ use std::{
 use ring::rand::{SecureRandom, SystemRandom};
 
 use super::{BLOCK_SIZE, Block, V1, invalid};
-use crate::network::Scope;
+use crate::network::{Network, Scope};
 
 pub(super) const HEADER: &[u8] = b"\x13BitTorrent protocol";
 pub(super) const IDLE: Duration = Duration::from_secs(10);
@@ -67,6 +67,7 @@ impl Interruptible {
         &mut self,
         timeout: Duration,
         interest: mio::Interest,
+        authorization: &Authorization,
         mut op: impl FnMut(&mut mio::net::TcpStream) -> io::Result<usize>,
     ) -> io::Result<usize> {
         let start = Instant::now();
@@ -79,6 +80,7 @@ impl Interruptible {
             if remaining.is_zero() {
                 return Err(ErrorKind::TimedOut.into());
             }
+            authorization.check()?;
             match op(&mut self.stream) {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 other => return other,
@@ -114,8 +116,22 @@ enum Socket {
     Cancellable(Interruptible),
 }
 
+// The tracker can revoke a peer during a partial handshake, a disk read
+// or a wait for socket capacity. Public sessions skip this check.
+struct Authorization(Option<(Network, SocketAddr)>);
+
+impl Authorization {
+    fn check(&self) -> io::Result<()> {
+        if let Some((network, addr)) = &self.0 {
+            network.check_peer(Some(network.scope), *addr)?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Connection {
     socket: Socket,
+    authorization: Authorization,
     deadline: Instant,
     frame_idle: Duration,
     first: bool,
@@ -165,8 +181,10 @@ fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Re
         listener.accept()?.0,
         &meta,
         IDLE,
-        Scope::Loopback,
-        Some([4; 20]),
+        &Network {
+            peer_id: Some([4; 20]),
+            ..Network::default()
+        },
         Some(Arc::default()),
     )?;
     let mut frame = [0; 1];
@@ -317,7 +335,7 @@ pub(super) fn append_have(out: &mut Vec<u8>, index: u32) {
 
 impl Connection {
     pub(super) fn connect(addr: SocketAddr, meta: &V1<'_>) -> io::Result<Self> {
-        if !Scope::Loopback.allows(addr) {
+        if meta.private_scope.is_some() || !Scope::Loopback.allows(addr) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         Self::open(
@@ -325,8 +343,7 @@ impl Connection {
             meta,
             true,
             TRANSFER_LIMIT,
-            Scope::Loopback,
-            None,
+            &Network::default(),
             None,
         )
     }
@@ -335,11 +352,10 @@ impl Connection {
         stream: impl Into<PeerSocket>,
         meta: &V1<'_>,
         limit: Duration,
-        scope: Scope,
-        peer_id: Option<[u8; 20]>,
+        network: &Network,
         stop: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        Self::open(stream.into(), meta, false, limit, scope, peer_id, stop)
+        Self::open(stream.into(), meta, false, limit, network, stop)
     }
 
     fn open(
@@ -347,13 +363,18 @@ impl Connection {
         meta: &V1<'_>,
         outgoing: bool,
         limit: Duration,
-        scope: Scope,
-        peer_id: Option<[u8; 20]>,
+        network: &Network,
         stop: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
+        let scope = network.scope;
+        let address = match &socket {
+            PeerSocket::Tcp(stream) => stream.peer_addr()?,
+            PeerSocket::Utp(peer) => peer.remote_addr(),
+        };
+        network.check_peer(meta.private_scope, address)?;
         let socket = match socket {
             PeerSocket::Tcp(socket) => {
-                endpoints(scope, socket.local_addr()?, socket.peer_addr()?)?;
+                endpoints(scope, socket.local_addr()?, address)?;
                 socket.set_nodelay(true)?;
                 match stop {
                     None => Socket::Timed(socket),
@@ -367,6 +388,7 @@ impl Connection {
         };
         let mut peer = Self {
             socket,
+            authorization: Authorization(meta.private_scope.map(|_| (network.clone(), address))),
             deadline: Instant::now()
                 .checked_add(limit)
                 .ok_or_else(|| invalid("invalid connection deadline"))?,
@@ -379,7 +401,7 @@ impl Connection {
             choked: true,
             have: vec![false; meta.hashes.len()],
         };
-        let hello = Geometry::from(meta).handshake(peer_id)?;
+        let hello = Geometry::from(meta).handshake(network.peer_id)?;
         if outgoing {
             peer.write_all(&hello)?;
         }
@@ -534,13 +556,18 @@ impl Connection {
                 stream.read(buf)
             }
             Socket::Utp(p) => p.read(buf, timeout),
-            Socket::Cancellable(c) => c.perform(timeout, mio::Interest::READABLE, |s| s.read(buf)),
+            Socket::Cancellable(c) => {
+                c.perform(timeout, mio::Interest::READABLE, &self.authorization, |s| {
+                    s.read(buf)
+                })
+            }
         }
     }
 
     // Waiting for a shared piece buffer observes the same cancellation
     // signal and absolute transfer deadline as socket I/O.
     pub(super) fn check(&self) -> io::Result<()> {
+        self.authorization.check()?;
         if let Socket::Utp(p) = &self.socket {
             p.check()?;
         }
@@ -575,15 +602,24 @@ impl Write for Connection {
         let timeout = self.remaining(IDLE)?;
         match &mut self.socket {
             Socket::Timed(stream) => {
+                self.authorization.check()?;
                 stream.set_write_timeout(Some(timeout))?;
                 stream.write(buf)
             }
-            Socket::Utp(p) => p.write(buf, timeout),
-            Socket::Cancellable(c) => c.perform(timeout, mio::Interest::WRITABLE, |s| s.write(buf)),
+            Socket::Utp(p) => {
+                self.authorization.check()?;
+                p.write(buf, timeout)
+            }
+            Socket::Cancellable(c) => {
+                c.perform(timeout, mio::Interest::WRITABLE, &self.authorization, |s| {
+                    s.write(buf)
+                })
+            }
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.authorization.check()?;
         let timeout = self.remaining(IDLE)?;
         match &mut self.socket {
             Socket::Utp(p) => p.flush(timeout),
@@ -591,6 +627,38 @@ impl Write for Connection {
             Socket::Cancellable(c) => c.stream.flush(),
         }
     }
+}
+
+#[test]
+fn private_tcp_retry_rechecks_authorization_after_would_block() -> io::Result<()> {
+    struct Permit(AtomicBool);
+    impl crate::network::Monitor for Permit {
+        fn allows_private_session(&self) -> bool {
+            true
+        }
+        fn allows_private_peer(&self, _: SocketAddr) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let _peer = TcpStream::connect(listener.local_addr()?)?;
+    let (socket, addr) = listener.accept()?;
+    let mut channel = Interruptible::new(socket, Arc::default())?;
+    let permit = Arc::new(Permit(AtomicBool::new(true)));
+    let network = Network {
+        monitor: Some(permit.clone()),
+        ..Network::default()
+    };
+    let permission = Authorization(Some((network, addr)));
+    let mut attempts = 0;
+    let result = channel.perform(IDLE, mio::Interest::WRITABLE, &permission, |_| {
+        attempts += 1;
+        permit.0.store(false, Ordering::Release);
+        Err(ErrorKind::WouldBlock.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(attempts, 1);
+    Ok(())
 }
 
 // Each caller has matched the exact length of this integer in the frame.
