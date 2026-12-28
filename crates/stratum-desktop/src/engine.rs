@@ -192,7 +192,19 @@ impl Engine {
         // .torrent must not expose a known hash in a fresh magnet lookup.
         let preflight = match &source {
             crate::metainfo::Source::Magnet(url) => {
-                crate::metainfo::magnet_key(url, own).and_then(|key| self.ensure_new(&key))
+                crate::metainfo::magnet_key(url, own).and_then(|key| {
+                    // v2 uses a truncated hash on the wire. A v1 magnet for
+                    // that prefix must not rediscover a known private swarm.
+                    ensure!(
+                        !self.queue.entries().iter().any(|entry| {
+                            let stored = &entry.torrent().key;
+                            stored.len() == 64
+                                && stored.as_bytes()[..40].eq_ignore_ascii_case(key.as_bytes())
+                        }),
+                        "Торрент уже в списке"
+                    );
+                    self.ensure_new(&key)
+                })
             }
             crate::metainfo::Source::File(_) => Ok(()),
         };
@@ -440,7 +452,7 @@ impl Engine {
         let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
-        self.backend.check_private(&meta)?;
+        self.backend.check_format(&meta)?;
         if let Some(active) = self.resume_paused(t, &meta, repair).await? {
             self.meta.insert(t.key.clone(), Arc::new(meta));
             return Ok(active);
@@ -832,6 +844,7 @@ mod tests {
     mod private;
     mod resume;
     mod selection;
+    mod v2;
     use super::*;
     use crate::metainfo::{Source, inspect};
     use librqbit::{CreateTorrentOptions, ListenerOptions, SessionOptions};

@@ -1,4 +1,4 @@
-//! Read-only v1 piece checks. A piece can cross selected files, padding and
+//! Read-only piece checks. A v1 piece can cross selected files, padding and
 //! private scratch space. Never read a skipped path in the download folder.
 use std::{
     collections::BTreeSet,
@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use librqbit_sha1_wrapper::{ISha1, Sha1};
+use shardis_engine::metainfo::Info;
 use stratum_core::Torrent;
 
 use super::{inspect_file, output, read_stamp, selected};
@@ -65,7 +66,10 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
     };
     check_cancel()?;
     super::check_source(t, cache)?;
-    let (meta, bytes) = Meta::load(t)?;
+    let (meta, bytes, v2) = Meta::load_checked(t)?;
+    if let Some(info) = v2 {
+        return verify_v2(t, &meta, &info, check_cancel);
+    }
     let info = librqbit::torrent_from_bytes(&bytes)?.info.data.validate()?;
     let size = u64::from(info.info().piece_length);
     let mut wanted = vec![false; info.info().pieces.as_ref().len() / 20];
@@ -178,6 +182,72 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
                 "Файл изменился во время проверки"
             );
         }
+    }
+    ensure!(
+        !result.missing.is_empty()
+            || !result.mismatched.is_empty()
+            || result.verified == meta.selected_size(&t.files),
+        "Не удалось проверить все сегменты"
+    );
+    Ok(result)
+}
+
+// Each v2 file starts on a piece boundary. A short tail authenticates only
+// actual file bytes. The next file starts a new piece even after a short tail.
+fn verify_v2(
+    t: &Torrent,
+    meta: &Meta,
+    info: &Info,
+    check_cancel: impl Fn() -> Result<()>,
+) -> Result<Audit> {
+    let root = output(t)?;
+    let size = u64::from(info.piece_size());
+    let mut first = 0u32;
+    let mut buf = Vec::new();
+    let mut result = Audit::default();
+    for file in &meta.files {
+        check_cancel()?;
+        let pieces = u32::try_from(file.size.div_ceil(size))?;
+        let start = first;
+        first = first
+            .checked_add(pieces)
+            .context("Слишком много сегментов")?;
+        if !selected(&t.files, file.id) {
+            continue;
+        }
+        let path = root.join(&file.name);
+        let Some(expected) = inspect_file(&path)? else {
+            result.missing.insert(file.id);
+            continue;
+        };
+        let (mut reader, stamp) = super::open_released(&path)?;
+        ensure!(stamp == expected, "Файл изменился во время проверки");
+        if stamp.size != file.size {
+            result.mismatched.insert(file.id);
+        }
+        for n in 0..pieces {
+            check_cancel()?;
+            let offset = u64::from(n) * size;
+            let count = size.min(file.size - offset);
+            if stamp.size < offset + count {
+                break;
+            }
+            buf.resize(count as usize, 0);
+            for block in buf.chunks_mut(128 * 1024) {
+                check_cancel()?;
+                reader.read_exact(block)?;
+            }
+            if info.check_piece(start + n, &buf) {
+                result.verified += count;
+            } else {
+                result.mismatched.insert(file.id);
+            }
+        }
+        ensure!(
+            stamp == read_stamp(&path, &reader.metadata()?, Some(&reader))?
+                && inspect_file(&path)?.as_ref() == Some(&stamp),
+            "Файл изменился во время проверки"
+        );
     }
     ensure!(
         !result.missing.is_empty()

@@ -94,15 +94,21 @@ pub(super) async fn rqbit_session(profile: &Path, metadata_only: bool) -> Result
 }
 
 impl Backend {
-    pub(super) fn check_private(&self, meta: &Meta) -> Result<()> {
-        if meta.private && !matches!(self, Self::Shardis(_)) {
+    pub(super) fn check_format(&self, meta: &Meta) -> Result<()> {
+        if matches!(self, Self::Shardis(_)) {
+            return Ok(());
+        }
+        if meta.is_v2() {
+            bail!("Для раздачи v2 выберите движок Shardis");
+        }
+        if meta.private {
             bail!("Для приватной раздачи выберите движок Shardis");
         }
         Ok(())
     }
 
     pub(super) fn validate(&self, meta: &Meta, bytes: &[u8]) -> Result<()> {
-        self.check_private(meta)?;
+        self.check_format(meta)?;
         if let Self::Shardis(session) = self {
             shardis::validated(meta, bytes, session.scope)?;
         }
@@ -142,7 +148,7 @@ impl Backend {
         peers: &[SocketAddr],
         checkpoint: Option<Vec<u8>>,
     ) -> Result<(Running, Handles)> {
-        self.check_private(meta)?;
+        self.check_format(meta)?;
         let folder = t.directory.as_deref().context("Не указана папка")?;
         match self {
             Self::Shardis(session) => {

@@ -12,8 +12,12 @@ use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Magnet, Session, torrent_from_bytes,
 };
+use librqbit_sha1_wrapper::{ISha1, Sha1};
 use sha2::{Digest, Sha256};
-use shardis_engine::network::Scope;
+use shardis_engine::{
+    metainfo::{Info, TorrentFile},
+    network::Scope,
+};
 use stratum_core::Torrent;
 
 const MAX_META: u64 = 32 * 1024 * 1024;
@@ -206,7 +210,15 @@ fn parse_magnet(url: &str) -> Result<Magnet> {
         }
     }
     // librqbit includes the supplied base32 text in some parsing errors.
-    Magnet::parse(url).map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))
+    let magnet =
+        Magnet::parse(url).map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
+    // A hybrid magnet also contains a usable BTIH. Reject it before the
+    // metadata-only resolver could publish that hash for a v1 lookup.
+    ensure!(
+        magnet.as_id32().is_none(),
+        "Для v2 откройте файл .torrent в Shardis"
+    );
+    Ok(magnet)
 }
 
 // Use the same parser as the eventual resolver, including its handling of
@@ -228,8 +240,8 @@ pub async fn inspect(
     source: Source,
     peers: Vec<SocketAddr>,
 ) -> Result<Preview> {
-    let (bytes, peers, only) = match source {
-        Source::File(path) => (read(&path)?, peers, None),
+    match source {
+        Source::File(path) => preview(read(&path)?, peers, None),
         Source::Magnet(url) => {
             let hash = parse_magnet(&url)?
                 .as_id20()
@@ -248,19 +260,18 @@ pub async fn inspect(
             let AddTorrentResponse::ListOnly(list) = response else {
                 bail!("Торрент уже добавлен")
             };
-            ensure!(
-                list.info_hash == hash
-                    && torrent_from_bytes(&list.torrent_bytes)?.info_hash == hash,
-                "Метаданные не соответствуют magnet"
-            );
-            (
+            let result = preview(
                 list.torrent_bytes.to_vec(),
                 list.seen_peers,
                 list.only_files,
-            )
+            )?;
+            ensure!(
+                list.info_hash == hash && result.meta.key == hash.as_string(),
+                "Метаданные не соответствуют magnet"
+            );
+            Ok(result)
         }
-    };
-    preview(bytes, peers, only)
+    }
 }
 
 pub(crate) fn inspect_file(path: &Path) -> Result<Preview> {
@@ -268,7 +279,23 @@ pub(crate) fn inspect_file(path: &Path) -> Result<Preview> {
 }
 
 pub(crate) fn inspect_shardis_file(path: &Path) -> Result<Preview> {
-    parse_preview(read(path)?, vec![], None, true)
+    let bytes = read(path)?;
+    let torrent = parse_offline(&bytes)?;
+    let meta = if torrent.info.is_v2() {
+        Meta::from_v2(&torrent)?
+    } else {
+        Meta::parse_v1(&bytes, true)?
+    };
+    Ok(make_preview(meta, bytes, vec![], None))
+}
+
+// Cached private torrents may belong to a loopback test session. This parse
+// has no network side effects. The active Shardis session validates its own
+// scope again before using any tracker, at preview time and on each start.
+fn parse_offline(bytes: &[u8]) -> Result<TorrentFile> {
+    TorrentFile::parse_for_session(bytes, Scope::Public)
+        .or_else(|_| TorrentFile::parse_for_session(bytes, Scope::Loopback))
+        .context("Для Shardis нужен корректный торрент v1 или v2 без гибридной разметки")
 }
 
 pub(crate) fn preview(
@@ -276,16 +303,16 @@ pub(crate) fn preview(
     peers: Vec<SocketAddr>,
     only: Option<Vec<usize>>,
 ) -> Result<Preview> {
-    parse_preview(bytes, peers, only, false)
+    let meta = Meta::parse_v1(&bytes, false)?;
+    Ok(make_preview(meta, bytes, peers, only))
 }
 
-fn parse_preview(
+fn make_preview(
+    meta: Meta,
     bytes: Vec<u8>,
     peers: Vec<SocketAddr>,
     only: Option<Vec<usize>>,
-    allow_private: bool,
-) -> Result<Preview> {
-    let meta = Arc::new(Meta::parse(&bytes, allow_private)?);
+) -> Preview {
     let only = only.map(|ids| ids.into_iter().collect::<HashSet<_>>());
     let selected = meta
         .files
@@ -296,12 +323,12 @@ fn parse_preview(
         })
         .map(|f| f.id)
         .collect();
-    Ok(Preview {
-        meta,
+    Preview {
+        meta: Arc::new(meta),
         bytes,
         peers,
         selected,
-    })
+    }
 }
 
 fn valid_part(part: &str) -> bool {
@@ -327,7 +354,96 @@ fn valid_part(part: &str) -> bool {
             .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
 }
 
+// librqbit ignores unknown dictionary keys, including BEP 52 fields in a
+// hybrid. Inspect only the outer dictionary and info, skipping byte strings
+// by length so tracker text, names and arbitrary piece hashes cannot match.
+// The v1 backends also accept metadata larger than Shardis' parser limit.
+fn check_v1_envelope(mut input: &[u8]) -> Result<()> {
+    const INVALID: &str = "Некорректная структура файла .torrent";
+
+    fn number(input: &mut &[u8], end: u8) -> Result<i64> {
+        let n = input
+            .iter()
+            .take(21)
+            .position(|&b| b == end)
+            .context(INVALID)?;
+        let value = std::str::from_utf8(&input[..n])
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .context(INVALID)?;
+        *input = &input[n + 1..];
+        Ok(value)
+    }
+
+    fn string<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
+        ensure!(input.first().is_some_and(u8::is_ascii_digit), INVALID);
+        let size = usize::try_from(number(input, b':')?).context(INVALID)?;
+        let (bytes, rest) = input.split_at_checked(size).context(INVALID)?;
+        *input = rest;
+        Ok(bytes)
+    }
+
+    fn value(input: &mut &[u8], depth: usize, info: bool) -> Result<()> {
+        ensure!(depth <= 64, INVALID);
+        let (&kind, rest) = input.split_first().context(INVALID)?;
+        match kind {
+            b'd' | b'l' => {
+                *input = rest;
+                let mut saw_info = false;
+                while !input.starts_with(b"e") {
+                    let key = if kind == b'd' {
+                        string(input)?
+                    } else {
+                        &[][..]
+                    };
+                    let child_info = depth == 0 && key == b"info";
+                    ensure!(!child_info || !saw_info, INVALID);
+                    saw_info |= child_info;
+                    ensure!(
+                        !(depth == 0 && key == b"piece layers"
+                            || info
+                                && matches!(key, b"meta version" | b"file tree" | b"piece layers")),
+                        "Для v2 откройте файл .torrent в Shardis. Гибридные раздачи не поддерживаются"
+                    );
+                    if info && matches!(key, b"piece length" | b"private") {
+                        *input = input.strip_prefix(b"i").context(INVALID)?;
+                        let n = number(input, b'e')?;
+                        ensure!(
+                            if key == b"private" {
+                                matches!(n, 0 | 1)
+                            } else {
+                                n > 0 && u32::try_from(n).is_ok()
+                            },
+                            INVALID
+                        );
+                    } else {
+                        value(input, depth + 1, child_info)?;
+                    }
+                }
+                *input = &input[1..];
+            }
+            b'i' => {
+                *input = rest;
+                number(input, b'e')?;
+            }
+            _ => {
+                string(input)?;
+            }
+        }
+        Ok(())
+    }
+
+    ensure!(input.starts_with(b"d"), INVALID);
+    value(&mut input, 0, false)?;
+    ensure!(input.is_empty(), INVALID);
+    Ok(())
+}
+
 impl Meta {
+    pub(crate) fn is_v2(&self) -> bool {
+        self.key.len() == 64
+    }
+
     pub fn folder_name(&self) -> String {
         if self.multi {
             return self.name.clone();
@@ -343,9 +459,79 @@ impl Meta {
         }
     }
 
-    fn parse(bytes: &[u8], allow_private: bool) -> Result<Self> {
+    fn from_v2(torrent: &TorrentFile) -> Result<Self> {
+        let info = &torrent.info;
+        ensure!(info.is_v2(), "Ожидались метаданные v2");
+        ensure!(valid_part(info.name()), "Недопустимое имя для Windows");
+        let mut files = Vec::new();
+        for (index, file) in info.files().iter().enumerate() {
+            if file.padding {
+                continue;
+            }
+            ensure!(
+                !file.path.is_empty() && file.path.iter().all(|part| valid_part(part)),
+                "Недопустимый путь для Windows"
+            );
+            files.push(File {
+                id: index.try_into()?,
+                name: file.path.join("/"),
+                size: file.len,
+            });
+        }
+        let mut trackers = Vec::new();
+        for endpoint in &torrent.trackers {
+            if let Some(label) = TrackerLabel::parse(endpoint.as_str())
+                && !trackers.contains(&label)
+            {
+                trackers.push(label);
+            }
+        }
+        Ok(Self {
+            key: data_encoding::HEXLOWER.encode(info.full_hash()),
+            name: info.name().to_owned(),
+            files,
+            trackers,
+            multi: info.is_multi(),
+            private: info.is_private(),
+        })
+    }
+
+    fn parse_v1(bytes: &[u8], allow_private: bool) -> Result<Self> {
         ensure!(bytes.len() as u64 <= MAX_META, "Слишком большие метаданные");
+        check_v1_envelope(bytes)?;
         let raw = torrent_from_bytes(bytes).context("Нужен файл .torrent с метаданными v1")?;
+        // Check before librqbit sums file lengths and narrows the piece count
+        // to u32. The bounded metadata buffer already limits the hash count.
+        let data = &raw.info.data;
+        let length = match (data.length, &data.files) {
+            (Some(size), None) => size,
+            (None, Some(files)) => files
+                .iter()
+                .try_fold(0u64, |sum, f| sum.checked_add(f.length))
+                .context("Слишком большой размер раздачи")?,
+            _ => bail!("Неверная структура раздачи v1"),
+        };
+        let hashes: &[u8] = data.pieces.as_ref();
+        let piece = u64::from(data.piece_length);
+        ensure!(piece > 0 && length > 0, "Неверный размер раздачи v1");
+        let count = length.div_ceil(piece);
+        let supplied = (hashes.len() / 20) as u64;
+        // librqbit 9.1 may append exactly one empty-piece SHA-1 at a boundary.
+        ensure!(
+            hashes.len().is_multiple_of(20)
+                && (supplied == count
+                    || (supplied > 0
+                        && supplied - 1 == count
+                        && length.is_multiple_of(piece)
+                        && hashes.ends_with(&Sha1::new().finish()))),
+            "Неверное количество сегментов v1"
+        );
+        // librqbit numbers 16 KiB blocks in u32, restarting alignment on
+        // each piece. The count bound above keeps the calculation in u64.
+        const BLOCK: u64 = 16 * 1024;
+        let last = length - (count - 1) * piece;
+        let blocks = (count - 1) * piece.div_ceil(BLOCK) + last.div_ceil(BLOCK);
+        ensure!(u32::try_from(blocks).is_ok(), "Слишком много блоков v1");
         let key = raw.info_hash.as_string();
         let mut trackers = Vec::new();
         for endpoint in raw.iter_announce() {
@@ -401,6 +587,13 @@ impl Meta {
     }
 
     pub fn load(t: &Torrent) -> Result<(Self, Vec<u8>)> {
+        let (meta, bytes, _) = Self::load_checked(t)?;
+        Ok((meta, bytes))
+    }
+
+    // Keep the authenticated v2 piece layers available to the disk auditor
+    // without re-reading the path or re-parsing the file tree.
+    pub(crate) fn load_checked(t: &Torrent) -> Result<(Self, Vec<u8>, Option<Info>)> {
         let bytes = read(Path::new(&t.source))?;
         let digest = private_digest(t);
         if let Some(expected) = digest {
@@ -409,10 +602,25 @@ impl Meta {
                 "Изменились метаданные приватной раздачи"
             );
         }
-        let meta = Self::parse(&bytes, digest.is_some())?;
+        let (meta, info) = if t.key.len() == 64 {
+            let torrent = parse_offline(&bytes)?;
+            (Self::from_v2(&torrent)?, Some(torrent.info))
+        } else {
+            (Self::parse_v1(&bytes, digest.is_some())?, None)
+        };
         ensure!(meta.private == digest.is_some(), "Изменился тип раздачи");
         ensure!(meta.key == t.key, "Изменился хеш раздачи");
-        Ok((meta, bytes))
+        if meta.is_v2() {
+            ensure!(
+                t.files.windows(2).all(|pair| pair[0] < pair[1])
+                    && meta.selected_size(&t.files) > 0
+                    && t.files
+                        .iter()
+                        .all(|id| meta.files.binary_search_by_key(id, |f| f.id).is_ok()),
+                "Неверные индексы файлов v2"
+            );
+        }
+        Ok((meta, bytes, info))
     }
 
     pub fn selected_size(&self, files: &[u32]) -> u64 {
@@ -424,7 +632,7 @@ impl Meta {
     }
 
     pub fn magnet(&self) -> String {
-        if self.private {
+        if self.private || self.is_v2() {
             return String::new();
         }
         let mut uri = reqwest::Url::parse(&format!("magnet:?xt=urn:btih:{}", self.key))
