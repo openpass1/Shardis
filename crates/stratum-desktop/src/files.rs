@@ -897,6 +897,37 @@ mod tests {
     }
 
     #[test]
+    fn joined_write_compares_the_entire_original_before_a_scratch_failure() -> Result<()> {
+        use crate::handles::HandleControl;
+        use shardis_libtorrent::Storage;
+        for changed in [false, true] {
+            let home = tempfile::tempdir()?;
+            let mut preview = preview();
+            let mut bytes = vec![27; 16 * 16_384 - 3];
+            Arc::get_mut(&mut preview.meta).unwrap().files[0].size = bytes.len() as u64;
+            let target = home.path().join("first.dat");
+            fs::write(&target, &bytes)?;
+            let torrent = reserve_native(home.path(), &preview, vec![0])?;
+            let manifest = Path::new(&torrent.source).with_extension("targets");
+            let original = fs::read(&manifest)?;
+            let storage = before_shardis_start(&torrent, &preview.meta)?;
+            if changed {
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+            storage.write(0, 0, &bytes)?;
+            let scratch = Path::new(&torrent.source).with_extension("parts");
+            fs::create_dir_all(&scratch)?;
+            fs::write(scratch.join("1"), b"old")?;
+            assert!(storage.write(1, 0, b"new").is_err());
+            storage.close();
+            assert_eq!(fs::read(&manifest)? != original, changed);
+            assert_eq!(fs::read(&target)?, bytes);
+            assert_eq!(fs::read(scratch.join("1"))?, b"old");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_checks_indices_ranges_and_releases_verified_files_individually() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut preview = preview();

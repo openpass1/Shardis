@@ -1,7 +1,9 @@
 //! Reproducible storage experiment for the experimental v1 engine.
 //! No client profile, public discovery, arbitrary input files or cache control.
 mod fixture;
+mod loopback;
 mod repair;
+mod writes;
 
 use std::{
     cell::Cell,
@@ -24,18 +26,22 @@ const PIECE: usize = 256 * 1024;
 const TAIL: usize = 12_345;
 const MIB: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(300);
-const USAGE: &str = "storage_lab.exe [--dir FOLDER] [--jobs 1|5] [--mib 8|32|128|1024]";
+const USAGE: &str = "storage_lab.exe [--dir FOLDER] [--jobs 1|5] [--mib 8|32|128|1024]
+storage_lab.exe --writes plain|joined [--dir FOLDER] [--jobs 1|5] [--mib 8|32] [--delay-us 0|1000]";
 
 struct Options {
     dir: PathBuf,
     jobs: usize,
     mib: u64,
+    writes: Option<writes::Mode>,
+    delay_us: u64,
 }
 
 impl Options {
     fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let invalid = || io::Error::new(ErrorKind::InvalidInput, USAGE);
         let (mut dir, mut jobs, mut mib) = (None, None, None);
+        let (mut writes, mut delay_us) = (None, None);
         while let Some(key) = args.next() {
             let value = args.next().ok_or_else(invalid)?;
             match key.to_str() {
@@ -60,11 +66,28 @@ impl Options {
                             .map_err(|_| invalid())?,
                     );
                 }
+                Some("--writes") if writes.is_none() => {
+                    writes = Some(match value.to_str() {
+                        Some("plain") => writes::Mode::Plain,
+                        Some("joined") => writes::Mode::Joined,
+                        _ => return Err(invalid()),
+                    });
+                }
+                Some("--delay-us") if delay_us.is_none() => {
+                    delay_us = Some(match value.to_str() {
+                        Some("0") => 0,
+                        Some("1000") => 1000,
+                        _ => return Err(invalid()),
+                    });
+                }
                 _ => return Err(invalid()),
             }
         }
         let jobs = jobs.unwrap_or(1);
         let mib = mib.unwrap_or(32);
+        if (writes.is_some() && mib > 32) || (writes.is_none() && delay_us.is_some()) {
+            return Err(invalid());
+        }
         if !matches!(jobs, 1 | 5) || !matches!(mib, 8 | 32 | 128 | 1024) || jobs == 5 && mib == 1024
         {
             return Err(invalid());
@@ -76,7 +99,13 @@ impl Options {
                 "Нужна существующая папка",
             ));
         }
-        Ok(Self { dir, jobs, mib })
+        Ok(Self {
+            dir,
+            jobs,
+            mib,
+            writes,
+            delay_us: delay_us.unwrap_or(0),
+        })
     }
 }
 
@@ -124,6 +153,13 @@ impl FileIo for Disk<'_> {
 
 impl Job {
     fn prepare(dir: &Path, id: usize, len: u64) -> io::Result<Self> {
+        Self::create(dir, |file| Fixture::prepare(id, len, file))
+    }
+
+    fn create(
+        dir: &Path,
+        prepare: impl FnOnce(&mut File) -> io::Result<Fixture>,
+    ) -> io::Result<Self> {
         // Use ordinary disk files even on Windows (no FILE_ATTRIBUTE_TEMPORARY).
         let mut open = File::options();
         #[cfg(windows)]
@@ -137,7 +173,7 @@ impl Job {
                 open.read(true).write(true).create_new(true).open(path)
             })?
             .into_parts();
-        let result = Fixture::prepare(id, len, &mut file);
+        let result = prepare(&mut file);
         match result {
             Ok(fixture) => Ok(Self {
                 fixture,
@@ -186,17 +222,21 @@ impl Job {
             matches!(result, Err(e) if e.kind() == ErrorKind::Interrupted),
             "не удалось остановить проверку",
         )?;
+        Ok(self.verify_and_remove()?.duration_since(when))
+    }
+
+    fn verify_and_remove(self) -> io::Result<Instant> {
         // If opening or comparing the name fails, never unlink a possible
         // replacement. An explicit close below removes only the verified copy.
         let mut path = self.path;
         path.disable_cleanup(true);
         drop(self.file);
         let mut file = reopen(&path)?;
-        let elapsed = when.elapsed();
-        f.compare(&mut file)?;
+        let reopened = Instant::now();
+        self.fixture.compare(&mut file)?;
         drop(file);
         path.close()?;
-        Ok(elapsed)
+        Ok(reopened)
     }
 }
 
@@ -258,7 +298,7 @@ fn parallel<T: Send, U: Send>(
     })
 }
 
-fn run(mut opts: Options) -> io::Result<()> {
+fn run(mut opts: Options) -> io::Result<String> {
     let mut folder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -268,12 +308,15 @@ fn run(mut opts: Options) -> io::Result<()> {
     // Never remove a directory recursively, even if a new file appears.
     let root = folder.prefix("shardis-lab-").tempdir_in(&opts.dir)?.keep();
     opts.dir = root.clone();
-    let result = measure(opts);
+    let result = match opts.writes {
+        Some(mode) => writes::measure(&opts, mode),
+        None => measure(opts)
+            .map(|()| "Все файлы совпали побайтно. Временные файлы удалены.".to_owned()),
+    };
     let cleanup = std::fs::remove_dir(&root);
-    result?;
+    let message = result?;
     cleanup?;
-    println!("Все файлы совпали побайтно. Временные файлы удалены.");
-    Ok(())
+    Ok(message)
 }
 
 fn measure(opts: Options) -> io::Result<()> {
@@ -310,20 +353,28 @@ fn measure(opts: Options) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let result = Options::parse(env::args_os().skip(1)).and_then(run);
-    let exit = if let Err(e) = result {
-        if e.kind() == ErrorKind::InvalidInput {
-            eprintln!("{USAGE}");
+    let exit = match result {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
         }
-        // Keep host paths and addresses out of shared transcripts.
-        eprintln!("Проверка не завершена ({:?}).", e.kind());
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+        Err(e) => {
+            if e.kind() == ErrorKind::InvalidInput {
+                eprintln!("{USAGE}");
+            }
+            // Keep host paths and addresses out of shared transcripts.
+            eprintln!("Проверка не завершена ({:?}).", e.kind());
+            ExitCode::FAILURE
+        }
     };
     #[cfg(windows)]
     {
         use io::IsTerminal;
-        if env::var_os("CI").is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        if env::var_os("CI").is_none()
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && !env::args_os().any(|arg| arg == "--writes")
+        {
             println!("Нажмите Enter для выхода.");
             let _ = io::stdin().read_line(&mut String::new());
         }
@@ -344,6 +395,13 @@ mod tests {
             vec!["--dir"],
             vec!["--dir", ""],
             vec!["--jobs", "1", "--jobs", "5"],
+            vec!["--delay-us", "0"],
+            vec!["--writes", "plain", "--mib", "128"],
+            vec!["--writes", "joined", "--mib", "1024"],
+            vec!["--writes", "invalid"],
+            vec!["--writes", "plain", "--writes", "joined"],
+            vec!["--writes", "plain", "--delay-us", "1"],
+            vec!["--writes", "plain", "--delay-us", "0", "--delay-us", "1000"],
         ] {
             assert!(Options::parse(args.into_iter().map(OsString::from)).is_err());
         }
@@ -372,6 +430,8 @@ mod tests {
                 dir: dir.path().into(),
                 jobs: count,
                 mib: 1,
+                writes: None,
+                delay_us: 0,
             })?;
             assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
             assert_eq!(std::fs::read(&original)?, b"keep");

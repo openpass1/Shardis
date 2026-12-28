@@ -28,6 +28,33 @@ fn wait_for_queue(memory: &MemoryBudget, len: usize) {
 }
 
 #[test]
+fn write_scratch_never_steals_a_copy_or_skips_a_waiter() -> io::Result<()> {
+    let memory = MemoryBudget::for_test(64, 1);
+    let mut owner = memory.cache();
+    let mut other = memory.cache();
+    assert!(owner.try_reuse().is_none());
+    owner.acquire(64, || Ok(()))?.mark_verified(5);
+    assert!(other.try_reuse().is_none());
+    {
+        let mut pool = memory.pieces.lock().unwrap();
+        assert!(owner.try_reuse().is_none());
+        pool.waiting.push_back(other.owner.clone());
+    }
+    assert!(owner.try_reuse().is_none());
+    memory.pieces.lock().unwrap().waiting.pop_front();
+    {
+        let mut scratch = owner.try_reuse().unwrap();
+        assert_eq!(scratch.verified(), Some(5));
+        scratch[0] = 1;
+        assert!(scratch.verified().is_none());
+    }
+    assert_eq!(memory.pieces.lock().unwrap().bytes, 64);
+    drop(other.acquire(64, || Ok(()))?);
+    assert!(owner.try_reuse().is_none());
+    Ok(())
+}
+
+#[test]
 fn full_budget_releases_cancelled_head_and_evicts_idle_copies() -> io::Result<()> {
     let memory = MemoryBudget::default();
     let max = MAX_PIECE as usize;

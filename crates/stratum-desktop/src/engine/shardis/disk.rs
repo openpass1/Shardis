@@ -25,6 +25,10 @@ fn failure(error: anyhow::Error) -> io::Error {
 }
 
 impl FileIo for Disk {
+    fn coalesce_writes(&self) -> bool {
+        true
+    }
+
     fn resume_map(&self) -> Option<&ResumeMap> {
         self.2.as_ref()
     }

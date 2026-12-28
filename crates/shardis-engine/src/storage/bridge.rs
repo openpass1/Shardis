@@ -32,6 +32,13 @@ pub trait FileIo {
         None
     }
 
+    /// Allow one write to cover adjacent queued blocks in the same piece.
+    /// The host must support writes of up to 256 KiB. File boundaries,
+    /// padding and the final read-back verification still apply.
+    fn coalesce_writes(&self) -> bool {
+        false
+    }
+
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write(&self, id: u32, offset: u64, data: &[u8]) -> io::Result<()>;
 }
