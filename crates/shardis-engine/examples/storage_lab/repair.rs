@@ -1,14 +1,10 @@
 //! The second check is followed by two one-byte changes, one in a full
 //! piece and one in the short tail. Only those two pieces should cross TCP.
-use super::{Disk, Job, PIECE, TAIL, TIMEOUT, options, parallel, require};
+use super::{Disk, Job, PIECE, TAIL, loopback::Seed, parallel, require};
 use shardis_engine::storage::FileIo;
 use std::{
-    io::{self, ErrorKind},
-    net::{Ipv4Addr, TcpListener},
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    io,
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -32,7 +28,6 @@ impl Link {
 
 fn repair(job: &Job, link: &Link) -> io::Result<()> {
     let f = &job.fixture;
-    let torrent = f.info.torrent()?;
     let disk = Disk(&job.file);
     let len = f.info.length();
     let last = len / PIECE as u64;
@@ -42,54 +37,23 @@ fn repair(job: &Job, link: &Link) -> io::Result<()> {
         disk.read(0, at, &mut original)?;
         disk.write(0, at, &[original[0] ^ 1])?;
     }
-    let opts = options();
-    let source = torrent.check_storage(&f.layout, f, &opts, |_| {})?;
-    require(source.stats.reused_bytes == len, "неполный источник")?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let addr = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
-    let stopped = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let server = thread::Builder::new().spawn_scoped(scope, || {
-            let start = Instant::now();
-            while !stopped.load(Ordering::Acquire) && start.elapsed() < TIMEOUT {
-                match listener.accept() {
-                    Ok((socket, remote)) if remote.ip().is_loopback() => {
-                        socket.set_nonblocking(false)?;
-                        return source
-                            .verified
-                            .serve_storage(socket, &f.layout, f, |n| link.reserve(n));
-                    }
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2))
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(ErrorKind::TimedOut.into())
-        })?;
-        let mut repaired = Vec::new();
-        let result = torrent.download_storage(&[addr], &f.layout, &disk, &opts, |p| {
+    let mut repaired = Vec::new();
+    let stats = Seed::check(f)?.download(
+        &disk,
+        |n| link.reserve(n),
+        |p| {
             if let Some((piece, _)) = &p.change {
                 repaired.push(u64::from(*piece));
             }
-        });
-        stopped.store(true, Ordering::Release);
-        let sent = server
-            .join()
-            .map_err(|_| io::Error::other("источник остановлен"))?;
-        let stats = result?.stats;
-        repaired.sort_unstable();
-        require(
-            repaired == [middle, last]
-                && stats.network_bytes == EXPECTED
-                && stats.reused_bytes == len - EXPECTED
-                && sent? == EXPECTED
-                && stats.hash_failures == 0,
-            "лишние или неверные части",
-        )
-    })?;
+        },
+    )?;
+    repaired.sort_unstable();
+    require(
+        repaired == [middle, last]
+            && stats.network_bytes == EXPECTED
+            && stats.reused_bytes == len - EXPECTED,
+        "лишние или неверные части",
+    )?;
     job.file.sync_all()
 }
 

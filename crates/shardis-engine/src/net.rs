@@ -61,6 +61,14 @@ pub(super) struct Payload {
 }
 
 impl Payload {
+    #[cfg(test)]
+    pub(super) fn for_test(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            bytes,
+            _permit: Some(permit),
+        }
+    }
+
     pub(super) fn as_slice(&self) -> &[u8] {
         &self.bytes
     }

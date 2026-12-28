@@ -23,6 +23,7 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes
           -r crates/shardis-engine/tests/requirements-linux.txt
       - run: cargo +stable test --locked -p shardis-engine --all-targets -- --include-ignored
+      - run: python -B -W error -m unittest discover -s docs/engine-2b/lab
 
   windows:
     runs-on: windows-latest
@@ -76,6 +77,22 @@ jobs:
         with:
           name: Shardis-Storage-Lab-Windows-x64
           path: target/release/examples/storage_lab.exe
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Compare plain and joined writes in release on loopback
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B docs/engine-2b/lab/storage_io.py --binary target/release/examples/storage_lab.exe --dir "$env:RUNNER_TEMP" --storage github-windows-temp --output "$env:RUNNER_TEMP/storage-results" --mib 8 --repeats 2
+          Get-Content "$env:RUNNER_TEMP/storage-results/medians.csv"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-Storage-Results-Windows-x64
+          path: ${{ runner.temp }}/storage-results
           if-no-files-found: error
           retention-days: 14
       - run: cargo +stable run --locked --release -p shardis-engine --example swarm_demo

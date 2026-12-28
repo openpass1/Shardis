@@ -38,12 +38,30 @@ fn fill(job: u32, mut offset: u64, mut dst: &mut [u8]) {
 
 impl Fixture {
     pub(super) fn prepare(job: usize, len: u64, file: &mut File) -> io::Result<Self> {
-        let job = u32::try_from(job).map_err(|_| ErrorKind::InvalidInput)?;
-        let count = len.div_ceil(PIECE as u64);
-        if !(1..=65_536).contains(&count) || file.metadata()?.len() != 0 {
+        if file.metadata()?.len() != 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
         file.rewind()?;
+        let fixture = Self::build(job, len, |data| file.write_all(data))?;
+        file.sync_all()?;
+        Ok(fixture)
+    }
+
+    // Generate the same torrent without first writing the destination.
+    pub(super) fn seed(job: usize, len: u64) -> io::Result<Self> {
+        Self::build(job, len, |_| Ok(()))
+    }
+
+    fn build(
+        job: usize,
+        len: u64,
+        mut emit: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let job = u32::try_from(job).map_err(|_| ErrorKind::InvalidInput)?;
+        let count = len.div_ceil(PIECE as u64);
+        if !(1..=65_536).contains(&count) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let mut raw = format!(
             "d6:lengthi{len}e4:name8:test.bin12:piece lengthi{PIECE}e6:pieces{}:",
             count * 20
@@ -53,10 +71,9 @@ impl Fixture {
         for offset in (0..len).step_by(PIECE) {
             let n = (len - offset).min(PIECE as u64) as usize;
             fill(job, offset, &mut buf[..n]);
-            file.write_all(&buf[..n])?;
+            emit(&buf[..n])?;
             raw.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, &buf[..n]).as_ref());
         }
-        file.sync_all()?;
         raw.push(b'e');
         let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, &raw);
         let info = Info::parse(hash.as_ref().try_into().unwrap(), &raw)?;

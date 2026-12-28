@@ -105,6 +105,19 @@ pub(super) struct PieceCache {
 }
 
 impl PieceCache {
+    // Optional scratch space for joining queued writes. Only borrow our
+    // own idle scan buffer. Never evict another owner or get ahead of a
+    // queued reader. A busy pool simply means writing individual blocks.
+    pub(super) fn try_reuse(&mut self) -> Option<Lease<'_>> {
+        let mut pool = self.pool.try_lock().ok()?;
+        if !pool.waiting.is_empty() {
+            return None;
+        }
+        let copy = pool.take(&self.owner)?;
+        drop(pool);
+        Some(Lease { cache: self, copy })
+    }
+
     // Only the synchronous disk and upload workers may wait here. No mutex
     // is held across allocation, disk I/O, hashing, callbacks or network I/O.
     pub(super) fn acquire(

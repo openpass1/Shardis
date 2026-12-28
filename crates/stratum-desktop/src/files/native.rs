@@ -161,12 +161,9 @@ impl Storage for Native {
             // Re-downloading a shared piece may leave the original intact.
             if let Some(original) = guard.as_ref().and_then(|log| log.original(file as usize))
                 && offset + data.len() as u64 <= original.size
+                && slot.matches_original(offset, data)?
             {
-                let mut old = vec![0; data.len()];
-                slot.read(offset, &mut old)?;
-                if old == data {
-                    return Ok(());
-                }
+                return Ok(());
             }
             slot.write(offset, data)?;
             record(guard.as_deref(), file)
@@ -286,6 +283,21 @@ pub(crate) fn open_released(path: &Path) -> Result<(File, Stamp)> {
 }
 
 impl Slot {
+    // Joining adjacent blocks must not grow the separate original-file
+    // comparison buffer. An unchanged original stays outside the write log.
+    fn matches_original(&mut self, mut offset: u64, data: &[u8]) -> Result<bool> {
+        let mut old = vec![0; data.len().min(shardis_engine::pieces::BLOCK_SIZE as usize)];
+        for part in data.chunks(old.len()) {
+            let buf = &mut old[..part.len()];
+            self.read(offset, buf)?;
+            if buf != part {
+                return Ok(false);
+            }
+            offset += part.len() as u64;
+        }
+        Ok(true)
+    }
+
     // Called at the reconnect barrier with no outstanding disk operations.
     // Follow the authorized path again, even when a handle is still open:
     // on some systems it may now point to an unlinked file.

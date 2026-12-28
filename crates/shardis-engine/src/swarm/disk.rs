@@ -2,6 +2,7 @@
 //! cannot outlive this run, even on a write failure or cancellation.
 
 use std::{
+    collections::VecDeque,
     io,
     net::SocketAddr,
     sync::mpsc::{self as sync, SyncSender},
@@ -244,6 +245,111 @@ fn execute(
     }
 }
 
+// Keep all payloads and their permits until the single host write returns.
+// Look only at the ready prefix, preserving order across gaps, retries,
+// checks and reconnect barriers. Never wait for the next block.
+fn join_writes(
+    meta: V1<'_>,
+    jobs: &VecDeque<Job>,
+    storage: &mut Target<'_>,
+    buffer: &mut Buffer<'_>,
+) -> io::Result<usize> {
+    let (Some(Job::Write(first, _)), Buffer::Disk(cache)) = (jobs.front(), buffer) else {
+        return Ok(0);
+    };
+    let Some(mut scratch) = cache.try_reuse() else {
+        return Ok(0);
+    };
+    let mut len = 0;
+    let mut count = 0;
+    for job in jobs {
+        let Job::Write(req, payload) = job else { break };
+        let block = req.block;
+        if block.index != first.block.index
+            || block.begin != first.block.begin + len as u32
+            || block.len as usize != payload.as_slice().len()
+            || len + block.len as usize > scratch.len()
+        {
+            break;
+        }
+        len += block.len as usize;
+        count += 1;
+    }
+    if count < 2 {
+        return Ok(0);
+    }
+    let mut cursor = 0;
+    for job in jobs.iter().take(count) {
+        let Job::Write(_, payload) = job else {
+            unreachable!()
+        };
+        let bytes = payload.as_slice();
+        scratch[cursor..cursor + bytes.len()].copy_from_slice(bytes);
+        cursor += bytes.len();
+    }
+    storage.write(meta.offset(first.block), &scratch[..len])?;
+    Ok(count)
+}
+
+impl Worker {
+    fn work(
+        &self,
+        clock: &Clock<'_>,
+        meta: V1<'_>,
+        storage: &mut Target<'_>,
+        buffer: &mut Buffer<'_>,
+    ) {
+        let join = matches!(storage, Target::Host { io, .. } if io.coalesce_writes());
+        let mut ready = VecDeque::with_capacity(CAPACITY);
+        loop {
+            if ready.is_empty() {
+                let Ok(job) = self.jobs.recv() else { break };
+                ready.push_back(job);
+            }
+            if self.reports.is_closed() {
+                break;
+            }
+            let result = clock.check().and_then(|_| {
+                if join && matches!(ready.front(), Some(Job::Write(..))) {
+                    ready.extend(self.jobs.try_iter().take(CAPACITY - ready.len()));
+                    if ready.len() >= 2 {
+                        let written = join_writes(meta, &ready, storage, buffer)?;
+                        if written != 0 {
+                            clock.check()?;
+                            // One credit and one original ticket per block.
+                            for job in ready.drain(..written) {
+                                let Job::Write(req, _) = job else {
+                                    unreachable!()
+                                };
+                                self.report(Done::Written(req))?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                let done = execute(clock, meta, ready.pop_front().unwrap(), storage, buffer)?;
+                clock.check()?;
+                if let Done::Checked(check, true) = &done
+                    && !self.reports.is_closed()
+                {
+                    storage.checked(meta, check.index(), true)?;
+                }
+                self.report(done)
+            });
+            if let Err(error) = result {
+                let _ = self.reports.try_send(Err(error));
+                break;
+            }
+        }
+    }
+
+    fn report(&self, done: Done) -> io::Result<()> {
+        self.reports
+            .try_send(Ok(done))
+            .map_err(|_| io::Error::other("disk report unavailable"))
+    }
+}
+
 pub(super) fn run(
     meta: V1<'_>,
     clock: &Clock<'_>,
@@ -252,7 +358,7 @@ pub(super) fn run(
     storage: &mut Target<'_>,
     buffer: &mut Buffer<'_>,
 ) -> io::Result<()> {
-    let (queue, Worker { jobs, reports }) = channel();
+    let (queue, worker) = channel();
     thread::scope(|scope| {
         let network = thread::Builder::new()
             .name("shardis-swarm".into())
@@ -262,28 +368,11 @@ pub(super) fn run(
                     .build()?
                     .block_on(session.run(&meta, clock, peers, queue))
             })?;
-        while let Ok(job) = jobs.recv() {
-            if reports.is_closed() {
-                break;
-            }
-            let result = clock
-                .check()
-                .and_then(|_| execute(clock, meta, job, storage, buffer))
-                .and_then(|done| {
-                    clock.check()?;
-                    if let Done::Checked(check, true) = &done
-                        && !reports.is_closed()
-                    {
-                        storage.checked(meta, check.index(), true)?;
-                    }
-                    Ok(done)
-                });
-            let failed = result.is_err();
-            if reports.try_send(result).is_err() || failed {
-                break;
-            }
-        }
-        drop(reports);
+        worker.work(clock, meta, storage, buffer);
+        // A successful completion queued just before a write failure can
+        // still enqueue its hash check. Keep jobs open until the network
+        // consumes the real error instead of seeing a disconnected queue.
+        drop(worker.reports);
         network
             .join()
             .map_err(|_| io::Error::other("network thread failed"))?
@@ -293,3 +382,7 @@ pub(super) fn run(
 #[cfg(test)]
 #[path = "pressure.rs"]
 mod pressure;
+
+#[cfg(test)]
+#[path = "joined.rs"]
+mod joined;
