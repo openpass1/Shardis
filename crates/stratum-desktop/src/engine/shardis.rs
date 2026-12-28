@@ -68,10 +68,28 @@ fn listen(scope: Scope) -> io::Result<TcpListener> {
     Ok(listener)
 }
 
-struct Cancel(Arc<AtomicBool>);
+struct Cancel {
+    stop: Arc<AtomicBool>,
+    discovery: Option<thread::Thread>,
+}
+
+impl Cancel {
+    fn new(stop: &Arc<AtomicBool>) -> Self {
+        Self {
+            stop: stop.clone(),
+            discovery: None,
+        }
+    }
+}
+
 impl Drop for Cancel {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = &self.discovery {
+            // A pending unpark token also covers Stop between the final
+            // flag check and park_timeout in the discovery loop.
+            worker.unpark();
+        }
     }
 }
 
@@ -79,7 +97,7 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
     // Dropping a Tokio blocking task only detaches the thread. Signal the
     // resolver explicitly when the add dialog or the application closes.
     let stop = Arc::new(AtomicBool::new(false));
-    let _guard = Cancel(stop.clone());
+    let _guard = Cancel::new(&stop);
     tokio::task::spawn_blocking(move || {
         let preview = match source {
             Source::File(path) => metainfo::inspect_file(&path)?,
@@ -366,8 +384,8 @@ fn run(
     thread::scope(|threads| {
         // This guard is dropped before scope joins the discovery worker,
         // including on storage errors and panic paths.
-        let _cancel = Cancel(state.stop.clone());
-        thread::Builder::new()
+        let mut cancel = Cancel::new(&state.stop);
+        let discovery = thread::Builder::new()
             .name("shardis-discovery".into())
             .spawn_scoped(threads, move || {
                 while !state.stopped() {
@@ -375,9 +393,10 @@ fn run(
                         discovery::discover(scope, torrent, request, state);
                         break;
                     }
-                    thread::sleep(Duration::from_millis(25));
+                    thread::park_timeout(Duration::from_millis(25));
                 }
             })?;
+        cancel.discovery = Some(discovery.thread().clone());
         let uploads = thread::Builder::new()
             .name("shardis-listener".into())
             .spawn_scoped(threads, || {

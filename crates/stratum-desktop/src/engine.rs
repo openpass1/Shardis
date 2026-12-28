@@ -727,6 +727,8 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "engine-lab")]
+    mod comparison;
     mod hash_pause;
     mod resume;
     mod selection;
