@@ -89,6 +89,31 @@ impl State {
                     run: None,
                 });
             }
+            Input::ChangeFiles {
+                key,
+                mut files,
+                released,
+            } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run_id() != released || entry.run.is_some_and(|run| run.stopping) {
+                    return Err(Error::Busy);
+                }
+                files.sort_unstable();
+                files.dedup();
+                entry.run = None;
+                let job = &mut entry.job;
+                std::sync::Arc::make_mut(&mut job.torrent).files = files;
+                // Counters from a previous selection or scoped repair cannot
+                // authorize seeding. A scheduled start will verify the new set.
+                job.downloaded = 0;
+                job.complete = false;
+                job.repair_file = None;
+                job.repair_downloaded = None;
+                if matches!(job.intent, Intent::Failed(_)) {
+                    job.intent = Intent::Stopped;
+                }
+            }
             Input::Reorder { key, target } => {
                 let from = self.index(&key)?;
                 let to = self.index(&target)?;

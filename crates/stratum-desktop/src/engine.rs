@@ -3,6 +3,7 @@ mod checkpoint;
 use backend::{Backend, Running};
 pub use backend::{Peer, Phase, Snapshot, Sources};
 mod integrity;
+mod resume;
 mod shardis;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -69,6 +70,7 @@ pub struct Engine {
     default_ssd: bool,
     pub meta: HashMap<String, Arc<Meta>>,
     active: HashMap<RunId, Active>,
+    paused: Option<resume::Paused>,
     integrity: integrity::Integrity,
     pub log: VecDeque<String>,
     swarms: crate::swarm::Swarms,
@@ -109,6 +111,7 @@ impl Engine {
             cache,
             meta,
             active: HashMap::new(),
+            paused: None,
             integrity: integrity::Integrity::default(),
             swarms: crate::swarm::Swarms::new(),
             peers: HashMap::new(),
@@ -237,6 +240,7 @@ impl Engine {
                 self.pending.push_back(Input::Report(run, report));
             }
         }
+        self.discard_paused(None).await?;
         if let Backend::Rqbit(s) = &self.backend {
             s.stop().await;
         }
@@ -332,7 +336,7 @@ impl Engine {
 
     pub async fn remove(&mut self, key: String, with_files: bool) -> Result<()> {
         // Acknowledge the stop and drop all open handles before touching data.
-        self.apply(Input::Stop(key.clone())).await?;
+        self.stop_for_edit(&key).await?;
         let entry = self
             .queue
             .entries()
@@ -380,6 +384,10 @@ impl Engine {
     async fn start(&mut self, t: &Torrent, repair: Option<u32>) -> Result<Active> {
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
+        if let Some(active) = self.resume_paused(t, &meta, repair).await? {
+            self.meta.insert(t.key.clone(), Arc::new(meta));
+            return Ok(active);
+        }
         let mut scope;
         let t = if let Some(id) = repair {
             ensure!(
@@ -444,6 +452,10 @@ impl Engine {
     /// Keep terminal acknowledgements across transient SQLite failures. A new
     /// command may only run once every prior side effect has been consumed.
     pub async fn apply(&mut self, input: Input) -> Result<()> {
+        self.apply_inner(input, true).await
+    }
+
+    async fn apply_inner(&mut self, input: Input, allow_pause: bool) -> Result<()> {
         self.drain().await?;
         self.integrity.before_command(&input).await?;
         let changed_folder = matches!(&input, Input::Configure(s)
@@ -469,7 +481,17 @@ impl Engine {
                 }
             }
         }
-        let effects = self.queue.apply(at, input)?;
+        let pause = match &input {
+            Input::Stop(key) if allow_pause => self.pause_candidate(key),
+            _ => None,
+        };
+        let mut effects = self.queue.apply(at, input)?;
+        if let Some((run, torrent)) = pause
+            && effects.contains(&Effect::Stop { run })
+            && self.try_pause(run, torrent).await
+        {
+            effects.retain(|effect| effect != &Effect::Stop { run });
+        }
         if changed_folder {
             self.default_ssd = Self::default_ssd(&self.queue);
         }
@@ -628,6 +650,9 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    mod hash_pause;
+    mod resume;
+    mod selection;
     use super::*;
     use crate::metainfo::{Source, inspect};
     use librqbit::{CreateTorrentOptions, ListenerOptions, SessionOptions};
@@ -689,8 +714,11 @@ mod tests {
         let db = home.path().join("queue.sqlite");
         let cache = home.path().join("torrents");
         let rq = local(home.path()).await?;
-        let queue = Queue::open(&db)?;
-        assert_eq!(queue.settings().engine, EngineKind::Libtorrent);
+        let mut queue = Queue::open(&db)?;
+        assert_eq!(queue.settings().engine, EngineKind::Rqbit);
+        let mut pref = queue.settings().clone();
+        pref.engine = EngineKind::Libtorrent;
+        queue.apply(now(), Input::Configure(pref))?;
         let backend = Backend::open(queue.settings().engine, home.path(), true).await?;
         let mut engine = Engine::with_backend(queue, backend, cache.clone())?;
         let assert_rate = |engine: &Engine, expected: u32| -> Result<()> {

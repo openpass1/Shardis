@@ -4,7 +4,7 @@ import { Colors, Glyph, Label, Hint, Action, Meter, Rule, VRule, Panel } from "c
 export struct Row {
     number: int, auditing: bool, key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
     state: int, status: string, down: string, up: string, eta: string, path: string, note: string,
-    seeds: string, peers: string, magnet: string, file-count: int, resume: bool, stop: bool, raise: bool, lower: bool,
+    seeds: string, peers: string, magnet: string, file-count: int, can-choose: bool, resume: bool, stop: bool, raise: bool, lower: bool,
     peer-status: string, peer-sources: string, known: string,
     live-seeds: string, live-peers: string, estimate-seeds: string, estimate-peers: string,
 }
@@ -388,6 +388,7 @@ export component Details inherits Panel {
     in property <int> tab;
     in property <string> summary;
     callback change-tab(int);
+    callback edit-files();
     callback file-menu(Line,length,length);
     VerticalLayout {
         padding-left: 14px; padding-right: 14px; padding-bottom: root.tab == 2 ? 6px : 10px; spacing: 5px;
@@ -404,7 +405,12 @@ export component Details inherits Panel {
                 if root.tab == i: Rectangle { y: parent.height - 2px; height: 2px; background: Colors.ink; }
                 area := TouchArea { mouse-cursor: pointer; clicked => { root.change-tab(i); } }
             }
-            Hint { horizontal-stretch: 1; text: root.summary; horizontal-alignment: right; }
+            Hint { min-width: 0px; horizontal-stretch: 1; text: root.summary; horizontal-alignment: right; }
+            if root.tab == 1 && root.item.can-choose: Action {
+                height: 30px; width: 157px; cross-axis-self-alignment: center;
+                label: "Выбрать файлы"; glyph: @image-url("icons/file.svg"); selected: true;
+                enabled: !root.item.auditing; clicked => { root.edit-files(); }
+            }
         }
         Rule {}
         if root.item.key == "" && root.tab != 4: Hint { text: "Выберите торрент в списке"; horizontal-alignment: center; vertical-stretch: 1; }

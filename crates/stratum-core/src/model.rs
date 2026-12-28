@@ -21,8 +21,8 @@ pub enum UpdateChannel {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineKind {
-    #[default]
     Libtorrent,
+    #[default]
     Rqbit,
     Shardis,
 }
@@ -136,7 +136,7 @@ impl Default for Settings {
             palette: Palette::Ocean,
             columns: DEFAULT_COLUMNS,
             show_card: false,
-            minimize_to_tray: false,
+            minimize_to_tray: true,
             update_channel: UpdateChannel::Stable,
             check_updates: true,
             animations: true,
@@ -326,6 +326,13 @@ pub enum Input {
         torrent: Torrent,
         parent: String,
         subfolder: bool,
+    },
+    /// Replace the file set in place. The adapter has released exactly this
+    /// run, if any. An empty canonical set represents all files, as in Add.
+    ChangeFiles {
+        key: String,
+        files: Vec<u32>,
+        released: Option<RunId>,
     },
     /// Move to the target's slot in queue order, skipping ineligible jobs.
     Reorder {

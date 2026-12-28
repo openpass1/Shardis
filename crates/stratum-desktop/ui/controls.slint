@@ -1,17 +1,43 @@
 import { Palette } from "std-widgets.slint";
 
+struct Swatch {
+    bg: color, paper: color, line: color, text: color, muted: color,
+    main: color, ink: color,
+}
+
 export global Colors {
     private property <color> base: Palette.background;
     out property <bool> dark: base.red < 128;
     in-out property <int> accent;
     in-out property <bool> motion: true;
-    out property <color> bg: dark ? #131823 : #f3f6fb;
-    out property <color> paper: dark ? #1c2331 : #ffffff;
-    out property <color> line: dark ? #303a4d : #e0e6f0;
-    out property <color> text: dark ? #ecf1fc : #19263e;
-    out property <color> muted: dark ? #a1afc5 : #5c6e8b;
-    out property <color> main: accent == 1 ? #556781 : accent == 2 ? #008768 : accent == 3 ? #6853df : accent == 4 ? #485568 : #2859e8;
-    out property <color> ink: dark ? (accent == 2 ? #53dfb4 : accent == 3 ? #b7a5ff : accent == 0 ? #86aeff : #bdccdf) : main;
+    private property <Swatch> swatch: accent == 1 ? {
+        bg: dark ? #141a1e : #e7edf0, paper: dark ? #212b31 : #f7fafb,
+        line: dark ? #374650 : #cdd8dd, text: dark ? #e8f1f5 : #1d303a,
+        muted: dark ? #a8bac4 : #536872, main: #37576a, ink: #9acde5,
+    } : accent == 2 ? {
+        bg: dark ? #101e1c : #eaf6f2, paper: dark ? #192c29 : #f9fefc,
+        line: dark ? #314942 : #d1e6de, text: dark ? #e5f6ef : #18332c,
+        muted: dark ? #a2bfb5 : #506f65, main: #00795d, ink: #53dfb4,
+    } : accent == 3 ? {
+        bg: dark ? #191627 : #f1effb, paper: dark ? #252139 : #fdfbff,
+        line: dark ? #3d3758 : #e1dcf0, text: dark ? #f1edfc : #2b2341,
+        muted: dark ? #b8afcf : #6b6186, main: #6853df, ink: #b7a5ff,
+    } : accent == 4 ? {
+        bg: dark ? #191919 : #f2f2f2, paper: dark ? #252525 : #ffffff,
+        line: dark ? #404040 : #dedede, text: dark ? #f2f2f2 : #242424,
+        muted: dark ? #b4b4b4 : #666666, main: #585858, ink: #d3d3d3,
+    } : {
+        bg: dark ? #131823 : #f0f5fd, paper: dark ? #1c2331 : #fbfdff,
+        line: dark ? #303a4d : #dce5f3, text: dark ? #ecf1fc : #19263e,
+        muted: dark ? #a1afc5 : #5c6e8b, main: #2859e8, ink: #86aeff,
+    };
+    out property <color> bg: swatch.bg;
+    out property <color> paper: swatch.paper;
+    out property <color> line: swatch.line;
+    out property <color> text: swatch.text;
+    out property <color> muted: swatch.muted;
+    out property <color> main: swatch.main;
+    out property <color> ink: dark ? swatch.ink : main;
     out property <color> green: dark ? #53daba : #008466;
     out property <color> red: dark ? #ff8994 : #c94554;
     out property <color> hover: ink.transparentize(0.94);
@@ -34,6 +60,53 @@ export component Glyph inherits Image {
     width: 18px; height: 18px;
     colorize: Colors.muted;
     image-fit: contain;
+}
+
+// Keep the checked state bound to the draft, even when a save fails.
+export component Toggle inherits FocusScope {
+    in property <string> text;
+    in property <bool> checked;
+    callback toggled(bool);
+    accessible-role: switch;
+    accessible-label: text;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { if root.enabled { toggled(!checked); } }
+    key-pressed(event) => {
+        if self.enabled && (event.text == Key.Space || event.text == Key.Return) {
+            root.toggled(!root.checked);
+            return accept;
+        }
+        return reject;
+    }
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    opacity: root.enabled ? 1 : 0.45;
+    HorizontalLayout {
+        spacing: 12px; cross-axis-alignment: center;
+        Rectangle {
+            width: 40px; height: 20px; border-radius: 10px;
+            border-width: root.checked ? 0px : 1px;
+            border-color: Colors.muted;
+            background: root.checked ? Colors.ink : area.has-hover ? Colors.hover : transparent;
+            Rectangle {
+                width: area.has-hover ? 14px : 12px; height: self.width; border-radius: self.width / 2;
+                x: (root.checked ? 30px : 10px) - self.width / 2;
+                background: root.checked ? Colors.paper : Colors.muted;
+                animate x { duration: Colors.motion ? 110ms : 0ms; }
+            }
+            if root.has-focus: Rectangle {
+                x: -3px; y: -3px; width: 46px; height: 26px; border-radius: 13px;
+                border-width: 1px; border-color: Colors.ink;
+            }
+        }
+        Label { text: root.text; accessible-role: none; }
+    }
+    area := TouchArea {
+        enabled: root.enabled; mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
 }
 
 export component Action inherits Rectangle {

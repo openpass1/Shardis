@@ -436,6 +436,7 @@ impl View {
                     seeds: member_count(live.map(|_| seeds), totals.seeds),
                     peers: member_count(live.map(|_| peers), totals.peers),
                     magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
+                    can_choose: meta.is_some_and(|m| m.files.len() > 1),
                     file_count: meta.map_or(0, |m| {
                         if t.files.is_empty() {
                             m.files.len()

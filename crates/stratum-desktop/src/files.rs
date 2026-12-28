@@ -2,9 +2,11 @@
 //! use paths rebuilt from validated metainfo, never strings supplied by a row.
 mod audit;
 mod native;
+mod selection;
 pub use audit::Audit;
 pub(crate) use audit::verify;
-pub(crate) use native::before_native_start;
+pub(crate) use native::{active_options, before_native_start, mark_sparse};
+pub(crate) use selection::Selection;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -122,7 +124,7 @@ fn check_directory(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect_file(path: &Path) -> Result<Option<Stamp>> {
+pub(crate) fn inspect_file(path: &Path) -> Result<Option<Stamp>> {
     check_directory(path.parent().context("У файла нет папки")?)?;
     let Some(attr) = attributes(path)? else {
         return Ok(None);
@@ -180,6 +182,20 @@ pub fn names(t: &Torrent, m: &Meta) -> Result<impl Iterator<Item = String>> {
         .map(move |f| normalized(&root.join(&f.name))))
 }
 
+fn validate_files(meta: &Meta, files: &mut Vec<u32>) -> Result<()> {
+    files.sort_unstable();
+    files.dedup();
+    ensure!(
+        !files.is_empty()
+            && meta.selected_size(files) > 0
+            && files
+                .iter()
+                .all(|id| meta.files.binary_search_by_key(id, |f| f.id).is_ok()),
+        "Выберите файлы для загрузки"
+    );
+    Ok(())
+}
+
 /// Snapshot of the *specific* files to which an overwrite prompt applies.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -210,16 +226,7 @@ impl Plan {
         busy: &HashSet<String>,
     ) -> Result<Self> {
         let meta = &preview.meta;
-        files.sort_unstable();
-        files.dedup();
-        ensure!(
-            !files.is_empty()
-                && meta.selected_size(&files) > 0
-                && files
-                    .iter()
-                    .all(|id| meta.files.binary_search_by_key(id, |f| f.id).is_ok()),
-            "Выберите файлы для загрузки"
-        );
+        validate_files(meta, &mut files)?;
         check_directory(parent)?;
         ensure!(parent.is_dir(), "Выберите существующую папку");
         let root = if subfolder {
@@ -299,17 +306,7 @@ impl Plan {
                 ownership.reused.insert(f.id);
                 current
             } else {
-                let parent = path.parent().context("Не указан каталог файла")?;
-                for dir in parent.ancestors().take_while(|d| *d != root) {
-                    if dir.try_exists()? {
-                        break;
-                    }
-                    guard.folders.insert(dir.to_owned());
-                }
-                fs::create_dir_all(parent)?;
-                let stamp = create_new(&path)?;
-                guard.created.push((path, stamp.clone()));
-                stamp
+                guard.create(root, &path)?
             };
             ownership.files.insert(f.id, stamp);
         }
@@ -342,6 +339,21 @@ pub struct Reservations {
 }
 
 impl Reservations {
+    fn create(&mut self, root: &Path, path: &Path) -> Result<Stamp> {
+        let parent = path.parent().context("Не указан каталог файла")?;
+        for dir in parent.ancestors().take_while(|d| *d != root) {
+            if dir.try_exists()? {
+                break;
+            }
+            self.folders.insert(dir.to_owned());
+        }
+        fs::create_dir_all(parent)?;
+        check_directory(parent)?;
+        let stamp = create_new(path)?;
+        self.created.push((path.to_owned(), stamp.clone()));
+        Ok(stamp)
+    }
+
     pub(crate) fn created_files(&self) -> bool {
         !self.created.is_empty()
     }
@@ -550,6 +562,12 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
     })
 }
 
+// Re-run every path and original-file authorization check before using a
+// paused piece map. The handle manager additionally checks scratch files.
+pub(crate) fn check_resume(t: &Torrent, meta: &Meta) -> Result<()> {
+    prepare_storage(t, meta).map(drop)
+}
+
 pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactory, Handles)> {
     let handles = Arc::new(RqbitHandles::default());
     Ok((
@@ -638,7 +656,7 @@ impl StorageFactory for SelectiveStorage {
     }
     fn create_and_init(
         &self,
-        shared: &ManagedTorrentShared,
+        _: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
     ) -> Result<Self::Storage> {
         check_directory(&self.plan.scratch)?;
@@ -661,7 +679,7 @@ impl StorageFactory for SelectiveStorage {
                 paths.push(Some((path, stamp)));
             }
         }
-        let storage = self.handles.open(shared, metadata, paths)?;
+        let storage = self.handles.open(metadata, paths)?;
         if let Some(log) = self.plan.guard.clone() {
             return Ok(Box::new(CheckedStorage {
                 inner: storage,

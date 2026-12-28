@@ -2,13 +2,14 @@
 
 mod launch;
 mod locks;
+mod selection;
 mod service;
 mod view;
 
 use anyhow::{Context, Result, ensure};
 use shardis::{metainfo::Source, update};
 use slint::{
-    ComponentHandle, Model,
+    ComponentHandle,
     winit_030::{
         EventResult, WinitWindowAccessor,
         winit::{
@@ -22,18 +23,6 @@ use stratum_core::{Direction, Input, UpdateChannel};
 use service::{Command, Sender};
 
 slint::include_modules!();
-
-fn selection(app: &App) {
-    let choices = app.get_choices();
-    app.set_selection(
-        format!(
-            "Выбрано файлов   {} из {}",
-            choices.iter().filter(|c| c.checked).count(),
-            choices.row_count()
-        )
-        .into(),
-    );
-}
 
 fn inspect(app: &App, tx: &Sender, source: Source) {
     app.set_error_message("".into());
@@ -187,29 +176,18 @@ fn action(app: &App, tx: &Sender, name: &str) {
             }
             return;
         }
-        "all" | "none" => {
-            let model = app.get_choices();
-            for (i, mut choice) in model.iter().enumerate() {
-                choice.checked = name == "all";
-                model.set_row_data(i, choice);
-            }
-            selection(app);
-            return;
-        }
         "confirm" => {
-            if app.get_pending_action() || app.get_modal() != 3 {
+            if app.get_pending_action() || app.get_modal() != 3 || !app.get_has_data() {
                 return;
             }
             app.set_pending_action(true);
-            Command::Confirm(
-                app.get_folder().as_str().into(),
-                app.get_choices()
-                    .iter()
-                    .filter(|f| f.checked)
-                    .map(|f| f.id as u32)
-                    .collect(),
-                app.get_subfolder(),
-            )
+            let ids = selection::ids(app);
+            let key = app.get_edit_key();
+            if key.is_empty() {
+                Command::Confirm(app.get_folder().as_str().into(), ids, app.get_subfolder())
+            } else {
+                Command::ChangeFiles(key.to_string(), ids)
+            }
         }
         "cancel" => Command::Cancel,
         "auto" => Command::Auto,
@@ -256,16 +234,10 @@ fn bind(app: &App, tx: Sender) {
             }
         }
     });
-    let weak = app.as_weak();
-    app.on_toggle_file(move |idx, value| {
-        if let Some(app) = weak.upgrade() {
-            let model = app.get_choices();
-            if let Some(mut item) = model.row_data(idx as usize) {
-                item.checked = value;
-                model.set_row_data(idx as usize, item);
-                selection(&app);
-            }
-        }
+    selection::bind(app);
+    let send = tx.clone();
+    app.on_edit_files(move |key| {
+        let _ = send.send(Command::EditFiles(key.to_string()));
     });
     let send = tx.clone();
     app.on_set_limit(move |n| {
@@ -279,9 +251,23 @@ fn bind(app: &App, tx: Sender) {
     app.on_set_tab(move |n| {
         let _ = send.send(Command::Tab(n));
     });
+    let weak = app.as_weak();
     let send = tx.clone();
     app.on_save(move |p| {
-        let _ = send.send(Command::Save(p));
+        let Some(app) = weak.upgrade() else { return };
+        if app.get_modal() != 4 || app.get_pending_action() || app.get_updating() {
+            return;
+        }
+        if p.engine != app.get_running_engine() && app.get_waiting_documents() {
+            app.set_error_message(
+                "Сначала закройте настройки и просмотрите торренты из Проводника.".into(),
+            );
+            return;
+        }
+        app.set_error_message("".into());
+        if send.send(Command::Save(p)).is_ok() {
+            app.set_pending_action(true);
+        }
     });
     let send = tx.clone();
     app.on_select(move |key| {
@@ -372,7 +358,7 @@ fn bind_documents(app: &App, tx: Sender) {
         let Some(app) = weak.upgrade() else {
             return false;
         };
-        if app.get_updating() {
+        if app.get_updating() || (app.get_modal() == 4 && app.get_pending_action()) {
             return false;
         }
         restore(&app);
@@ -454,6 +440,18 @@ fn profile_dir(base: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+fn restart(
+    guard: std::fs::File,
+    mut command: std::process::Command,
+) -> Result<std::process::Child> {
+    // On Windows a lock released implicitly by closing a handle can linger.
+    fs2::FileExt::unlock(&guard).context("Не удалось освободить профиль для перезапуска")?;
+    drop(guard);
+    command
+        .spawn()
+        .context("Настройки сохранены. Не удалось перезапустить Shardis. Запустите клиент вручную")
+}
+
 fn run() -> Result<()> {
     let document = launch::argument(std::env::args_os().skip(1))?;
     let profile = profile_dir(&dirs::data_local_dir().context("Нет папки профиля")?);
@@ -486,7 +484,7 @@ fn run() -> Result<()> {
         let result = tokio::runtime::Runtime::new()
             .map_err(anyhow::Error::from)
             .and_then(|rt| rt.block_on(service::start(profile, ui.clone(), rx)));
-        if result.is_err() {
+        if !matches!(result, Ok(service::Exit::Quit)) {
             let _ = ui.upgrade_in_event_loop(|_| {
                 let _ = slint::quit_event_loop();
             });
@@ -495,13 +493,21 @@ fn run() -> Result<()> {
     });
     let event_loop = slint::run_event_loop();
     let _ = tx.send(Command::Quit);
-    let update = worker
+    let exit = worker
         .join()
         .map_err(|_| anyhow::anyhow!("Поток загрузок завершился с ошибкой"))??;
     event_loop?;
-    drop(guard);
-    if let Some(path) = update {
-        update::install(path)?;
+    match exit {
+        service::Exit::Quit => (),
+        service::Exit::Restart => {
+            // The engine, SQLite session and pipe are gone. Never replay a .torrent argument.
+            let exe = std::env::current_exe().context("Не найден путь к Shardis")?;
+            restart(guard, std::process::Command::new(exe))?;
+        }
+        service::Exit::Install(package) => {
+            drop(guard);
+            update::install(package)?;
+        }
     }
     Ok(())
 }

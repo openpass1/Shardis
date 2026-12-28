@@ -78,10 +78,11 @@ fn restores_five_tasks_with_priority_selection_stops_preferences_and_fresh_runs(
 }
 
 #[test]
-fn new_profiles_use_libtorrent_and_auto_with_decimal_megabits() {
+fn new_profiles_use_rqbit_tray_and_auto_with_decimal_megabits() {
     let dir = tempfile::tempdir().unwrap();
     let q = Queue::open(dir.path().join("rates.sqlite")).unwrap();
-    assert_eq!(q.settings().engine, EngineKind::Libtorrent);
+    assert_eq!(q.settings().engine, EngineKind::Rqbit);
+    assert!(q.settings().minimize_to_tray);
     let auto = q.settings().upload;
     assert_eq!(auto, UploadLimit::Auto);
     assert_eq!(auto.bytes_per_second(false), NonZeroU32::new(1_250_000));
@@ -111,10 +112,12 @@ fn old_profile_limits_survive_changes_without_unit_conversion() {
             .execute("UPDATE profile SET settings = ?1", [json])
             .unwrap();
         let mut q = Queue::open(&path).unwrap();
-        assert_eq!(q.settings().engine, EngineKind::Libtorrent);
+        assert_eq!(q.settings().engine, EngineKind::Rqbit);
+        assert!(q.settings().minimize_to_tray);
         assert_eq!(q.settings().upload, expected);
         let mut settings = q.settings().clone();
-        settings.engine = EngineKind::Rqbit;
+        settings.engine = EngineKind::Libtorrent;
+        settings.minimize_to_tray = false;
         q.apply(0, Configure(settings.clone())).unwrap();
         drop(q);
         let saved: String = Connection::open(&path)
@@ -554,4 +557,61 @@ fn retrying_a_failed_audit_commit_preserves_the_file_and_the_original_selection(
     assert_eq!(entry.repair_downloaded(), Some(12));
     assert_eq!(entry.downloaded(), 80);
     assert!(!entry.complete());
+}
+
+#[test]
+fn replacing_files_releases_only_the_expected_run_and_preserves_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.sqlite");
+    let mut q = Queue::open(&path).unwrap();
+    q.apply(0, add("first")).unwrap();
+    q.apply(1, add("next")).unwrap();
+    let old = q.entries()[0].run_id().unwrap();
+    let change = |released| ChangeFiles {
+        key: "first".into(),
+        files: vec![5, 1, 5],
+        released,
+    };
+    q.apply(2, Report(old, Progress { downloaded: 200 }))
+        .unwrap();
+    assert!(matches!(q.apply(3, change(None)), Err(Error::Busy)));
+    assert_eq!(q.entries()[0].downloaded(), 200);
+    let actions = q.apply(4, change(Some(old))).unwrap();
+    let new = q.entries()[0].run_id().unwrap();
+    assert_ne!(old, new);
+    assert!(
+        matches!(actions.as_slice(), [Effect::Start { run, torrent, .. }] if *run == new && torrent.files == [1,5])
+    );
+    q.apply(5, Report(old, Completed { downloaded: 400 }))
+        .unwrap();
+    assert_eq!(q.entries()[0].downloaded(), 0);
+    assert!(!q.entries()[0].complete());
+    assert_eq!(q.entries()[1].status(), Status::Queued);
+    q.apply(6, Stop("first".into())).unwrap();
+    q.apply(7, Report(new, Stopped)).unwrap();
+    q.apply(
+        8,
+        Repair {
+            key: "first".into(),
+            file: Some(1),
+        },
+    )
+    .unwrap();
+    q.apply(9, Stop("first".into())).unwrap();
+    q.apply(
+        10,
+        ChangeFiles {
+            key: "first".into(),
+            files: vec![],
+            released: None,
+        },
+    )
+    .unwrap();
+    drop(q);
+    let q = Queue::open(path).unwrap();
+    let entry = &q.entries()[0];
+    assert_eq!(entry.status(), Status::Stopped);
+    assert!(entry.torrent().files.is_empty());
+    assert_eq!(entry.repair_file(), None);
+    assert_eq!(entry.repair_downloaded(), None);
 }

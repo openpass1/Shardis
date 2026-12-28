@@ -3,21 +3,24 @@ use std::{
     fs::File,
     io::IoSlice,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use librqbit::{
     ManagedTorrentShared, TorrentMetadata,
-    storage::{
-        StorageFactory, TorrentStorage,
-        filesystem::{FilesystemStorage, FilesystemStorageFactory, OurFileExt},
-    },
+    storage::{TorrentStorage, filesystem::OurFileExt},
 };
 
-use crate::files::{Stamp, read_stamp};
+use crate::files::{Stamp, active_options, inspect_file, mark_sparse, read_stamp};
 
 pub(crate) trait HandleControl: Send + Sync {
+    fn park(&self) -> bool {
+        false
+    }
+    fn reopen(&self) -> bool {
+        false
+    }
     fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()>;
     fn close(&self);
 }
@@ -28,17 +31,84 @@ struct Slot {
     path: PathBuf,
     expected: Stamp,
     size: u64,
-    writer: Option<FilesystemStorage>,
+    writer: Option<File>,
+    sparse: OnceLock<bool>,
+    finished: bool,
+    revision: Option<i128>,
+    #[cfg(unix)]
+    last_write: std::sync::Mutex<Option<i128>>,
 }
 
 impl Slot {
-    fn writer(&self) -> Result<&FilesystemStorage> {
-        self.writer.as_ref().context("Файл уже завершён")
+    fn write<T>(&self, op: impl FnOnce(&File) -> Result<T>) -> Result<T> {
+        let file = self.writer.as_ref().context("Файл уже завершён")?;
+        // Unix does not enforce Windows share modes. Don't certify an
+        // external edit made between two writes as our own on the next Stop.
+        #[cfg(unix)]
+        let mut last = self.last_write.lock().unwrap();
+        #[cfg(unix)]
+        if *last != revision(file) {
+            *last = None;
+        }
+        self.sparse.get_or_init(|| mark_sparse(file));
+        #[cfg(unix)]
+        {
+            let result = op(file);
+            if last.is_some() {
+                *last = revision(file);
+            }
+            result
+        }
+        #[cfg(windows)]
+        op(file)
+    }
+
+    fn release_writer(&mut self) -> Result<()> {
+        // Windows only finalizes LastWriteTime on close. Until then the
+        // writer denies concurrent writes and renames.
+        #[cfg(unix)]
+        let before = *self.last_write.get_mut().unwrap();
+        #[cfg(windows)]
+        let before = self.writer.as_ref().and_then(|f| {
+            if self.sparse.get().is_some() {
+                close_revision(f).or_else(|| revision(f))
+            } else {
+                revision(f)
+            }
+        });
+        self.writer = None;
+        let reader = active_options(false).open(&self.path)?;
+        let attr = reader.metadata()?;
+        let current = read_stamp(&self.path, &attr, Some(&reader))?;
+        ensure!(self.expected.same_file(&current), "Файл раздачи заменён");
+        self.expected.update_after_write(&attr)?;
+        // Don't bless a change in the gap between closing and reopening.
+        self.revision = before.filter(|&value| revision(&reader) == Some(value));
+        Ok(())
+    }
+
+    fn reopen(&mut self) -> Result<()> {
+        let expected = self.revision.context("Нет сведений об изменениях")?;
+        ensure!(
+            inspect_file(&self.path)?.as_ref() == Some(&self.expected),
+            "Файл изменился"
+        );
+        // Validate the actual handle too, including every skipped neighbour.
+        let file = active_options(!self.finished).open(&self.path)?;
+        ensure!(
+            read_stamp(&self.path, &file.metadata()?, Some(&file))? == self.expected
+                && revision(&file) == Some(expected),
+            "Файл изменился во время остановки"
+        );
+        if !self.finished {
+            self.writer = Some(file);
+        }
+        Ok(())
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         if let Some(writer) = &self.writer {
-            return writer.pread_exact(0, offset, buf);
+            return writer.pread_exact(offset, buf);
         }
         // Never recreate a deleted file or seed a different file which was
         // moved to the same name. Check the actual handle used for this read.
@@ -56,6 +126,19 @@ impl Slot {
 pub(crate) struct RqbitHandles(RwLock<Vec<Option<Slot>>>);
 
 impl HandleControl for RqbitHandles {
+    fn park(&self) -> bool {
+        let mut slots = self.0.write().unwrap();
+        !slots.is_empty()
+            && slots.iter_mut().flatten().all(|slot| {
+                (slot.finished || slot.release_writer().is_ok()) && slot.revision.is_some()
+            })
+    }
+
+    fn reopen(&self) -> bool {
+        let mut slots = self.0.write().unwrap();
+        !slots.is_empty() && slots.iter_mut().flatten().all(|slot| slot.reopen().is_ok())
+    }
+
     fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()> {
         if !finished && progress.is_empty() {
             return Ok(());
@@ -66,11 +149,8 @@ impl HandleControl for RqbitHandles {
                 && slot.writer.is_some()
                 && (finished || progress.get(i) == Some(&slot.size))
             {
-                // Windows commits the final last-write timestamp on close.
-                // Keep the original file ID, but record its verified length
-                // and timestamp to reject in-place edits on subsequent reads.
-                slot.writer = None;
-                slot.expected.update_after_write(&slot.path.metadata()?)?;
+                slot.release_writer()?;
+                slot.finished = true;
             }
         }
         Ok(())
@@ -84,7 +164,6 @@ impl HandleControl for RqbitHandles {
 impl RqbitHandles {
     pub fn open(
         self: &Arc<Self>,
-        shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
         paths: Vec<Option<(PathBuf, Stamp)>>,
     ) -> Result<Box<dyn TorrentStorage>> {
@@ -92,29 +171,29 @@ impl RqbitHandles {
             paths.len() == metadata.file_infos.len(),
             "Изменился список файлов"
         );
-        let mut one = TorrentMetadata {
-            info: metadata.info.clone(),
-            file_infos: Vec::with_capacity(1),
-            torrent_bytes: metadata.torrent_bytes.clone(),
-            info_bytes: metadata.info_bytes.clone(),
-        };
         let mut slots = Vec::with_capacity(paths.len());
         for (target, info) in paths.into_iter().zip(&metadata.file_infos) {
             let Some((path, expected)) = target else {
                 slots.push(None);
                 continue;
             };
-            let mut file = info.clone();
-            // The upstream backend resolves absolute filenames as-is.
-            file.relative_filename = path.clone();
-            one.file_infos.clear();
-            one.file_infos.push(file);
-            let writer = FilesystemStorageFactory::default().create_and_init(shared, &one)?;
+            // The reservation already exists. Never silently recreate a
+            // deleted path, or accept a writer for an unverified replacement.
+            let writer = active_options(true).open(&path)?;
+            ensure!(
+                read_stamp(&path, &writer.metadata()?, Some(&writer))? == expected,
+                "Файл заменён до начала загрузки"
+            );
             slots.push(Some(Slot {
                 path,
                 expected,
                 size: info.len,
+                #[cfg(unix)]
+                last_write: std::sync::Mutex::new(revision(&writer)),
                 writer: Some(writer),
+                sparse: OnceLock::new(),
+                finished: false,
+                revision: None,
             }));
         }
         *self.0.write().unwrap() = slots;
@@ -150,15 +229,15 @@ impl TorrentStorage for Storage {
         self.with(id, |slot| slot.read(offset, buf))
     }
     fn pwrite_all(&self, id: usize, offset: u64, buf: &[u8]) -> Result<()> {
-        self.with(id, |slot| slot.writer()?.pwrite_all(0, offset, buf))
+        self.with(id, |slot| slot.write(|f| f.pwrite_all(offset, buf)))
     }
     fn pwrite_all_vectored(&self, id: usize, offset: u64, bufs: [IoSlice<'_>; 2]) -> Result<usize> {
         self.with(id, |slot| {
-            slot.writer()?.pwrite_all_vectored(0, offset, bufs)
+            slot.write(|f| f.pwrite_all_vectored(offset, bufs))
         })
     }
     fn ensure_file_length(&self, id: usize, len: u64) -> Result<()> {
-        self.with(id, |slot| slot.writer()?.ensure_file_length(0, len))
+        self.with(id, |slot| slot.write(|f| Ok(f.set_len(len)?)))
     }
     fn take(&self) -> Result<Box<dyn TorrentStorage>> {
         let handles = self
@@ -175,4 +254,86 @@ impl TorrentStorage for Storage {
     fn remove_directory_if_empty(&self, _path: &Path) -> Result<()> {
         Ok(())
     }
+}
+
+// Do not infer immutability just from size and LastWriteTime. An editor
+// can restore both. No usable filesystem change marker means a full scan.
+#[cfg(unix)]
+fn revision(file: &File) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    let attr = file.metadata().ok()?;
+    Some(i128::from(attr.ctime()) * 1_000_000_000 + i128::from(attr.ctime_nsec()))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn revision(file: &File) -> Option<i128> {
+    use std::{
+        os::windows::io::AsRawHandle,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::System::{
+        IO::DeviceIoControl,
+        Ioctl::{FSCTL_READ_FILE_USN_DATA, USN_RECORD_V2},
+    };
+
+    // Ask NTFS for the per-file update sequence number. Keep the variable
+    // length output as bytes. Accept only an intact, supported V2 record.
+    let mut record = [0u8; 1024];
+    let mut received = 0;
+    // SAFETY: the live file is synchronous, takes no input and the output
+    // buffer and byte count are disjoint, writable and valid for this call.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_READ_FILE_USN_DATA,
+            null(),
+            0,
+            record.as_mut_ptr().cast(),
+            record.len() as u32,
+            &mut received,
+            null_mut(),
+        )
+    };
+    let length = u32::from_le_bytes(record[..4].try_into().ok()?);
+    if ok == 0
+        || length > received
+        || (length as usize) < std::mem::offset_of!(USN_RECORD_V2, FileName)
+        || record[4..6] != 2u16.to_le_bytes()
+    {
+        return None;
+    }
+    let start = std::mem::offset_of!(USN_RECORD_V2, Usn);
+    let usn = i64::from_le_bytes(record[start..start + 8].try_into().ok()?);
+    (usn > 0).then_some(i128::from(usn))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn close_revision(file: &File) -> Option<i128> {
+    use std::{
+        os::windows::io::AsRawHandle,
+        ptr::{from_mut, null, null_mut},
+    };
+    use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_WRITE_USN_CLOSE_RECORD};
+
+    // Finalize this writer's own NTFS journal entry while it still excludes
+    // other writers. An intervening editor will have a different USN.
+    let mut usn = 0i64;
+    let mut received = 0;
+    // SAFETY: this synchronous request accepts no input and returns one
+    // signed 64-bit USN. Both output locations outlive the call.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_WRITE_USN_CLOSE_RECORD,
+            null(),
+            0,
+            from_mut(&mut usn).cast(),
+            size_of::<i64>() as u32,
+            &mut received,
+            null_mut(),
+        )
+    };
+    (ok != 0 && received as usize == size_of::<i64>() && usn > 0).then_some(i128::from(usn))
 }
