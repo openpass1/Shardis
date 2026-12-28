@@ -2,6 +2,7 @@
 
 mod launch;
 mod locks;
+mod monitor;
 mod selection;
 mod service;
 mod view;
@@ -145,6 +146,11 @@ fn action(app: &App, tx: &Sender, name: &str) {
             Command::Locks(app.get_lock_path().as_str().into(), request)
         }
         "card" => Command::Card,
+        "monitor" if app.get_modal() == 11 && !app.get_monitor_busy() => {
+            app.set_monitor_busy(true);
+            Command::Monitor(!app.get_recording())
+        }
+        "show-log" if app.get_modal() == 11 => Command::ShowLog,
         "file" => {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("BitTorrent", &["torrent"])
@@ -204,6 +210,8 @@ fn bind(app: &App, tx: Sender) {
     app.on_graph(view::graph);
     app.set_version(update::VERSION.into());
     app.set_libtorrent_version(shardis_libtorrent::version().into());
+    app.set_rqbit_version(librqbit::version().into());
+    app.set_installed_engines(update::installed_engines().into());
     app.set_licenses(include_str!("../../../THIRD_PARTY.txt").into());
     app.set_max_upload_mbps(stratum_core::UploadLimit::MAX_MBPS as i32);
     app.set_update_text("Нажмите «Проверить», чтобы найти новую версию.".into());

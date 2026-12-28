@@ -13,6 +13,7 @@ export struct Filter { name: string, count: int, glyph: image }
 export struct Sample { down: float, up: float }
 
 export component Sidebar inherits Rectangle {
+    in property <bool> compact;
     in property <[int]> counts;
     in property <int> active;
     in property <string> down;
@@ -31,7 +32,7 @@ export component Sidebar inherits Rectangle {
     VerticalLayout {
         spacing: 4px; padding-top: 5px;
         for f[i] in root.filters: Rectangle {
-            height: 39px;
+            height: root.compact ? 34px : 39px;
             border-radius: 8px;
             property <bool> selected: root.active == i;
             background: selected ? Colors.selected : mouse.has-hover ? Colors.hover : transparent;
@@ -47,7 +48,7 @@ export component Sidebar inherits Rectangle {
         }
         Rectangle { vertical-stretch: 1; }
         Panel {
-            height: 163px;
+            height: root.compact ? 133px : 163px;
             VerticalLayout {
                 padding: 12px; spacing: 5px;
                 HorizontalLayout {
@@ -55,9 +56,9 @@ export component Sidebar inherits Rectangle {
                     Hint { text: "60 с"; horizontal-alignment: right; }
                 }
                 Rectangle {
-                    height: 58px;
-                    for k in 3: Rule { y: (k+1) * 18px; }
-                    Image { source: root.chart; image-fit: fill; }
+                    height: root.compact ? 28px : 58px;
+                    for k in 3: Rule { y: (k+1) * parent.height / 3; }
+                    Image { width: parent.width; height: parent.height; source: root.chart; image-fit: fill; }
                 }
                 for i in 2: HorizontalLayout {
                     spacing: 4px;

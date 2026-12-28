@@ -1,0 +1,202 @@
+use super::*;
+use serde_json::Value;
+use shardis::engine::Peer;
+use stratum_core::{Input, Queue, Report, Settings, Torrent};
+
+fn read(path: &Path) -> Vec<Value> {
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.ends_with('\n'));
+    assert!(!log.contains("SECRET"));
+    log.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let folder = tmp.path().join("diagnostics");
+    let mut queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    queue.apply(
+        0,
+        Input::Configure(Settings {
+            engine: EngineKind::Shardis,
+            default_directory: Some("SECRET-path".into()),
+            ..Default::default()
+        }),
+    )?;
+    let mut engine = Engine::open(queue, tmp.path()).await?;
+    engine.log.push_back("SECRET-message".into());
+    let key = "SECRET-hash";
+    engine
+        .queue
+        .apply(0, Input::Add(Torrent::new(key, "magnet:?tr=SECRET-token")))?;
+    let run = engine.queue.entries()[0].run_id().unwrap();
+    engine
+        .queue
+        .apply(1, Input::Report(run, Report::Progress { downloaded: 1024 }))?;
+    assert!(!folder.exists());
+
+    let (mut recorder, path) = Recorder::start(folder.clone(), engine.running_engine()).await?;
+    recorder.record(&engine, "initial", Duration::ZERO, false);
+    recorder.record(&engine, "tick", Duration::ZERO, false);
+    engine.queue.apply(
+        2,
+        Input::Report(run, Report::Failed("SECRET-failure".into())),
+    )?;
+    recorder.record(&engine, "tick", Duration::from_secs(2), false);
+    recorder.record(&engine, "resume", Duration::from_millis(42), true);
+    assert_eq!(recorder.finish().await?, End::Saved);
+    let lines = read(&path);
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0]["engine"], "Shardis");
+    assert_eq!(lines[1]["counts"]["downloading"], 1);
+    assert_eq!(lines[1]["tasks"][0]["progress_bytes"], 1024);
+    assert_eq!(lines[2]["tasks"][0]["state"], "failed");
+    assert_eq!(lines[2]["tasks"][0]["id"], lines[1]["tasks"][0]["id"]);
+    assert_eq!(lines[3]["operation_ms"], 42);
+    assert_eq!(lines[3]["error"], true);
+    assert_eq!(lines[4]["event"], "end");
+    let (next, new_path) = Recorder::start(folder, EngineKind::Libtorrent).await?;
+    assert_ne!(new_path, path);
+    assert_eq!(next.finish().await?, End::Saved);
+    assert_eq!(lines, read(&path));
+    // Keep the receiver idle to deterministically simulate an overloaded writer.
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut paused = Recorder {
+        started: Instant::now(),
+        last: None,
+        ids: Ids::default(),
+        missed: 0,
+        tx,
+        writer: task::spawn(async { Ok(End::Saved) }),
+    };
+    for event in ["initial", "settings", "stop", "final"] {
+        paused.record(&engine, event, Duration::ZERO, false);
+    }
+    paused.finish().await?;
+    assert_eq!(rx.recv().await.unwrap().event, "initial");
+    let last = rx.recv().await.unwrap();
+    assert_eq!((last.event, last.missed), ("final", 2));
+    assert!(rx.recv().await.is_none());
+    Ok(())
+}
+
+#[test]
+fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()> {
+    let s = Snapshot {
+        phase: Phase::Live,
+        progress_bytes: 4096,
+        finished: true,
+        file_progress: vec![111_111_111],
+        download_bps: 0,
+        upload_bps: 75,
+        uploaded_bytes: 8192,
+        seeds: 2,
+        peers: 3,
+        discovered: 4,
+        sources: Some(Sources {
+            private: true,
+            hash_failures: 2,
+            incoming: 1,
+            group_slots: 32,
+            ..Default::default()
+        }),
+        peer_rows: Some(vec![Peer {
+            address: "SECRET-address".into(),
+            client: "SECRET-client".into(),
+            downloaded: 0,
+            uploaded: 0,
+        }]),
+        totals: Default::default(),
+    };
+    let sample = Sample {
+        event: "tick",
+        elapsed_ms: 5000,
+        operation_ms: 50,
+        error: false,
+        missed: 1,
+        process: process::read(),
+        download_limit_kib_s: None,
+        upload_limit_bytes_per_s: Some(125000),
+        max_downloads: None,
+        counts: Counts {
+            seeding: 1,
+            ..Default::default()
+        },
+        omitted: 0,
+        tasks: vec![Transfer {
+            id: 1,
+            state: "seeding",
+            progress_bytes: 4096,
+            complete: true,
+            repair: false,
+            stats: Some(Stats::from(&s)),
+        }],
+    };
+    let raw = serde_json::to_string(&sample)?;
+    assert!(!raw.contains("SECRET") && !raw.contains("111111111") && !raw.contains("private"));
+    let v = serde_json::to_value(&sample)?;
+    assert_eq!(v["tasks"][0]["stats"]["shardis"]["hash_failures"], 2);
+    assert_eq!(v["tasks"][0]["stats"]["upload_bytes_per_s"], 75);
+    let tmp = tempfile::tempdir()?;
+    let (file, path) = create_log(tmp.path())?;
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(sample).unwrap();
+    drop(tx);
+    assert_eq!(write_log(file, EngineKind::Rqbit, rx, 300)?, End::Limit);
+    assert!(path.metadata()?.len() <= 300);
+    let records = read(&path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["event"], "size_limit");
+    Ok(())
+}
+
+#[test]
+fn linked_or_non_directory_log_destinations_are_rejected() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("user.data");
+    std::fs::write(&file, b"preserve")?;
+    assert!(create_log(&file).is_err());
+    assert_eq!(std::fs::read(file)?, b"preserve");
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("redirect");
+        std::os::unix::fs::symlink(tmp.path(), &link)?;
+        assert!(!ordinary_path(&link, true));
+        assert!(create_log(&link).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn active_transfer_keeps_its_id_when_the_queue_exceeds_the_detail_limit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    queue.apply(
+        0,
+        Input::Configure(Settings {
+            auto_start: false,
+            ..Default::default()
+        }),
+    )?;
+    for i in 0..=MAX_TASKS {
+        queue.apply(
+            0,
+            Input::Add(Torrent::new(format!("SECRET-{i}"), "SECRET-source")),
+        )?;
+    }
+    let key = format!("SECRET-{MAX_TASKS}");
+    queue.apply(1, Input::Resume(key.clone()))?;
+    let mut ids = Ids::default();
+    let (counts, first) = ids.collect(queue.entries(), |_| None, |_| false);
+    assert_eq!(counts.stopped, MAX_TASKS);
+    assert_eq!(first.len(), MAX_TASKS);
+    assert_eq!(first[0].state, "downloading");
+    queue.apply(2, Input::Stop(key))?;
+    let (counts, second) = ids.collect(queue.entries(), |_| None, |_| false);
+    assert_eq!(counts.stopping, 1);
+    assert_eq!(second[0].id, first[0].id);
+    assert_eq!(ids.active.len(), MAX_TASKS);
+    Ok(())
+}

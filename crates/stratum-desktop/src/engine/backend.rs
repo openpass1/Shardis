@@ -37,6 +37,11 @@ pub enum Phase {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sources {
     pub private: bool,
+    /// Connections in the current group, including closed positions.
+    pub group_slots: u32,
+    pub incoming: u32,
+    /// Accepted payload handed to the disk queue, before hash verification.
+    pub accepted_bytes: u64,
     pub connecting: u32,
     pub quarantined: u32,
     /// Network checks rejected during this run, including repeated failures.

@@ -419,6 +419,9 @@ impl State {
         stats.discovered = pool.addresses.len() as u32;
         stats.sources = Some(Sources {
             private: self.private,
+            group_slots: last.outgoing.len() as u32,
+            incoming: last.uploads.len() as u32,
+            accepted_bytes: self.downloaded.load(Ordering::Relaxed),
             hash_failures: last.hash_failures,
             unrecovered_pieces: last.unrecovered.len() as u32,
             connecting: last.outgoing.iter().filter(|p| p.connecting).count() as u32,
@@ -1025,14 +1028,36 @@ fn source_snapshot_separates_connection_attempts_uploads_and_quarantine() {
     state.extend(&[seed.address]);
     state.connect(SocketAddr::from(([127, 0, 0, 1], 8003)));
     state.peers(&[pending, closed, seed]);
+    state.downloaded(Block {
+        index: 0,
+        begin: 0,
+        len: 4096,
+    });
     let stats = state.snapshot().unwrap();
     assert_eq!((stats.discovered, stats.seeds, stats.peers), (1, 1, 1));
     assert_eq!(stats.sources.unwrap().connecting, 1);
+    let sources = stats.sources.unwrap();
+    assert_eq!(
+        (
+            sources.incoming,
+            sources.group_slots,
+            sources.accepted_bytes
+        ),
+        (1, 3, 4096)
+    );
     state.peers(&[]);
     state.corrupt(seed.address);
     state.corrupt(closed.address);
     let sources = state.snapshot().unwrap().sources.unwrap();
     assert_eq!((sources.connecting, sources.quarantined), (0, 1));
+    assert_eq!(
+        (
+            sources.incoming,
+            sources.group_slots,
+            sources.accepted_bytes
+        ),
+        (1, 0, 4096)
+    );
     let mut pool = state.pool.lock().unwrap();
     pool.quarantine.insert(seed.address, Instant::now());
     drop(pool);

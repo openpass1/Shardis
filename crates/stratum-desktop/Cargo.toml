@@ -38,7 +38,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.4"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 restart-manager = "0.1.0"
 winapi-util = "0.1"
 slint = { version = "=1.19.1", default-features = false, features = ["system-tray"] }
