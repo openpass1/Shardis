@@ -1,4 +1,5 @@
 //! Interrupt a transfer between the last disk verification and the next UI poll.
+mod fast_resume;
 use super::*;
 use crate::engine::{Running, tests::assert_available};
 use std::sync::atomic::Ordering;

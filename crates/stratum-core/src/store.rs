@@ -2,18 +2,25 @@
 //! never a worker handle or an in-flight stop. A single statement checkpoints
 //! progress; priority changes and settings changes commit as one unit.
 
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{Entry, Error, Intent, Job, Settings, scheduler::State};
+use crate::{EngineKind, Entry, Error, Intent, Job, Settings, scheduler::State};
 
 const SCHEMA: i64 = 1;
+const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
+const MAX_TOTAL: usize = 32 * 1024 * 1024;
+type Checkpoints = HashMap<String, Vec<u8>>;
 
 pub(crate) struct Store(Connection);
 
 impl Store {
-    pub fn open(path: &Path) -> Result<(Self, State), Error> {
+    pub fn open(path: &Path) -> Result<(Self, State, Checkpoints), Error> {
         let mut db = Connection::open(path)?;
         // A second scheduler must not start transfers in this profile.
         db.busy_timeout(Duration::ZERO)?;
@@ -87,16 +94,71 @@ impl Store {
                 entries.push(Entry { job, run: None });
             }
         }
+        let state = State {
+            settings,
+            entries,
+            session,
+            sequence: 0,
+        };
+        // Consume snapshots in the same commit that allocates the session.
+        // A crash before the next explicit save leaves no reusable rows.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS shardis_checkpoints (
+                 key TEXT PRIMARY KEY,
+                 session INTEGER NOT NULL,
+                 data BLOB NOT NULL
+             ) STRICT;",
+        )?;
+        let mut checkpoints = Checkpoints::new();
+        if state.settings.engine == EngineKind::Shardis && session > 1 {
+            // Look up known keys only. SQLite can check a BLOB's length
+            // without materializing its contents in memory.
+            let mut read = tx.prepare(
+                "SELECT data FROM shardis_checkpoints
+                 WHERE key = ?1 AND session = ?2 AND typeof(data) = 'blob' AND length(data) <= ?3",
+            )?;
+            let mut remaining = MAX_TOTAL;
+            for entry in &state.entries {
+                let key = &entry.torrent().key;
+                let args = params![key, session - 1, remaining.min(MAX_CHECKPOINT) as i64];
+                if let Some(data) = read
+                    .query_row(args, |r| r.get::<_, Vec<u8>>(0))
+                    .optional()?
+                {
+                    remaining -= data.len();
+                    checkpoints.insert(key.clone(), data);
+                }
+            }
+        }
+        tx.execute("DELETE FROM shardis_checkpoints", [])?;
         tx.commit()?;
-        Ok((
-            Self(db),
-            State {
-                settings,
-                entries,
-                session,
-                sequence: 0,
-            },
-        ))
+        Ok((Self(db), state, checkpoints))
+    }
+
+    pub fn save_shardis_checkpoints(
+        &mut self,
+        state: &State,
+        checkpoints: &Checkpoints,
+    ) -> Result<(), Error> {
+        let tx = self.0.transaction()?;
+        tx.execute("DELETE FROM shardis_checkpoints", [])?;
+        if state.settings.engine == EngineKind::Shardis {
+            let mut write = tx.prepare(
+                "INSERT INTO shardis_checkpoints (key, session, data) VALUES (?1, ?2, ?3)",
+            )?;
+            let mut remaining = MAX_TOTAL;
+            for entry in &state.entries {
+                let key = &entry.torrent().key;
+                if let Some(data) = checkpoints.get(key)
+                    && data.len() <= remaining.min(MAX_CHECKPOINT)
+                {
+                    write.execute(params![key, state.session, data])?;
+                    remaining -= data.len();
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn save_progress(&mut self, index: usize, job: &Job) -> Result<(), Error> {

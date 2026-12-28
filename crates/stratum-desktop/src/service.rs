@@ -443,6 +443,10 @@ pub async fn start(
     };
     let result = worker.run(rx).await;
     worker.previews.shutdown().await;
-    worker.engine.shutdown().await?;
+    if result.is_ok() {
+        worker.engine.shutdown().await?;
+    } else {
+        worker.engine.shutdown_after_error().await?;
+    }
     result
 }

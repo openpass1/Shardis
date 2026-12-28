@@ -7,11 +7,12 @@ use std::{
     },
 };
 
-use shardis_engine::storage::FileIo;
+use shardis_engine::storage::{FileIo, ResumeMap};
 
 pub(super) struct Disk(
     pub(super) Arc<dyn shardis_libtorrent::Storage>,
     pub(super) Arc<AtomicBool>,
+    pub(super) Option<ResumeMap>,
 );
 
 fn failure(error: anyhow::Error) -> io::Error {
@@ -24,6 +25,10 @@ fn failure(error: anyhow::Error) -> io::Error {
 }
 
 impl FileIo for Disk {
+    fn resume_map(&self) -> Option<&ResumeMap> {
+        self.2.as_ref()
+    }
+
     fn check_torrent(&self, hash: &str) -> io::Result<()> {
         if !self.0.info_hash().eq_ignore_ascii_case(hash) {
             return Err(io::Error::new(
@@ -93,7 +98,7 @@ mod tests {
         let layout = Layout::new(&parsed.info, &storage.layout(), &plan.torrent.files)?;
         let torrent = parsed.info.torrent()?;
         let opts = SwarmOptions::default();
-        let disk = Disk(storage, opts.stop.clone());
+        let disk = Disk(storage, opts.stop.clone(), None);
         assert!(disk.check_torrent(&"0".repeat(40)).is_err());
         disk.validate_cached()?;
         opts.stop.store(true, std::sync::atomic::Ordering::Release);

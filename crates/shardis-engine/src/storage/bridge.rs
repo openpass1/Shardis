@@ -25,6 +25,13 @@ pub trait FileIo {
         Ok(())
     }
 
+    /// Optional host-certified pieces for the initial LiveStorage scan only.
+    /// Manual checks always read the underlying files. The host must keep
+    /// the certified files protected from external changes during the run.
+    fn resume_map(&self) -> Option<&ResumeMap> {
+        None
+    }
+
     fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write(&self, id: u32, offset: u64, data: &[u8]) -> io::Result<()>;
 }
@@ -41,6 +48,8 @@ struct Entry {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Layout {
     hash: [u8; 20],
+    piece_size: u32,
+    piece_fingerprint: [u8; 32],
     length: u64,
     selected: u64,
     entries: Arc<[Entry]>,
@@ -52,6 +61,26 @@ struct Span {
     selected: bool,
     padding: bool,
     bytes: Range<usize>,
+}
+
+/// Previously verified parts of a specific layout, including scratch ranges.
+/// Only the host that established file continuity may supply this map.
+pub struct ResumeMap {
+    layout: Layout,
+    have: Vec<bool>,
+}
+
+impl ResumeMap {
+    pub(crate) fn for_layout(&self, layout: &Layout, meta: crate::wire::V1<'_>) -> Option<&[bool]> {
+        (&self.layout == layout
+            && layout.piece_size == meta.piece_size
+            && layout.piece_fingerprint == meta.piece_fingerprint())
+        .then_some(&self.have)
+    }
+
+    pub fn verified_count(&self) -> usize {
+        self.have.iter().filter(|&&v| v).count()
+    }
 }
 
 impl Layout {
@@ -99,11 +128,50 @@ impl Layout {
         {
             return Err(invalid("invalid file layout or selection"));
         }
+        let torrent = info.torrent()?;
         Ok(Self {
-            hash: info.torrent()?.info_hash,
+            hash: torrent.info_hash,
+            piece_size: torrent.piece_size,
+            piece_fingerprint: torrent.piece_fingerprint(),
             length: cursor,
             selected: useful,
             entries: entries.into(),
+        })
+    }
+
+    /// Bind a trusted checkpoint to this exact selection. For each previously
+    /// hashed piece, require evidence for every real file up to the exclusive
+    /// end of its span. A skipped neighbour needs its own scratch evidence.
+    /// Size and mtime alone are insufficient. Reject the whole map on doubt.
+    pub fn resume_map(
+        &self,
+        have: Vec<bool>,
+        mut covered: impl FnMut(u32, u64) -> bool,
+    ) -> Option<ResumeMap> {
+        let size = u64::from(self.piece_size);
+        if have.len() as u64 != self.length.div_ceil(size) || !have.contains(&true) {
+            return None;
+        }
+        for (i, &present) in have.iter().enumerate() {
+            if !present {
+                continue;
+            }
+            let start = i as u64 * size;
+            let len = size.min(self.length - start);
+            let mut selected = false;
+            for span in self.spans(start, len as usize).ok()? {
+                selected |= span.selected;
+                if !span.padding && !covered(span.id, span.offset + span.bytes.len() as u64) {
+                    return None;
+                }
+            }
+            if !selected {
+                return None;
+            }
+        }
+        Some(ResumeMap {
+            layout: self.clone(),
+            have,
         })
     }
 

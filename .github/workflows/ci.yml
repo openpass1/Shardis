@@ -41,6 +41,10 @@ jobs:
           cache-on-failure: true
       - run: cargo +stable fmt --all --check
       - run: cargo +stable test --locked --workspace --all-targets
+      - name: Require verified resume after Stop and restart on journaled NTFS
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./.github/scripts/test-ntfs-resume.ps1
       - name: Recheck shared pacing, Stop, failed writes and single-file recovery across restart
         run: |
           cargo +stable test --locked -p shardis --lib -- --nocapture engine::shardis::concurrent:: engine::shardis::inbound::interrupted:: engine::shardis::inbound::repair::
