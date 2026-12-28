@@ -1,0 +1,40 @@
+{
+  "commit": "6c1b48415160e70cc7192ca3b8c887760011cff4",
+  "binary_sha256": "ef3f055ca57a5de5c55507297c899c5796eea34291c8f836ab0ee92ad4581f6e",
+  "os": "Linux 6.18.64 x86_64",
+  "python": "3.12.14",
+  "storage": "cloud-overlay",
+  "cache": "Fresh process and files per case. OS file cache uncontrolled.",
+  "network": "TCP loopback",
+  "jobs": [
+    1,
+    5
+  ],
+  "mib_per_job": 32,
+  "tail_bytes_per_job": 12345,
+  "piece_bytes": 262144,
+  "repeats": 6,
+  "delay_us_per_write": [
+    0,
+    1000
+  ],
+  "order": "plain then joined on odd trials, reversed on even trials",
+  "wall_us": "Measured elapsed time including sync_all and any per-write delay.",
+  "write_model": {
+    "scope": "Synthetic serialized writes only. Excludes reads, network, sync, injected delay, OS scheduling and interaction between files.",
+    "nonseq_writes": "Offset differs from previous write end in this file, initially zero.",
+    "formula_ms": "1000 * write_bytes / (1048576 * mib_per_s) + writes * overhead_ms + nonseq_writes * seek_ms",
+    "profiles": {
+      "hdd": {
+        "mib_per_s": 150,
+        "overhead_ms": 0.1,
+        "seek_ms": 8
+      },
+      "ssd": {
+        "mib_per_s": 500,
+        "overhead_ms": 0.05,
+        "seek_ms": 0
+      }
+    }
+  }
+}
