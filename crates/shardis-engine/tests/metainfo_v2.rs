@@ -73,6 +73,8 @@ fn v2_identity_is_the_complete_original_sha256_and_only_session_parsing_opts_in(
     let torrent = TorrentFile::parse_for_session(&bytes, Scope::Public)?;
     let meta = &torrent.info;
     assert!(meta.is_v2() && !meta.is_multi() && !meta.is_private());
+    assert!(!meta.is_hybrid());
+    assert_eq!(meta.v1_hash(), None);
     assert_eq!(
         (meta.length(), meta.payload_length(), meta.piece_size()),
         (3, 3, BLOCK as u32)
@@ -188,7 +190,7 @@ fn reject_missing_forged_wrong_height_or_unreferenced_layers() {
 }
 
 #[test]
-fn canonical_order_version_and_pure_v2_are_required() {
+fn canonical_order_version_and_complete_v1_fields_are_required() {
     let data = file(3, sha(b"abc"));
     let tree = dict(&[(b"x", data.clone())]);
     let prefix = |field: &[u8], value| {
@@ -379,6 +381,8 @@ fn unsorted_v1_still_accepts_raw_bytes_and_checks_exact_piece_length() -> io::Re
     ]);
     let torrent = TorrentFile::parse(&dict(&[(b"info", raw)]))?;
     assert!(!torrent.info.is_v2() && !torrent.info.is_multi());
+    assert!(!torrent.info.is_hybrid());
+    assert_eq!(torrent.info.v1_hash(), Some(torrent.hash));
     assert_eq!(torrent.info.full_hash(), torrent.hash);
     assert_eq!(torrent.info.length(), torrent.info.payload_length());
     assert!(torrent.info.check_piece(0, b"abc"));
@@ -387,5 +391,7 @@ fn unsorted_v1_still_accepts_raw_bytes_and_checks_exact_piece_length() -> io::Re
     Ok(())
 }
 
+#[path = "metainfo_v2/hybrid.rs"]
+mod hybrid;
 #[path = "metainfo_v2/requests.rs"]
 mod requests;

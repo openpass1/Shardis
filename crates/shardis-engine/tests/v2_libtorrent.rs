@@ -1,4 +1,4 @@
-//! Pure BEP 52 over a real TCP connection in each direction. No public discovery.
+//! Pure and hybrid BEP 52 over TCP in each direction. No public discovery.
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -66,6 +66,17 @@ impl FileIo for Files {
 #[test]
 #[ignore = "requires Python with libtorrent 2.1.3"]
 fn pure_v2_exchange_skips_every_alignment_gap() -> Result<(), Box<dyn std::error::Error>> {
+    exchange(false)
+}
+
+#[test]
+#[ignore = "requires Python with libtorrent 2.1.3"]
+fn hybrid_exchange_checks_both_hashes_and_excludes_padding()
+-> Result<(), Box<dyn std::error::Error>> {
+    exchange(true)
+}
+
+fn exchange(hybrid: bool) -> Result<(), Box<dyn std::error::Error>> {
     let home = tempfile::tempdir()?;
     let root = home.path();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -76,6 +87,7 @@ fn pure_v2_exchange_skips_every_alignment_gap() -> Result<(), Box<dyn std::error
             .arg("-B")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lt_v2.py"))
             .arg(listener.local_addr()?.port().to_string())
+            .arg(if hybrid { "hybrid" } else { "v2" })
             .current_dir(root)
             .spawn()?,
     );
@@ -90,11 +102,20 @@ fn pure_v2_exchange_skips_every_alignment_gap() -> Result<(), Box<dyn std::error
         Ipv4Addr::LOCALHOST,
         u16::from_be_bytes(ready[..2].try_into()?),
     ));
-    let torrent = TorrentFile::parse_for_session(&ready[34..], Scope::Loopback)?;
+    let start = if hybrid { 54 } else { 34 };
+    let torrent = TorrentFile::parse_for_session(&ready[start..], Scope::Loopback)?;
     let info = &torrent.info;
     assert!(info.is_v2() && info.is_multi());
     assert_eq!(info.full_hash(), &ready[2..34]);
-    assert_eq!(torrent.hash, ready[2..22]);
+    assert_eq!(info.is_hybrid(), hybrid);
+    if hybrid {
+        assert_eq!(torrent.hash, ready[34..54]);
+        assert_eq!(info.v1_hash(), Some(torrent.hash));
+        assert_eq!(info.length(), 5 * 65536);
+    } else {
+        assert_eq!(torrent.hash, ready[2..22]);
+        assert_eq!(info.v1_hash(), None);
+    }
     let mut files = Vec::new();
     let bytes = info
         .files()

@@ -16,7 +16,7 @@ use tokio::{
 
 use super::{
     Block, V1,
-    codec::{self, FRAME_CAPACITY, Geometry, IDLE},
+    codec::{self, FRAME_CAPACITY, Geometry, IDLE, Protocol},
     invalid,
 };
 use crate::{
@@ -40,7 +40,7 @@ pub(super) enum Event {
     Reject(Block),
     Decline(Block),
     HashRequest(super::hashes::Request),
-    Connected,
+    Connected(Protocol),
     RequestLimit(usize),
     Peers(Vec<SocketAddr>),
     Bitfield(Vec<bool>),
@@ -143,16 +143,17 @@ pub(super) fn spawn(
     events: Events,
     network: &Network,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
-    let geometry = Geometry::from(meta);
+    let mut geometry = Geometry::from(meta);
     let policy = Policy::new(network, addr, meta.private_scope);
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         let result = tokio::select! {
             _ = events.closed() => return,
             result = async {
-                let connect = connect(&geometry, &policy);
+                let connect = connect(&mut geometry, &policy);
                 let (socket, exchange) = timeout(IDLE, connect).await??;
-                if events.send((id, Event::Connected)).await.is_err() {
+                let event = Event::Connected(geometry.protocol());
+                if events.send((id, event)).await.is_err() {
                     return Ok(());
                 }
                 match socket {
@@ -171,7 +172,7 @@ pub(super) fn spawn(
 }
 
 async fn connect(
-    geometry: &Geometry,
+    geometry: &mut Geometry,
     policy: &Policy,
 ) -> io::Result<(Connection, Option<Exchange>)> {
     let mut hello = geometry.handshake(policy.network.peer_id)?;
@@ -180,14 +181,15 @@ async fn connect(
     }
     let (mut connection, local, first) = peer::start(policy, &hello).await?;
     let exchange = match &mut connection {
-        Connection::Tcp(s) => handshake(s, &hello, first, policy, local).await?,
-        Connection::Utp(s, _) => handshake(s, &hello, first, policy, local).await?,
+        Connection::Tcp(s) => handshake(s, geometry, &hello, first, policy, local).await?,
+        Connection::Utp(s, _) => handshake(s, geometry, &hello, first, policy, local).await?,
     };
     Ok((connection, exchange))
 }
 
 async fn handshake(
     socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    geometry: &mut Geometry,
     hello: &[u8; 68],
     first: u8,
     policy: &Policy,
@@ -196,7 +198,7 @@ async fn handshake(
     let mut remote = [0; 68];
     remote[0] = first;
     socket.read_exact(&mut remote[1..]).await?;
-    codec::check_handshake(hello, &remote)?;
+    geometry.negotiate(hello, &remote, true)?;
     let exchange = if hello[25] & remote[25] & 0x10 != 0 {
         socket
             .write_all(&codec::extension(0, pex::HANDSHAKE))
@@ -377,11 +379,11 @@ async fn transmit(
                 if geometry.is_v2() {
                     policy.sent(b)?;
                 }
-                codec::request(b)
+                codec::request(geometry.protocol().on_wire(b))
             }
             Command::Cancel(b) => {
                 geometry.validate_block(b)?;
-                codec::cancel(b)
+                codec::cancel(geometry.protocol().on_wire(b))
             }
             Command::Have(index) => {
                 geometry.validate_piece(index)?;
@@ -442,7 +444,10 @@ mod tests {
             let mut interested = [0; 5];
             peer.read_exact(&mut interested).await?;
             assert_eq!(interested, [0, 0, 0, 1, 2]);
-            assert!(matches!(events.recv().await, Some((7, Event::Connected))));
+            let expected = Geometry::from(&spec).protocol();
+            assert!(
+                matches!(events.recv().await, Some((7, Event::Connected(id))) if id == expected)
+            );
             Ok(Self {
                 peer,
                 commands,

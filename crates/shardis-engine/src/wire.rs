@@ -138,8 +138,12 @@ impl<'a> WireTorrent<'a> {
         {
             return Err(invalid("unsupported v2 geometry"));
         }
+        let prefix = full[..20].try_into().unwrap();
+        if pieces.v1_hash() == Some(prefix) {
+            return Err(invalid("ambiguous hybrid swarm identifiers"));
+        }
         Ok(Self {
-            info_hash: full[..20].try_into().unwrap(),
+            info_hash: pieces.v1_hash().unwrap_or(prefix),
             private_scope: None,
             length,
             piece_size,
@@ -206,12 +210,12 @@ impl<'a> WireTorrent<'a> {
         self.piece_offset(block.index) + u64::from(block.begin)
     }
 
-    fn matches(&self, index: u32, piece: &[u8]) -> bool {
+    fn check(&self, index: u32, piece: &[u8]) -> io::Result<bool> {
         match self.hashes {
             Hashes::V1(hashes) => {
-                digest(&SHA1_FOR_LEGACY_USE_ONLY, piece).as_ref() == hashes[index as usize]
+                Ok(digest(&SHA1_FOR_LEGACY_USE_ONLY, piece).as_ref() == hashes[index as usize])
             }
-            Hashes::V2 { pieces, .. } => pieces.matches(index, piece),
+            Hashes::V2 { pieces, .. } => pieces.check(index, piece),
         }
     }
 
@@ -226,7 +230,7 @@ impl<'a> WireTorrent<'a> {
         let mut bytes = vec![0; len];
         file.read_exact(&mut bytes)?;
         for (index, piece) in bytes.chunks(self.piece_size as usize).enumerate() {
-            if !self.matches(index as u32, piece) {
+            if !self.check(index as u32, piece)? {
                 return Err(invalid("seed piece checksum mismatch"));
             }
         }
@@ -295,7 +299,7 @@ impl<'a> WireTorrent<'a> {
                 requested_end = requested_end.max(b.begin + b.len);
                 pending.push(req);
             }
-            match peer.receive(self, frame)? {
+            match peer.receive(frame)? {
                 Event::Choke => {
                     piece.disconnect(PEER);
                     pending.clear();
@@ -329,7 +333,7 @@ impl<'a> WireTorrent<'a> {
                             .inspect_err(|_| {
                                 piece.check_failed(check);
                             })?;
-                        if !piece.checked(check, self.matches(index, snapshot))
+                        if !piece.checked(check, self.check(index, snapshot)?)
                             || !piece.verified()
                             || piece.progress() != len
                         {
@@ -432,7 +436,7 @@ impl WireTorrent<'_> {
         let mut unchoked = false;
         let mut budget = hashes::Budget::default();
         loop {
-            match peer.receive_with_idle(self, &mut frame, |p| advertised.update(p))? {
+            match peer.receive_with_idle(&mut frame, |p| advertised.update(p))? {
                 Event::HashRequest(request) => {
                     // Delay excess requests instead of rejecting a valid
                     // request for leaves immediately following a block.
@@ -450,7 +454,7 @@ impl WireTorrent<'_> {
                     }
                 }
                 Event::Request(b)
-                    if matches!(self.hashes, Hashes::V2 { .. })
+                    if peer.is_v2()
                         && (!interested || !unchoked || !advertised.have[b.index as usize]) =>
                 {
                     peer.write_all(&codec::reject(b))?;
@@ -460,8 +464,13 @@ impl WireTorrent<'_> {
                         return Err(invalid("request for an unavailable piece"));
                     }
                     send(&mut peer, Upload::Piece(b))?;
-                    observe(UploadEvent::Sent(b.len));
-                    sent += u64::from(b.len);
+                    // Hybrid peers may ask for a range extending into the
+                    // virtual zeros. Pace the frame, credit only file data.
+                    let payload = self.piece_len(b.index)?.saturating_sub(b.begin).min(b.len);
+                    if payload != 0 {
+                        observe(UploadEvent::Sent(payload));
+                        sent += u64::from(payload);
+                    }
                 }
                 Event::Request(_) => return Err(invalid("request before unchoke")),
                 // A downloader waiting for a useful HAVE can change its

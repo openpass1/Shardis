@@ -8,7 +8,7 @@ import libtorrent as lt
 from lt_peer import start, wait
 
 
-def main(port):
+def main(port, mode):
     folder = Path("seed")
     target = Path("target")
     target.mkdir()
@@ -28,15 +28,19 @@ def main(port):
         (folder / path).write_bytes(data)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        builder = lt.create_torrent(storage, 65536, lt.create_torrent.v2_only)
+        flags = lt.create_torrent.v2_only if mode == "v2" else 0
+        builder = lt.create_torrent(storage, 65536, flags)
     lt.set_piece_hashes(builder, str(folder.absolute()))
     torrent = lt.bencode(builder.generate())
     hashes = lt.torrent_info(torrent).info_hashes()
-    if hashes.has_v1() or not hashes.has_v2():
-        raise RuntimeError("expected a v2-only torrent")
+    if hashes.has_v1() != (mode == "hybrid") or not hashes.has_v2():
+        raise RuntimeError("unexpected torrent version")
     source, seed = start(folder, torrent)
     wait(seed, lambda: seed.status().is_seeding and source.listen_port() > 0)
-    ready = source.listen_port().to_bytes(2, "big") + bytes.fromhex(str(hashes.v2)) + torrent
+    ready = source.listen_port().to_bytes(2, "big") + bytes.fromhex(str(hashes.v2))
+    if hashes.has_v1():
+        ready += bytes.fromhex(str(hashes.v1))
+    ready += torrent
     Path("ready.tmp").write_bytes(ready)
     Path("ready.tmp").rename("ready.bin")
     wait(seed, Path("downloaded").exists)
@@ -51,9 +55,9 @@ def main(port):
     for path, expected in files.items():
         if expected and (target / path).read_bytes() != expected:
             raise RuntimeError("v2 file mismatch")
-    print(f"libtorrent {lt.__version__}, pure v2, {sum(map(len, files.values()))} data bytes", flush=True)
+    print(f"libtorrent {lt.__version__}, {mode}, {sum(map(len, files.values()))} data bytes", flush=True)
     sink.pause()
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    main(int(sys.argv[1]), sys.argv[2])

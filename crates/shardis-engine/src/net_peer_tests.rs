@@ -142,7 +142,10 @@ async fn private_revocation_during_handshake_or_before_a_command_stops_writes() 
                 let mut interested = [0; 5];
                 peer.read_exact(&mut interested).await?;
                 assert_eq!(&interested, codec::INTERESTED);
-                assert!(matches!(events.recv().await, Some((1, Event::Connected))));
+                assert!(matches!(
+                    events.recv().await,
+                    Some((1, Event::Connected(crate::wire::codec::Protocol::V1)))
+                ));
                 allowed.0.store(false, Ordering::Release);
                 commands.send(command).await.unwrap();
             }
@@ -178,7 +181,8 @@ async fn tcp_handshake(valid_bytes: usize, wrong_hash: bool) -> io::Result<()> {
         peer.shutdown().await?;
     }
     match events.recv().await.unwrap().1 {
-        Event::Connected if !wrong_hash && valid_bytes == hello.len() => {}
+        Event::Connected(crate::wire::codec::Protocol::V1)
+            if !wrong_hash && valid_bytes == hello.len() => {}
         Event::Closed(e) if wrong_hash => assert_eq!(e.kind(), ErrorKind::InvalidData),
         Event::Closed(e) if valid_bytes < hello.len() => {
             assert_eq!(e.kind(), ErrorKind::UnexpectedEof)
