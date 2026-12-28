@@ -135,13 +135,21 @@ async fn offer_both(listener: &TcpListener, hash: [u8; 20]) -> Result<TcpStream>
     Ok(source)
 }
 
+pub(super) async fn await_tail_request(
+    listener: &TcpListener,
+    hash: [u8; 20],
+) -> Result<TcpStream> {
+    let mut source = offer_both(listener, hash).await?;
+    assert_eq!(frame(&mut source).await?, request(1, TAIL));
+    Ok(source)
+}
+
 pub(super) async fn offer_repair(
     listener: &TcpListener,
     hash: [u8; 20],
     data: &[u8],
 ) -> Result<TcpStream> {
-    let mut source = offer_both(listener, hash).await?;
-    assert_eq!(frame(&mut source).await?, request(1, TAIL));
+    let mut source = await_tail_request(listener, hash).await?;
     send_piece(&mut source, 1, &data[BLOCK..]).await?;
     // Keep the socket alive through verification. No reliance on FIN vs reset.
     Ok(source)

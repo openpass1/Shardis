@@ -29,19 +29,7 @@ async fn waiting(state: &State, sent: u64) -> Result<u32> {
 }
 
 async fn exercise_churn(engine: &mut Engine, folder: &Path) -> Result<()> {
-    let mut settings = engine.queue.settings().clone();
-    settings.max_downloads = NonZeroU32::new(JOBS as u32);
-    settings.download_kib_per_sec = NonZeroU32::new(DOWN_KIB);
-    settings.upload = UploadLimit::Mbps(NonZeroU32::new(1).unwrap());
-    settings.seed_after_completion = true;
-    engine.apply(Input::Configure(settings)).await?;
-    assert_eq!(engine.upload_limit_bps(), NonZeroU32::new(UP_BPS as u32));
-    let Backend::Shardis(session) = &engine.backend else {
-        unreachable!()
-    };
-    let limits = session.limits.clone();
-    limits.record_reservations();
-
+    let limits = configure(engine, JOBS).await?;
     let ready = Arc::new(Barrier::new(JOBS));
     let mut runs = Vec::new();
     let mut interrupted = JoinSet::new();
@@ -128,28 +116,7 @@ async fn exercise_churn(engine: &mut Engine, folder: &Path) -> Result<()> {
             Ok::<_, anyhow::Error>(())
         });
     }
-    while !repairs.is_empty() {
-        tokio::select! {
-            Some(result) = repairs.join_next() => result??,
-            _ = ticks.tick() => {
-                engine.tick().await?;
-                for (i, entry) in engine.queue.entries().iter().enumerate() {
-                    assert_eq!(entry.run_id(), Some(runs[i]));
-                    ensure!(matches!(entry.status(), Status::Downloading | Status::Seeding));
-                }
-            }
-        }
-    }
-    engine.tick().await?;
-    check_queue(engine, &runs, JOBS)?;
-    let total = (BLOCK + TAIL) as u64;
-    for (i, &run) in runs.iter().enumerate() {
-        let stats = engine.snapshot(run).context("missing seeding statistics")?;
-        assert_eq!(engine.queue.entries()[i].downloaded(), total);
-        assert_eq!(engine.pieces(run)?, [true, true]);
-        assert_eq!(stats.file_progress, [total]);
-        assert_eq!(stats.uploaded_bytes, total);
-    }
+    finish_repairs(engine, &runs, repairs, BLOCK + TAIL).await?;
     let [down, up] = limits.take_reservations();
     // Each of the five lost requests consumes its own download reservation.
     check_intervals(
@@ -157,9 +124,9 @@ async fn exercise_churn(engine: &mut Engine, folder: &Path) -> Result<()> {
         JOBS,
         &down,
         DOWN_KIB as usize * 1024,
-        2 * JOBS,
+        (JOBS, 2 * JOBS),
     )?;
-    check_intervals("churn upload", JOBS, &up, UP_BPS, JOBS)
+    check_intervals("churn upload", JOBS, &up, UP_BPS, (JOBS, JOBS))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
