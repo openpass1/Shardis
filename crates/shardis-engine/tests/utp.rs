@@ -5,8 +5,9 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -26,6 +27,7 @@ use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
+    sync::Notify,
     time::{sleep, timeout},
 };
 
@@ -173,13 +175,31 @@ async fn relay(socket: &UdpSocket, seed: SocketAddr, faults: &mut Faults) -> io:
 struct Progress {
     blocks: AtomicUsize,
     cancel: Option<Arc<AtomicBool>>,
+    delivered: Notify,
+    relay_stopped: Mutex<mpsc::Receiver<()>>,
 }
 
 impl Monitor for Progress {
     fn downloaded(&self, block: Block) {
         assert_eq!(block.index, 0);
         assert_eq!(block.len, BLOCK_SIZE);
-        self.blocks.fetch_add(1, Ordering::Relaxed);
+        let received = self.blocks.fetch_add(1, Ordering::Relaxed) + 1;
+        let expected = if self.cancel.is_some() { 1 } else { 2 };
+        assert!(received <= expected);
+        if received != expected {
+            return;
+        }
+        // The test client runs on its own thread. Retire the relay before
+        // letting it close its UDP port. A late datagram to a closed port
+        // can otherwise fail the relay's next recv_from on Winsock (10054).
+        self.delivered.notify_one();
+        let result = self
+            .relay_stopped
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3));
+        // A relay failure also drops the sender. The main task reports it.
+        assert_ne!(result, Err(mpsc::RecvTimeoutError::Timeout));
         if let Some(stop) = &self.cancel {
             stop.store(true, Ordering::Release);
         }
@@ -207,7 +227,10 @@ async fn transfer(cancel: bool) -> io::Result<()> {
         len: SIZE as u64,
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let (retire, relay_stopped) = mpsc::channel();
     let progress = Arc::new(Progress {
+        delivered: Notify::new(),
+        relay_stopped: Mutex::new(relay_stopped),
         blocks: AtomicUsize::new(0),
         cancel: cancel.then(|| stop.clone()),
     });
@@ -249,11 +272,23 @@ async fn transfer(cancel: bool) -> io::Result<()> {
             },)?;
             Ok::<_, io::Error>(())
         };
-        tokio::select! {
-            result = relay(&proxy, socket.bind_addr(), &mut faults) => result,
-            result = timeout(Duration::from_secs(25), session) => result.unwrap_or_else(|e| Err(e.into())),
-        }
+        let delivery = async {
+            tokio::select! {
+                result = relay(&proxy, socket.bind_addr(), &mut faults) => result,
+                _ = progress.delivered.notified() => {
+                    retire.send(()).map_err(io::Error::other)?;
+                    Ok(())
+                }
+            }
+        };
+        timeout(Duration::from_secs(25), async {
+            tokio::try_join!(session, delivery)?;
+            io::Result::Ok(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.into()))
     };
+    drop(retire);
     if !client.is_finished() {
         stop.store(true, Ordering::Release);
         // A stopped client may also return Interrupted. Preserve the seed
@@ -280,10 +315,17 @@ async fn transfer(cancel: bool) -> io::Result<()> {
 
 #[tokio::test]
 async fn utp_recovers_lost_and_reordered_piece_segments() -> io::Result<()> {
-    transfer(false).await
+    // Repeat with fresh UDP ports and random connection/sequence IDs.
+    for _ in 0..8 {
+        transfer(false).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn utp_stop_after_first_block_interrupts_an_incomplete_piece() -> io::Result<()> {
-    transfer(true).await
+    for _ in 0..8 {
+        transfer(true).await?;
+    }
+    Ok(())
 }
