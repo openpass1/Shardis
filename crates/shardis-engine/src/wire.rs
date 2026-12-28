@@ -393,6 +393,7 @@ impl Verified<'_> {
         self.meta.serve(
             peer,
             Availability::Fixed(&self.have),
+            None,
             |_| {},
             |peer, request| {
                 // Only bounded snapshots can reach this path.
@@ -420,6 +421,7 @@ impl WireTorrent<'_> {
         &self,
         mut peer: Connection,
         availability: Availability<'_>,
+        mut incoming: Option<net::Incoming<'_>>,
         mut observe: impl FnMut(UploadEvent),
         mut send: impl FnMut(&mut Connection, Upload<'_>) -> io::Result<()>,
     ) -> io::Result<u64> {
@@ -436,8 +438,47 @@ impl WireTorrent<'_> {
         let mut unchoked = false;
         let mut budget = hashes::Budget::default();
         loop {
-            match peer.receive_with_idle(&mut frame, |p| advertised.update(p))? {
+            let event = peer.receive_with_idle(&mut frame, |p| {
+                let more = advertised.update(p)?;
+                if let Some(link) = &mut incoming {
+                    link.pump(p, more)?;
+                    let credit = match link.next(p, &mut budget)? {
+                        Some(net::Output::Packet(packet)) => {
+                            p.write_all(&packet.bytes)?;
+                            packet.credit
+                        }
+                        Some(net::Output::Local(net::Query::Piece(b))) => {
+                            send(p, Upload::Piece(b))?;
+                            self.piece_len(b.index)?.saturating_sub(b.begin).min(b.len)
+                        }
+                        Some(net::Output::Local(net::Query::Hashes(req))) => {
+                            send(p, Upload::Hashes(&req, &advertised.have))?;
+                            0
+                        }
+                        None => 0,
+                    };
+                    if credit != 0 {
+                        link.progress();
+                        observe(UploadEvent::Sent(credit));
+                        sent += u64::from(credit);
+                    }
+                    return Ok(link.under_pressure()? || more || p.upload_poll.is_some());
+                }
+                Ok(more)
+            })?;
+            if let Some(link) = &mut incoming
+                && link.receive(&mut peer, &event, &advertised.have, advertised.live())?
+            {
+                continue;
+            }
+            match event {
                 Event::HashRequest(request) => {
+                    if let Some(link) = &mut incoming
+                        && link.needs_worker()
+                    {
+                        link.enqueue(net::Query::Hashes(*request))?;
+                        continue;
+                    }
                     // Delay excess requests instead of rejecting a valid
                     // request for leaves immediately following a block.
                     while !budget.allow() {
@@ -463,11 +504,20 @@ impl WireTorrent<'_> {
                     if !advertised.have[b.index as usize] {
                         return Err(invalid("request for an unavailable piece"));
                     }
+                    if let Some(link) = &mut incoming
+                        && link.needs_worker()
+                    {
+                        link.enqueue(net::Query::Piece(b))?;
+                        continue;
+                    }
                     send(&mut peer, Upload::Piece(b))?;
                     // Hybrid peers may ask for a range extending into the
                     // virtual zeros. Pace the frame, credit only file data.
                     let payload = self.piece_len(b.index)?.saturating_sub(b.begin).min(b.len);
                     if payload != 0 {
+                        if let Some(link) = &mut incoming {
+                            link.progress();
+                        }
                         observe(UploadEvent::Sent(payload));
                         sent += u64::from(payload);
                     }

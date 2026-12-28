@@ -15,7 +15,7 @@ use shardis_engine::{
 
 use super::State;
 
-const MAX_UPLOADS: usize = 8;
+pub(super) const MAX_UPLOADS: usize = 8;
 const POLL: Duration = Duration::from_millis(20);
 
 struct Upload<'scope> {
@@ -42,26 +42,32 @@ enum Peer {
     Utp(UtpPeer),
 }
 
-async fn next_utp(listener: &mut Option<UtpListener>) -> io::Result<UtpPeer> {
+async fn next_utp(listener: &mut Option<UtpListener>, state: &State) -> io::Result<UtpPeer> {
     match listener {
-        Some(listener) => listener.accept().await,
+        Some(listener) => listener.accept_limited(|| state.try_handshake()).await,
         None => std::future::pending().await,
     }
 }
 
-fn upload(peer: Peer, addr: SocketAddr, transfer: &LiveStorage<'_, '_>, state: &State) -> bool {
+fn upload(
+    peer: Peer,
+    addr: SocketAddr,
+    transfer: &LiveStorage<'_, '_>,
+    state: &State,
+    mut hello: Option<Box<dyn Send>>,
+) -> bool {
     let mut connected = false;
-    let reserve = |bytes| state.reserve(bytes);
     let observe = |event| match event {
         UploadEvent::Connected => {
+            drop(hello.take());
             state.connect(addr);
             connected = true;
         }
         UploadEvent::Sent(bytes) => state.sent(addr, bytes),
     };
     let result = match peer {
-        Peer::Tcp(stream) => transfer.serve(stream, reserve, observe),
-        Peer::Utp(stream) => transfer.serve_utp(stream, reserve, observe),
+        Peer::Tcp(stream) => transfer.exchange(stream, observe),
+        Peer::Utp(stream) => transfer.exchange_utp(stream, observe),
     };
     // Never let a malformed request or a network failure stop other uploads.
     if let Err(error) = result
@@ -104,7 +110,7 @@ pub(super) fn serve(
             while !state.stop.load(Ordering::Acquire) {
                 // Drive UDP even when all slots are occupied. Reap workers
                 // after waiting so both protocols see newly freed slots.
-                let mut ready = match tokio::time::timeout(POLL, next_utp(&mut utp)).await {
+                let mut ready = match tokio::time::timeout(POLL, next_utp(&mut utp, state)).await {
                     Ok(Ok(stream)) => Some(stream),
                     Ok(Err(_)) => {
                         utp = None;
@@ -128,13 +134,25 @@ pub(super) fn serve(
                     {
                         return Ok(());
                     }
-                    let socket = match &peer {
-                        Peer::Tcp(stream) => Some(stream.try_clone()?),
-                        Peer::Utp(_) => None,
+                    let Some(slot) = state.try_upload() else {
+                        return Ok(());
+                    };
+                    let (socket, hello) = match &peer {
+                        Peer::Tcp(stream) => {
+                            let Some(hello) = state.try_handshake() else {
+                                return Ok(());
+                            };
+                            (Some(stream.try_clone()?), Some(hello))
+                        }
+                        // The µTP listener already read the complete hello.
+                        Peer::Utp(_) => (None, None),
                     };
                     let worker = thread::Builder::new()
                         .name("shardis-upload".into())
-                        .spawn_scoped(workers, move || upload(peer, addr, transfer, state))?;
+                        .spawn_scoped(workers, move || {
+                            let _slot = slot;
+                            upload(peer, addr, transfer, state, hello)
+                        })?;
                     active.push(Upload {
                         addr,
                         socket,
@@ -202,7 +220,7 @@ pub(super) fn serve(
 
 // A concurrent Stop interrupts the disk adapter between reads. It must
 // neither manufacture a source failure nor mask an actual checksum error.
-fn source_failed(state: &State, error: io::Error) {
+pub(super) fn source_failed(state: &State, error: io::Error) {
     if error.kind() == ErrorKind::Interrupted && state.stop.load(Ordering::Acquire) {
         return;
     }
@@ -224,4 +242,55 @@ fn a_concurrent_stop_masks_only_interrupted_reads() {
         state.failure(),
         Some(crate::engine::Failure::Invalidated(_))
     ));
+}
+
+#[tokio::test]
+async fn utp_hello_keeps_the_shared_slot_across_cancelled_accepts() -> anyhow::Result<()> {
+    use librqbit_utp::{SocketOpts, UtpSocket};
+    use std::net::Ipv4Addr;
+    use tokio::{io::AsyncWriteExt, sync::Notify, time::timeout};
+
+    let limits = Arc::default();
+    let state = State::new(Scope::Loopback, Arc::clone(&limits), 1);
+    let other = State::new(Scope::Loopback, limits, 1);
+    let _busy: Vec<_> = (0..7).map(|_| state.try_handshake().unwrap()).collect();
+    let _other: Vec<_> = (0..8).map(|_| other.try_handshake().unwrap()).collect();
+    let local = (Ipv4Addr::LOCALHOST, 0).into();
+    let mut listener = UtpListener::bind(local, Scope::Loopback, 1)?;
+    let address = listener.local_addr();
+    let opts = SocketOpts::default();
+    let _cancel = opts.cancellation_token.clone().drop_guard();
+    let socket = UtpSocket::new_udp_with_opts(local, opts, Default::default()).await?;
+    let admitted = Notify::new();
+    let send = Notify::new();
+    timeout(Duration::from_secs(8), async {
+        let accept = async {
+            tokio::select! {
+                _ = listener.accept_limited(|| {
+                    let slot = state.try_handshake().unwrap();
+                    admitted.notify_one();
+                    Some(slot)
+                }) => panic!("a partial hello must not reach an upload worker"),
+                _ = admitted.notified() => {}
+            }
+            assert!(state.try_handshake().is_none());
+            send.notify_one();
+            let peer = listener
+                .accept_limited(|| panic!("duplicate admission"))
+                .await?;
+            assert!(state.try_handshake().is_some());
+            anyhow::Ok(peer)
+        };
+        let dial = async {
+            let mut client = socket.connect(address).await?;
+            send.notified().await;
+            let mut hello = [0; 68];
+            hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
+            client.write_all(&hello).await?;
+            anyhow::Ok(client)
+        };
+        let (_peer, _client) = tokio::try_join!(accept, dial)?;
+        anyhow::Ok(())
+    })
+    .await?
 }

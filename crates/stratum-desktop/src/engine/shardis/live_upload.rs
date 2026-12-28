@@ -135,11 +135,31 @@ pub(super) async fn add_fixture(
     })
 }
 
-async fn offer_both(listener: &TcpListener, hash: [u8; 20]) -> Result<TcpStream> {
+/// A fresh download has no BITFIELD. Replacements must see exactly the
+/// verified prefix, including all trailing zero bits in the last byte.
+pub(super) async fn expect_interest(
+    peer: &mut TcpStream,
+    pieces: usize,
+    prefix: usize,
+) -> Result<()> {
+    if prefix != 0 {
+        assert!(prefix <= pieces);
+        let mut expected = vec![0; 1 + pieces.div_ceil(8)];
+        expected[0] = 5;
+        for i in 0..prefix {
+            expected[1 + i / 8] |= 0x80 >> (i % 8);
+        }
+        assert_eq!(frame(peer).await?, expected);
+    }
+    assert_eq!(frame(peer).await?, [2]);
+    Ok(())
+}
+
+async fn offer_both(listener: &TcpListener, hash: [u8; 20], prefix: usize) -> Result<TcpStream> {
     let (mut source, _) = listener.accept().await?;
     source.set_nodelay(true)?;
     handshake(&mut source, hash, 11).await?;
-    assert_eq!(frame(&mut source).await?, [2]); // interested
+    expect_interest(&mut source, 2, prefix).await?;
     source
         .write_all(&[0, 0, 0, 2, 5, 0xc0, 0, 0, 0, 1, 1])
         .await?; // both pieces, unchoke
@@ -151,7 +171,7 @@ pub(super) async fn await_tail_request(
     listener: &TcpListener,
     hash: [u8; 20],
 ) -> Result<TcpStream> {
-    let mut source = offer_both(listener, hash).await?;
+    let mut source = offer_both(listener, hash, 1).await?;
     assert_eq!(frame(&mut source).await?, request(1, TAIL));
     Ok(source)
 }
@@ -168,7 +188,7 @@ pub(super) async fn offer_repair(
 }
 
 pub(super) async fn prepare(job: &Fixture, client: SocketAddr) -> Result<(TcpStream, TcpStream)> {
-    let mut source = offer_both(&job.listener, job.hash).await?;
+    let mut source = offer_both(&job.listener, job.hash, 0).await?;
     // Requests can be pipelined in either order. Hold the tail and wait for
     // the client's HAVE, which requires a successful disk hash check.
     let mut sent = false;

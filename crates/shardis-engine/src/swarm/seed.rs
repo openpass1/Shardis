@@ -17,7 +17,7 @@ use crate::{
     wire::{
         Availability, Hashes, MemoryBudget, PieceLog, Upload, UploadEvent,
         codec::{self, Connection},
-        hashes, memory,
+        hashes, memory, net,
     },
 };
 
@@ -48,6 +48,7 @@ pub struct DiskVerified<'a> {
 #[derive(Debug)]
 pub(super) struct Uploader<'a> {
     meta: V1<'a>,
+    offers: Option<net::Offers>,
     memory: Option<MemoryBudget>,
     network: Network,
     timeout: Duration,
@@ -119,6 +120,7 @@ impl DiskVerified<'_> {
         self.upload.serve_checked(
             stream,
             Availability::Fixed(&self.have),
+            false,
             |offset, piece| {
                 let parts = open()?;
                 if parts
@@ -170,6 +172,7 @@ impl DiskVerified<'_> {
         self.upload.serve_checked(
             stream,
             Availability::Fixed(&self.have),
+            false,
             |offset, piece| layout.read(io, offset, piece),
             reserve,
             observe,
@@ -181,6 +184,7 @@ impl<'a> Uploader<'a> {
     pub(super) fn new(meta: V1<'a>, options: &SwarmOptions) -> Self {
         Self {
             meta,
+            offers: None,
             memory: options
                 .network
                 .monitor
@@ -198,15 +202,38 @@ impl<'a> Uploader<'a> {
         }
     }
 
-    fn verified_piece<'c>(
+    fn verified_piece<T>(
         &self,
-        cache: &'c mut memory::PieceCache,
-        peer: &Connection,
+        cache: &mut memory::PieceCache,
+        check: &dyn Fn() -> io::Result<()>,
         index: u32,
         load: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-    ) -> io::Result<memory::Lease<'c>> {
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> io::Result<T> {
         let size = self.meta.piece_len(index)? as usize;
-        let mut piece = cache.acquire(size, || peer.check())?;
+        let charge = || {
+            if let Some(monitor) = &self.network.monitor {
+                // A hybrid SHA-1 check includes the virtual zero tail.
+                let cost = match self.meta.hashes {
+                    Hashes::V2 { pieces, .. } if pieces.v1_hash().is_some() => self.meta.piece_size,
+                    _ => size as u32,
+                };
+                monitor.before_upload_read(cost, check)?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let hit = cache.is_cached(index);
+        if !hit {
+            charge()?;
+        }
+        let mut piece = cache.acquire(size, check)?;
+        if hit && piece.verified() != Some(index) {
+            // Evicted between the hint and acquisition. Never hold a
+            // scarce buffer while queuing for a cold read.
+            drop(piece);
+            charge()?;
+            piece = cache.acquire(size, check)?;
+        }
         if piece.verified() != Some(index) {
             load(self.meta.piece_offset(index), &mut piece).map_err(source_error)?;
             if !self.meta.check(index, &piece).map_err(source_error)? {
@@ -214,17 +241,60 @@ impl<'a> Uploader<'a> {
             }
             piece.mark_verified(index);
         }
-        Ok(piece)
+        Ok(consume(&piece))
+    }
+
+    fn response(
+        &self,
+        cache: &mut memory::PieceCache,
+        request: Upload<'_>,
+        check: &dyn Fn() -> io::Result<()>,
+        load: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+    ) -> io::Result<(Vec<u8>, u32)> {
+        Ok(match request {
+            Upload::Piece(block) => {
+                // A range entirely in an advertised BEP 47 gap
+                // contains no disk bytes. Do not evict a useful
+                // cache entry or hash a large piece for this case.
+                let frame = if block.begin >= self.meta.piece_len(block.index)? {
+                    codec::padded_piece(block, &[])
+                } else {
+                    self.verified_piece(cache, check, block.index, load, |piece| {
+                        let begin = block.begin as usize;
+                        let end = (begin + block.len as usize).min(piece.len());
+                        codec::padded_piece(block, &piece[begin..end])
+                    })?
+                };
+                (frame, block.len)
+            }
+            Upload::Hashes(request, have) => {
+                let Hashes::V2 { pieces, .. } = self.meta.hashes else {
+                    return Err(invalid("unexpected v1 hash request"));
+                };
+                let reply = hashes::answer(request, pieces, self.meta.piece_size, have, |index| {
+                    check()?;
+                    self.verified_piece(cache, check, index, load, hashes::leaves)
+                })?;
+                let charge = reply.len() as u32;
+                (reply, charge)
+            }
+        })
     }
 
     fn serve_checked(
         &self,
         stream: impl Into<codec::PeerSocket>,
         availability: Availability<'_>,
+        duplex: bool,
         mut load: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
         observe: impl FnMut(UploadEvent),
     ) -> io::Result<u64> {
+        let stream = stream.into();
+        let address = match &stream {
+            codec::PeerSocket::Tcp(stream) => stream.peer_addr()?,
+            codec::PeerSocket::Utp(stream) => stream.remote_addr(),
+        };
         let peer = Connection::accept(
             stream,
             &self.meta,
@@ -235,39 +305,17 @@ impl<'a> Uploader<'a> {
         // A new connection must recheck the source, even if another peer
         // just requested the same range from this torrent.
         let mut cache = self.memory.clone().unwrap_or_default().cache();
-        self.meta
-            .serve(peer, availability, observe, |peer, request| {
-                let (frame, charge) = match request {
-                    Upload::Piece(block) => {
-                        // A range entirely in an advertised BEP 47 gap
-                        // contains no disk bytes. Do not evict a useful
-                        // cache entry or hash a large piece for this case.
-                        let frame = if block.begin >= self.meta.piece_len(block.index)? {
-                            codec::padded_piece(block, &[])
-                        } else {
-                            let piece =
-                                self.verified_piece(&mut cache, peer, block.index, &mut load)?;
-                            let begin = block.begin as usize;
-                            let end = (begin + block.len as usize).min(piece.len());
-                            codec::padded_piece(block, &piece[begin..end])
-                        };
-                        (frame, block.len)
-                    }
-                    Upload::Hashes(request, have) => {
-                        let Hashes::V2 { pieces, .. } = self.meta.hashes else {
-                            return Err(invalid("unexpected v1 hash request"));
-                        };
-                        let reply =
-                            hashes::answer(request, pieces, self.meta.piece_size, have, |index| {
-                                peer.check()?;
-                                let piece =
-                                    self.verified_piece(&mut cache, peer, index, &mut load)?;
-                                Ok(hashes::leaves(&piece))
-                            })?;
-                        let charge = reply.len() as u32;
-                        (reply, charge)
-                    }
-                };
+        self.meta.serve(
+            peer,
+            availability,
+            self.offers
+                .as_ref()
+                .filter(|_| duplex)
+                .map(|offers| net::Incoming::new(offers, address, &self.network)),
+            observe,
+            |peer, request| {
+                let (frame, charge) =
+                    self.response(&mut cache, request, &|| peer.check(), &mut load)?;
                 // Release the piece before pacing. A proof frame can be a
                 // little larger than the maximum single-block reservation.
                 let mut left = charge;
@@ -278,7 +326,8 @@ impl<'a> Uploader<'a> {
                     left -= n;
                 }
                 peer.write_all(&frame)
-            })
+            },
+        )
     }
 }
 
@@ -295,7 +344,7 @@ pub struct LiveStorage<'a, 's> {
     io: &'s (dyn FileIo + Sync),
     options: &'s SwarmOptions,
     started: AtomicBool,
-    pieces: PieceLog,
+    pub(super) pieces: PieceLog,
 }
 
 impl<'a, 's> LiveStorage<'a, 's> {
@@ -315,6 +364,9 @@ impl<'a, 's> LiveStorage<'a, 's> {
         layout.validate(meta.full_hash(), meta.length, io)?;
         let mut upload = Uploader::new(meta, options);
         upload.network = options.network.clone();
+        if options.network.monitor.as_ref().is_some_and(|m| m.duplex()) {
+            upload.offers = Some(net::Offers::default());
+        }
         upload.stop = Some(options.stop.clone());
         upload.timeout = upload_timeout;
         Ok(Self {
@@ -325,6 +377,19 @@ impl<'a, 's> LiveStorage<'a, 's> {
             started: AtomicBool::new(false),
             pieces: PieceLog::default(),
         })
+    }
+
+    pub(super) fn duplex_enabled(&self) -> bool {
+        self.upload.offers.is_some()
+    }
+
+    /// An inbound socket completed its handshake and advertised data while the host
+    /// waited for discovery. The scheduler still checks eligibility.
+    pub fn has_incoming_source(&self) -> bool {
+        self.upload
+            .offers
+            .as_ref()
+            .is_some_and(net::Offers::pending)
     }
 
     /// Check and fetch selected pieces exactly once. Failure interrupts all
@@ -344,7 +409,7 @@ impl<'a, 's> LiveStorage<'a, 's> {
             self.layout,
             self.io,
             self.options,
-            Some(&self.pieces),
+            Some(self),
             report,
         );
         if result.is_err() {
@@ -352,6 +417,109 @@ impl<'a, 's> LiveStorage<'a, 's> {
         }
         self.pieces.finish();
         result.map(|done| done.stats)
+    }
+
+    // One bounded return queue per downloading task. A peer can have only
+    // one read in flight. Its cache follows the request back to that peer.
+    // The session owns all senders and is dropped before we join the worker.
+    pub(super) fn with_duplex(
+        &self,
+        run: impl FnOnce(Option<net::Duplex>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (source, mut work) = net::Duplex::channel(
+            self.pieces.clone(),
+            self.upload.meta.hashes.len(),
+            self.upload.offers.clone().unwrap(),
+        );
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .name("shardis-upload".into())
+                .spawn_scoped(scope, || {
+                    while let Some(mut item) = work.blocking_recv() {
+                        let response = self.reply(&mut item);
+                        let result = match response {
+                            Ok(packet) => Ok((item.cache, Some(packet))),
+                            Err(error) if DiskVerified::is_source_error(&error) => {
+                                self.options
+                                    .network
+                                    .monitor
+                                    .as_ref()
+                                    .unwrap()
+                                    .upload_source_failed(error);
+                                self.options.stop.store(true, Ordering::Release);
+                                Err(io::ErrorKind::Interrupted.into())
+                            }
+                            Err(_)
+                                if item.cancelled.load(Ordering::Acquire)
+                                    || item
+                                        .detached
+                                        .as_ref()
+                                        .is_some_and(|token| token.is_cancelled()) =>
+                            {
+                                Ok((item.cache, None))
+                            }
+                            Err(error) => Err(error),
+                        };
+                        let _ = item.reply.send(result);
+                    }
+                })?;
+            let result = run(Some(source));
+            worker
+                .join()
+                .map_err(|_| io::Error::other("upload worker failed"))?;
+            result
+        })
+    }
+
+    fn reply(&self, work: &mut net::Work) -> io::Result<net::Packet> {
+        let network = &self.options.network;
+        let meta = self.upload.meta;
+        let monitor = network.monitor.as_ref().unwrap();
+        let check = || {
+            if work.reply.is_closed()
+                || work
+                    .detached
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+                || work.cancelled.load(Ordering::Acquire)
+                || self.options.stop.load(Ordering::Acquire)
+            {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        };
+        check()?;
+        network.check_peer(meta.private_scope, work.addr)?;
+        let snapshot;
+        let (upload, credit) = match &work.query {
+            net::Query::Piece(b) => {
+                if !self.pieces.contains(b.index) {
+                    return Err(invalid("unverified upload"));
+                }
+                (
+                    Upload::Piece(*b),
+                    meta.piece_len(b.index)?.saturating_sub(b.begin).min(b.len),
+                )
+            }
+            net::Query::Hashes(req) => {
+                snapshot = Availability::Live(&self.pieces).start(meta.hashes.len())?;
+                (Upload::Hashes(req, &snapshot.have), 0)
+            }
+        };
+        let (bytes, mut charge) =
+            self.upload
+                .response(&mut work.cache, upload, &check, &mut |offset, piece| {
+                    self.layout.read(self.io, offset, piece)
+                })?;
+        while charge > 0 {
+            check()?;
+            network.check_peer(meta.private_scope, work.addr)?;
+            let n = charge.min(crate::pieces::BLOCK_SIZE);
+            monitor.reserve_upload(n, &|| check().is_err())?;
+            charge -= n;
+        }
+        check()?;
+        Ok(net::Packet { bytes, credit })
     }
 
     /// Report verified pieces as they become available. Every new piece
@@ -364,7 +532,7 @@ impl<'a, 's> LiveStorage<'a, 's> {
         reserve: impl FnMut(u32) -> io::Result<()>,
         observe: impl FnMut(UploadEvent),
     ) -> io::Result<u64> {
-        self.serve_peer(stream.into(), reserve, observe)
+        self.serve_peer(stream.into(), false, reserve, observe)
     }
 
     /// Serve a µTP connection on an ordinary blocking worker thread.
@@ -375,12 +543,48 @@ impl<'a, 's> LiveStorage<'a, 's> {
         reserve: impl FnMut(u32) -> io::Result<()>,
         observe: impl FnMut(UploadEvent),
     ) -> io::Result<u64> {
-        self.serve_peer(codec::PeerSocket::Utp(peer), reserve, observe)
+        self.serve_peer(codec::PeerSocket::Utp(peer), false, reserve, observe)
+    }
+
+    /// Serve an incoming TCP connection and use it as a source when useful.
+    /// Both directions use the host monitor, including bandwidth reservations.
+    pub fn exchange(&self, stream: TcpStream, observe: impl FnMut(UploadEvent)) -> io::Result<u64> {
+        self.monitored(stream.into(), observe)
+    }
+
+    /// The µTP equivalent of [Self::exchange]. Keep the listener running.
+    pub fn exchange_utp(
+        &self,
+        stream: crate::wire::UtpPeer,
+        observe: impl FnMut(UploadEvent),
+    ) -> io::Result<u64> {
+        self.monitored(codec::PeerSocket::Utp(stream), observe)
+    }
+
+    fn monitored(
+        &self,
+        stream: codec::PeerSocket,
+        observe: impl FnMut(UploadEvent),
+    ) -> io::Result<u64> {
+        let monitor = self
+            .options
+            .network
+            .monitor
+            .as_ref()
+            .filter(|_| self.duplex_enabled())
+            .ok_or_else(|| invalid("duplex requires a host monitor"))?;
+        self.serve_peer(
+            stream,
+            true,
+            |n| monitor.reserve_upload(n, &|| self.options.stop.load(Ordering::Acquire)),
+            observe,
+        )
     }
 
     fn serve_peer(
         &self,
         stream: codec::PeerSocket,
+        duplex: bool,
         reserve: impl FnMut(u32) -> io::Result<()>,
         observe: impl FnMut(UploadEvent),
     ) -> io::Result<u64> {
@@ -391,6 +595,7 @@ impl<'a, 's> LiveStorage<'a, 's> {
         self.upload.serve_checked(
             stream,
             Availability::Live(&self.pieces),
+            duplex,
             |offset, piece| self.layout.read(self.io, offset, piece),
             reserve,
             observe,

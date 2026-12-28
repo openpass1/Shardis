@@ -20,6 +20,14 @@ use crate::{
 
 pub(crate) const HANDSHAKE: &[u8] = b"d1:md6:ut_pexi3eee";
 const LOCAL_ID: u8 = 3;
+
+pub(crate) fn duplex_handshake() -> String {
+    format!(
+        "d1:md6:ut_pexi{LOCAL_ID}ee4:reqqi{}ee",
+        crate::picker::MAX_REQUESTS
+    )
+}
+
 const PERIOD: Duration = Duration::from_secs(60);
 const MAX_INITIAL: usize = 100;
 const MAX_CHANGE: usize = 50;

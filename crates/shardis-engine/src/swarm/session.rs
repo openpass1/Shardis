@@ -24,8 +24,12 @@ use super::{
 };
 use crate::{
     network::{self, Network},
-    picker::{MAX_REQUESTS, Picker},
+    picker::{BASE_REQUESTS, Picker},
 };
+
+#[path = "session/rotation.rs"]
+mod rotation;
+use rotation::{Origin, Recent};
 
 const NETWORK_QUEUE: usize = 32;
 const REJECT_DELAY_MS: u64 = 250;
@@ -51,18 +55,85 @@ impl Deferred {
 }
 
 struct Peer {
+    // The slot indexes the picker. The token also identifies the socket
+    // generation that produced a queued event, including after abort().
+    token: usize,
+    incoming: bool,
     protocol: Protocol,
     commands: mpsc::Sender<Command>,
     task: JoinHandle<()>,
     // Empty until the first availability report. An all-false bitfield
     // still has one entry for each piece and counts as a report.
     have: Vec<bool>,
+    wanted: usize,
+    interested: bool,
+    missed_have: Option<usize>,
     unchoked: bool,
     // Consecutive refusals that actually revoked outstanding requests.
     refusals: u8,
     retry_after: u64,
     closed: bool,
     connected: bool,
+}
+
+impl Peer {
+    fn new(
+        token: usize,
+        commands: mpsc::Sender<Command>,
+        task: JoinHandle<()>,
+        incoming: bool,
+    ) -> Self {
+        Self {
+            incoming,
+            token,
+            protocol: Protocol::default(),
+            commands,
+            task,
+            // Wait for a bitfield or the first HAVE. Failed handshakes
+            // should not allocate a full map of up to 65,536 pieces.
+            have: Vec::new(),
+            wanted: 0,
+            interested: !incoming,
+            missed_have: None,
+            unchoked: false,
+            refusals: 0,
+            retry_after: 0,
+            closed: false,
+            connected: incoming,
+        }
+    }
+
+    fn sync_interest(&mut self) {
+        let wanted = self.wanted != 0;
+        if !self.closed
+            && !self.have.is_empty()
+            && wanted != self.interested
+            && self.commands.try_send(Command::Interest(wanted)).is_ok()
+        {
+            self.interested = wanted;
+        }
+    }
+
+    fn catch_up(&mut self, log: &net::Duplex, verified: usize) {
+        let Some(mut pos) = self.missed_have else {
+            return;
+        };
+        // Use the existing append-only disk log only on overflow. Limit
+        // catch-up bursts so that REQUEST and CANCEL also get a turn.
+        for _ in 0..4 {
+            if self.closed || pos == verified || self.commands.capacity() == 0 {
+                break;
+            }
+            let Some(index) = log.verified_at(pos) else {
+                break;
+            };
+            if self.commands.try_send(Command::Have(index)).is_err() {
+                break;
+            }
+            pos += 1;
+        }
+        self.missed_have = (pos < verified).then_some(pos);
+    }
 }
 
 // Keep the replacement for as long as it can serve this piece. On a
@@ -79,17 +150,18 @@ pub(super) struct Session<'a> {
     have: &'a mut [bool],
     stats: &'a mut SwarmStats,
     remaining: u64,
-    // At most 32 distinct connections per group. A failed hash implicates no
-    // individual contributor if more than one supplied blocks of the piece.
-    contributors: Vec<u32>,
-    // Stored blocks survive a group change, but peer ids do not. Never
-    // attribute a mixed-generation checksum failure to one new source.
-    prior_sources: Vec<bool>,
+    // Only pieces with accepted but not yet checked blocks need an origin.
+    contributors: BTreeMap<u32, Origin>,
+    verified: usize,
+    recent: Recent,
+    next_slot: usize,
+    spare_pex: Vec<SocketAddr>,
     isolated: BTreeMap<u32, Isolation>,
     cursor: usize,
     last_error: Option<io::Error>,
     deferred: Option<Deferred>,
     network: Network,
+    pub(super) duplex: Option<net::Duplex>,
     changed: bool,
     attempts_changed: bool,
     last_block: Instant,
@@ -100,8 +172,11 @@ impl<'a> Session<'a> {
         Self {
             picker,
             peers: Vec::new(),
-            contributors: vec![0; have.len()],
-            prior_sources: vec![false; have.len()],
+            contributors: BTreeMap::new(),
+            verified: have.iter().filter(|&&b| b).count(),
+            recent: Recent::default(),
+            next_slot: 0,
+            spare_pex: Vec::new(),
             remaining: stats.selected_bytes - stats.reused_bytes,
             have,
             stats,
@@ -110,29 +185,100 @@ impl<'a> Session<'a> {
             last_error: None,
             deferred: None,
             network: Network::default(),
+            duplex: None,
             changed: false,
             attempts_changed: false,
             last_block: Instant::now(),
         }
     }
 
-    fn attach(&mut self, addr: SocketAddr, meta: &V1<'_>, sender: &mpsc::Sender<(usize, Event)>) {
-        let id = self.peers.len();
-        let (commands, task) = net::spawn(id, addr, meta, sender.clone(), &self.network);
-        self.peers.push(Peer {
-            protocol: Protocol::default(),
-            commands,
-            task,
-            // Wait for a bitfield or the first HAVE. Failed handshakes
-            // should not allocate a full map of up to 65,536 pieces.
-            have: Vec::new(),
-            unchoked: false,
-            refusals: 0,
-            retry_after: 0,
-            closed: false,
-            connected: false,
-        });
+    fn attach(&mut self, token: usize, meta: &V1<'_>, sender: &mpsc::Sender<(usize, Event)>) {
+        let id = token % super::MAX_PEERS;
+        let addr = self.stats.addresses[id];
+        let (commands, task) = net::spawn_with(
+            token,
+            addr,
+            meta,
+            sender.clone(),
+            &self.network,
+            self.duplex.clone(),
+        );
+        let peer = Peer::new(token, commands, task, false);
+        if id == self.peers.len() {
+            self.peers.push(peer);
+        } else {
+            debug_assert!(self.peers[id].closed && self.peers[id].task.is_finished());
+            self.peers[id] = peer;
+        }
         self.attempts_changed = true;
+    }
+
+    // Inbound sockets have already completed their handshake. They use
+    // normal picker slots, budgets and source attribution. Never publish
+    // their ephemeral source ports as listening addresses or dial them.
+    fn admit_incoming(&mut self, meta: &V1<'_>, sender: &mpsc::Sender<(usize, Event)>) {
+        let Some(source) = &self.duplex else { return };
+        let offers = source.offers.take();
+        for offer in offers {
+            let addr = offer.addr;
+            if self.network.check_peer(meta.private_scope, addr).is_err()
+                || !self
+                    .network
+                    .monitor
+                    .as_ref()
+                    .is_some_and(|m| m.allows_candidate(addr))
+            {
+                continue;
+            }
+            // A simultaneous outbound dial can lose the race. Prefer
+            // that exact retired slot over adding a second peer by IP.
+            let same = self
+                .stats
+                .addresses
+                .iter()
+                .position(|&a| self.network.scope.same_peer(a, addr));
+            let token = if same.is_none() && self.peers.len() < super::MAX_PEERS {
+                self.peers.len()
+            } else {
+                let Some(next) = self
+                    .peers
+                    .iter()
+                    .enumerate()
+                    .find(|(i, p)| {
+                        same.is_none_or(|slot| *i == slot) && p.closed && p.task.is_finished()
+                    })
+                    .and_then(|(_, p)| p.token.checked_add(super::MAX_PEERS))
+                else {
+                    continue;
+                };
+                next
+            };
+            let id = token % super::MAX_PEERS;
+            let protocol = offer.protocol;
+            let Some((commands, task)) = offer.accept(token, sender, source.work.downgrade())
+            else {
+                continue;
+            };
+            let mut peer = Peer::new(token, commands, task, true);
+            peer.protocol = protocol;
+            if protocol == Protocol::V2 {
+                self.picker.require_replies(id);
+            }
+            if id == self.peers.len() {
+                self.stats.addresses.push(addr);
+                self.stats.by_peer.push(0);
+                self.peers.push(peer);
+            } else {
+                if !self.peers[id].incoming {
+                    self.recent
+                        .push_back((Instant::now(), self.stats.addresses[id]));
+                }
+                self.stats.addresses[id] = addr;
+                self.stats.by_peer[id] = 0;
+                self.peers[id] = peer;
+            }
+            self.changed = true;
+        }
     }
 
     fn discover(
@@ -157,12 +303,20 @@ impl<'a> Session<'a> {
         );
         self.stats.by_peer.resize(self.stats.addresses.len(), 0);
         for id in start..self.stats.addresses.len() {
-            self.attach(self.stats.addresses[id], meta, sender);
+            self.attach(id, meta, sender);
         }
         self.stats.addresses.len() - start
     }
 
     fn publish(&mut self, periodic: bool) {
+        // A full command queue must not permanently lose a transition.
+        // Retry before PEX and new requests, even for a choked peer.
+        for peer in &mut self.peers {
+            peer.sync_interest();
+            if let Some(log) = self.duplex.as_ref() {
+                peer.catch_up(log, self.verified);
+            }
+        }
         if !self.changed && !periodic && !self.attempts_changed {
             return;
         }
@@ -172,9 +326,9 @@ impl<'a> Session<'a> {
                 .peers
                 .iter()
                 .zip(&self.stats.addresses)
-                .filter_map(|(p, a)| p.connected.then_some(*a))
+                .filter_map(|(p, a)| (p.connected && !p.incoming).then_some(*a))
                 .collect();
-            for peer in self.peers.iter().filter(|p| p.connected) {
+            for peer in self.peers.iter().filter(|p| p.connected && !p.incoming) {
                 let _ = peer.commands.try_send(Command::Peers(peers.clone()));
             }
         }
@@ -307,7 +461,7 @@ impl<'a> Session<'a> {
                         });
                     }
                 }
-                if !unique.is_empty() {
+                if !unique.is_empty() || self.duplex.as_ref().is_some_and(|d| d.offers.pending()) {
                     break unique;
                 }
                 time::sleep(Duration::from_millis(25)).await;
@@ -337,14 +491,14 @@ impl<'a> Session<'a> {
             monitor.group_started();
         }
         for i in 0..self.stats.addresses.len() {
-            self.attach(self.stats.addresses[i], meta, &sender);
+            self.attach(i, meta, &sender);
         }
         let result = self.transfer(clock, disk, &mut events, meta, &sender).await;
         drop(sender);
-        drop(events);
         if matches!(result, Ok(Outcome::Complete)) {
-            tokio::task::yield_now().await;
+            self.finish_returns(clock, &mut events).await;
         }
+        drop(events);
         for peer in &self.peers {
             peer.task.abort();
         }
@@ -359,14 +513,77 @@ impl<'a> Session<'a> {
             monitor.peers(&[]);
         }
         if rotate {
-            for (old, mask) in self.prior_sources.iter_mut().zip(&mut self.contributors) {
-                *old |= std::mem::take(mask) != 0;
+            // Groups rotate with the disk drained. An unfinished piece
+            // will need at least one contributor from the new group too.
+            for origin in self.contributors.values_mut() {
+                *origin = Origin::Mixed;
             }
+            self.recent.clear();
+            self.next_slot = 0;
+            self.spare_pex.clear();
             for source in self.isolated.values_mut() {
                 *source = Isolation::default();
             }
         }
         result
+    }
+
+    // Two partial clients can finish in either order. The receiver of our
+    // last blocks may still be sending INTERESTED when our disk completes.
+    // Allow a short final exchange. Never start a new download or delay
+    // Stop. The desktop still gates every reservation on queue permission.
+    async fn finish_returns(
+        &mut self,
+        clock: &Clock<'_>,
+        events: &mut mpsc::Receiver<(usize, Event)>,
+    ) {
+        if self.duplex.is_none() || clock.check().is_err() {
+            return;
+        }
+        let mut partial: Vec<_> = self
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.connected
+                    && !p.incoming
+                    && p.have
+                        .iter()
+                        .zip(self.have.iter())
+                        .any(|(&remote, &local)| !remote && local)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if partial.is_empty() {
+            return;
+        }
+        if let Some(monitor) = &self.network.monitor {
+            monitor.ready_to_seed();
+        }
+        let start = Instant::now();
+        let mut tick = time::interval(Duration::from_millis(20));
+        while !partial.is_empty()
+            && clock.check().is_ok()
+            && start.elapsed() < Duration::from_secs(2)
+        {
+            tokio::select! {
+                _ = tick.tick() => {
+                    self.publish(false);
+                    partial.retain(|&id| !self.peers[id].task.is_finished());
+                }
+                next = events.recv() => {
+                    let Some((token, event)) = next else { break };
+                    let Some(id) = self.live_slot(token) else { continue };
+                    if let Event::Have(index) = event && partial.contains(&id) {
+                        let map = &mut self.peers[id].have;
+                        map[index as usize] = true;
+                        if map.iter().zip(self.have.iter()).all(|(&remote, &local)| remote || !local) {
+                            partial.retain(|&i| i != id);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn transfer(
@@ -409,12 +626,12 @@ impl<'a> Session<'a> {
             if periodic {
                 published = Instant::now();
             }
+            self.admit_incoming(meta, sender);
             let mut active = self.peers.iter().any(|p| !p.closed);
             let pending = disk.pending();
             self.stats.peak_disk_jobs = self.stats.peak_disk_jobs.max(pending);
-            // Contributor masks use a unique bit per peer until every disk
-            // operation settles. Rotate the whole batch on a prolonged stall
-            // instead of recycling bits while an old reply can still arrive.
+            // A prolonged stall still rotates the entire group and
+            // revalidates storage at the drained disk boundary.
             let stalled = periodic
                 && self.network.scope == network::Scope::Public
                 && self.last_block.elapsed() >= Duration::from_secs(90)
@@ -449,6 +666,8 @@ impl<'a> Session<'a> {
                 };
                 clock.check()?;
                 active |= self.discover(candidates, meta, sender) > 0;
+            } else if active && periodic && !stalled && self.peers.len() == super::MAX_PEERS {
+                self.refill_closed(clock, meta, sender)?;
             }
             self.publish(periodic);
             let mut replacements = Vec::new();
@@ -503,12 +722,12 @@ impl<'a> Session<'a> {
                 _ = turn.ready(), if turn.waiting() => {}
                 report = disk.next(), if pending > 0 => self.completed(report?, disk)?,
                 event = events.recv(), if can_read => {
-                    let (id, event) = event.ok_or_else(|| io::Error::new(
+                    let (token, event) = event.ok_or_else(|| io::Error::new(
                         ErrorKind::UnexpectedEof, "network workers stopped"))?;
                     if let Some((_, left)) = &mut expiry {
                         *left -= 1;
                     }
-                    if !self.peers[id].closed {
+                    if let Some(id) = self.live_slot(token) {
                         match event{
                             Event::Connected(protocol)=>{
                                 self.peers[id].protocol = protocol;
@@ -522,9 +741,17 @@ impl<'a> Session<'a> {
                                 }
                             }
                             Event::Peers(list) if self.network.pex => {
-                                let added = self.discover(list, meta, sender);
-                                if added > 0 && let Some(monitor) = &self.network.monitor {
-                                    monitor.pex_added(added);
+                                if self.peers.len() == super::MAX_PEERS {
+                                    // Keep at most one already bounded PEX batch.
+                                    // Recheck policy at the normal discovery tick.
+                                    if self.spare_pex.is_empty() {
+                                        self.spare_pex = list;
+                                    }
+                                } else {
+                                    let added = self.discover(list, meta, sender);
+                                    if added > 0 && let Some(monitor) = &self.network.monitor {
+                                        monitor.pex_added(added);
+                                    }
                                 }
                             }
                             other=>self.receive(id,other,disk,start.elapsed().as_millis() as u64)?,
@@ -552,8 +779,8 @@ impl<'a> Session<'a> {
     }
 
     fn can_replace_group(&mut self) -> bool {
-        // Never recycle contributor IDs in place. Wait for all handshakes
-        // and initial availability reports, then require a quiet interval.
+        // If nobody has useful work, keep the full-group retry contract.
+        // Wait for initial availability reports and a quiet interval.
         self.peers.len() == super::MAX_PEERS
             && self.last_block.elapsed() >= Duration::from_secs(1)
             && self
@@ -588,7 +815,18 @@ impl<'a> Session<'a> {
     fn assign(&mut self, now: u64, timeout: u64, turn: &mut network::Turn) {
         let n = self.peers.len();
         let in_flight = (0..n).map(|id| self.picker.in_flight(id)).sum::<usize>();
-        let mut budget = MAX_REQUESTS.saturating_sub(in_flight);
+        let mut ceiling = self.picker.request_budget();
+        if let Some(memory) = self
+            .network
+            .monitor
+            .as_ref()
+            .and_then(|m| m.memory_budget())
+        {
+            // A hint, not a reservation. The receiver still acquires a
+            // permit per payload and holds it through the disk write.
+            ceiling = ceiling.min(memory.blocks.available_permits().max(BASE_REQUESTS));
+        }
+        let mut budget = ceiling.saturating_sub(in_flight);
         // Give useful alternatives the next grant before retrying a peer
         // that repeatedly revoked requests. A handshake or UNCHOKE alone
         // does not qualify. The picker must actually find a usable block.
@@ -604,7 +842,7 @@ impl<'a> Session<'a> {
                 let id = self.cursor;
                 self.cursor = (id + 1) % n;
                 let p = &self.peers[id];
-                if p.closed || !p.unchoked || now < p.retry_after {
+                if p.closed || !p.unchoked || !p.interested || now < p.retry_after {
                     continue;
                 }
                 if !retry_refused && p.refusals >= 2 {
@@ -750,6 +988,11 @@ impl<'a> Session<'a> {
                 if self.isolated.is_empty() {
                     self.picker.update(id, &map);
                 }
+                self.peers[id].wanted = map
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &present)| present && self.picker.wanted(i))
+                    .count();
                 self.peers[id].have = map;
             }
             Event::Have(i) => {
@@ -759,6 +1002,9 @@ impl<'a> Session<'a> {
                 }
                 if std::mem::replace(&mut map[i as usize], true) {
                     return Ok(());
+                }
+                if self.picker.wanted(i as usize) {
+                    self.peers[id].wanted += 1;
                 }
                 if self.isolated.is_empty() {
                     self.picker.announce(id, i as usize);
@@ -779,10 +1025,12 @@ impl<'a> Session<'a> {
                 self.stats.by_peer[id] += received;
                 if let Some((ticket, cancel)) = self.picker.accept_at(id, b, Some(now)) {
                     if let Some(other) = cancel {
-                        let _ = self.peers[other].commands.try_send(Command::Cancel(b));
+                        // Never quietly lose a cancellation behind a full
+                        // command queue. Closing retires the socket too.
+                        self.decline(other, Command::Cancel(b));
                     }
                     self.peers[id].refusals = 0;
-                    self.contributors[b.index as usize] |= 1u32 << id;
+                    self.contributed(id, b.index);
                     disk.write(ticket, data)?;
                     self.last_block = Instant::now();
                     if let Some(m) = &self.network.monitor {
@@ -810,22 +1058,14 @@ impl<'a> Session<'a> {
                 if !piece.checked(check, valid) {
                     return Err(invalid("unexpected piece check completion"));
                 }
-                let sources = std::mem::take(&mut self.contributors[index as usize]);
-                let older = std::mem::take(&mut self.prior_sources[index as usize]);
+                let origin = self.contributors.remove(&index);
                 if !valid {
                     self.stats.hash_failures = self.stats.hash_failures.saturating_add(1);
                     if let Some(monitor) = &self.network.monitor {
                         monitor.hash_failed(index);
                     }
-                    if !older && sources.count_ones() == 1 {
-                        if let Some(monitor) = &self.network.monitor {
-                            monitor
-                                .corrupt(self.stats.addresses[sources.trailing_zeros() as usize]);
-                        }
-                        self.disconnect(
-                            sources.trailing_zeros() as usize,
-                            invalid("corrupt piece"),
-                        );
+                    if let Some(Origin::Single(token, address)) = origin {
+                        self.corrupt(token, address);
                     } else {
                         // Keep a replacement selected after a mid-piece CHOKE.
                         // Resetting to the lowest ID can cycle forever.
@@ -836,11 +1076,23 @@ impl<'a> Session<'a> {
                     self.remaining -= u64::from(piece.progress());
                     self.have[index as usize] = true;
                     self.isolated.remove(&index);
-                    for p in &self.peers {
-                        if !p.closed {
-                            let _ = p.commands.try_send(Command::Have(index));
+                    for p in &mut self.peers {
+                        if p.closed {
+                            continue;
+                        }
+                        if !p.incoming
+                            && p.missed_have.is_none()
+                            && p.commands.try_send(Command::Have(index)).is_err()
+                            && self.duplex.is_some()
+                        {
+                            p.missed_have = Some(self.verified);
+                        }
+                        if p.have.get(index as usize) == Some(&true) {
+                            p.wanted -= 1;
+                            p.sync_interest();
                         }
                     }
+                    self.verified += 1;
                 }
             }
         }

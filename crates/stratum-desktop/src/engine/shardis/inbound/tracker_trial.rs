@@ -30,7 +30,7 @@ async fn peers(mut job: Job, new: TcpListener, state: Arc<super::super::State>) 
     }
     initial.shutdown().await?;
     drop(initial);
-    let mut next = offer(&job).await?;
+    let mut next = offer_after_prefix(&job, PREFIX).await?;
     next.write_all(&[0, 0, 0, 1, 1]).await?;
     answer(
         &mut next,

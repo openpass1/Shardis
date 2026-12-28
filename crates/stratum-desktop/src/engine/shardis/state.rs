@@ -5,6 +5,9 @@ mod budget_tests;
 mod changes;
 #[cfg(test)]
 mod fair_tests;
+#[cfg(test)]
+mod upload_tests;
+mod uploads;
 
 use anyhow::{Result, bail};
 use shardis_engine::{
@@ -12,24 +15,25 @@ use shardis_engine::{
     wire::{MemoryBudget, PrivateConnector, Progress},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
     num::NonZeroU32,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use super::{Peer, Phase, Snapshot};
+use super::{Peer, Phase, Snapshot, seed};
 use crate::{
     engine::{Failure, Sources},
     swarm::Totals,
 };
 use shardis_engine::pieces::{BLOCK_SIZE, Block};
+use uploads::{Queue, ReadBudget, Slots};
 
 // Work still owed for the last block. One nanosecond at R bytes/s
 // pays R units. Carry the exact balance through any number of rate
@@ -97,45 +101,15 @@ impl Budget {
     }
 }
 
-// Upload workers can sleep. Queue one pending block per worker, so a fast
-// sender cannot overtake an older request on the next budget interval.
-// The waiter at the front is the only one that needs a deadline wakeup.
-#[derive(Default)]
-struct UploadQueue {
-    budget: Budget,
-    waiters: VecDeque<Arc<Condvar>>,
-}
-
-impl UploadQueue {
-    fn set_rate(&mut self, rate: Option<NonZeroU32>, now: Instant) {
-        if self.budget.rate != rate {
-            self.budget.set(rate, now);
-            self.wake_front();
-        }
-    }
-
-    fn wake_front(&self) {
-        if let Some(next) = self.waiters.front() {
-            next.notify_one();
-        }
-    }
-
-    fn withdraw(&mut self, waiter: &Arc<Condvar>) {
-        if let Some(i) = self.waiters.iter().position(|w| Arc::ptr_eq(w, waiter)) {
-            self.waiters.remove(i);
-            if i == 0 {
-                self.wake_front();
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Limits {
     memory: MemoryBudget,
     down: Mutex<Budget>,
     turns: network::RequestQueue,
-    up: Mutex<UploadQueue>,
+    up: Mutex<Queue<Budget>>,
+    reads: Mutex<Queue<ReadBudget>>,
+    workers: Slots<40>,
+    handshakes: Slots<16>,
 }
 impl Limits {
     pub fn set(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
@@ -170,6 +144,7 @@ struct Latest {
     hash_failures: u32,
     unrecovered: HashSet<u32>,
     outgoing: Vec<network::Peer>,
+    reverse_uploads: HashMap<SocketAddr, u64>,
     uploads: HashMap<SocketAddr, u64>,
     error: Option<Failure>,
     since: Instant,
@@ -179,6 +154,8 @@ struct Latest {
 
 impl Latest {
     fn connected(&self) -> Vec<Peer> {
+        // An accepted socket may also be a download source. Preserve its
+        // group row (including received bytes) and count the endpoint once.
         self.outgoing
             .iter()
             .filter(|s| s.connected)
@@ -186,14 +163,25 @@ impl Latest {
                 address: p.address.to_string(),
                 client: String::new(),
                 downloaded: p.received,
-                uploaded: 0,
+                uploaded: self.reverse_uploads.get(&p.address).copied().unwrap_or(0)
+                    + self.uploads.get(&p.address).copied().unwrap_or(0),
             })
-            .chain(self.uploads.iter().map(|(addr, &uploaded)| Peer {
-                address: addr.to_string(),
-                client: String::new(),
-                downloaded: 0,
-                uploaded,
-            }))
+            .chain(
+                self.uploads
+                    .iter()
+                    .filter(|(addr, _)| {
+                        !self
+                            .outgoing
+                            .iter()
+                            .any(|p| p.connected && p.address == **addr)
+                    })
+                    .map(|(addr, &uploaded)| Peer {
+                        address: addr.to_string(),
+                        client: String::new(),
+                        downloaded: 0,
+                        uploaded,
+                    }),
+            )
             .collect()
     }
 }
@@ -285,6 +273,10 @@ pub(super) struct State {
     // towards the idle deadline at most once across corrupt retries.
     received: Mutex<HashMap<u32, [u64; 4]>>,
     limits: Arc<Limits>,
+    workers: Slots<{ seed::MAX_UPLOADS }>,
+    handshakes: Slots<{ seed::MAX_UPLOADS }>,
+    upload_service: Arc<AtomicU64>,
+    read_service: Arc<AtomicU64>,
     latest: Mutex<Latest>,
 }
 
@@ -326,6 +318,10 @@ impl State {
             pool: Mutex::default(),
             received: Mutex::default(),
             limits,
+            workers: Slots::default(),
+            handshakes: Slots::default(),
+            upload_service: Arc::default(),
+            read_service: Arc::default(),
             latest: Mutex::new(Latest {
                 stats: Snapshot {
                     phase: Phase::Checking,
@@ -346,6 +342,7 @@ impl State {
                 hash_failures: 0,
                 unrecovered: HashSet::new(),
                 outgoing: vec![],
+                reverse_uploads: HashMap::new(),
                 uploads: HashMap::new(),
                 error: None,
                 since: Instant::now(),
@@ -407,14 +404,10 @@ impl State {
             .iter()
             .filter(|p| p.connected && p.seed)
             .count() as u32;
-        last.stats.peers = (last
-            .outgoing
-            .iter()
-            .filter(|p| p.connected && !p.seed)
-            .count()
-            + last.uploads.len()) as u32;
+        let rows = last.connected();
+        last.stats.peers = rows.len() as u32 - last.stats.seeds;
         let mut stats = last.stats.clone();
-        stats.peer_rows = Some(last.connected());
+        stats.peer_rows = Some(rows);
         let pool = self.pool.lock().unwrap();
         stats.discovered = pool.addresses.len() as u32;
         stats.sources = Some(Sources {
@@ -424,7 +417,11 @@ impl State {
             accepted_bytes: self.downloaded.load(Ordering::Relaxed),
             hash_failures: last.hash_failures,
             unrecovered_pieces: last.unrecovered.len() as u32,
-            connecting: last.outgoing.iter().filter(|p| p.connecting).count() as u32,
+            connecting: last
+                .outgoing
+                .iter()
+                .filter(|p| p.connecting && !last.uploads.contains_key(&p.address))
+                .count() as u32,
             ..pool.snapshot(Instant::now())
         });
         Ok(stats)
@@ -443,6 +440,16 @@ impl State {
         last.stats.finished = finished;
         last.stats.phase = phase;
     }
+    pub(super) fn offer_seeding(&self) {
+        let mut last = self.latest.lock().unwrap();
+        // The scheduler may already have resumed us while a complementary
+        // peer was finishing a request on the original connection.
+        if !last.stats.finished && !self.stopped() {
+            last.stats.finished = true;
+            last.stats.phase = Phase::Ready;
+        }
+    }
+
     pub fn await_seed_permission(&self) {
         // Serialize the transition with the last budget reservation. Blocks
         // reserved before this boundary may already be in flight.
@@ -513,8 +520,8 @@ impl State {
             pool.remember(self.scope, peers, true);
         }
     }
-    pub fn wait_candidates(&self) {
-        while !self.stopped() {
+    pub fn wait_candidates(&self, incoming: impl Fn() -> bool) {
+        while !self.stopped() && !incoming() {
             let mut pool = self.pool.lock().unwrap();
             pool.quarantine.retain(|_, until| *until > Instant::now());
             if pool
@@ -534,62 +541,21 @@ impl State {
     pub fn disconnect(&self, addr: SocketAddr) {
         self.latest.lock().unwrap().uploads.remove(&addr);
     }
-    pub fn reserve(&self, bytes: u32) -> io::Result<()> {
-        // Cancellation also comes from the disk owner through the stop flag.
-        // Bound reaction time even when no other sender wakes us.
-        const POLL: Duration = Duration::from_millis(20);
-        let mut up = self.limits.up.lock().unwrap();
-        let mut waiting = None;
-        loop {
-            let stopped = self.stopped();
-            if stopped || self.awaiting_seed.load(Ordering::Acquire) {
-                if let Some(w) = waiting.take() {
-                    up.withdraw(&w);
-                }
-                if stopped {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                // The scheduler has not authorized seeding yet. Rejoin at
-                // the back if resumed, without holding up unrelated jobs.
-                #[cfg(all(test, feature = "engine-lab"))]
-                self.seed_wait_observed.store(true, Ordering::Release);
-                drop(up);
-                thread::sleep(POLL);
-                up = self.limits.up.lock().unwrap();
-                continue;
-            }
-
-            let turn = match (&waiting, up.waiters.front()) {
-                (Some(me), Some(first)) => Arc::ptr_eq(me, first),
-                (None, None) => true,
-                _ => false,
-            };
-            let delay = if turn { up.budget.wait() } else { POLL };
-            if delay.is_zero() {
-                up.budget.charge(bytes);
-                if waiting.is_some() {
-                    up.waiters.pop_front();
-                    up.wake_front();
-                }
-                return Ok(());
-            }
-
-            let wake = waiting.get_or_insert_with(|| {
-                let wake = Arc::new(Condvar::new());
-                up.waiters.push_back(wake.clone());
-                wake
-            });
-            if turn && delay <= POLL {
-                // Only the registered front worker can sleep through this
-                // interval. Keep the queue unlocked, then recheck Stop,
-                // seeding permission and the current rate before charging.
-                drop(up);
-                thread::sleep(delay);
-                up = self.limits.up.lock().unwrap();
-            } else {
-                (up, _) = wake.wait_timeout(up, delay.min(POLL)).unwrap();
-            }
+    pub(super) fn try_handshake(&self) -> Option<Box<dyn Send>> {
+        if self.stopped() {
+            return None;
         }
+        // A single torrent cannot occupy the entire session by mixing
+        // slow TCP hellos with asynchronous µTP reads.
+        Some(Box::new((
+            self.handshakes.acquire()?,
+            self.limits.handshakes.acquire()?,
+        )))
+    }
+
+    #[cfg(test)]
+    pub fn reserve(&self, bytes: u32) -> io::Result<()> {
+        self.reserve_upload(bytes, &|| false)
     }
     pub fn sent(&self, addr: SocketAddr, bytes: u32) {
         let mut latest = self.latest.lock().unwrap();
@@ -620,6 +586,46 @@ impl Monitor for State {
 
     fn memory_budget(&self) -> Option<&MemoryBudget> {
         Some(&self.limits.memory)
+    }
+
+    fn duplex(&self) -> bool {
+        true
+    }
+
+    fn ready_to_seed(&self) {
+        self.offer_seeding();
+    }
+
+    fn try_upload(&self) -> Option<Box<dyn Send>> {
+        if self.stopped() {
+            return None;
+        }
+        Some(Box::new((
+            self.workers.acquire()?,
+            self.limits.workers.acquire()?,
+        )))
+    }
+
+    fn uploads_full(&self) -> bool {
+        self.workers.is_full() || self.limits.workers.is_full()
+    }
+
+    fn before_upload_read(&self, bytes: u32, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        self.reserve_read(bytes, check)
+    }
+
+    fn reserve_upload(&self, bytes: u32, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+        self.reserve_send(bytes, cancelled)
+    }
+
+    fn uploaded(&self, address: SocketAddr, bytes: u32) {
+        let mut last = self.latest.lock().unwrap();
+        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        *last.reverse_uploads.entry(address).or_default() += u64::from(bytes);
+    }
+
+    fn upload_source_failed(&self, error: io::Error) {
+        seed::source_failed(self, error);
     }
 
     fn group_started(&self) {
@@ -727,7 +733,15 @@ impl Monitor for State {
             .remember(self.scope, &[address], false);
     }
     fn peers(&self, peers: &[network::Peer]) {
-        self.latest.lock().unwrap().outgoing = peers.to_vec();
+        let mut last = self.latest.lock().unwrap();
+        // The socket may send its first block just before the coordinator
+        // publishes the handshake. Keep that credit until the slot closes.
+        last.reverse_uploads.retain(|address, _| {
+            peers
+                .iter()
+                .any(|p| p.address == *address && (p.connecting || p.connected))
+        });
+        last.outgoing = peers.to_vec();
     }
     fn can_request(&self) -> bool {
         self.limits.down.lock().unwrap().wait().is_zero()

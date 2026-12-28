@@ -236,3 +236,119 @@ fn downloads_use_real_lengths_and_abort_on_inconsistent_metadata() -> io::Result
     }
     Ok(())
 }
+
+#[test]
+fn duplex_charges_hybrid_padding_but_only_credits_real_bytes() -> io::Result<()> {
+    use shardis_engine::{
+        network::{Monitor, Network},
+        wire::LiveStorage,
+    };
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+    };
+    #[derive(Default)]
+    struct Files {
+        last: Mutex<[u8; 3]>,
+        read_cost: AtomicU32,
+        reserved: AtomicU32,
+        sent: AtomicU32,
+    }
+    impl FileIo for Files {
+        fn read(&self, id: u32, at: u64, buf: &mut [u8]) -> io::Result<()> {
+            assert_eq!(at, 0);
+            match id {
+                0 => buf.copy_from_slice(b"abc"),
+                2 => buf.copy_from_slice(&*self.last.lock().unwrap()),
+                _ => panic!("read virtual padding"),
+            }
+            Ok(())
+        }
+        fn write(&self, id: u32, at: u64, data: &[u8]) -> io::Result<()> {
+            assert_eq!((id, at), (2, 0));
+            self.last.lock().unwrap().copy_from_slice(data);
+            Ok(())
+        }
+    }
+    impl Monitor for Files {
+        fn duplex(&self) -> bool {
+            true
+        }
+        fn before_upload_read(&self, n: u32, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+            check()?;
+            self.read_cost.fetch_add(n, Ordering::SeqCst);
+            Ok(())
+        }
+        fn reserve_upload(&self, n: u32, _: &dyn Fn() -> bool) -> io::Result<()> {
+            self.reserved.fetch_add(n, Ordering::SeqCst);
+            Ok(())
+        }
+        fn uploaded(&self, _: SocketAddr, n: u32) {
+            self.sent.fetch_add(n, Ordering::SeqCst);
+        }
+    }
+    let mut pad_x = vec![0; SIZE];
+    pad_x[..3].copy_from_slice(b"abc");
+    let torrent = parse(
+        multi(
+            dict(&[(b"x", file(3, sha(b"abc"))), (b"y", file(3, sha(b"def")))]),
+            &[entry(b"x", 3), pad(SIZE - 3), entry(b"y", 3)],
+            &[sha1(&pad_x), sha1(b"def")],
+        ),
+        dict(&[]),
+    )?;
+    let layout = Layout::new(&torrent.info, &[(0, 3), (2, 3)], &[])?;
+    let disk = Arc::<Files>::default();
+    let options = SwarmOptions {
+        timeout: WAIT,
+        network: Network {
+            monitor: Some(disk.clone()),
+            pex: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let live = LiveStorage::new(torrent.info.torrent()?, &layout, &*disk, &options, WAIT)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    thread::scope(|scope| {
+        let task = scope.spawn(|| live.download(&[addr], |_| {}));
+        let (mut peer, _) = listener.accept()?;
+        peer.set_read_timeout(Some(WAIT))?;
+        let initial = read::<68>(&mut peer)?;
+        assert_eq!(initial[27] & 0x10, 0x10);
+        let mut reply = hello(&torrent.hash, false);
+        reply[25] = 0x10;
+        peer.write_all(&reply)?;
+        assert_eq!(read::<6>(&mut peer)?, [0, 0, 0, 2, 5, 128]);
+        const EXTENDED: &[u8] = b"\x14\0d1:md6:ut_pexi3ee4:reqqi192ee";
+        assert_eq!(
+            u32::from_be_bytes(read::<4>(&mut peer)?) as usize,
+            EXTENDED.len()
+        );
+        assert_eq!(read::<{ EXTENDED.len() }>(&mut peer)?, EXTENDED);
+        assert_eq!(read::<5>(&mut peer)?, [0, 0, 0, 1, 2]);
+        peer.write_all(&[0, 0, 0, 2, 5, 64, 0, 0, 0, 1, 2])?;
+        assert_eq!(read::<5>(&mut peer)?, [0, 0, 0, 1, 1]);
+        peer.write_all(&request(1, 5))?;
+        assert_eq!(
+            read::<18>(&mut peer)?,
+            [0, 0, 0, 14, 7, 0, 0, 0, 0, 0, 0, 0, 1, b'b', b'c', 0, 0, 0]
+        );
+        peer.write_all(&[0, 0, 0, 1, 1])?;
+        let mut want = request(0, 3);
+        want[8] = 1;
+        assert_eq!(read::<17>(&mut peer)?, want);
+        peer.write_all(b"\0\0\0\x0c\x07\0\0\0\x01\0\0\0\0def")?;
+        peer.shutdown(Shutdown::Write)?;
+        let stats = task.join().unwrap()?;
+        assert_eq!((stats.reused_bytes, stats.network_bytes), (3, 3));
+        assert_eq!(disk.read_cost.load(Ordering::Acquire), SIZE as u32);
+        assert_eq!(disk.reserved.load(Ordering::Acquire), 5);
+        assert_eq!(disk.sent.load(Ordering::Acquire), 2);
+        Ok(())
+    })
+}

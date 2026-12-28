@@ -1,6 +1,12 @@
 //! The caller's thread is the sole disk executor. A scoped network thread
 //! cannot outlive this run, even on a write failure or cancellation.
 
+#[path = "disk/hash.rs"]
+mod hash;
+#[path = "disk/scan.rs"]
+mod scan;
+pub(super) use scan::scan;
+
 use std::{
     collections::VecDeque,
     io,
@@ -164,6 +170,22 @@ struct Worker {
     reports: mpsc::Sender<io::Result<Done>>,
 }
 
+// Stop can close the network receiver before it consumes a disk failure.
+struct DiskExit(Option<io::Error>);
+
+impl DiskExit {
+    fn finish(self, network: io::Result<()>) -> io::Result<()> {
+        if let Some(error) = self.0
+            && network
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+        {
+            return Err(error);
+        }
+        network
+    }
+}
+
 fn channel() -> (Queue, Worker) {
     let (writer, jobs) = sync::sync_channel(CAPACITY);
     let (reports, reader) = mpsc::channel(CAPACITY);
@@ -319,8 +341,24 @@ impl Worker {
         meta: V1<'_>,
         storage: &mut Target<'_>,
         buffer: &mut Buffer<'_>,
+        cost: WriteCost,
+    ) -> DiskExit {
+        let scratch = hash::scratch(buffer);
+        thread::scope(|scope| {
+            let mut pipeline = hash::Pipeline::new(scope, meta, scratch.as_ref());
+            self.process(clock, meta, storage, buffer, cost, &mut pipeline)
+        })
+    }
+
+    fn process(
+        &self,
+        clock: &Clock<'_>,
+        meta: V1<'_>,
+        storage: &mut Target<'_>,
+        buffer: &mut Buffer<'_>,
         mut cost: WriteCost,
-    ) {
+        pipeline: &mut hash::Pipeline<'_, '_>,
+    ) -> DiskExit {
         let join = matches!(storage, Target::Host { io, .. } if io.coalesce_writes());
         let mut ready = VecDeque::with_capacity(CAPACITY);
         loop {
@@ -354,29 +392,86 @@ impl Worker {
                         }
                     }
                 }
-                let done = execute(clock, meta, ready.pop_front().unwrap(), storage, buffer)?;
+                let job = ready.pop_front().unwrap();
+                let mut writes = Vec::new();
+                let mut write_error = None;
+                let done = if let Job::Check(check) = job
+                    && meta.piece_size >= hash::LARGE
+                    && matches!(buffer, Buffer::Disk(_))
+                    && !cost.join()
+                {
+                    // Never wait on the network with a piece lease. Only
+                    // overlap the independent write prefix already enqueued.
+                    ready.extend(self.jobs.try_iter().take(CAPACITY - 1 - ready.len()));
+                    let independent = |job: &Job| {
+                        matches!(job, Job::Write(req, _)
+                        if req.block.index != check.index())
+                    };
+                    let valid = if ready.front().is_some_and(independent) {
+                        let prefix = |storage: &mut Target<'_>, buffer: &mut Buffer<'_>| {
+                            while ready.front().is_some_and(independent)
+                                && !self.reports.is_closed()
+                                && clock.check().is_ok()
+                            {
+                                let start = Instant::now();
+                                let job = ready.pop_front().unwrap();
+                                let result = execute(clock, meta, job, storage, buffer);
+                                if join {
+                                    cost.observe(start.elapsed());
+                                }
+                                match result {
+                                    Ok(done) => writes.push(done),
+                                    Err(error) => {
+                                        write_error = Some(error);
+                                        break;
+                                    }
+                                }
+                                if cost.join() {
+                                    break;
+                                }
+                            }
+                        };
+                        pipeline.check(check.index(), storage, buffer, clock, prefix)?
+                    } else {
+                        buffer.read_check(meta, check.index(), storage, clock)?
+                    };
+                    Done::Checked(check, valid)
+                } else {
+                    execute(clock, meta, job, storage, buffer)?
+                };
                 if let Some(start) = start {
                     cost.observe(start.elapsed());
                 }
-                clock.check()?;
-                if let Done::Checked(check, true) = &done
-                    && !self.reports.is_closed()
-                {
-                    storage.checked(meta, check.index(), true)?;
-                }
-                self.report(done)
+                // Preserve both ticket order and write errors across a hash.
+                let published = std::iter::once(done).chain(writes).try_for_each(|done| {
+                    clock.check()?;
+                    if let Done::Checked(check, true) = &done
+                        && !self.reports.is_closed()
+                    {
+                        storage.checked(meta, check.index(), true)?;
+                    }
+                    self.report(done)
+                });
+                write_error.map_or(published, Err)
             });
             if let Err(error) = result {
+                let retained = (!matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+                ))
+                .then(|| io::Error::new(error.kind(), error.to_string()));
                 let _ = self.reports.try_send(Err(error));
-                break;
+                return DiskExit(retained);
             }
         }
+        DiskExit(None)
     }
 
     fn report(&self, done: Done) -> io::Result<()> {
-        self.reports
-            .try_send(Ok(done))
-            .map_err(|_| io::Error::other("disk report unavailable"))
+        self.reports.try_send(Ok(done)).map_err(|err| match err {
+            mpsc::error::TrySendError::Closed(_) => io::ErrorKind::Interrupted.into(),
+            mpsc::error::TrySendError::Full(_) => io::Error::other("disk report unavailable"),
+        })
     }
 }
 
@@ -398,14 +493,16 @@ pub(super) fn run(
                     .build()?
                     .block_on(session.run(&meta, clock, peers, queue))
             })?;
-        worker.work(clock, meta, storage, buffer, WriteCost::default());
+        let disk = worker.work(clock, meta, storage, buffer, WriteCost::default());
         // A successful completion queued just before a write failure can
         // still enqueue its hash check. Keep jobs open until the network
         // consumes the real error instead of seeing a disconnected queue.
         drop(worker.reports);
-        network
-            .join()
-            .map_err(|_| io::Error::other("network thread failed"))?
+        disk.finish(
+            network
+                .join()
+                .map_err(|_| io::Error::other("network thread failed"))?,
+        )
     })
 }
 

@@ -107,7 +107,11 @@ fn window_deadlines_and_disconnect_reclaim_each_range_once() {
         assert!(p.next(peer, 51, 100).is_none());
     }
     connect(&mut p, 3, &[true]);
-    assert!(p.next(3, 149, 100).is_none()); // Too many blocks for endgame.
+    assert!(p.next(3, 99, 100).is_none()); // Half the short timeout has not elapsed.
+    let copy = p.next(3, 149, 100).unwrap();
+    assert!(original.contains(&copy));
+    p.choke(3); // Releasing a backup must not extend either original window.
+    p.unchoke(3);
     assert!(p.expired(149).is_empty());
     assert_eq!(p.expired(150), vec![2, 4]);
     for peer in p.expired(150) {
@@ -126,6 +130,59 @@ fn window_deadlines_and_disconnect_reclaim_each_range_once() {
     assert!(original.is_empty());
     assert!(p.piece(0).verified());
     assert!(p.expired(u64::MAX).is_empty());
+}
+
+#[test]
+fn two_stalled_windows_are_recovered_before_timeout_but_not_a_whole_queue() {
+    for blocks in [8, 9, 16, 17] {
+        let mut picker = plan(&[blocks * BLOCK_SIZE]);
+        for id in 0..5 {
+            connect(&mut picker, id, &[true]);
+        }
+        let mut originals = Vec::new();
+        for i in 0..blocks {
+            let id = i as usize / WINDOW;
+            originals.push((picker.next(id, 0, 25_000).unwrap(), id));
+        }
+        assert!(picker.next(3, ENDGAME_DELAY_MS - 1, 25_000).is_none());
+        if blocks == 17 {
+            assert!(picker.next(3, ENDGAME_DELAY_MS, 25_000).is_none());
+            continue;
+        }
+        let now = ENDGAME_DELAY_MS;
+        for _ in 0..blocks {
+            let copy = picker.next(3, now, 25_000).unwrap();
+            let position = originals
+                .iter()
+                .position(|&(block, _)| block == copy)
+                .unwrap();
+            let (_, source) = originals.swap_remove(position);
+            let (winner, cancel) = picker.accept(3, copy).unwrap();
+            assert_eq!(cancel, Some(source));
+            assert!(picker.accept(source, copy).is_none());
+            if let Some(check) = picker.piece_mut(0).written(winner) {
+                assert!(picker.piece_mut(0).checked(check, true));
+            }
+        }
+        assert!(originals.is_empty());
+        assert!(picker.piece(0).verified());
+        assert!(picker.expired(25_000).is_empty());
+    }
+}
+
+#[test]
+fn prefer_a_responsive_backup_without_stranding_two_remaining_sources() {
+    let mut p = plan(&[2 * BLOCK_SIZE]);
+    for id in 0..3 {
+        connect(&mut p, id, &[true]);
+    }
+    let first = p.next(0, 0, 1_000).unwrap();
+    let second = p.next(1, 0, 1_000).unwrap();
+    assert!(p.next(0, ENDGAME_DELAY_MS, 1_000).is_none());
+    assert!(p.next(1, ENDGAME_DELAY_MS, 1_000).is_none());
+    p.choke(2);
+    assert_eq!(p.next(0, ENDGAME_DELAY_MS, 1_000), Some(second));
+    assert_eq!(p.next(1, ENDGAME_DELAY_MS, 1_000), Some(first));
 }
 
 #[test]

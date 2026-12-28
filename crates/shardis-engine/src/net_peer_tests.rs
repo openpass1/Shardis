@@ -329,3 +329,27 @@ async fn refused_tcp_requires_the_correct_utp_syn_reply() -> io::Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn silent_tcp_after_connect_leaves_time_for_utp() -> io::Result<()> {
+    let (tcp, udp) = paired_ports().await?;
+    let network = Network {
+        transport: PeerTransport::TcpThenUtp,
+        ..Default::default()
+    };
+    let meta = V1::new([3; 20], 1, 16384, &[[1; 20]])?;
+    let (sender, events) = mpsc::channel(1);
+    let (_commands, task) = spawn(1, tcp.local_addr()?, &meta, sender, &network);
+    timeout(Duration::from_secs(8), async {
+        let (mut stalled, _) = tcp.accept().await?;
+        stalled.read_exact(&mut [0; 68]).await?;
+        let mut syn = [0; 128];
+        udp.recv_from(&mut syn).await?;
+        assert_eq!(syn[0], 0x41);
+        assert_eq!(stalled.read(&mut [0; 1]).await?, 0);
+        drop(events);
+        task.await?;
+        Ok::<_, io::Error>(())
+    })
+    .await?
+}

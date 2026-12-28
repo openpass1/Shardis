@@ -10,11 +10,12 @@ const SWITCH: usize = 2;
 const PREFIX: usize = 4;
 const KIB: u32 = 2048;
 
-// The downloader may send a final HAVE before it drops its connection.
+// The downloader may send HAVEs and a final NOT_INTERESTED.
 // Winsock can report a reset instead of a zero-length read on close.
-async fn closed(peer: TcpStream) -> Result<()> {
+async fn closed(peer: TcpStream, verified: usize) -> Result<()> {
     let mut tail = Vec::new();
-    let mut reader = peer.take((9 * PIECES + 1) as u64);
+    let max = 9 * verified + 5;
+    let mut reader = peer.take((max + 1) as u64);
     match timeout(Duration::from_secs(3), reader.read_to_end(&mut tail)).await? {
         Ok(_) => {}
         Err(e)
@@ -24,15 +25,41 @@ async fn closed(peer: TcpStream) -> Result<()> {
             ) => {}
         Err(e) => return Err(e.into()),
     }
-    ensure!(tail.len() <= 9 * PIECES, "peer did not close");
+    ensure!(tail.len() <= max, "peer did not close");
+    check_tail(&tail, verified)
+}
+
+fn check_tail(mut tail: &[u8], verified: usize) -> Result<()> {
     let have = [0, 0, 0, 5, 4];
-    let (messages, partial) = tail.as_chunks::<9>();
+    let mut seen = [false; PIECES];
+    while let Some((frame, rest)) = tail.split_first_chunk::<9>() {
+        ensure!(
+            frame.starts_with(&have),
+            "unexpected trailing message {frame:?}"
+        );
+        let piece = u32::from_be_bytes(frame[5..].try_into()?) as usize;
+        ensure!(piece < verified && !seen[piece], "unexpected HAVE({piece})");
+        seen[piece] = true;
+        tail = rest;
+    }
     ensure!(
-        messages.iter().all(|m| m.starts_with(&have))
-            && partial.starts_with(&have[..partial.len().min(have.len())]),
-        "unexpected request after the last block"
+        [0, 0, 0, 1, 3].starts_with(tail) || tail.starts_with(&have[..tail.len().min(have.len())]),
+        "unexpected trailing frame {tail:?}"
     );
     Ok(())
+}
+
+#[test]
+fn closing_allows_partial_have_and_final_disinterest_only() {
+    let valid = [0, 0, 0, 5, 4, 0, 0, 0, 1, 0, 0, 0, 1, 3];
+    for len in 0..=valid.len() {
+        check_tail(&valid[..len], 2).unwrap();
+    }
+    assert!(check_tail(&valid, 1).is_err());
+    assert!(check_tail(&valid[..9].repeat(2), 2).is_err());
+    assert!(check_tail(&[0, 0, 0, 13], 2).is_err());
+    assert!(check_tail(&[0, 0, 0, 1, 2], 2).is_err());
+    assert!(check_tail(&[0, 0, 0, 1, 3, 0], 2).is_err());
 }
 
 async fn replace(state: &State, address: SocketAddr, fresh: bool) -> Result<()> {
@@ -103,15 +130,13 @@ async fn source(
     .await?;
     if job.id == 1 {
         // Advertise just one more piece. No other request can race this FIN.
-        peer.write_all(&[0, 0, 0, 5, 4]).await?;
-        peer.write_u32(PREFIX as u32).await?;
-        assert_eq!(next_request(&mut peer, &mut requests).await?, PREFIX);
+        extend_prefix(&mut peer, PREFIX, &mut requests).await?;
     }
     let lost = Instant::now();
     peer.shutdown().await?;
-    tokio::try_join!(closed(peer), replace(&state, address, fresh))?;
+    tokio::try_join!(closed(peer, PREFIX), replace(&state, address, fresh))?;
 
-    let mut peer = offer(&job).await?;
+    let mut peer = offer_after_prefix(&job, PREFIX).await?;
     let resumed = Instant::now();
     if !fresh {
         ensure!(
@@ -222,7 +247,7 @@ async fn exercise_switch(engine: &mut Engine, folder: &Path) -> Result<()> {
                 );
             }
         }
-        closed(served._socket).await?;
+        closed(served._socket, PIECES).await?;
         assert_available(&served.path)?;
         ensure!(
             fs::read(served.path)? == served.data,

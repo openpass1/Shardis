@@ -33,6 +33,7 @@ pub(super) enum Event<'a> {
     Have(u32),
     Bitfield(Vec<bool>),
     Request(Block),
+    Cancel(Block),
     Reject(Block),
     HashRequest(&'a super::hashes::Request),
     Block(Block, &'a [u8]),
@@ -134,13 +135,14 @@ impl Authorization {
 
 pub(super) struct Connection {
     socket: Socket,
-    geometry: Geometry,
+    pub(super) geometry: Geometry,
     authorization: Authorization,
     deadline: Instant,
     frame_idle: Duration,
+    pub(super) upload_poll: Option<Duration>,
     first: bool,
-    choked: bool,
-    have: Vec<bool>,
+    pub(super) choked: bool,
+    pub(super) have: Vec<bool>,
 }
 
 pub(super) fn endpoints(scope: Scope, local: SocketAddr, remote: SocketAddr) -> io::Result<()> {
@@ -396,6 +398,10 @@ fn frame(id: u8, fields: &[u32], payload: &[u8]) -> Vec<u8> {
 
 pub(super) const INTERESTED: &[u8] = &[0, 0, 0, 1, 2];
 
+pub(super) fn bitfield(bits: &[u8]) -> Vec<u8> {
+    frame(5, &[], bits)
+}
+
 pub(super) fn extension(id: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(6 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32 + 2).to_be_bytes());
@@ -503,6 +509,7 @@ impl Connection {
             deadline: Instant::now()
                 .checked_add(limit)
                 .ok_or_else(|| invalid("invalid connection deadline"))?,
+            upload_poll: None,
             frame_idle: if scope == Scope::Public {
                 PUBLIC_IDLE
             } else {
@@ -618,7 +625,9 @@ impl Connection {
             if left.is_zero() {
                 return Err(ErrorKind::TimedOut.into());
             }
-            let wait = if polling {
+            let wait = if let Some(delay) = self.upload_poll {
+                left.min(delay)
+            } else if polling {
                 left.min(POLL_INTERVAL)
             } else {
                 left
@@ -826,11 +835,10 @@ impl Geometry {
             }
             [id @ (6 | 8), body @ ..] if body.len() == 12 => {
                 let b = self.range(body, number(&body[8..]), true)?;
-                // No upload queue. A cancellation can only arrive after send.
                 if *id == 6 {
                     Ok(Event::Request(b))
                 } else {
-                    Ok(Event::Control)
+                    Ok(Event::Cancel(b))
                 }
             }
             [7, body @ ..] if body.len() > 8 => {

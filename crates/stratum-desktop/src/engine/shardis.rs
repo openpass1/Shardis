@@ -400,7 +400,9 @@ fn run(
     let wire = torrent.info.torrent()?;
     let request = Announce::new(torrent.hash, listener.local_addr()?.port(), length)?;
     let options = SwarmOptions {
-        timeout: Duration::from_secs(7 * 86400),
+        // A slow but productive download may take weeks. Socket, request
+        // and no-progress deadlines and the user's Stop remain in force.
+        timeout: Duration::MAX,
         request_timeout: Duration::from_secs(25),
         stop: state.stop.clone(),
         network: Network {
@@ -479,14 +481,14 @@ fn run(
                         return;
                     }
                 }
-                state.wait_candidates();
+                state.wait_candidates(|| transfer.has_incoming_source());
             }
             checking = p.checking;
         })?;
         if state.stopped() {
             return Ok(());
         }
-        state.phase(Phase::Ready, true);
+        state.offer_seeding();
         if !wait_for_resume(&rx, state) {
             return Ok(());
         }
