@@ -21,7 +21,8 @@ use shardis_libtorrent::Storage;
 use stratum_core::Torrent;
 
 use super::{
-    Stamp, WriteLog, attributes, check_directory, inspect_file, prepare_storage, read_stamp,
+    Stamp, WriteLog, attributes, check_directory, display_path, inspect_file, prepare_storage,
+    read_stamp,
 };
 use crate::{
     handles::{HandleControl, Handles},
@@ -137,7 +138,7 @@ impl Storage for Native {
                 slot.validate_cached().with_context(|| {
                     format!(
                         "Не удалось подтвердить состояние файла при смене пиров — {}",
-                        slot.path.display()
+                        display_path(&slot.path)
                     )
                 })
             })?;
@@ -198,7 +199,7 @@ impl HandleControl for Native {
                 slot.validate_cached().with_context(|| {
                     format!(
                         "Не удалось подтвердить готовый файл — {}",
-                        slot.path.display()
+                        display_path(&slot.path)
                     )
                 })?;
             }
@@ -278,8 +279,12 @@ fn open_current(path: &Path, writing: bool) -> Result<(File, Stamp)> {
 }
 
 pub(crate) fn open_released(path: &Path) -> Result<(File, Stamp)> {
-    open_current(path, false)
-        .with_context(|| format!("Не удалось подтвердить готовый файл — {}", path.display()))
+    open_current(path, false).with_context(|| {
+        format!(
+            "Не удалось подтвердить готовый файл — {}",
+            display_path(path)
+        )
+    })
 }
 
 impl Slot {
@@ -342,7 +347,7 @@ impl Slot {
         ensure!(
             self.expected.as_ref() == Some(&stamp),
             "Файл раздачи изменён — {}",
-            self.path.display()
+            display_path(&self.path)
         );
         if matches!(self.access, Access::Verified) {
             self.tracking.check_released(&file)?;
@@ -454,7 +459,7 @@ impl Slot {
                 expected == &current
             }) && (!self.selected || current.size == self.size),
             "Файл изменился во время загрузки — {}",
-            self.path.display()
+            display_path(&self.path)
         );
         self.expected = Some(current);
         Ok(())

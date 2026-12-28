@@ -134,7 +134,7 @@ pub(super) fn validated(meta: &Meta, bytes: &[u8], scope: Scope) -> Result<Torre
     let torrent = TorrentFile::parse_for_session(bytes, scope).context(if meta.private {
         "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
     } else {
-        "Для Shardis нужен торрент v1 или v2 без гибридной разметки"
+        "Для Shardis нужен корректный торрент v1, v2 или гибрид v1 и v2"
     })?;
     let paths = torrent
         .info

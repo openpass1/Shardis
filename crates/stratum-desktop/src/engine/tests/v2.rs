@@ -44,7 +44,7 @@ fn fixture(private: bool) -> (Vec<u8>, String) {
 }
 
 #[test]
-fn v2_single_file_uses_the_leaf_path_and_refuses_hybrids() -> Result<()> {
+fn v2_single_file_uses_the_leaf_path_and_refuses_an_incomplete_hybrid() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("input.torrent");
     let mut raw = b"d4:infod9:file treed5:a.bin".to_vec();
@@ -62,13 +62,15 @@ fn v2_single_file_uses_the_leaf_path_and_refuses_hybrids() -> Result<()> {
     fs::write(&path, hybrid)?;
     assert!(metainfo::inspect_file(&path).is_err());
     assert!(metainfo::inspect_shardis_file(&path).is_err());
-    let magnet = format!(
-        "magnet:?xt=urn:btih:{}&xt=urn:btmh:1220{}",
-        "a".repeat(40),
-        file.meta.key
-    );
-    for scope in [None, Some(shardis_engine::network::Scope::Loopback)] {
-        assert!(metainfo::magnet_key(&magnet, scope).is_err());
+    for topic in ["xt=urn:btmh:", "XT=URN:BTMH:", "%58t=UrN%3ABtMh%3A"] {
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&{topic}1220{}",
+            "a".repeat(40),
+            file.meta.key
+        );
+        for scope in [None, Some(shardis_engine::network::Scope::Loopback)] {
+            assert!(metainfo::magnet_key(&magnet, scope).is_err());
+        }
     }
     Ok(())
 }
@@ -127,7 +129,7 @@ fn v1_counts_blocks_per_piece_and_limits_the_librqbit_empty_hash_exception() {
     ));
 }
 
-fn open(home: &Path) -> Result<Engine> {
+pub(super) fn open(home: &Path) -> Result<Engine> {
     let mut queue = Queue::open(home.join("queue.db"))?;
     let mut settings = queue.settings().clone();
     settings.auto_start = false;
@@ -140,7 +142,7 @@ fn open(home: &Path) -> Result<Engine> {
     )
 }
 
-async fn audit(engine: &mut Engine, key: &str) -> Result<()> {
+pub(super) async fn audit(engine: &mut Engine, key: &str) -> Result<()> {
     engine.verify(key.to_owned()).await?;
     tokio::time::timeout(Duration::from_secs(8), async {
         while engine.checking(key) {

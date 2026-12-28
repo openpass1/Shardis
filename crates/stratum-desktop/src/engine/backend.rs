@@ -99,7 +99,7 @@ impl Backend {
             return Ok(());
         }
         if meta.is_v2() {
-            bail!("Для раздачи v2 выберите движок Shardis");
+            bail!("Для v2 и гибридных раздач выберите движок Shardis");
         }
         if meta.private {
             bail!("Для приватной раздачи выберите движок Shardis");
@@ -107,12 +107,15 @@ impl Backend {
         Ok(())
     }
 
-    pub(super) fn validate(&self, meta: &Meta, bytes: &[u8]) -> Result<()> {
+    pub(super) fn validate(&self, meta: &Meta, bytes: &[u8]) -> Result<Option<[u8; 20]>> {
         self.check_format(meta)?;
         if let Self::Shardis(session) = self {
-            shardis::validated(meta, bytes, session.scope)?;
+            let torrent = shardis::validated(meta, bytes, session.scope)?;
+            if torrent.info.is_hybrid() {
+                return Ok(Some(torrent.hash));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub async fn open(choice: EngineKind, profile: &Path, local: bool) -> Result<Self> {

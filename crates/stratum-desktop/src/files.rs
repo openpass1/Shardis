@@ -27,7 +27,23 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use stratum_core::Torrent;
 
-use crate::metainfo::{Meta, Preview, metadata_digest, private_digest};
+use crate::metainfo::{Meta, Preview, cache_binding, metadata_digest};
+
+// File errors reach both the persistent queue status and the local log.
+// Private cache names contain swarm IDs, including the parent of scratch files.
+fn display_path(path: &Path) -> std::path::Display<'_> {
+    if path.iter().any(|part| {
+        part.to_str().is_some_and(|name| {
+            name.ends_with(".private.torrent")
+                || name.ends_with(".private.targets")
+                || name.ends_with(".private.parts")
+        })
+    }) {
+        Path::new("[кэш приватной раздачи]").display()
+    } else {
+        path.display()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
@@ -48,7 +64,7 @@ impl Stamp {
         ensure!(
             self.same_file(&current) && required_size.is_none_or(|size| current.size == size),
             "Файл изменился во время загрузки — {}",
-            path.display()
+            display_path(path)
         );
         *self = current;
         Ok(reader)
@@ -87,7 +103,7 @@ pub(crate) fn read_stamp(
     ensure!(
         links == 1,
         "У файла несколько жёстких ссылок. Выберите другую папку для {}",
-        path.display()
+        display_path(path)
     );
     Ok(Stamp {
         identity,
@@ -102,7 +118,7 @@ fn attributes(path: &Path) -> Result<Option<fs::Metadata>> {
         Ok(attr) => attr,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(e).with_context(|| format!("Не удалось проверить {}", path.display()));
+            return Err(e).with_context(|| format!("Не удалось проверить {}", display_path(path)));
         }
     };
     #[cfg(windows)]
@@ -129,7 +145,11 @@ fn check_directory(root: &Path) -> Result<()> {
             continue;
         }
         if let Some(attr) = attributes(&path)? {
-            ensure!(attr.is_dir(), "Вместо папки найден файл {}", path.display());
+            ensure!(
+                attr.is_dir(),
+                "Вместо папки найден файл {}",
+                display_path(&path)
+            );
         } else {
             break;
         }
@@ -145,7 +165,7 @@ pub(crate) fn inspect_file(path: &Path) -> Result<Option<Stamp>> {
     ensure!(
         attr.is_file(),
         "Вместо файла найдена папка или устройство {}",
-        path.display()
+        display_path(path)
     );
     Ok(Some(read_stamp(path, &attr, None)?))
 }
@@ -175,7 +195,7 @@ pub fn check_source(t: &Torrent, cache: &Path) -> Result<()> {
             && path.parent() == Some(cache)
             && (legacy(t)
                 || path == cache.join(format!("{}.v2.torrent", t.key))
-                || private_digest(t).is_some()),
+                || cache_binding(t).is_some()),
         "Неверная папка метаданных"
     );
     check_directory(cache)?;
@@ -215,20 +235,33 @@ fn validate_files(meta: &Meta, files: &mut Vec<u32>) -> Result<()> {
 
 fn cache_path(preview: &Preview, cache: &Path) -> Result<PathBuf> {
     let key = &preview.meta.key;
-    if !preview.meta.private {
+    if !preview.meta.private && preview.hybrid_btih.is_none() {
         return Ok(cache.join(format!("{key}.v2.torrent")));
     }
     // A previous attempt can leave any subset of these three paths behind.
     // Treat even dangling links as occupied without following them.
     check_directory(cache)?;
-    let digest = metadata_digest(&preview.bytes);
+    let mut stem = key.clone();
+    if let Some(btih) = preview.hybrid_btih {
+        stem.push_str(&format!(
+            ".{}.hybrid",
+            data_encoding::HEXLOWER.encode(&btih)
+        ));
+    }
+    let marker = if preview.meta.private {
+        stem.push('.');
+        stem.push_str(&metadata_digest(&preview.bytes));
+        ".private"
+    } else {
+        ""
+    };
     'candidate: for index in 0..=u16::MAX {
         let suffix = if index == 0 {
             String::new()
         } else {
             format!(".{index}")
         };
-        let path = cache.join(format!("{key}.{digest}{suffix}.private.torrent"));
+        let path = cache.join(format!("{stem}{suffix}{marker}.torrent"));
         for ext in ["torrent", "targets", "parts"] {
             match path.with_extension(ext).symlink_metadata() {
                 Ok(_) => continue 'candidate,
@@ -238,7 +271,7 @@ fn cache_path(preview: &Preview, cache: &Path) -> Result<PathBuf> {
         }
         return Ok(path);
     }
-    bail!("Нет свободного имени для метаданных приватной раздачи")
+    bail!("Нет свободного имени для метаданных раздачи")
 }
 
 /// Snapshot of the *specific* files to which an overwrite prompt applies.
@@ -360,7 +393,7 @@ impl Plan {
             };
             ownership.files.insert(f.id, stamp);
         }
-        if preview.meta.private {
+        if preview.meta.private || preview.hybrid_btih.is_some() {
             // Reserve the scratch directory exclusively too. A directory
             // created after the preflight cannot supply someone else's data.
             let scratch = source.with_extension("parts");
@@ -381,12 +414,29 @@ impl Plan {
 
 fn create_new(path: &Path) -> Result<Stamp> {
     let file = fs::File::create_new(path)
-        .with_context(|| format!("Не удалось создать {}", path.display()))?;
+        .with_context(|| format!("Не удалось создать {}", display_path(path)))?;
     drop(file);
     inspect_file(path)?.context("Созданный файл недоступен")
 }
 
+// tempfile calls MoveFileExW directly. Use an extended-length path for both
+// sides of a long rename, without changing the durable queue's source path.
+fn publication_path(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if path.as_os_str().encode_wide().count() >= 248 {
+            let parent = path.parent().context("Нет папки метаданных")?;
+            check_directory(parent)?;
+            let name = path.file_name().context("Нет имени файла метаданных")?;
+            return Ok(std::borrow::Cow::Owned(parent.canonicalize()?.join(name)));
+        }
+    }
+    Ok(std::borrow::Cow::Borrowed(path))
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = publication_path(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("Нет папки метаданных")?)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -402,11 +452,12 @@ pub struct Reservations {
 }
 
 impl Reservations {
-    // Track both private cache files until SQLite commits the job. A failed
+    // Track both cache files until SQLite commits the job. A failed
     // second write or a queue rollback must not leave the passkey behind.
     fn write_new(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let target = publication_path(path)?;
         let mut tmp =
-            tempfile::NamedTempFile::new_in(path.parent().context("Нет папки метаданных")?)?;
+            tempfile::NamedTempFile::new_in(target.parent().context("Нет папки метаданных")?)?;
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
         // Keep a reader on the original object through the rename. Closing
@@ -421,7 +472,7 @@ impl Reservations {
             written.same_file(&before) && before.size == bytes.len() as u64,
             "Временный файл метаданных изменился"
         );
-        tmp.persist_noclobber(path).map_err(|e| e.error)?;
+        tmp.persist_noclobber(target).map_err(|e| e.error)?;
         // Keep a rollback entry even if querying the published handle fails.
         self.created.push((path.to_owned(), before.clone()));
         let stamp = read_stamp(path, &reader.metadata()?, Some(&reader))?;
@@ -887,7 +938,7 @@ impl TorrentStorage for CheckedStorage {
 }
 
 pub fn forget(cache: &Path, t: &Torrent, meta: Option<&Meta>) {
-    if check_source(t, cache).is_err() || (private_digest(t).is_some() && Meta::load(t).is_err()) {
+    if check_source(t, cache).is_err() || (cache_binding(t).is_some() && Meta::load(t).is_err()) {
         return;
     }
     let path = Path::new(&t.source);
@@ -913,6 +964,7 @@ mod tests {
     pub(super) fn preview() -> Preview {
         Preview {
             bytes: vec![],
+            hybrid_btih: None,
             peers: vec![],
             selected: vec![0, 1],
             meta: Meta {
