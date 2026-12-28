@@ -141,7 +141,14 @@ impl<'a> Session<'a> {
             .as_ref()
             .filter(|d| d.active())
             .map_or(&[][..], |d| d.addresses.as_slice());
-        super::extend_candidates(&self.network, &mut self.stats.addresses, list, 8, deferred);
+        super::extend_candidates(
+            meta,
+            &self.network,
+            &mut self.stats.addresses,
+            list,
+            8,
+            deferred,
+        );
         self.stats.by_peer.resize(self.stats.addresses.len(), 0);
         for id in start..self.stats.addresses.len() {
             self.attach(self.stats.addresses[id], meta, sender);
@@ -228,7 +235,7 @@ impl<'a> Session<'a> {
                     .iter()
                     .any(|&used| self.network.scope.same_peer(used, addr))
             });
-            super::extend_candidates(&self.network, &mut replacements, offers, 8, &[]);
+            super::extend_candidates(meta, &self.network, &mut replacements, offers, 8, &[]);
             failures = if self.remaining < before {
                 1
             } else {
@@ -258,6 +265,7 @@ impl<'a> Session<'a> {
                     // Recheck policy after waiting, before using the offer.
                     if self.deferred.is_none() && !replacements.is_empty() {
                         super::extend_candidates(
+                            meta,
                             &self.network,
                             &mut unique,
                             std::mem::take(&mut replacements),
@@ -269,6 +277,7 @@ impl<'a> Session<'a> {
                         }
                     }
                     super::extend_candidates(
+                        meta,
                         &self.network,
                         &mut unique,
                         monitor.candidates(),
@@ -277,6 +286,7 @@ impl<'a> Session<'a> {
                     );
                 } else if self.deferred.is_none() {
                     super::extend_candidates(
+                        meta,
                         &self.network,
                         &mut unique,
                         monitor.fresh_candidates(),
@@ -449,6 +459,7 @@ impl<'a> Session<'a> {
                     exclude.extend_from_slice(&d.addresses);
                 }
                 super::extend_candidates(
+                    meta,
                     &self.network,
                     &mut replacements,
                     monitor.replacement_candidates(&exclude, 8),

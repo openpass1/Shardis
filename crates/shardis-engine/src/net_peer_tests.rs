@@ -1,6 +1,12 @@
-use super::super::{Event, Network, V1, spawn};
-use super::{PeerTransport, Scope, start};
-use std::io::{self, ErrorKind};
+use super::super::{Block, Command, Event, Network, V1, codec, spawn};
+use super::{PeerTransport, Policy, Scope, start};
+use std::{
+    io::{self, ErrorKind},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
@@ -21,7 +27,13 @@ async fn checks_scope_before_either_transport() {
             ),
             (Scope::Loopback, "127.0.0.1:0", ErrorKind::InvalidInput),
         ] {
-            let result = start(scope, policy, address.parse().unwrap(), &[0; 68]).await;
+            let network = Network {
+                scope,
+                transport: policy,
+                ..Default::default()
+            };
+            let policy = Policy::new(&network, address.parse().unwrap(), None);
+            let result = start(&policy, &[0; 68]).await;
             assert!(matches!(result, Err(e) if e.kind() == kind));
         }
     }
@@ -37,6 +49,111 @@ async fn paired_ports() -> io::Result<(TcpListener, UdpSocket)> {
         }
     }
     Err(ErrorKind::AddrInUse.into())
+}
+
+struct Authorized(AtomicBool);
+
+impl crate::network::Monitor for Authorized {
+    fn allows_private_session(&self) -> bool {
+        true
+    }
+    fn allows_private_peer(&self, _: std::net::SocketAddr) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[tokio::test]
+async fn private_peer_is_checked_before_tcp_and_again_before_utp_fallback() -> io::Result<()> {
+    timeout(Duration::from_secs(5), async {
+        for allowed in [false, true] {
+            let (tcp, udp) = paired_ports().await?;
+            let address = tcp.local_addr()?;
+            let authorized = Arc::new(Authorized(AtomicBool::new(allowed)));
+            let network = Network {
+                transport: PeerTransport::TcpThenUtp,
+                monitor: Some(authorized.clone()),
+                ..Default::default()
+            };
+            let mut meta = V1::new([3; 20], 1, 16384, &[[1; 20]])?;
+            meta.private_scope = Some(Scope::Loopback);
+            let (sender, mut events) = mpsc::channel(1);
+            let (_commands, task) = spawn(1, address, &meta, sender, &network);
+            if allowed {
+                let (mut peer, _) = tcp.accept().await?;
+                let mut hello = [0; 68];
+                peer.read_exact(&mut hello).await?;
+                assert_eq!(hello[20..28], [0; 8]); // no extension or DHT negotiation
+                assert_eq!(hello[28..48], [3; 20]);
+                authorized.0.store(false, Ordering::Release);
+                peer.shutdown().await?;
+            }
+            assert!(matches!(events.recv().await, Some((1, Event::Closed(e)))
+                if e.kind() == ErrorKind::PermissionDenied));
+            task.await?;
+            assert_eq!(
+                tcp.into_std()?.accept().unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                udp.into_std()?.recv_from(&mut [0; 128]).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn private_revocation_during_handshake_or_before_a_command_stops_writes() -> io::Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let block = Block {
+            index: 0,
+            begin: 0,
+            len: 1,
+        };
+        for command in [
+            None,
+            Some(Command::Request(block)),
+            Some(Command::Cancel(block)),
+            Some(Command::Have(0)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let allowed = Arc::new(Authorized(AtomicBool::new(true)));
+            let network = Network {
+                monitor: Some(allowed.clone()),
+                peer_id: Some([5; 20]),
+                ..Default::default()
+            };
+            let mut meta = V1::new([3; 20], 1, 16384, &[[1; 20]])?;
+            meta.private_scope = Some(Scope::Loopback);
+            let (sender, mut events) = mpsc::channel(1);
+            let (commands, task) = spawn(1, listener.local_addr()?, &meta, sender, &network);
+            let (mut peer, _) = listener.accept().await?;
+            let mut hello = [0; 68];
+            peer.read_exact(&mut hello).await?;
+            hello[48..].fill(42);
+            peer.write_all(&hello[..1]).await?;
+            if command.is_none() {
+                allowed.0.store(false, Ordering::Release);
+            }
+            peer.write_all(&hello[1..]).await?;
+            if let Some(command) = command {
+                let mut interested = [0; 5];
+                peer.read_exact(&mut interested).await?;
+                assert_eq!(&interested, codec::INTERESTED);
+                assert!(matches!(events.recv().await, Some((1, Event::Connected))));
+                allowed.0.store(false, Ordering::Release);
+                commands.send(command).await.unwrap();
+            }
+            assert!(matches!(events.recv().await, Some((1, Event::Closed(e)))
+                if e.kind() == ErrorKind::PermissionDenied));
+            task.await?;
+            assert_eq!(peer.read(&mut [0]).await?, 0);
+        }
+        Ok(())
+    })
+    .await?
 }
 
 async fn tcp_handshake(valid_bytes: usize, wrong_hash: bool) -> io::Result<()> {
@@ -131,6 +248,32 @@ async fn closing_swarm_during_syn_releases_udp_socket() -> io::Result<()> {
         cancel_syn(PeerTransport::Utp, false).await?;
         cancel_syn(PeerTransport::TcpThenUtp, true).await?;
         cancel_syn(PeerTransport::TcpThenUtp, false).await
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn private_peers_without_a_listener_can_still_dial_an_isolated_socket() -> io::Result<()> {
+    timeout(Duration::from_secs(5), async {
+        let network = Network {
+            transport: PeerTransport::Utp,
+            monitor: Some(Arc::new(Authorized(AtomicBool::new(true)))),
+            ..Default::default()
+        };
+        let mut meta = V1::new([3; 20], 1, 16384, &[[1; 20]])?;
+        meta.private_scope = Some(Scope::Loopback);
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let sink = UdpSocket::bind(bind).await?;
+            let (sender, events) = mpsc::channel(1);
+            let (_commands, task) = spawn(1, sink.local_addr()?, &meta, sender, &network);
+            let mut syn = [0; 128];
+            let (_, local) = sink.recv_from(&mut syn).await?;
+            assert_eq!(syn[0], 0x41);
+            assert_eq!(local.ip(), sink.local_addr()?.ip());
+            drop(events);
+            task.await?;
+        }
+        Ok(())
     })
     .await?
 }

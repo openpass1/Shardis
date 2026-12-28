@@ -162,6 +162,7 @@ fn rejects_truncated_wrong_action_and_oversized_replies_without_echoing_errors()
         })
         .expect_err("bad reply accepted");
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(shardis_engine::tracker::is_rejection(&error), action == 3);
         let message = format!("{error} {error:?}");
         assert!(!message.contains("secret"));
         assert!(!message.contains("private-key"));

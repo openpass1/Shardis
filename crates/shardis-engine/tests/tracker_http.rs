@@ -145,11 +145,16 @@ fn redirects_status_and_remote_errors_do_not_leak_secrets() -> io::Result<()> {
             target.local_addr()?
         )
         .into_bytes(),
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\n\r\nprivate".to_vec(),
         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\n\r\nprivate".to_vec(),
         ok(b"d14:failure reason7:privatee"),
     ] {
         let error = exchange(&request, &response, LIMIT)?.1.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            shardis_engine::tracker::is_rejection(&error),
+            !response.starts_with(b"HTTP/1.1 302")
+        );
         assert!(!format!("{error:?}").contains("private"));
     }
     assert_eq!(target.accept().unwrap_err().kind(), ErrorKind::WouldBlock);

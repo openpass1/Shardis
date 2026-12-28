@@ -1,4 +1,5 @@
-//! IPv4 µTP uploads. The listener drives the UDP dispatcher on Tokio.
+//! IPv4 µTP uploads and private connections on the announced UDP port.
+//! The listener drives the UDP dispatcher on Tokio.
 //! Only the existing per-peer upload worker may block on a stream.
 use std::{
     io::{self, ErrorKind},
@@ -6,14 +7,14 @@ use std::{
     num::NonZeroUsize,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use librqbit_dualstack_sockets::{BindOpts, UdpSocket};
-use librqbit_utp::{SocketOpts, UtpSocketUdp, UtpStream};
+use librqbit_utp::{AddressFilter, SocketOpts, UtpSocketUdp, UtpStream};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     runtime::Handle,
@@ -23,7 +24,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::codec;
-use crate::network::Scope;
+use crate::network::{Monitor, Network, Scope};
 
 pub(super) fn options(capacity: usize) -> SocketOpts {
     SocketOpts {
@@ -39,11 +40,59 @@ pub(super) fn options(capacity: usize) -> SocketOpts {
 
 type Accept = Pin<Box<dyn Future<Output = librqbit_utp::Result<UtpStream>> + Send>>;
 
+/// Outbound access to one private listener. Safe to keep in its monitor.
+/// Neither the monitor nor the UDP dispatcher is kept alive by this handle.
+#[derive(Clone)]
+pub struct PrivateConnector {
+    socket: Weak<UtpSocketUdp>,
+    owner: Weak<dyn Monitor>,
+    scope: Scope,
+    cancel: CancellationToken,
+}
+
+impl PrivateConnector {
+    /// A stopped listener cannot service future dials on the shared port.
+    pub fn is_closed(&self) -> bool {
+        self.cancel.is_cancelled() || self.socket.strong_count() == 0
+    }
+
+    pub(super) async fn connect(
+        &self,
+        network: &Network,
+        remote: SocketAddr,
+    ) -> io::Result<(UtpStream, SocketAddr)> {
+        if !remote.is_ipv4()
+            || self.scope != network.scope
+            || !network
+                .monitor
+                .as_ref()
+                .is_some_and(|m| Weak::ptr_eq(&self.owner, &Arc::downgrade(m)))
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        network.check_peer(Some(self.scope), remote)?;
+        let socket = self.socket.upgrade().ok_or(ErrorKind::ConnectionAborted)?;
+        // The listener's public bind is intentionally wildcard. Never call
+        // connect() on the OS socket: the dispatcher must retain all peers.
+        let local = socket.bind_addr();
+        if remote == local {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let stream = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(ErrorKind::ConnectionAborted.into()),
+            result = socket.connect(remote) => result.map_err(io::Error::other)?,
+        };
+        Ok((stream, local))
+    }
+}
+
 /// Bind in an active Tokio runtime with I/O and timers enabled. Keep the
 /// runtime running until all peer workers finish. Dropping the listener
 /// cancels its dispatcher and interrupts every peer waiting for I/O.
 pub struct UtpListener {
     socket: Arc<UtpSocketUdp>,
+    private: Option<PrivateConnector>,
     pending: Option<Accept>,
     handshakes: JoinSet<io::Result<(UtpStream, [u8; 68])>>,
     capacity: usize,
@@ -56,9 +105,32 @@ impl UtpListener {
     /// The desktop binds to the port of the existing IPv4 TCP listener.
     /// Check both the bind and the source of every incoming datagram.
     pub fn bind(address: SocketAddr, scope: Scope, capacity: usize) -> io::Result<Self> {
-        let (ip, allowed): (_, fn(SocketAddr) -> bool) = match scope {
-            Scope::Loopback => (Ipv4Addr::LOCALHOST, |a| Scope::Loopback.allows(a)),
-            Scope::Public => (Ipv4Addr::UNSPECIFIED, |a| Scope::Public.allows(a)),
+        Self::listen(address, scope, capacity, None)
+    }
+
+    /// Require permission even for SYN-ACK. An empty address set is normal
+    /// until the first successful announce to the private tracker.
+    pub fn bind_private(
+        address: SocketAddr,
+        scope: Scope,
+        capacity: usize,
+        peers: Arc<dyn Monitor>,
+    ) -> io::Result<Self> {
+        if !peers.allows_private_session() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Self::listen(address, scope, capacity, Some(peers))
+    }
+
+    fn listen(
+        address: SocketAddr,
+        scope: Scope,
+        capacity: usize,
+        peers: Option<Arc<dyn Monitor>>,
+    ) -> io::Result<Self> {
+        let ip = match scope {
+            Scope::Loopback => Ipv4Addr::LOCALHOST,
+            Scope::Public => Ipv4Addr::UNSPECIFIED,
         };
         if address.ip() != ip {
             return Err(ErrorKind::PermissionDenied.into());
@@ -79,14 +151,32 @@ impl UtpListener {
         if actual.ip() != ip || (address.port() != 0 && actual != address) {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        let owner = peers.as_ref().map(Arc::downgrade);
         let opts = SocketOpts {
-            accept_from: Some(allowed),
-            ..options(capacity)
+            accept_from: Some(AddressFilter::new(move |a| {
+                scope.allows(a)
+                    && peers
+                        .as_ref()
+                        .is_none_or(|p| p.allows_private_session() && p.allows_private_peer(a))
+            })),
+            // Neither direction can consume the other's slots.
+            outgoing_slots: owner.as_ref().and_then(|_| NonZeroUsize::new(capacity)),
+            ..options(if owner.is_some() {
+                capacity * 2
+            } else {
+                capacity
+            })
         };
         let cancel = opts.cancellation_token.clone();
         let socket =
             UtpSocketUdp::new_with_opts(udp, Default::default(), opts).map_err(io::Error::other)?;
         Ok(Self {
+            private: owner.map(|owner| PrivateConnector {
+                socket: Arc::downgrade(&socket),
+                owner,
+                scope,
+                cancel: cancel.clone(),
+            }),
             socket,
             pending: None,
             handshakes: JoinSet::new(),
@@ -99,6 +189,11 @@ impl UtpListener {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.socket.bind_addr()
+    }
+
+    /// Only private listeners may supply a connector to their own monitor.
+    pub fn private_connector(&self) -> Option<PrivateConnector> {
+        self.private.clone()
     }
 
     /// Cancellation safe. TCP accepts and housekeeping ticks must not

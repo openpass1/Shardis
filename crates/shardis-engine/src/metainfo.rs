@@ -10,6 +10,7 @@ use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
 use crate::{
     bencode::{self, Value},
+    network::Scope,
     wire::V1,
 };
 
@@ -27,6 +28,7 @@ pub struct FileSpec {
 #[derive(Debug)]
 pub struct Info {
     hash: [u8; 20],
+    private_scope: Option<Scope>,
     name: String,
     files: Vec<FileSpec>,
     length: u64,
@@ -42,6 +44,10 @@ impl Info {
     /// `raw` is the complete, original bencoded info dictionary. Hash these
     /// exact bytes before interpreting fields, including any unknown keys.
     pub fn parse(expected: [u8; 20], raw: &[u8]) -> io::Result<Self> {
+        Self::parse_info(expected, raw, None)
+    }
+
+    fn parse_info(expected: [u8; 20], raw: &[u8], session: Option<Scope>) -> io::Result<Self> {
         if raw.len() > bencode::MAX_BYTES {
             return Err(invalid("metadata exceeds 2 MiB"));
         }
@@ -49,11 +55,14 @@ impl Info {
             return Err(invalid("metadata does not match the requested info hash"));
         }
         let info = bencode::parse(raw)?;
-        if let Some(private) = info.get(b"private")
-            && private.int() != Some(0)
-        {
-            return Err(invalid("private torrents are unsupported"));
-        }
+        let private_scope = match info.get(b"private") {
+            None | Some(Value::Int(0)) => None,
+            Some(Value::Int(1)) => Some(
+                session
+                    .ok_or_else(|| invalid("private torrents require a tracker-only session"))?,
+            ),
+            Some(_) => return Err(invalid("invalid private flag")),
+        };
         if info.get(b"meta version").is_some()
             || info.get(b"file tree").is_some()
             || info.get(b"piece layers").is_some()
@@ -114,6 +123,7 @@ impl Info {
             .map_err(|_| invalid("invalid v1 piece geometry"))?;
         Ok(Self {
             hash: expected,
+            private_scope,
             name,
             files,
             length,
@@ -123,7 +133,13 @@ impl Info {
     }
 
     pub fn torrent(&self) -> io::Result<V1<'_>> {
-        V1::new(self.hash, self.length, self.piece_size, &self.hashes)
+        let mut meta = V1::new(self.hash, self.length, self.piece_size, &self.hashes)?;
+        meta.private_scope = self.private_scope;
+        Ok(meta)
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private_scope.is_some()
     }
 
     pub fn length(&self) -> u64 {

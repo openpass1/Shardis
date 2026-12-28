@@ -198,8 +198,22 @@ impl Scope {
     }
 }
 
-/// Called by the coordinator. Keep callbacks short and never perform disk I/O.
+/// Called by the coordinator. Private admission checks also run on network
+/// and upload workers. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
+    /// Opt in only for a session using one private tracker and no public discovery.
+    fn allows_private_session(&self) -> bool {
+        false
+    }
+    /// Rechecked before each transport attempt and incoming BitTorrent reply.
+    /// Only authorize endpoints learned from the session's private tracker.
+    fn allows_private_peer(&self, _address: SocketAddr) -> bool {
+        false
+    }
+    /// Share the IPv4 UDP port announced by this private session, when bound.
+    fn private_connector(&self) -> Option<crate::wire::PrivateConnector> {
+        None
+    }
     /// Share a single buffer budget across all transfers in a client session.
     /// Return the same instance throughout a transfer, including reconnects.
     fn memory_budget(&self) -> Option<&crate::wire::MemoryBudget> {
@@ -311,6 +325,25 @@ pub struct Network {
     pub pex: bool,
     pub peer_id: Option<[u8; 20]>,
     pub monitor: Option<Arc<dyn Monitor>>,
+}
+
+impl Network {
+    pub(crate) fn private_session(&self, scope: Scope) -> io::Result<&dyn Monitor> {
+        self.monitor
+            .as_deref()
+            .filter(|m| self.scope == scope && !self.pex && m.allows_private_session())
+            .ok_or_else(denied)
+    }
+
+    pub(crate) fn check_peer(&self, private: Option<Scope>, addr: SocketAddr) -> io::Result<()> {
+        self.scope.check(addr)?;
+        if let Some(scope) = private
+            && !self.private_session(scope)?.allows_private_peer(addr)
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for Network {

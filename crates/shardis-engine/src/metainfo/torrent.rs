@@ -1,11 +1,15 @@
-//! Parse the public tracker lists without re-encoding the info dictionary.
+//! Parse tracker lists without re-encoding the info dictionary.
 use std::{io, str};
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use url::Url;
 
 use super::{Info, invalid};
-use crate::bencode::{self, Value};
+use crate::{
+    bencode::{self, Value},
+    network::Scope,
+    tracker,
+};
 
 pub struct TorrentFile {
     pub info: Info,
@@ -15,8 +19,18 @@ pub struct TorrentFile {
 
 impl TorrentFile {
     /// Validate the complete original bytes before trusting any tracker.
-    /// Tracker addresses are checked against the selected scope at use time.
+    /// Public torrents only. Tracker scope is checked at announce time.
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
+        Self::parse_file(bytes, None)
+    }
+
+    /// Admit a private v1 file only with a complete, validated tracker list.
+    /// This does no DNS or I/O. Use a single tracker per private session.
+    pub fn parse_for_session(bytes: &[u8], scope: Scope) -> io::Result<Self> {
+        Self::parse_file(bytes, Some(scope))
+    }
+
+    fn parse_file(bytes: &[u8], session: Option<Scope>) -> io::Result<Self> {
         let fields = bencode::parse(bytes)?;
         if !matches!(&fields, Value::Dict(_)) {
             return Err(invalid("expected torrent dictionary"));
@@ -38,7 +52,14 @@ impl TorrentFile {
             .as_ref()
             .try_into()
             .unwrap();
-        let info = Info::parse(hash, info_bytes)?;
+        let info = Info::parse_info(hash, info_bytes, session)?;
+        if let Some(scope) = info.private_scope {
+            return Ok(Self {
+                info,
+                hash,
+                trackers: private_trackers(&fields, scope)?,
+            });
+        }
         let mut trackers = Vec::new();
         let add = |trackers: &mut Vec<Url>, value: &Value<'_>| {
             if trackers.len() >= 32 {
@@ -106,6 +127,59 @@ impl TorrentFile {
         }
         Ok(data)
     }
+}
+
+// BEP 12 makes announce-list authoritative. Never skip a malformed entry,
+// replace a failed list with announce, or disclose tracker credentials.
+fn private_trackers(fields: &Value<'_>, scope: Scope) -> io::Result<Vec<Url>> {
+    let bad = || invalid("invalid private tracker list");
+    let mut trackers = Vec::new();
+    let mut count = 0;
+    let mut add = |value: &Value<'_>| -> io::Result<()> {
+        count += 1;
+        if count > 32 {
+            return Err(bad());
+        }
+        let raw = value.bytes().filter(|s| s.len() <= 2048).ok_or_else(bad)?;
+        let raw = str::from_utf8(raw).map_err(|_| bad())?;
+        // Url::parse otherwise repairs missing slashes and strips controls.
+        let (_, rest) = raw.split_once(':').ok_or_else(bad)?;
+        let rest = rest.strip_prefix("//").ok_or_else(bad)?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.ends_with(':')
+            || raw
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+            || !tracker::valid_escapes(raw)
+        {
+            return Err(bad());
+        }
+        let url = Url::parse(raw).map_err(|_| bad())?;
+        tracker::validate_in(scope, &url).map_err(|_| bad())?;
+        if !trackers.contains(&url) {
+            trackers.push(url);
+        }
+        Ok(())
+    };
+    if let Some(tiers) = fields.get(b"announce-list") {
+        for tier in tiers.list().ok_or_else(bad)? {
+            for url in tier
+                .list()
+                .filter(|urls| !urls.is_empty())
+                .ok_or_else(bad)?
+            {
+                add(url)?;
+            }
+        }
+    } else {
+        add(fields.get(b"announce").ok_or_else(bad)?)?;
+    }
+    if trackers.is_empty() {
+        return Err(bad());
+    }
+    Ok(trackers)
 }
 
 #[cfg(test)]
