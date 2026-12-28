@@ -2,7 +2,7 @@
 //! a piece, but each new copy must be verified before sending any block.
 
 use std::{
-    io,
+    io::{self, Write},
     net::{SocketAddr, TcpStream},
     sync::{
         Arc,
@@ -15,7 +15,7 @@ use super::{FileIo, Layout, Part, Progress, Storage, SwarmOptions, SwarmStats, V
 use crate::{
     network::Scope,
     wire::{
-        Availability, PieceLog, UploadEvent,
+        Availability, MemoryBudget, PieceLog, UploadEvent,
         codec::{self, Connection},
     },
 };
@@ -47,6 +47,7 @@ pub struct DiskVerified<'a> {
 #[derive(Debug)]
 pub(super) struct Uploader<'a> {
     meta: V1<'a>,
+    memory: Option<MemoryBudget>,
     scope: Scope,
     peer_id: Option<[u8; 20]>,
     timeout: Duration,
@@ -102,8 +103,10 @@ impl DiskVerified<'_> {
     }
 
     /// Reserve bandwidth per validated block. No handle is held during
-    /// pacing or socket I/O. Consecutive requests for the same piece use
-    /// its immutable checked copy even if the original changes meanwhile.
+    /// pacing or socket I/O. By default, consecutive requests on this
+    /// connection for the same piece use its immutable checked copy even if
+    /// the original changes. A shared [memory budget](crate::network::Monitor::memory_budget)
+    /// can evict that copy. Every replacement is rechecked in full.
     pub fn serve_one_paced(
         &self,
         stream: TcpStream,
@@ -178,6 +181,12 @@ impl<'a> Uploader<'a> {
     pub(super) fn new(meta: V1<'a>, options: &SwarmOptions) -> Self {
         Self {
             meta,
+            memory: options
+                .network
+                .monitor
+                .as_ref()
+                .and_then(|monitor| monitor.memory_budget())
+                .cloned(),
             scope: options.network.scope,
             peer_id: options.network.peer_id,
             timeout: codec::TRANSFER_LIMIT,
@@ -193,8 +202,6 @@ impl<'a> Uploader<'a> {
         mut reserve: impl FnMut(u32) -> io::Result<()>,
         observe: impl FnMut(UploadEvent),
     ) -> io::Result<u64> {
-        let mut cached = None;
-        let mut piece = Vec::new();
         let peer = Connection::accept(
             stream,
             &self.meta,
@@ -203,22 +210,28 @@ impl<'a> Uploader<'a> {
             self.peer_id,
             self.stop.clone(),
         )?;
+        // A new connection must recheck the source, even if another peer
+        // just requested the same range from this torrent.
+        let mut cache = self.memory.clone().unwrap_or_default().cache();
         self.meta.serve(peer, availability, observe, |peer, block| {
-            if cached != Some(block.index) {
+            let frame = {
                 let size = self.meta.piece_len(block.index)? as usize;
-                // Going from a short final piece to a full one must not
-                // double a nearly full buffer for every incoming connection.
-                piece.reserve_exact(size.saturating_sub(piece.len()));
-                piece.resize(size, 0);
-                load(self.meta.piece_offset(block.index), &mut piece).map_err(source_error)?;
-                if !self.meta.matches(block.index, &piece) {
-                    return Err(source_error(invalid("seed piece checksum mismatch")));
+                let mut piece = cache.acquire(size, || peer.check())?;
+                if piece.verified() != Some(block.index) {
+                    load(self.meta.piece_offset(block.index), &mut piece).map_err(source_error)?;
+                    if !self.meta.matches(block.index, &piece) {
+                        return Err(source_error(invalid("seed piece checksum mismatch")));
+                    }
+                    piece.mark_verified(block.index);
                 }
-                cached = Some(block.index);
-            }
-            let begin = block.begin as usize;
+                let begin = block.begin as usize;
+                codec::piece(block, &piece[begin..begin + block.len as usize])
+            };
+            // Only the single block frame survives pacing and slow writes.
+            // Other jobs can evict the cached piece during either wait.
+            peer.check()?;
             reserve(block.len)?;
-            peer.send_block(block, &piece[begin..begin + block.len as usize])
+            peer.write_all(&frame)
         })
     }
 }
@@ -338,10 +351,154 @@ mod tests {
     }
 
     fn fixture() -> io::Result<TorrentFile> {
+        fixture_with(b"abc")
+    }
+
+    fn fixture_with(data: &[u8; 3]) -> io::Result<TorrentFile> {
         let mut bytes = b"d4:infod6:lengthi3e4:name3:abc12:piece lengthi16384e6:pieces20:".to_vec();
-        bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
+        bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, data).as_ref());
         bytes.extend_from_slice(b"ee");
         TorrentFile::parse(&bytes)
+    }
+
+    struct Shared(MemoryBudget);
+    impl crate::network::Monitor for Shared {
+        fn memory_budget(&self) -> Option<&MemoryBudget> {
+            Some(&self.0)
+        }
+    }
+
+    // Queue the complete conversation so the second seed can run
+    // synchronously inside the first peer's bandwidth callback.
+    fn requests(meta: &V1<'_>, count: usize) -> io::Result<(TcpStream, TcpStream)> {
+        let timeout = Duration::from_secs(5);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut peer = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
+        let (socket, _) = listener.accept()?;
+        peer.set_read_timeout(Some(timeout))?;
+        peer.set_write_timeout(Some(timeout))?;
+        peer.write_all(&codec::Geometry::from(meta).handshake(Some([42; 20]))?)?;
+        peer.write_all(codec::INTERESTED)?;
+        for _ in 0..count {
+            peer.write_all(&codec::request(Block {
+                index: 0,
+                begin: 0,
+                len: 1,
+            }))?;
+        }
+        peer.shutdown(Shutdown::Write)?;
+        Ok((peer, socket))
+    }
+
+    #[test]
+    fn disk_seed_shares_piece_memory_only_with_an_explicit_budget() -> io::Result<()> {
+        use std::fs;
+
+        let torrent = fixture()?;
+        let meta = torrent.info.torrent()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("seed");
+        let open = || -> io::Result<_> {
+            Ok(vec![Part {
+                file: fs::File::open(&path)?,
+                len: 3,
+                selected: true,
+            }])
+        };
+        for shared in [false, true] {
+            fs::write(&path, b"abc")?;
+            let mut options = SwarmOptions::default();
+            if shared {
+                options.network.monitor = Some(Arc::new(Shared(MemoryBudget::for_test(3, 1))));
+            }
+            let seed = meta
+                .download_to_disk(&[], open()?, &options)?
+                .verified
+                .with_upload_timeout(Duration::from_secs(5))?;
+            let (_first, socket) = requests(&meta, 2)?;
+            let (_second, other) = requests(&meta, 1)?;
+            let mut waiting = Some(other);
+            let mut reserved = 0;
+            let result = seed.serve_one_paced(socket, open, |len| {
+                reserved += len;
+                if let Some(other) = waiting.take() {
+                    // This connection can evict the original copy only if
+                    // both connections draw on the same three-byte pool.
+                    assert_eq!(seed.serve_one(other, open)?, 1);
+                    fs::write(&path, b"ab!")?;
+                }
+                Ok(())
+            });
+            if shared {
+                let error = result.unwrap_err();
+                assert!(DiskVerified::is_source_error(&error));
+                assert_eq!(error.kind(), ErrorKind::InvalidData);
+                assert_eq!(reserved, 1);
+            } else {
+                assert_eq!((result?, reserved), (2, 2));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_upload_rechecks_an_evicted_piece_after_pacing() -> io::Result<()> {
+        use std::{fs, path::PathBuf};
+
+        struct SourceFile(PathBuf);
+        impl FileIo for SourceFile {
+            fn read(&self, _: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                assert_eq!((offset, buf.len()), (0, 3));
+                fs::File::open(&self.0)?.read_exact(buf)
+            }
+
+            fn write(&self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
+                panic!("a seed cannot write")
+            }
+        }
+
+        let timeout = Duration::from_secs(5);
+        let mut options = SwarmOptions::default();
+        options.network.monitor = Some(Arc::new(Shared(MemoryBudget::for_test(3, 1))));
+        let dir = tempfile::tempdir()?;
+        let file = SourceFile(dir.path().join("a"));
+        fs::write(&file.0, b"abc")?;
+        let a = fixture()?;
+        let b = fixture_with(b"xyz")?;
+        let first = Layout::new(&a.info, &[(0, 3)], &[])?;
+        let second = Layout::new(&b.info, &[(0, 3)], &[])?;
+        let other = Disk(Some(b"xyz"));
+        let seed_a = LiveStorage::new(a.info.torrent()?, &first, &file, &options, timeout)?;
+        let seed_b = LiveStorage::new(b.info.torrent()?, &second, &other, &options, timeout)?;
+        seed_a.download(&[], |_| {})?;
+        seed_b.download(&[], |_| {})?;
+        let (peer_a, socket_a) = requests(&a.info.torrent()?, 2)?;
+        let (peer_b, socket_b) = requests(&b.info.torrent()?, 1)?;
+        let mut waiting = Some(socket_b);
+        let mut events = Vec::new();
+        let error = seed_a
+            .serve(
+                socket_a,
+                |_| {
+                    // B needs the entire budget. Changing only the unrequested
+                    // tail must invalidate A on its second request, before pacing.
+                    let socket = waiting.take().expect("second block reached pacing");
+                    assert_eq!(seed_b.serve(socket, |_| Ok(()), |_| {})?, 1);
+                    fs::write(&file.0, b"ab!")
+                },
+                |event| events.push(event),
+            )
+            .unwrap_err();
+        assert!(DiskVerified::is_source_error(&error));
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(events, [UploadEvent::Connected, UploadEvent::Sent(1)]);
+        for (mut peer, byte) in [(peer_a, b'a'), (peer_b, b'x')] {
+            peer.read_exact(&mut [0; 68 + 6 + 5])?; // handshake, bitfield, unchoke
+            let mut frame = [0; 14];
+            peer.read_exact(&mut frame)?;
+            assert_eq!(frame, [0, 0, 0, 10, 7, 0, 0, 0, 0, 0, 0, 0, 0, byte]);
+        }
+        Ok(())
     }
 
     #[test]

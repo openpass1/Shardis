@@ -9,7 +9,7 @@ mod fair_tests;
 use anyhow::{Result, bail};
 use shardis_engine::{
     network::{self, Monitor, Scope},
-    wire::Progress,
+    wire::{MemoryBudget, Progress},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -132,6 +132,7 @@ impl UploadQueue {
 
 #[derive(Default)]
 pub(super) struct Limits {
+    memory: MemoryBudget,
     down: Mutex<Budget>,
     turns: network::RequestQueue,
     up: Mutex<UploadQueue>,
@@ -568,6 +569,10 @@ impl State {
 }
 
 impl Monitor for State {
+    fn memory_budget(&self) -> Option<&MemoryBudget> {
+        Some(&self.limits.memory)
+    }
+
     fn group_started(&self) {
         let mut pool = self.pool.lock().unwrap();
         pool.sources.groups = pool.sources.groups.saturating_add(1);
@@ -712,6 +717,10 @@ fn jobs_share_limits_and_changes_clear_only_the_changed_budget() {
     let limits = Arc::new(Limits::default());
     let a = State::new(Scope::Loopback, limits.clone(), 96);
     let b = State::new(Scope::Loopback, limits.clone(), 96);
+    assert!(std::ptr::eq(
+        a.memory_budget().unwrap(),
+        b.memory_budget().unwrap()
+    ));
     limits.set(NonZeroU32::new(1024), NonZeroU32::new(1024));
     assert!(a.can_request());
     assert!(a.try_reserve_request(16384));

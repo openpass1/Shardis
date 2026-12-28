@@ -114,15 +114,7 @@ impl<'a> Session<'a> {
 
     fn attach(&mut self, addr: SocketAddr, meta: &V1<'_>, sender: &mpsc::Sender<(usize, Event)>) {
         let id = self.peers.len();
-        let (commands, task) = net::spawn(
-            id,
-            addr,
-            meta,
-            sender.clone(),
-            self.network.scope,
-            self.network.pex,
-            self.network.peer_id,
-        );
+        let (commands, task) = net::spawn(id, addr, meta, sender.clone(), &self.network);
         self.peers.push(Peer {
             commands,
             task,
@@ -410,6 +402,9 @@ impl<'a> Session<'a> {
             let stalled = periodic
                 && self.network.scope == network::Scope::Public
                 && self.last_block.elapsed() >= Duration::from_secs(90)
+                // Keep the group while a requested reply is already in a
+                // reader waiting solely for local buffer space.
+                && !self.picker.has_buffer_wait()
                 && self
                     .network
                     .monitor
@@ -712,6 +707,10 @@ impl<'a> Session<'a> {
                 self.peers[id].unchoked = true;
                 self.picker.unchoke(id);
             }
+            Event::WaitingForBuffer(b) => {
+                self.picker.begin_buffer_wait(id, b, now);
+                return Ok(());
+            }
             Event::Block(b, data) => {
                 self.stats.network_bytes += u64::from(b.len);
                 self.stats.by_peer[id] += u64::from(b.len);
@@ -786,6 +785,9 @@ impl<'a> Session<'a> {
     }
 }
 
+#[cfg(test)]
+#[path = "session/block_tests.rs"]
+mod block_tests;
 #[cfg(test)]
 #[path = "session/turn_tests.rs"]
 mod turn_tests;

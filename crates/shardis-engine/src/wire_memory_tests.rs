@@ -1,0 +1,219 @@
+use super::*;
+use crate::{
+    metainfo::TorrentFile,
+    network::{Monitor, Network},
+    storage::{FileIo, Layout},
+    wire::{LiveStorage, MAX_PIECE, SwarmOptions},
+};
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use std::{
+    io::ErrorKind,
+    net::{Ipv4Addr, TcpListener},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Instant,
+};
+
+const LIMIT: Duration = Duration::from_secs(8);
+
+fn wait_for_queue(memory: &MemoryBudget, len: usize) {
+    let start = Instant::now();
+    while memory.pieces.lock().unwrap().waiting.len() != len {
+        assert!(start.elapsed() < LIMIT, "expected {len} waiters");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn full_budget_releases_cancelled_head_and_evicts_idle_copies() -> io::Result<()> {
+    let memory = MemoryBudget::default();
+    let max = MAX_PIECE as usize;
+    assert_eq!(
+        memory.blocks.available_permits() * BLOCK_SIZE as usize,
+        4 * MIB
+    );
+    let mut caches = (0..4).map(|_| memory.cache()).collect::<Vec<_>>();
+    let mut held = caches
+        .iter_mut()
+        .map(|c| c.acquire(max, || Ok(())))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(memory.pieces.lock().unwrap().bytes, 16 * MIB);
+    thread::scope(|scope| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let mut head = memory.cache();
+        let first = scope.spawn(move || {
+            let start = Instant::now();
+            head.acquire(max, || {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                if start.elapsed() >= LIMIT {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            })
+            .err()
+            .unwrap()
+            .kind()
+        });
+        wait_for_queue(&memory, 1);
+        let mut tail = memory.cache();
+        let second = scope.spawn(move || {
+            let start = Instant::now();
+            let check = || {
+                if start.elapsed() < LIMIT {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::TimedOut.into())
+                }
+            };
+            let mut short = tail.acquire(7, check).unwrap();
+            assert!(short.verified().is_none());
+            short.mark_verified(0);
+            drop(short);
+            let grown = tail.acquire(max, check).unwrap();
+            assert!(grown.verified().is_none());
+        });
+        wait_for_queue(&memory, 2);
+        stop.store(true, Ordering::Release);
+        assert_eq!(first.join().unwrap(), ErrorKind::Interrupted);
+        wait_for_queue(&memory, 1);
+        held.pop().unwrap();
+        second.join().unwrap();
+    });
+    drop(held);
+    drop(caches);
+    let pool = memory.pieces.lock().unwrap();
+    assert_eq!(pool.bytes, 0);
+    assert!(pool.waiting.is_empty() && pool.idle.is_empty());
+    Ok(())
+}
+
+struct Shared(MemoryBudget);
+impl Monitor for Shared {
+    fn memory_budget(&self) -> Option<&MemoryBudget> {
+        Some(&self.0)
+    }
+}
+
+struct File {
+    id: usize,
+    reads: mpsc::Sender<usize>,
+    bytes: Mutex<Vec<u8>>,
+}
+
+impl FileIo for File {
+    fn read(&self, _: u32, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.reads.send(self.id).unwrap();
+        let at = offset as usize;
+        out.copy_from_slice(&self.bytes.lock().unwrap()[at..at + out.len()]);
+        Ok(())
+    }
+    fn write(&self, _: u32, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let at = offset as usize;
+        self.bytes.lock().unwrap()[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[test]
+fn five_live_downloads_share_one_piece_and_one_block_in_fifo_order() -> io::Result<()> {
+    const JOBS: usize = 5;
+    let size = 4 * BLOCK_SIZE as usize;
+    let data: Vec<_> = (0..size * 3 + 37).map(|i| (i % 251) as u8).collect();
+    let len = data.len() as u64;
+    let mut bytes = format!("d4:infod6:lengthi{len}e4:name3:abc12:piece lengthi{size}e6:pieces80:")
+        .into_bytes();
+    for chunk in data.chunks(size) {
+        bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, chunk).as_ref());
+    }
+    bytes.extend_from_slice(b"ee");
+    let torrent = TorrentFile::parse(&bytes)?;
+    let meta = torrent.info.torrent()?;
+    let layout = &Layout::new(&torrent.info, &[(0, len)], &[])?;
+    let verified = &meta.complete(data.clone());
+    let data = &data;
+    let shared = Arc::new(Shared(MemoryBudget::for_test(size, 1)));
+    let mut gate = shared.0.cache();
+    let (reads, order) = mpsc::channel();
+    let (done, checked) = mpsc::channel();
+    thread::scope(|scope| -> io::Result<()> {
+        let held = gate.acquire(size, || Ok(()))?;
+        let mut clients = Vec::new();
+        let mut servers = Vec::new();
+        let mut resume = Vec::new();
+        for id in 0..JOBS {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            let addr = listener.local_addr()?;
+            servers.push(scope.spawn(move || {
+                let start = Instant::now();
+                loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            socket.set_nonblocking(false)?;
+                            return verified.serve_one(socket);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < LIMIT => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }));
+            let options = SwarmOptions {
+                network: Network {
+                    monitor: Some(shared.clone()),
+                    ..Default::default()
+                },
+                timeout: LIMIT,
+                ..Default::default()
+            };
+            let file = File {
+                id,
+                reads: reads.clone(),
+                bytes: Mutex::new(vec![0; data.len()]),
+            };
+            let done = done.clone();
+            let (start, ready) = mpsc::channel();
+            resume.push(start);
+            clients.push(scope.spawn(move || -> io::Result<()> {
+                let live = LiveStorage::new(meta, layout, &file, &options, LIMIT)?;
+                let stats = live.download(&[addr], |progress| {
+                    if !progress.checking && progress.verified_bytes == 0 {
+                        done.send(()).unwrap();
+                        ready.recv_timeout(LIMIT).unwrap();
+                    }
+                })?;
+                assert_eq!(stats.network_bytes, len);
+                assert_eq!(&file.bytes.into_inner().unwrap(), data);
+                Ok(())
+            }));
+            wait_for_queue(&shared.0, id + 1);
+        }
+        drop(held);
+        // No disk lease may survive the callback waiting for the desktop queue.
+        for id in 0..JOBS {
+            assert_eq!(order.recv_timeout(LIMIT).unwrap(), id);
+            checked.recv_timeout(LIMIT).unwrap();
+        }
+        assert!(shared.0.pieces.lock().unwrap().bytes <= size);
+        for start in resume {
+            start.send(()).unwrap();
+        }
+        for client in clients {
+            client.join().unwrap()?;
+        }
+        for server in servers {
+            assert_eq!(server.join().unwrap()?, len);
+        }
+        Ok(())
+    })?;
+    assert_eq!(shared.0.blocks.available_permits(), 1);
+    assert_eq!(shared.0.pieces.lock().unwrap().bytes, 0);
+    Ok(())
+}
