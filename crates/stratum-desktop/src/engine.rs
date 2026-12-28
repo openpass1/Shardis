@@ -539,11 +539,11 @@ impl Engine {
                 failure: None,
             },
         };
-        if let Some(reason) = self
-            .active
-            .remove(&run)
-            .and_then(|a| a.invalidated)
-            .or_else(|| changed.map(|error| format!("{error:#}")))
+        let invalidated = self.active.remove(&run).and_then(|a| a.invalidated);
+        // The upload worker can report a source failure before the final
+        // check notices the same edit. Preserve the original diagnostic.
+        if !matches!(last.failure, Some(Failure::Invalidated(_)))
+            && let Some(reason) = invalidated.or_else(|| changed.map(|error| format!("{error:#}")))
         {
             last.failure = Some(Failure::Invalidated(reason));
         }
