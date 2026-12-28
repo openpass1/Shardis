@@ -4,7 +4,7 @@ use std::{io, str};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use url::Url;
 
-use super::{Info, invalid};
+use super::{Info, invalid, v2};
 use crate::{
     bencode::{self, Value},
     network::Scope,
@@ -13,46 +13,53 @@ use crate::{
 
 pub struct TorrentFile {
     pub info: Info,
+    /// Peer and tracker identifier. Use Info::full_hash for durable identity.
     pub hash: [u8; 20],
     pub trackers: Vec<Url>,
 }
 
 impl TorrentFile {
     /// Validate the complete original bytes before trusting any tracker.
-    /// Public torrents only. Tracker scope is checked at announce time.
+    /// Public v1 torrents only. Tracker scope is checked at announce time.
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
         Self::parse_file(bytes, None)
     }
 
-    /// Admit a private v1 file only with a complete, validated tracker list.
+    /// Admit pure v1 or v2. Private files need a complete, validated tracker list.
     /// This does no DNS or I/O. Use a single tracker per private session.
     pub fn parse_for_session(bytes: &[u8], scope: Scope) -> io::Result<Self> {
         Self::parse_file(bytes, Some(scope))
     }
 
     fn parse_file(bytes: &[u8], session: Option<Scope>) -> io::Result<Self> {
-        let fields = bencode::parse(bytes)?;
-        if !matches!(&fields, Value::Dict(_)) {
-            return Err(invalid("expected torrent dictionary"));
-        }
-        let mut raw = &bytes[1..];
-        let mut info_bytes = None;
-        while raw.first() != Some(&b'e') {
-            let (key, n) = bencode::prefix(raw)?;
-            raw = &raw[n..];
-            let (_, n) = bencode::prefix(raw)?;
-            if key.bytes() == Some(b"info".as_slice()) {
-                info_bytes = Some(&raw[..n]);
-                break;
+        let (fields, raw, sorted) = bencode::torrent(bytes)?;
+        let dict = fields
+            .get(b"info")
+            .ok_or_else(|| invalid("missing torrent info"))?;
+        let info = match dict.get(b"meta version") {
+            Some(Value::Int(version)) if *version > 2 => {
+                return Err(invalid("unsupported newer torrent version"));
             }
-            raw = &raw[n..];
-        }
-        let info_bytes = info_bytes.ok_or_else(|| invalid("missing torrent info"))?;
-        let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, info_bytes)
-            .as_ref()
-            .try_into()
-            .unwrap();
-        let info = Info::parse_info(hash, info_bytes, session)?;
+            Some(Value::Int(2)) => {
+                let scope = session.ok_or_else(|| invalid("v2 requires a torrent session"))?;
+                if !sorted {
+                    return Err(invalid("unsorted v2 dictionary keys"));
+                }
+                v2::parse(dict, raw, fields.get(b"piece layers"), scope)?
+            }
+            Some(_) => return Err(invalid("invalid torrent version")),
+            None => {
+                if fields.get(b"piece layers").is_some() {
+                    return Err(invalid("piece layers without v2 metadata"));
+                }
+                let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, raw)
+                    .as_ref()
+                    .try_into()
+                    .unwrap();
+                Info::parse_v1(hash, dict, session)?
+            }
+        };
+        let hash = info.full_hash()[..20].try_into().unwrap();
         if let Some(scope) = info.private_scope {
             return Ok(Self {
                 info,
@@ -122,7 +129,7 @@ impl TorrentFile {
         data.extend_from_slice(&resolved.raw_info);
         data.push(b'e');
         let verified = Self::parse(&data)?;
-        if verified.hash != resolved.info.hash {
+        if verified.info.full_hash() != resolved.info.full_hash() {
             return Err(invalid("magnet info hash changed"));
         }
         Ok(data)

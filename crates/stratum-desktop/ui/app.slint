@@ -92,7 +92,7 @@ export component App inherits Window {
         return choice == EngineChoice.shardis ? "Shardis" : choice == EngineChoice.rqbit ? "librqbit" : "libtorrent";
     }
     private property <bool> show-shardis-info: draft.engine == EngineChoice.shardis || running-engine == EngineChoice.shardis;
-    private property <string> magnet-hint: "Для публичной magnet-ссылки нужен трекер (tr) или адрес пира (x.pe).";
+    private property <string> magnet-hint: "Для публичной magnet-ссылки v1 нужен трекер (tr) или адрес пира (x.pe).";
     in-out property <int> modal;
     in-out property <string> error-message;
     in-out property <string> magnet;
@@ -297,7 +297,7 @@ export component App inherits Window {
                         alignment: start; spacing: 14px;
                         Action { label: "Открыть файл .torrent"; glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
                         if root.running-engine == EngineChoice.shardis: Hint {
-                            text: "Публичные и приватные торренты v1";
+                            text: "Публичные и приватные файлы v1 и v2";
                         }
                     }
                     Hint {
@@ -423,7 +423,7 @@ export component App inherits Window {
                                         Hint { text: "Экспериментальный движок Shardis"; font-weight: 600; color: Colors.text; horizontal-stretch: 1; }
                                         Hint { text: "TCP  ·  µTP"; color: Colors.ink; }
                                     }
-                                    Hint { text: "Приватные v1 — только из файла .torrent. DHT и PEX отключены."; }
+                                    Hint { text: "v2 и приватные раздачи — из .torrent. В приватных нет DHT и PEX."; }
                                     Hint { text: root.magnet-hint; }
                                 }
                             }

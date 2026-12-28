@@ -58,6 +58,7 @@ impl<'a> Pair<'a> {
                 have: vec![true],
                 unchoked: true,
                 refusals: 0,
+                retry_after: 0,
                 closed: false,
                 connected: true,
             });
@@ -86,6 +87,89 @@ impl<'a> Pair<'a> {
     fn choke(&mut self, id: usize) {
         self.session.choke(id);
     }
+}
+
+#[tokio::test]
+async fn reject_returns_only_its_block_and_another_source_can_request_it_immediately() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 2);
+    pair.choke(1);
+    let first = pair.grant(0, 0);
+    let neighbor = pair.grant(1, 0);
+    pair.session.peers[1].unchoked = true;
+    pair.session.picker.unchoke(1);
+    pair.session.rejected(0, first, 2);
+    pair.session.rejected(0, first, 3);
+    assert_eq!(pair.session.peers[0].refusals, 1);
+    assert_eq!(pair.grant(4, 1), first);
+    assert!(pair.session.picker.accept(0, neighbor).is_some());
+    assert!(pair.session.picker.accept(1, first).is_some());
+}
+
+#[tokio::test]
+async fn repeated_rejects_do_not_spin_or_discard_other_reservations_in_a_burst() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::new(&mut have, &mut stats);
+    pair.choke(1);
+    pair.session.network.monitor = None;
+    for now in [0, 250, 500] {
+        pair.session.assign(now, 1_000, &mut pair.turn);
+        for remaining in (0..4).rev() {
+            let Ok(Command::Request(block)) = pair.wires[0].try_recv() else {
+                panic!("expected request");
+            };
+            pair.session.rejected(0, block, now);
+            assert_eq!(pair.session.picker.in_flight(0), remaining);
+            pair.session.assign(now + 1, 1_000, &mut pair.turn);
+            assert_eq!(pair.wires[0].len(), remaining);
+        }
+    }
+    assert!(pair.session.peers[0].closed);
+    assert!(!pair.session.picker.has_requests());
+}
+
+#[tokio::test]
+async fn v2_choke_then_reject_counts_once_and_cannot_trigger_a_retry_loop() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 1);
+    pair.choke(1);
+    pair.session.picker.require_replies();
+    for now in [1, 2] {
+        let block = pair.grant(now, 0);
+        pair.choke(0);
+        pair.session.peers[0].unchoked = true;
+        pair.session.picker.unchoke(0);
+        pair.session.rejected(0, block, now);
+        assert_eq!(pair.session.peers[0].refusals, now as u8);
+    }
+    pair.gate.available.store(true, Ordering::Relaxed);
+    pair.session.assign(3, 1_000, &mut pair.turn);
+    assert!(pair.wires[0].is_empty());
+    pair.grant(2 + super::REJECT_DELAY_MS, 0);
+}
+
+#[tokio::test]
+async fn decline_sends_the_exact_range_or_closes_only_the_overloaded_peer() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::new(&mut have, &mut stats);
+    let block = Block {
+        index: 0,
+        begin: BLOCK_SIZE,
+        len: 7,
+    };
+    pair.session.decline(0, Command::Reject(block));
+    assert!(matches!(pair.wires[0].try_recv(), Ok(Command::Reject(b)) if b == block));
+    for _ in 0..super::MAX_REQUESTS {
+        pair.session.decline(0, Command::Reject(block));
+    }
+    assert!(!pair.session.peers[0].closed);
+    pair.session.decline(0, Command::Reject(block));
+    assert!(pair.session.peers[0].closed);
+    assert!(!pair.session.peers[1].closed);
 }
 
 #[tokio::test]
@@ -297,6 +381,7 @@ async fn a_full_group_waits_for_maps_flights_and_choked_isolated_sources() {
             have: Vec::new(),
             unchoked: false,
             refusals: 0,
+            retry_after: 0,
             closed: true,
             connected: false,
         });

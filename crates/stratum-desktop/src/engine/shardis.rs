@@ -132,9 +132,9 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
 /// and on its original index, including gaps occupied by padding.
 pub(super) fn validated(meta: &Meta, bytes: &[u8], scope: Scope) -> Result<TorrentFile> {
     let torrent = TorrentFile::parse_for_session(bytes, scope).context(if meta.private {
-        "Для приватной раздачи Shardis нужен файл .torrent v1 с корректным списком трекеров"
+        "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
     } else {
-        "Для Shardis нужен торрент v1 без гибридной разметки"
+        "Для Shardis нужен торрент v1 или v2 без гибридной разметки"
     })?;
     let paths = torrent
         .info
@@ -144,7 +144,7 @@ pub(super) fn validated(meta: &Meta, bytes: &[u8], scope: Scope) -> Result<Torre
         .filter(|(_, f)| !f.padding);
     ensure!(
         data_encoding::HEXLOWER
-            .encode(&torrent.hash)
+            .encode(torrent.info.full_hash())
             .eq_ignore_ascii_case(&meta.key)
             && torrent.info.is_private() == meta.private
             && torrent.info.name() == meta.name
@@ -223,7 +223,7 @@ impl Session {
         let state = Arc::new(State::for_torrent(
             scope,
             self.limits.clone(),
-            torrent.info.length(),
+            torrent.info.payload_length(),
             torrent.info.is_private(),
         ));
         if let Some(blocked) = self.quarantines.get(&t.key) {
@@ -396,8 +396,8 @@ fn run(
     state: &Arc<State>,
     rx: mpsc::Receiver<()>,
 ) -> io::Result<()> {
-    let length = torrent.info.length();
-    let v1 = torrent.info.torrent()?;
+    let length = torrent.info.payload_length();
+    let wire = torrent.info.torrent()?;
     let request = Announce::new(torrent.hash, listener.local_addr()?.port(), length)?;
     let options = SwarmOptions {
         timeout: Duration::from_secs(7 * 86400),
@@ -412,7 +412,7 @@ fn run(
         },
     };
 
-    let transfer = LiveStorage::new(v1, layout, disk, &options, Duration::from_secs(86400))?;
+    let transfer = LiveStorage::new(wire, layout, disk, &options, Duration::from_secs(86400))?;
     thread::scope(|threads| {
         // This guard is dropped before scope joins the discovery worker,
         // including on storage errors and panic paths.

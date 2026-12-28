@@ -24,6 +24,15 @@ struct Flight {
 }
 
 impl Flight {
+    fn receipt(&self) -> (Block, u64) {
+        // A late CANCEL can arrive right at the original deadline. Allow
+        // one more request interval for the mandatory terminal response.
+        (
+            self.ticket.block,
+            self.deadline.saturating_add(self.deadline - self.sent),
+        )
+    }
+
     fn ready_to_duplicate(&self, now: u64) -> bool {
         let delay = ENDGAME_DELAY_MS.min((self.deadline - self.sent).div_ceil(2));
         self.other.is_none() && now < self.deadline && now.saturating_sub(self.sent) >= delay
@@ -35,6 +44,9 @@ struct Peer {
     have: Vec<bool>,
     unchoked: bool,
     flights: Vec<Flight>,
+    // BEP 52 still requires one response after CHOKE or CANCEL. Do not
+    // reissue the same range while the previous reply is ambiguous.
+    retired: Vec<(Block, u64)>,
     // One sequential reader per connection, blocked on a complete reply.
     buffer_wait: Option<(Block, u64)>,
     extra: usize,
@@ -62,7 +74,10 @@ impl Peer {
     }
 
     fn can_request(&self) -> bool {
-        self.unchoked && !self.have.is_empty() && self.buffer_wait.is_none()
+        self.unchoked
+            && !self.have.is_empty()
+            && self.buffer_wait.is_none()
+            && self.retired.is_empty()
     }
 
     fn next_rank(&mut self, ready: &BTreeSet<Rank>) -> Option<Rank> {
@@ -78,6 +93,10 @@ impl Peer {
     }
 
     fn remove(&mut self, block: Block) -> Option<Flight> {
+        if let Some(i) = self.retired.iter().position(|&(old, _)| old == block) {
+            self.retired.swap_remove(i);
+            return None;
+        }
         let i = self.flights.iter().position(|f| f.ticket.block == block)?;
         Some(self.flights.swap_remove(i))
     }
@@ -91,6 +110,7 @@ pub struct Picker {
     dirty: HashSet<u32>,
     rewind: bool,
     outstanding: usize, // distinct blocks, excluding duplicates and disk writes
+    require_replies: bool,
     stopped: bool,
 }
 
@@ -111,8 +131,13 @@ impl Picker {
             dirty: HashSet::new(),
             rewind: false,
             outstanding: 0,
+            require_replies: false,
             stopped: false,
         }
+    }
+
+    pub(crate) fn require_replies(&mut self) {
+        self.require_replies = true;
     }
 
     /// Access a selected piece by its original torrent index.
@@ -163,6 +188,9 @@ impl Picker {
             .flights
             .extract_if(.., |f| !have[f.ticket.block.index as usize])
         {
+            if self.require_replies {
+                p.retired.push(f.receipt());
+            }
             self.release(f);
         }
         p.have.resize(have.len(), false);
@@ -207,6 +235,9 @@ impl Picker {
         };
         p.unchoked = false;
         p.extra = 0;
+        if self.require_replies {
+            p.retired.extend(p.flights.iter().map(Flight::receipt));
+        }
         for f in std::mem::take(&mut p.flights) {
             self.release(f);
         }
@@ -306,6 +337,16 @@ impl Picker {
         self.release(flight);
     }
 
+    /// BEP 52 REJECT retires one copy only. A CHOKE or an endgame winner
+    /// may already have released it while the reply was in transit.
+    pub(crate) fn reject(&mut self, peer: usize, block: Block) -> bool {
+        let Some(flight) = self.peers.get_mut(&peer).and_then(|p| p.remove(block)) else {
+            return false;
+        };
+        self.release(flight);
+        true
+    }
+
     fn duplicate(&mut self, peer: usize, now: u64) -> Option<(usize, Request)> {
         let have = &self.peers[&peer].have;
         let (other, i, _) = self
@@ -337,7 +378,8 @@ impl Picker {
     pub(crate) fn begin_buffer_wait(&mut self, peer: usize, block: Block, now_ms: u64) {
         if let Some(p) = self.peers.get_mut(&peer)
             && p.buffer_wait.is_none()
-            && p.flights.iter().any(|f| f.ticket.block == block)
+            && (p.flights.iter().any(|f| f.ticket.block == block)
+                || p.retired.iter().any(|&(old, _)| old == block))
         {
             p.buffer_wait = Some((block, now_ms));
         }
@@ -373,13 +415,17 @@ impl Picker {
                 f.sent = f.sent.saturating_add(delay);
                 f.deadline = f.deadline.saturating_add(delay);
             }
+            for (_, deadline) in &mut p.retired {
+                *deadline = deadline.saturating_add(delay);
+            }
         }
         let f = p.remove(block)?;
         if let Some(other) = f.other {
-            self.peers
-                .get_mut(&other)?
-                .remove(block)
-                .expect("endgame flight");
+            let loser = self.peers.get_mut(&other)?;
+            let copy = loser.remove(block).expect("endgame flight");
+            if self.require_replies {
+                loser.retired.push(copy.receipt());
+            }
         }
         self.outstanding -= 1;
         let piece = self.pieces[block.index as usize].as_mut()?;
@@ -415,7 +461,11 @@ impl Picker {
         self.peers
             .iter()
             .filter(|(_, p)| p.buffer_wait.is_none())
-            .filter_map(|(&id, p)| p.flights.iter().any(|f| now_ms >= f.deadline).then_some(id))
+            .filter_map(|(&id, p)| {
+                (p.flights.iter().any(|f| now_ms >= f.deadline)
+                    || p.retired.iter().any(|&(_, deadline)| now_ms >= deadline))
+                .then_some(id)
+            })
             .collect()
     }
 
@@ -444,6 +494,63 @@ mod tests {
             picker.unchoke(id);
         }
         picker
+    }
+
+    #[test]
+    fn rejecting_one_copy_preserves_the_other_endgame_deadline() {
+        for rejected in [0, 1] {
+            let mut picker = connected(BLOCK_SIZE);
+            picker.require_replies();
+            let block = picker.next(0, 0, 1_000).unwrap();
+            assert_eq!(picker.next(1, ENDGAME_DELAY_MS, 1_000), Some(block));
+            assert!(picker.reject(rejected, block));
+            assert!(!picker.reject(rejected, block));
+            assert_eq!(picker.outstanding, 1);
+            let survivor = 1 - rejected;
+            let deadline = if survivor == 0 {
+                1_000
+            } else {
+                1_000 + ENDGAME_DELAY_MS
+            };
+            assert!(picker.expired(deadline - 1).is_empty());
+            assert_eq!(picker.expired(deadline), [survivor]);
+            assert_eq!(picker.accept(survivor, block).unwrap().1, None);
+            assert_eq!(picker.outstanding, 0);
+        }
+    }
+
+    #[test]
+    fn late_v2_replies_after_choke_and_cancel_cannot_consume_a_retry() {
+        let mut picker = connected(BLOCK_SIZE);
+        picker.require_replies();
+        let block = picker.next(0, 0, 1_000).unwrap();
+        picker.choke(0);
+        picker.unchoke(0);
+        assert!(picker.next(0, 1, 1_000).is_none());
+        assert_eq!(picker.next(1, 1, 1_000), Some(block));
+        assert!(!picker.reject(0, block));
+        assert_eq!(picker.in_flight(1), 1);
+        assert_eq!(picker.next(0, 1 + ENDGAME_DELAY_MS, 1_000), Some(block));
+        let (ticket, cancel) = picker.accept(1, block).unwrap();
+        assert_eq!(cancel, Some(0));
+        let check = picker.piece_mut(0).written(ticket).unwrap();
+        assert!(picker.piece_mut(0).checked(check, false));
+        assert!(picker.next(0, 300, 1_000).is_none());
+        assert!(picker.accept(0, block).is_none());
+        assert_eq!(picker.next(0, 301, 1_000), Some(block));
+        assert!(picker.reject(0, block));
+        assert_eq!(picker.outstanding, 0);
+    }
+
+    #[test]
+    fn missing_v2_terminal_reply_cannot_hold_an_unchoked_peer_forever() {
+        let mut picker = connected(BLOCK_SIZE);
+        picker.require_replies();
+        picker.next(0, 0, 1_000).unwrap();
+        picker.choke(0);
+        picker.unchoke(0);
+        assert!(!picker.has_requests());
+        assert_eq!(picker.expired(2_000), [0]);
     }
 
     #[test]

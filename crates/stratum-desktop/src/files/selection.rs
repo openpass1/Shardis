@@ -92,7 +92,12 @@ impl Selection {
         // A v1 piece can straddle a newly excluded file. Retain just the
         // edges needed by the remaining files, never the entire neighbour.
         // Missing bytes will be fetched normally after the backend recheck.
-        let edges = Edges::new(t, bytes, &self.files)?;
+        let edges = if meta.is_v2() {
+            // BEP 52 aligns every non-empty file to its own piece boundary.
+            Edges::default()
+        } else {
+            Edges::new(t, bytes, &self.files)?
+        };
         for f in &meta.files {
             if let Some(&index) = created.get(&f.id) {
                 let (path, stamp) = &mut guard.created[index];
@@ -123,6 +128,7 @@ impl Selection {
 
 /// A shared piece always includes the first or last byte of a selected
 /// file. Track those piece indices instead of allocating a full piece map.
+#[derive(Default)]
 struct Edges {
     scratch: PathBuf,
     ranges: BTreeMap<u32, Vec<std::ops::Range<u64>>>,

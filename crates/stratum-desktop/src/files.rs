@@ -161,15 +161,16 @@ pub fn output(t: &Torrent) -> Result<&Path> {
 }
 
 fn legacy(t: &Torrent) -> bool {
-    Path::new(&t.source)
-        .file_name()
-        .is_some_and(|name| name == format!("{}.torrent", t.key).as_str())
+    t.key.len() == 40
+        && Path::new(&t.source)
+            .file_name()
+            .is_some_and(|name| name == format!("{}.torrent", t.key).as_str())
 }
 
 pub fn check_source(t: &Torrent, cache: &Path) -> Result<()> {
     let path = Path::new(&t.source);
     ensure!(
-        t.key.len() == 40
+        matches!(t.key.len(), 40 | 64)
             && t.key.bytes().all(|c| c.is_ascii_hexdigit())
             && path.parent() == Some(cache)
             && (legacy(t)

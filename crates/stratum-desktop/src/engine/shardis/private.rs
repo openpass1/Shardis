@@ -424,7 +424,8 @@ async fn start_client(engine: &mut Engine, home: &Path, raw: &[u8]) -> Result<Ar
     settings.seed_after_completion = true;
     engine.apply(Input::Configure(settings)).await?;
     let preview = engine.preview(Source::File(input)).await?;
-    let plan = engine.plan(&preview, home, vec![0], false)?;
+    let ids = preview.meta.files.iter().map(|f| f.id).collect();
+    let plan = engine.plan(&preview, home, ids, false)?;
     engine.commit(&preview, plan).await?;
     let run = engine.queue.entries()[0]
         .run_id()
@@ -437,21 +438,59 @@ async fn start_client(engine: &mut Engine, home: &Path, raw: &[u8]) -> Result<Ar
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_clients_exchange_using_only_announced_endpoints() -> Result<()> {
+    exchange_clients(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_v2_clients_skip_gaps_in_tracker_and_transfer_counters() -> Result<()> {
+    exchange_clients(true).await
+}
+
+const TAIL: &[u8] = b"short tail";
+
+fn private_v2(server: SocketAddr) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let url = format!("http://{server}/primary/path-token?passkey=query-token");
+    let mut raw = format!("d8:announce{}:{url}4:infod9:file treed", url.len()).into_bytes();
+    for (name, bytes) in [("a.bin", DATA), ("b.bin", TAIL)] {
+        raw.extend(format!("5:{name}d0:d6:lengthi{}e11:pieces root32:", bytes.len()).bytes());
+        raw.extend(Sha256::digest(bytes));
+        raw.extend(b"ee");
+    }
+    raw.extend(
+        b"e12:meta versioni2e4:name4:demo12:piece lengthi16384e7:privatei1ee12:piece layersdee",
+    );
+    raw
+}
+
+async fn exchange_clients(v2: bool) -> Result<()> {
     let server = Server::bind(LOCAL).await?;
     let trap = Server::bind(LOCAL).await?;
-    let raw = metadata(server.local_addr()?, trap.local_addr()?);
     let from = tempfile::tempdir()?;
     let to = tempfile::tempdir()?;
     fs::write(from.path().join("a.bin"), DATA)?;
+    let (raw, total) = if v2 {
+        fs::write(from.path().join("b.bin"), TAIL)?;
+        (private_v2(server.local_addr()?), DATA.len() + TAIL.len())
+    } else {
+        (
+            metadata(server.local_addr()?, trap.local_addr()?),
+            DATA.len(),
+        )
+    };
     let mut seed = client(from.path())?;
     let mut leech = client(to.path())?;
     let source = start_client(&mut seed, from.path(), &raw).await?;
     let sink = start_client(&mut leech, to.path(), &raw).await?;
+    let key = &leech.queue.entries()[0].torrent().key;
+    assert_eq!(key.len(), if v2 { 64 } else { 40 });
+    assert_eq!(key, &seed.queue.entries()[0].torrent().key);
+    assert!(source.private && sink.private);
     let tracker = async {
         let a = announced(&server, "primary", "started").await?;
         let b = announced(&server, "primary", "started").await?;
         let (s, l) = if a.2 == 0 { (a, b) } else { (b, a) };
-        ensure!(s.2 == 0 && l.2 == DATA.len() && s.1 != l.1);
+        ensure!(s.2 == 0 && l.2 == total && s.1 != l.1);
         ensure!(source.private_connector().is_some() && sink.private_connector().is_some());
         reply(s.0, &[l.1], 300).await?;
         while !source.allows_private_peer(l.1) {
@@ -464,7 +503,9 @@ async fn private_clients_exchange_using_only_announced_endpoints() -> Result<()>
         let (stream, peer, left) = announced(&server, "primary", "completed").await?;
         ensure!(peer == l.1 && left == 0 && sink.allows_private_peer(s.1));
         reply(stream, &[], 300).await?;
-        while sink.snapshot()?.phase != Phase::Live || source.snapshot()?.uploaded_bytes == 0 {
+        while sink.snapshot()?.phase != Phase::Live
+            || source.snapshot()?.uploaded_bytes < total as u64
+        {
             sleep(Duration::from_millis(10)).await;
         }
         Ok::<_, anyhow::Error>(())
@@ -487,8 +528,12 @@ async fn private_clients_exchange_using_only_announced_endpoints() -> Result<()>
     .await
     .context("private client exchange stalled")??;
     assert_eq!(fs::read(to.path().join("a.bin"))?, DATA);
-    assert_eq!(source.snapshot()?.uploaded_bytes, DATA.len() as u64);
-    assert_eq!(sink.snapshot()?.progress_bytes, DATA.len() as u64);
+    if v2 {
+        assert_eq!(fs::read(to.path().join("b.bin"))?, TAIL);
+        assert!(!to.path().join(".pad").exists());
+    }
+    assert_eq!(source.snapshot()?.uploaded_bytes, total as u64);
+    assert_eq!(sink.snapshot()?.progress_bytes, total as u64);
     tokio::try_join!(seed.shutdown(), leech.shutdown(), async {
         for _ in 0..2 {
             reply(announce(&server, "primary", "stopped", 0).await?, &[], 60).await?;

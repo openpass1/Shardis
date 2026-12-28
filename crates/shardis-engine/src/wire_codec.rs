@@ -32,6 +32,8 @@ pub(super) enum Event<'a> {
     Have(u32),
     Bitfield(Vec<bool>),
     Request(Block),
+    Reject(Block),
+    HashRequest(&'a super::hashes::Request),
     Block(Block, &'a [u8]),
     Closed,
 }
@@ -222,12 +224,15 @@ fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Re
 
 // Copy only the geometry needed to validate frames. No worker owns or borrows
 // the list of hashes, which stays with the piece verifier.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Geometry {
     info_hash: [u8; 20],
     count: usize,
     piece_size: u32,
     last_size: u32,
+    // BEP 52 can have a short final piece for every file. All connections
+    // share just the lengths, without copying any hash layers.
+    lengths: Option<Arc<[u32]>>,
 }
 
 impl From<&V1<'_>> for Geometry {
@@ -237,11 +242,19 @@ impl From<&V1<'_>> for Geometry {
             count: meta.hashes.len(),
             piece_size: meta.piece_size,
             last_size: ((meta.length - 1) % u64::from(meta.piece_size) + 1) as u32,
+            lengths: match meta.hashes {
+                super::Hashes::V1(_) => None,
+                super::Hashes::V2 { pieces, .. } => Some(pieces.lengths()),
+            },
         }
     }
 }
 
 impl Geometry {
+    pub(super) fn is_v2(&self) -> bool {
+        self.lengths.is_some()
+    }
+
     pub(super) fn handshake(&self, peer_id: Option<[u8; 20]>) -> io::Result<[u8; 68]> {
         let mut hello = [0; 68];
         hello[..20].copy_from_slice(HEADER);
@@ -266,7 +279,9 @@ impl Geometry {
 
     pub(super) fn validate_block(&self, block: Block) -> io::Result<()> {
         self.validate_piece(block.index)?;
-        let len = if block.index as usize + 1 == self.count {
+        let len = if let Some(lengths) = &self.lengths {
+            lengths[block.index as usize]
+        } else if block.index as usize + 1 == self.count {
             self.last_size
         } else {
             self.piece_size
@@ -312,6 +327,10 @@ pub(super) fn extension(id: u8, payload: &[u8]) -> Vec<u8> {
 
 pub(super) fn request(b: Block) -> Vec<u8> {
     frame(6, &[b.index, b.begin, b.len], &[])
+}
+
+pub(super) fn reject(b: Block) -> Vec<u8> {
+    frame(16, &[b.index, b.begin, b.len], &[])
 }
 
 pub(super) fn cancel(b: Block) -> Vec<u8> {
@@ -725,6 +744,12 @@ impl Geometry {
                 let bytes = &body[8..];
                 let b = self.range(body, bytes.len() as u32)?;
                 Ok(Event::Block(b, bytes))
+            }
+            [21, body @ ..] if self.lengths.is_some() && body.len() == 48 => {
+                Ok(Event::HashRequest(body.try_into().unwrap()))
+            }
+            [16, body @ ..] if self.is_v2() && body.len() == 12 => {
+                Ok(Event::Reject(self.range(body, number(&body[8..]))?))
             }
             _ => Err(invalid("unsupported or malformed message")),
         }

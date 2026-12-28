@@ -146,7 +146,7 @@ impl Engine {
         let released = entry.run_id();
         files::check_source(&t, &self.cache)?;
         let (meta, bytes) = Meta::load(&t)?;
-        self.backend.check_private(&meta)?;
+        self.backend.check_format(&meta)?;
         let selection = files::Selection::plan(&t, &meta, ids, &self.cache, &self.occupied(key)?)?;
         if selection.files == t.files {
             return Ok(());
@@ -264,7 +264,7 @@ impl Engine {
 
     async fn publish_check(&mut self, key: String, audit: Audit, seed: bool) -> Result<()> {
         let problem = audit.problem();
-        let name = self.meta.get(&key).map_or(key.as_str(), |m| &m.name);
+        let name = self.meta.get(&key).map_or("Раздача", |m| m.name.as_str());
         self.record(format!(
             "{} · {name}",
             problem.as_deref().unwrap_or("Проверено, расхождений нет")

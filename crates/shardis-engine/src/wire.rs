@@ -1,10 +1,12 @@
-//! BEP 3 interoperability. Use a worker thread, trusted v1
+//! BEP 3 and BEP 52 interoperability. Use a worker thread, trusted
 //! metadata and exclusively owned files. No paths come from a peer.
 
 #[path = "wire_availability.rs"]
 mod availability;
 #[path = "wire_codec.rs"]
 mod codec;
+#[path = "wire_hashes.rs"]
+mod hashes;
 #[path = "wire_memory.rs"]
 mod memory;
 #[path = "net.rs"]
@@ -29,6 +31,7 @@ use std::{
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
+use crate::metainfo::V2Pieces;
 use crate::network::{Network, Scope};
 use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 use codec::{Connection, Event, FRAME_CAPACITY};
@@ -43,16 +46,37 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-/// Metadata supplied by the test controller. The info hash must come from the
-/// original bencoded info dictionary. This module never constructs one.
 #[derive(Clone, Copy, Debug)]
-pub struct V1<'a> {
+enum Hashes<'a> {
+    V1(&'a [[u8; 20]]),
+    V2 {
+        full: [u8; 32],
+        pieces: &'a V2Pieces,
+    },
+}
+
+impl Hashes<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::V1(hashes) => hashes.len(),
+            Self::V2 { pieces, .. } => pieces.len(),
+        }
+    }
+}
+
+/// Verified metadata for one swarm. The 20-byte identifier is only used
+/// on the wire. Storage and resume maps bind the entire info hash.
+#[derive(Clone, Copy, Debug)]
+pub struct WireTorrent<'a> {
     pub(crate) info_hash: [u8; 20],
     pub(crate) private_scope: Option<Scope>,
     length: u64,
     pub(crate) piece_size: u32,
-    hashes: &'a [[u8; 20]],
+    hashes: Hashes<'a>,
 }
+
+/// Backwards-compatible name for callers that supply SHA-1 hashes directly.
+pub type V1<'a> = WireTorrent<'a>;
 
 /// A bounded snapshot lets the caller release all file handles before serving.
 /// Only verified pieces are advertised, including on partial downloads.
@@ -72,7 +96,7 @@ impl std::fmt::Debug for Verified<'_> {
     }
 }
 
-impl<'a> V1<'a> {
+impl<'a> WireTorrent<'a> {
     /// Bounds the v1 bitfield to 8 KiB and each complete piece to 4 MiB.
     /// Use [`Self::download_to_disk`] above the 64 MiB snapshot limit.
     pub fn new(
@@ -96,18 +120,64 @@ impl<'a> V1<'a> {
             private_scope: None,
             length,
             piece_size,
-            hashes,
+            hashes: Hashes::V1(hashes),
         })
     }
 
+    pub(crate) fn from_v2(
+        full: [u8; 32],
+        length: u64,
+        piece_size: u32,
+        pieces: &'a V2Pieces,
+    ) -> io::Result<Self> {
+        if length == 0
+            || pieces.len() > MAX_PIECES
+            || !(BLOCK_SIZE..=MAX_PIECE).contains(&piece_size)
+            || !piece_size.is_power_of_two()
+            || length.div_ceil(u64::from(piece_size)) != pieces.len() as u64
+        {
+            return Err(invalid("unsupported v2 geometry"));
+        }
+        Ok(Self {
+            info_hash: full[..20].try_into().unwrap(),
+            private_scope: None,
+            length,
+            piece_size,
+            hashes: Hashes::V2 { full, pieces },
+        })
+    }
+
+    pub(crate) fn full_hash(&self) -> &[u8] {
+        match &self.hashes {
+            Hashes::V1(_) => &self.info_hash,
+            Hashes::V2 { full, .. } => full,
+        }
+    }
+
     pub(crate) fn piece_fingerprint(&self) -> [u8; 32] {
-        digest(&ring::digest::SHA256, self.hashes.as_flattened())
-            .as_ref()
-            .try_into()
-            .unwrap()
+        match self.hashes {
+            Hashes::V1(hashes) => digest(&ring::digest::SHA256, hashes.as_flattened())
+                .as_ref()
+                .try_into()
+                .unwrap(),
+            // The full v2 info hash commits to all file roots. The parser
+            // validates every required piece layer against those roots.
+            Hashes::V2 { full, .. } => full,
+        }
+    }
+
+    fn require_flat_layout(&self) -> io::Result<()> {
+        if matches!(self.hashes, Hashes::V2 { .. }) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "v2 requires a checked file layout",
+            ));
+        }
+        Ok(())
     }
 
     fn snapshot_len(&self) -> io::Result<usize> {
+        self.require_flat_layout()?;
         if self.length > MAX_SNAPSHOT {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -125,6 +195,9 @@ impl<'a> V1<'a> {
         if index as usize >= self.hashes.len() {
             return Err(invalid("unknown piece index"));
         }
+        if let Hashes::V2 { pieces, .. } = self.hashes {
+            return Ok(pieces.piece_len(index));
+        }
         let left = self.length - self.piece_offset(index);
         Ok(left.min(u64::from(self.piece_size)) as u32)
     }
@@ -134,8 +207,12 @@ impl<'a> V1<'a> {
     }
 
     fn matches(&self, index: u32, piece: &[u8]) -> bool {
-        // The v1 wire format mandates SHA-1, including for the short last piece.
-        digest(&SHA1_FOR_LEGACY_USE_ONLY, piece).as_ref() == self.hashes[index as usize]
+        match self.hashes {
+            Hashes::V1(hashes) => {
+                digest(&SHA1_FOR_LEGACY_USE_ONLY, piece).as_ref() == hashes[index as usize]
+            }
+            Hashes::V2 { pieces, .. } => pieces.matches(index, piece),
+        }
     }
 
     /// Validate a local seed before advertising any of its pieces.
@@ -313,8 +390,11 @@ impl Verified<'_> {
             peer,
             Availability::Fixed(&self.have),
             |_| {},
-            |peer, b| {
+            |peer, request| {
                 // Only bounded snapshots can reach this path.
+                let Upload::Piece(b) = request else {
+                    return Err(invalid("v2 requires a checked file layout"));
+                };
                 let start = self.meta.offset(b) as usize;
                 let block = &self.bytes[start..start + b.len as usize];
                 reserve(b.len)?;
@@ -324,7 +404,12 @@ impl Verified<'_> {
     }
 }
 
-impl V1<'_> {
+enum Upload<'a> {
+    Piece(Block),
+    Hashes(&'a hashes::Request, &'a [bool]),
+}
+
+impl WireTorrent<'_> {
     // Only accepted connections reach this loop. Both serving modes enforce
     // the same choke and range rules before dispatching to a data source.
     fn serve(
@@ -332,7 +417,7 @@ impl V1<'_> {
         mut peer: Connection,
         availability: Availability<'_>,
         mut observe: impl FnMut(UploadEvent),
-        mut send: impl FnMut(&mut Connection, Block) -> io::Result<()>,
+        mut send: impl FnMut(&mut Connection, Upload<'_>) -> io::Result<()>,
     ) -> io::Result<u64> {
         observe(UploadEvent::Connected);
         let mut advertised = availability.start(self.hashes.len())?;
@@ -345,8 +430,18 @@ impl V1<'_> {
         let mut sent = 0;
         let mut interested = false;
         let mut unchoked = false;
+        let mut budget = hashes::Budget::default();
         loop {
             match peer.receive_with_idle(self, &mut frame, |p| advertised.update(p))? {
+                Event::HashRequest(request) => {
+                    // Delay excess requests instead of rejecting a valid
+                    // request for leaves immediately following a block.
+                    while !budget.allow() {
+                        peer.check()?;
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    send(&mut peer, Upload::Hashes(request, &advertised.have))?;
+                }
                 Event::Interested => {
                     interested = true;
                     if !unchoked {
@@ -354,11 +449,17 @@ impl V1<'_> {
                         unchoked = true;
                     }
                 }
+                Event::Request(b)
+                    if matches!(self.hashes, Hashes::V2 { .. })
+                        && (!interested || !unchoked || !advertised.have[b.index as usize]) =>
+                {
+                    peer.write_all(&codec::reject(b))?;
+                }
                 Event::Request(b) if interested && unchoked => {
                     if !advertised.have[b.index as usize] {
                         return Err(invalid("request for an unavailable piece"));
                     }
-                    send(&mut peer, b)?;
+                    send(&mut peer, Upload::Piece(b))?;
                     observe(UploadEvent::Sent(b.len));
                     sent += u64::from(b.len);
                 }
@@ -367,7 +468,9 @@ impl V1<'_> {
                 // mind. Disinterest does not revoke the existing unchoke.
                 Event::NotInterested if joined_while_downloading => interested = false,
                 Event::NotInterested | Event::Closed => return Ok(sent),
-                Event::Block(..) => return Err(invalid("unsolicited data from downloader")),
+                Event::Block(..) | Event::Reject(_) => {
+                    return Err(invalid("unsolicited data from downloader"));
+                }
                 _ => {}
             }
         }

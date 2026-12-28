@@ -15,8 +15,9 @@ use super::{FileIo, Layout, Part, Progress, Storage, SwarmOptions, SwarmStats, V
 use crate::{
     network::Network,
     wire::{
-        Availability, MemoryBudget, PieceLog, UploadEvent,
+        Availability, Hashes, MemoryBudget, PieceLog, Upload, UploadEvent,
         codec::{self, Connection},
+        hashes, memory,
     },
 };
 
@@ -164,7 +165,7 @@ impl DiskVerified<'_> {
             return Err(source_error(invalid("seed file layout changed")));
         }
         layout
-            .validate(self.upload.meta.info_hash, self.upload.meta.length, io)
+            .validate(self.upload.meta.full_hash(), self.upload.meta.length, io)
             .map_err(source_error)?;
         self.upload.serve_checked(
             stream,
@@ -197,6 +198,25 @@ impl<'a> Uploader<'a> {
         }
     }
 
+    fn verified_piece<'c>(
+        &self,
+        cache: &'c mut memory::PieceCache,
+        peer: &Connection,
+        index: u32,
+        load: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+    ) -> io::Result<memory::Lease<'c>> {
+        let size = self.meta.piece_len(index)? as usize;
+        let mut piece = cache.acquire(size, || peer.check())?;
+        if piece.verified() != Some(index) {
+            load(self.meta.piece_offset(index), &mut piece).map_err(source_error)?;
+            if !self.meta.matches(index, &piece) {
+                return Err(source_error(invalid("seed piece checksum mismatch")));
+            }
+            piece.mark_verified(index);
+        }
+        Ok(piece)
+    }
+
     fn serve_checked(
         &self,
         stream: impl Into<codec::PeerSocket>,
@@ -215,26 +235,44 @@ impl<'a> Uploader<'a> {
         // A new connection must recheck the source, even if another peer
         // just requested the same range from this torrent.
         let mut cache = self.memory.clone().unwrap_or_default().cache();
-        self.meta.serve(peer, availability, observe, |peer, block| {
-            let frame = {
-                let size = self.meta.piece_len(block.index)? as usize;
-                let mut piece = cache.acquire(size, || peer.check())?;
-                if piece.verified() != Some(block.index) {
-                    load(self.meta.piece_offset(block.index), &mut piece).map_err(source_error)?;
-                    if !self.meta.matches(block.index, &piece) {
-                        return Err(source_error(invalid("seed piece checksum mismatch")));
+        self.meta
+            .serve(peer, availability, observe, |peer, request| {
+                let (frame, charge) = match request {
+                    Upload::Piece(block) => {
+                        let piece =
+                            self.verified_piece(&mut cache, peer, block.index, &mut load)?;
+                        let begin = block.begin as usize;
+                        (
+                            codec::piece(block, &piece[begin..begin + block.len as usize]),
+                            block.len,
+                        )
                     }
-                    piece.mark_verified(block.index);
+                    Upload::Hashes(request, have) => {
+                        let Hashes::V2 { pieces, .. } = self.meta.hashes else {
+                            return Err(invalid("unexpected v1 hash request"));
+                        };
+                        let reply =
+                            hashes::answer(request, pieces, self.meta.piece_size, have, |index| {
+                                peer.check()?;
+                                let piece =
+                                    self.verified_piece(&mut cache, peer, index, &mut load)?;
+                                Ok(hashes::leaves(&piece))
+                            })?;
+                        let charge = reply.len() as u32;
+                        (reply, charge)
+                    }
+                };
+                // Release the piece before pacing. A proof frame can be a
+                // little larger than the maximum single-block reservation.
+                let mut left = charge;
+                while left > 0 {
+                    peer.check()?;
+                    let n = left.min(crate::pieces::BLOCK_SIZE);
+                    reserve(n)?;
+                    left -= n;
                 }
-                let begin = block.begin as usize;
-                codec::piece(block, &piece[begin..begin + block.len as usize])
-            };
-            // Only the single block frame survives pacing and slow writes.
-            // Other jobs can evict the cached piece during either wait.
-            peer.check()?;
-            reserve(block.len)?;
-            peer.write_all(&frame)
-        })
+                peer.write_all(&frame)
+            })
     }
 }
 
@@ -268,7 +306,7 @@ impl<'a, 's> LiveStorage<'a, 's> {
         if let Some(scope) = meta.private_scope {
             options.network.private_session(scope)?;
         }
-        layout.validate(meta.info_hash, meta.length, io)?;
+        layout.validate(meta.full_hash(), meta.length, io)?;
         let mut upload = Uploader::new(meta, options);
         upload.network = options.network.clone();
         upload.stop = Some(options.stop.clone());
@@ -342,7 +380,7 @@ impl<'a, 's> LiveStorage<'a, 's> {
     ) -> io::Result<u64> {
         let meta = self.upload.meta;
         self.layout
-            .validate(meta.info_hash, meta.length, self.io)
+            .validate(meta.full_hash(), meta.length, self.io)
             .map_err(source_error)?;
         self.upload.serve_checked(
             stream,
