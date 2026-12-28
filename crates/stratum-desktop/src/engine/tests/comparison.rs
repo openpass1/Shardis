@@ -1,0 +1,240 @@
+//! One fresh process per case. The external loopback peer and resource
+//! sampler live in docs/engine-2b/lab and never run in the measured process.
+use super::*;
+use anyhow::bail;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{Read, Seek, Write},
+    time::Instant,
+};
+use tokio::time::{sleep, timeout};
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Full,
+    Resume,
+    Changed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    engine: EngineKind,
+    mode: Mode,
+    jobs: usize,
+    mib: u64,
+    port: u16,
+}
+
+#[derive(Default, Serialize)]
+struct Times {
+    // Time from the first Resume to the last job reaching the common
+    // checkpoint (full file for Full, verified first half otherwise).
+    download_ms: f64,
+    stop_ms: Option<f64>,
+    release_checked_ms: Option<f64>,
+    resume_first_ms: Option<f64>,
+    resume_all_ms: Option<f64>,
+    resume_complete_ms: Option<f64>,
+}
+
+fn elapsed(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+async fn wait_signal(root: &Path, name: &str) -> Result<()> {
+    timeout(Duration::from_secs(15), async {
+        while !root.join(name).try_exists()? {
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .with_context(|| format!("driver did not send {name}"))?
+}
+
+async fn setup(root: &Path, case: &Case) -> Result<Engine> {
+    ensure!(matches!(case.jobs, 1 | 5));
+    ensure!((1..=128).contains(&case.mib) && case.mib * case.jobs as u64 <= 256);
+    ensure!(case.port != 0);
+    let profile = root.join("profile");
+    let target = root.join("files");
+    fs::create_dir(&profile)?;
+    fs::create_dir(&target)?;
+    let mut queue = Queue::open(profile.join("queue.sqlite"))?;
+    let mut prefs = queue.settings().clone();
+    prefs.engine = case.engine;
+    prefs.max_downloads = NonZeroU32::new(case.jobs as u32);
+    prefs.auto_start = false;
+    prefs.smart_queue = false;
+    prefs.seed_after_completion = true;
+    prefs.upload = stratum_core::UploadLimit::Unlimited;
+    queue.apply(now(), Input::Configure(prefs))?;
+    // Creating an idle librqbit session for the other engines would inflate
+    // their working sets. Never use the public discovery configuration here.
+    let backend = match case.engine {
+        EngineKind::Rqbit => Backend::Rqbit(local(&target).await?),
+        other => Backend::open(other, &profile, true).await?,
+    };
+    let mut engine = Engine::with_backend(queue, backend, profile.join("torrents"))?;
+    let addr = ([127, 0, 0, 1], case.port).into();
+    for id in 0..case.jobs {
+        let data = fs::read(root.join(format!("case-{id}.torrent")))?;
+        let preview = crate::metainfo::preview(data, vec![addr], None)?;
+        ensure!(!preview.meta.multi && preview.meta.trackers.is_empty());
+        ensure!(preview.meta.name == format!("case-{id}.bin"));
+        ensure!(preview.meta.files[0].size == case.mib * 1024 * 1024);
+        engine.add(&preview, &target, vec![0]).await?;
+    }
+    ensure!(engine.active.is_empty() && engine.running_engine() == case.engine);
+    Ok(engine)
+}
+
+async fn start(engine: &mut Engine, keys: &[String]) -> Result<Instant> {
+    let started = Instant::now();
+    for key in keys {
+        engine.apply(Input::Resume(key.clone())).await?;
+    }
+    ensure!(engine.active.len() == keys.len(), "missing active download");
+    Ok(started)
+}
+
+// Count the first verified piece in the previously unavailable half. A
+// restored progress counter or rereading an old piece cannot satisfy this.
+async fn transfer(
+    engine: &mut Engine,
+    start: Instant,
+    size: u64,
+    half: bool,
+    resumed: bool,
+    times: &mut Times,
+) -> Result<()> {
+    let mut progressed = vec![false; engine.queue.entries().len()];
+    loop {
+        engine.tick().await?;
+        let mut ready = true;
+        for (i, entry) in engine.queue.entries().iter().enumerate() {
+            if let Status::Failed(reason) = entry.status() {
+                bail!("job {i} failed: {reason}");
+            }
+            let run = entry.run_id().context("job left the active queue")?;
+            if half {
+                ensure!(entry.status() == Status::Downloading && entry.downloaded() <= size / 2);
+                if entry.downloaded() != size / 2 {
+                    ready = false;
+                } else {
+                    let bits = engine.pieces(run)?;
+                    ensure!(bits.len() as u64 == size / 262_144);
+                    ensure!(
+                        bits.iter()
+                            .enumerate()
+                            .all(|(j, &v)| v == (j < bits.len() / 2))
+                    );
+                }
+                continue;
+            }
+            if resumed
+                && !progressed[i]
+                // Shardis can finish between polls. Its final snapshot may
+                // still be Ready while the queue transitions to Seeding.
+                && engine.snapshot(run).is_some_and(|s| s.phase != Phase::Checking)
+            {
+                let bits = engine.pieces(run)?;
+                ensure!(bits.len() as u64 == size / 262_144);
+                if bits[bits.len() / 2..].contains(&true) {
+                    times.resume_first_ms.get_or_insert_with(|| elapsed(start));
+                    progressed[i] = true;
+                }
+            }
+            if entry.status() == Status::Seeding {
+                ensure!(entry.complete() && entry.downloaded() == size);
+            } else {
+                ready = false;
+            }
+        }
+        if resumed && progressed.iter().all(|&yes| yes) {
+            times.resume_all_ms.get_or_insert_with(|| elapsed(start));
+        }
+        if ready {
+            if resumed {
+                ensure!(
+                    times.resume_all_ms.is_some(),
+                    "no verified progress on resume"
+                );
+                times.resume_complete_ms = Some(elapsed(start));
+            } else {
+                times.download_ms = elapsed(start);
+            }
+            return Ok(());
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn run_case(engine: &mut Engine, root: &Path, case: &Case) -> Result<Times> {
+    let keys: Vec<_> = engine
+        .queue
+        .entries()
+        .iter()
+        .map(|e| e.torrent().key.clone())
+        .collect();
+    let size = case.mib * 1024 * 1024;
+    let mut times = Times::default();
+    let pause = case.mode != Mode::Full;
+    let begin = start(engine, &keys).await?;
+    transfer(engine, begin, size, pause, false, &mut times).await?;
+    if pause {
+        let stop = Instant::now();
+        for key in &keys {
+            engine.apply(Input::Stop(key.clone())).await?;
+        }
+        times.stop_ms = Some(elapsed(stop));
+        ensure!(engine.active.is_empty());
+        for (i, entry) in engine.queue.entries().iter().enumerate() {
+            ensure!(entry.status() == Status::Stopped && entry.downloaded() == size / 2);
+            assert_available(&root.join(format!("files/case-{i}.bin")))?;
+        }
+        times.release_checked_ms = Some(elapsed(stop));
+        if case.mode == Mode::Changed {
+            for i in 0..case.jobs {
+                let path = root.join(format!("files/case-{i}.bin"));
+                let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+                let mut byte = [0u8];
+                file.read_exact(&mut byte)?;
+                file.rewind()?;
+                file.write_all(&[byte[0] ^ 1])?;
+                file.sync_data()?;
+            }
+        }
+        fs::File::create_new(root.join("resume"))?;
+        let resume = start(engine, &keys).await?;
+        transfer(engine, resume, size, false, true, &mut times).await?;
+    }
+    Ok(times)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement subprocess for docs/engine-2b/lab/compare.py"]
+async fn measure_engine() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("SHARDIS_LAB_CASE").context("use compare.py")?);
+    ensure!(root.is_absolute());
+    let case = serde_json::from_slice(&fs::read(root.join("case.json"))?)?;
+    let mut engine = setup(&root, &case).await?;
+    fs::File::create_new(root.join("ready"))?;
+    wait_signal(&root, "go").await?;
+    let result = timeout(
+        Duration::from_secs(120),
+        run_case(&mut engine, &root, &case),
+    )
+    .await;
+    let measured = async {
+        let times = result.context("transfer timed out")??;
+        fs::write(root.join("times.json"), serde_json::to_vec(&times)?)?;
+        fs::File::create_new(root.join("done"))?;
+        wait_signal(&root, "ack").await
+    }
+    .await;
+    engine.shutdown().await?;
+    measured
+}

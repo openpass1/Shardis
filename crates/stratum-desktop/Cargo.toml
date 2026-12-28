@@ -9,6 +9,10 @@ description = "Shardis desktop client"
 [lints.rust]
 unsafe_code = "deny"
 
+[features]
+# Includes the opt-in loopback measurement entry point in the lib test harness.
+engine-lab = []
+
 [dependencies]
 shardis-engine = { path = "../shardis-engine" }
 data-encoding = "2"
