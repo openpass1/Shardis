@@ -226,6 +226,58 @@ fn run<T>(
     })
 }
 
+// Model propagation delay, not a slow serial sender. Every request starts
+// its own round trip while the seed can still read later requests. Timing
+// is diagnostic only; the picker tests use a deterministic clock.
+#[test]
+fn pipelined_download_over_a_delayed_connection() -> io::Result<()> {
+    const PIECE: usize = 4 * 1024 * 1024;
+    const RTT: Duration = Duration::from_millis(60);
+    let data: Vec<_> = (0..2 * PIECE).map(|i| (i % 251) as u8).collect();
+    let output = NamedTempFile::new()?;
+    let stats = run(
+        vec![Box::new(|mut peer| {
+            peer.advertise(0xc0)?;
+            let mut reader = Peer {
+                socket: peer.socket.try_clone()?,
+                hello: peer.hello,
+            };
+            let (send, receive) = mpsc::sync_channel(64);
+            thread::scope(|scope| {
+                let reader = scope.spawn(move || -> io::Result<()> {
+                    reader.socket.write_all(UNCHOKE)?;
+                    for index in 0..2 {
+                        for begin in (0..PIECE).step_by(SIZE) {
+                            reader.expect_range(6, index, begin, SIZE)?;
+                            send.send(Instant::now() + RTT)
+                                .map_err(|_| io::Error::other("seed stopped"))?;
+                        }
+                    }
+                    Ok(())
+                });
+                let start = Instant::now();
+                for (offset, block) in data.as_chunks::<SIZE>().0.iter().enumerate() {
+                    let due = receive.recv_timeout(LIMIT).map_err(io::Error::other)?;
+                    thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let byte = offset * SIZE;
+                    peer.block_at((byte / PIECE) as u32, byte % PIECE, block)?;
+                }
+                eprintln!(
+                    "one seed, {RTT:?} delay, {} bytes: {:.1} Mbit/s",
+                    data.len(),
+                    data.len() as f64 * 8e-6 / start.elapsed().as_secs_f64()
+                );
+                reader.join().unwrap()
+            })
+        })],
+        |peers| download_with_piece_size(peers, &data, &output, &options(), PIECE),
+    )?;
+    assert_eq!(stats.network_bytes, data.len() as u64);
+    assert_eq!(stats.hash_failures, 0);
+    assert!(stats.peak_disk_jobs <= 16);
+    Ok(())
+}
+
 #[test]
 fn disjoint_peers_must_both_receive_requests_before_either_replies() -> io::Result<()> {
     let mut output = NamedTempFile::new()?;

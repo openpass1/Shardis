@@ -154,6 +154,7 @@ impl Filter {
 pub(crate) struct Receiver {
     filter: Filter,
     remote_id: watch::Sender<Option<u8>>,
+    request_limit: Option<usize>,
     known: Contacts,
     received: Option<Instant>,
     excess: u8,
@@ -184,6 +185,7 @@ pub(crate) fn channel(
         Receiver {
             filter,
             remote_id: tx,
+            request_limit: None,
             known: Contacts::new(),
             received: None,
             excess: 0,
@@ -199,6 +201,10 @@ pub(crate) fn channel(
 }
 
 impl Receiver {
+    pub(crate) fn take_request_limit(&mut self) -> Option<usize> {
+        self.request_limit.take()
+    }
+
     pub(crate) fn receive(&mut self, data: &[u8], now: Instant) -> io::Result<Vec<SocketAddr>> {
         let body = match data {
             [] => return Err(invalid("missing extension id")),
@@ -207,6 +213,12 @@ impl Receiver {
                 if !matches!(dict, Value::Dict(_)) {
                     return Err(invalid("expected BEP 10 dictionary"));
                 }
+                // Optional BEP 10 queue hint. An absent field in a later
+                // handshake does not revoke a previously advertised limit.
+                self.request_limit = dict
+                    .get(b"reqq")
+                    .and_then(|v| usize::try_from(v.int()?).ok())
+                    .filter(|&n| n > 0);
                 // Subsequent extension handshakes are additive. ID zero
                 // explicitly disables PEX until it is negotiated again.
                 if let Some(map) = dict.get(b"m") {
@@ -408,6 +420,22 @@ mod tests {
         reader.receive(b"\0d1:md6:ut_pexi0eee", now)?;
         writer.replace(vec![local(3000)]);
         assert!(writer.update(now + 4 * PERIOD).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extended_handshake_reports_positive_request_queue_limits() -> io::Result<()> {
+        let (mut reader, _) = channel(Scope::Loopback, local(1), local(2));
+        let now = Instant::now();
+        reader.receive(b"\0d1:md6:ut_pexi1ee4:reqqi12ee", now)?;
+        assert_eq!(reader.take_request_limit(), Some(12));
+        assert_eq!(reader.take_request_limit(), None);
+        reader.receive(b"\0d4:reqqi3ee", now)?;
+        assert_eq!(reader.take_request_limit(), Some(3));
+        for message in [b"\0de".as_slice(), b"\0d4:reqqi-1ee", b"\0d4:reqqi0ee"] {
+            reader.receive(message, now)?;
+            assert_eq!(reader.take_request_limit(), None);
+        }
         Ok(())
     }
 

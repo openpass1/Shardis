@@ -4,9 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::pieces::{Block, Piece, Request};
+use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 
+/// Initial per-peer window. The swarm can lend spare session slots to
+/// responsive peers, without allocating any additional payload buffers.
 pub const WINDOW: usize = 8;
+pub(crate) const MAX_REQUESTS: usize = 64;
 pub const ENDGAME_DELAY_MS: u64 = 250;
 const ENDGAME_BLOCKS: usize = 8;
 
@@ -32,11 +35,30 @@ struct Peer {
     have: Vec<bool>,
     unchoked: bool,
     flights: Vec<Flight>,
+    extra: usize,
+    // BEP 10 reqq can also limit peers to less than the initial window.
+    request_limit: Option<usize>,
     // No earlier rank is useful to this peer until a rank is inserted.
     cursor: Rank,
 }
 
 impl Peer {
+    fn window(&self) -> usize {
+        (WINDOW + self.extra).min(self.request_limit.unwrap_or(MAX_REQUESTS))
+    }
+
+    fn delivered(&mut self, elapsed_ms: u64) {
+        // Grow by at most one slot per useful reply (doubling per RTT).
+        // Long queues on slow peers hand slots back as their replies arrive.
+        // Leave hysteresis for variable network and disk latency.
+        if elapsed_ms <= 200 {
+            let limit = self.request_limit.unwrap_or(MAX_REQUESTS);
+            self.extra = (self.extra + 1).min(limit.saturating_sub(WINDOW));
+        } else if elapsed_ms >= 350 {
+            self.extra = self.extra.saturating_sub(1);
+        }
+    }
+
     fn remove(&mut self, block: Block) -> Option<Flight> {
         let i = self.flights.iter().position(|f| f.ticket.block == block)?;
         Some(self.flights.swap_remove(i))
@@ -135,6 +157,18 @@ impl Picker {
         self.peers.insert(peer, p);
     }
 
+    /// A validated HAVE only adds one source. Don't rescan the entire
+    /// bitfield or touch reservations for unrelated pieces on every update.
+    pub(crate) fn announce(&mut self, peer: usize, index: usize) {
+        let p = self.peers.entry(peer).or_default();
+        if p.have.is_empty() {
+            p.have.resize(self.pieces.len(), false);
+        }
+        if !std::mem::replace(&mut p.have[index], true) {
+            self.set_source(index, true);
+        }
+    }
+
     pub fn disconnect(&mut self, peer: usize) {
         let Some(p) = self.peers.remove(&peer) else {
             return;
@@ -154,6 +188,7 @@ impl Picker {
             return;
         };
         p.unchoked = false;
+        p.extra = 0;
         for f in std::mem::take(&mut p.flights) {
             self.release(f);
         }
@@ -163,6 +198,14 @@ impl Picker {
         if !self.stopped {
             self.peers.entry(peer).or_default().unchoked = true;
         }
+    }
+
+    pub(crate) fn request_limit(&mut self, peer: usize, limit: usize) {
+        // A lower limit applies to new requests only. Old replies and their
+        // deadlines are still valid even if the handshake was updated late.
+        let p = self.peers.entry(peer).or_default();
+        p.request_limit = Some(limit.min(MAX_REQUESTS));
+        p.extra = p.extra.min(limit.saturating_sub(WINDOW));
     }
 
     fn release(&mut self, flight: Flight) {
@@ -203,7 +246,7 @@ impl Picker {
     pub fn next(&mut self, peer: usize, now_ms: u64, timeout_ms: u64) -> Option<Block> {
         self.refresh();
         let p = self.peers.get_mut(&peer)?;
-        if !p.unchoked || p.have.is_empty() || p.flights.len() >= WINDOW {
+        if !p.unchoked || p.have.is_empty() || p.flights.len() >= p.window() {
             return None;
         }
         let deadline = now_ms.saturating_add(timeout_ms);
@@ -273,6 +316,15 @@ impl Picker {
     /// BEP 3 identifies replies only by connection and range. A reissued
     /// identical request on the same socket still needs a full piece check.
     pub fn accept(&mut self, peer: usize, block: Block) -> Option<(Request, Option<usize>)> {
+        self.accept_at(peer, block, None)
+    }
+
+    pub(crate) fn accept_at(
+        &mut self,
+        peer: usize,
+        block: Block,
+        now_ms: Option<u64>,
+    ) -> Option<(Request, Option<usize>)> {
         let f = self.peers.get_mut(&peer)?.remove(block)?;
         if let Some(other) = f.other {
             self.peers
@@ -283,6 +335,13 @@ impl Picker {
         self.outstanding -= 1;
         let piece = self.pieces[block.index as usize].as_mut()?;
         let winner = piece.receive_from(f.ticket, block, peer as u64)?;
+        if block.len == BLOCK_SIZE
+            && let Some(now) = now_ms
+        {
+            self.peers
+                .get_mut(&peer)?
+                .delivered(now.saturating_sub(f.sent));
+        }
         Some((winner, f.other))
     }
 
@@ -328,6 +387,64 @@ mod tests {
             picker.unchoke(id);
         }
         picker
+    }
+
+    #[test]
+    fn timely_replies_fill_the_pipeline_and_slow_replies_return_slots() {
+        let mut picker = connected(256 * BLOCK_SIZE);
+        let mut now = 0;
+        for (window, delay) in [(8, 60), (16, 60), (32, 60), (64, 60), (64, 500), (8, 60)] {
+            let requests: Vec<_> = std::iter::from_fn(|| picker.next(0, now, 1000)).collect();
+            assert_eq!(requests.len(), window);
+            now += delay;
+            for block in requests {
+                let (ticket, cancel) = picker.accept_at(0, block, Some(now)).unwrap();
+                assert!(cancel.is_none());
+                assert!(picker.accept_at(0, block, Some(now)).is_none());
+                assert!(picker.piece_mut(0).written(ticket).is_none());
+            }
+        }
+        assert_eq!(picker.peers[&0].window(), 16);
+        assert_eq!(picker.peers[&1].window(), WINDOW);
+        picker.choke(0);
+        picker.unchoke(0);
+        assert_eq!(picker.peers[&0].window(), WINDOW);
+    }
+
+    #[test]
+    fn smaller_remote_queue_drains_existing_requests_before_refill() {
+        let mut picker = connected(32 * BLOCK_SIZE);
+        let issued: Vec<_> = std::iter::from_fn(|| picker.next(0, 0, 1000)).collect();
+        picker.request_limit(0, 2);
+        for &block in &issued[..7] {
+            assert!(picker.next(0, 1, 1000).is_none());
+            assert!(picker.accept_at(0, block, Some(2)).is_some());
+        }
+        assert!(picker.next(0, 3, 1000).is_some());
+        assert!(picker.next(0, 3, 1000).is_none());
+        assert_eq!(picker.in_flight(0), 2);
+        assert!(picker.accept_at(0, issued[7], Some(4)).is_some());
+    }
+
+    #[test]
+    fn incremental_have_preserves_rarity_and_pending_requests() {
+        let mut picker = Picker::new(
+            (0..3)
+                .map(|i| Some(Piece::new(1, i, 1, 1).unwrap()))
+                .collect(),
+        );
+        picker.unchoke(0);
+        picker.announce(0, 2);
+        let block = picker.next(0, 0, 1000).unwrap();
+        assert_eq!(block.index, 2);
+        assert!(picker.next(0, 1, 1000).is_none());
+        picker.announce(0, 0);
+        picker.announce(0, 1);
+        picker.announce(0, 1);
+        picker.announce(1, 0);
+        assert_eq!(picker.availability, [2, 1, 1]);
+        assert_eq!(picker.next(0, 2, 1000).unwrap().index, 1);
+        assert!(picker.accept(0, block).is_some());
     }
 
     #[test]

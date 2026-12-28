@@ -40,14 +40,18 @@ struct Pair<'a> {
 
 impl<'a> Pair<'a> {
     fn new(have: &'a mut [bool; 1], stats: &'a mut SwarmStats) -> Self {
-        let len = 4 * BLOCK_SIZE;
+        Self::with_blocks(have, stats, 4)
+    }
+
+    fn with_blocks(have: &'a mut [bool; 1], stats: &'a mut SwarmStats, blocks: u32) -> Self {
+        let len = blocks * BLOCK_SIZE;
         stats.selected_bytes = u64::from(len);
         let picker = Picker::new(vec![Some(Piece::new(1, 0, len, len).unwrap())]);
         let mut session = Session::new(picker, have, stats);
         let gate = Arc::new(Gate::default());
         session.network.monitor = Some(gate.clone());
         let wires = std::array::from_fn(|id| {
-            let (commands, rx) = mpsc::channel(8);
+            let (commands, rx) = mpsc::channel(super::MAX_REQUESTS);
             session.peers.push(Peer {
                 commands,
                 task: tokio::spawn(async {}),
@@ -85,6 +89,34 @@ impl<'a> Pair<'a> {
 }
 
 #[tokio::test]
+async fn two_fast_peers_share_the_same_bounded_request_budget() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 256);
+    pair.session.network.monitor = None;
+    for (round, total) in [16, 32, 64, 64].into_iter().enumerate() {
+        let now = round as u64 * 60;
+        pair.session.assign(now, 1_000, &mut pair.turn);
+        assert_eq!(
+            pair.wires.iter().map(mpsc::Receiver::len).sum::<usize>(),
+            total
+        );
+        for (id, wire) in pair.wires.iter_mut().enumerate() {
+            assert_eq!(wire.len(), total / 2);
+            while let Ok(Command::Request(block)) = wire.try_recv() {
+                let (ticket, cancel) = pair
+                    .session
+                    .picker
+                    .accept_at(id, block, Some(now + 60))
+                    .unwrap();
+                assert!(cancel.is_none());
+                assert!(pair.session.picker.piece_mut(0).written(ticket).is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn denied_request_keeps_the_next_peer_in_rotation() {
     let mut have = [false];
     let mut stats = SwarmStats::default();
@@ -118,4 +150,41 @@ async fn choke_moves_work_without_revoking_the_other_peers_flight() {
     pair.session.assign(3, 1_000, &mut pair.turn);
     assert!(!pair.turn.waiting());
     assert!(pair.session.picker.expired(u64::MAX).is_empty());
+}
+
+#[tokio::test]
+async fn late_peer_gets_a_turn_as_individual_slots_reopen() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 256);
+    pair.session.network.monitor = None;
+    pair.choke(1);
+    for now in [0, 60, 120] {
+        pair.session.assign(now, 1_000, &mut pair.turn);
+        while let Ok(Command::Request(block)) = pair.wires[0].try_recv() {
+            let (ticket, _) = pair
+                .session
+                .picker
+                .accept_at(0, block, Some(now + 60))
+                .unwrap();
+            assert!(pair.session.picker.piece_mut(0).written(ticket).is_none());
+        }
+    }
+    pair.session.assign(180, 1_000, &mut pair.turn);
+    assert_eq!(pair.wires[0].len(), super::MAX_REQUESTS);
+    pair.session.peers[1].unchoked = true;
+    pair.session.picker.unchoke(1);
+    for now in [240, 241] {
+        let Command::Request(block) = pair.wires[0].try_recv().unwrap() else {
+            panic!("expected request")
+        };
+        let (ticket, _) = pair.session.picker.accept_at(0, block, Some(now)).unwrap();
+        assert!(pair.session.picker.piece_mut(0).written(ticket).is_none());
+        pair.session.assign(now, 1_000, &mut pair.turn);
+        assert_eq!(
+            pair.wires.iter().map(mpsc::Receiver::len).sum::<usize>(),
+            super::MAX_REQUESTS
+        );
+    }
+    assert_eq!(pair.wires[1].len(), 1);
 }

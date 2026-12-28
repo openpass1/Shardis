@@ -23,11 +23,10 @@ use super::{
 };
 use crate::{
     network::{self, Network},
-    picker::{Picker, WINDOW},
+    picker::{MAX_REQUESTS, Picker},
 };
 
 const NETWORK_QUEUE: usize = 32;
-const MAX_REQUESTS: usize = 64;
 
 enum Outcome {
     Complete,
@@ -98,7 +97,9 @@ impl<'a> Session<'a> {
         self.peers.push(Peer {
             commands,
             task,
-            have: vec![false; self.have.len()],
+            // Wait for a bitfield or the first HAVE. Failed handshakes
+            // should not allocate a full map of up to 65,536 pieces.
+            have: Vec::new(),
             unchoked: false,
             closed: false,
             connected: false,
@@ -148,7 +149,7 @@ impl<'a> Session<'a> {
                     address: self.stats.addresses[id],
                     connecting: !p.closed && !p.connected,
                     connected: p.connected,
-                    seed: p.connected && p.have.iter().all(|&b| b),
+                    seed: p.connected && !p.have.is_empty() && p.have.iter().all(|&b| b),
                     received: self.stats.by_peer[id],
                 })
                 .collect();
@@ -385,7 +386,7 @@ impl<'a> Session<'a> {
                                     monitor.pex_added(added);
                                 }
                             }
-                            other=>self.receive(id,other,disk)?,
+                            other=>self.receive(id,other,disk,start.elapsed().as_millis() as u64)?,
                         }
                     }
                 }
@@ -415,7 +416,7 @@ impl<'a> Session<'a> {
         let n = self.peers.len();
         let in_flight = (0..n).map(|id| self.picker.in_flight(id)).sum::<usize>();
         let mut budget = MAX_REQUESTS.saturating_sub(in_flight);
-        for _ in 0..WINDOW {
+        while budget > 0 {
             let before = budget;
             for _ in 0..n {
                 if budget == 0 {
@@ -464,6 +465,7 @@ impl<'a> Session<'a> {
         peer.closed = true;
         self.changed |= peer.connected;
         peer.connected = false;
+        peer.have = Vec::new();
         peer.task.abort();
         self.picker.disconnect(id);
         self.last_error = Some(reason);
@@ -477,12 +479,18 @@ impl<'a> Session<'a> {
             return;
         }
         for (&index, source) in &mut self.isolated {
-            let eligible = |p: &Peer| !p.closed && p.unchoked && p.have[index as usize];
+            let eligible =
+                |p: &Peer| !p.closed && p.unchoked && p.have.get(index as usize) == Some(&true);
             if !source.is_some_and(|id| eligible(&self.peers[id])) {
                 *source = self.peers.iter().position(eligible);
             }
         }
-        for (id, peer) in self.peers.iter().enumerate().filter(|(_, p)| !p.closed) {
+        for (id, peer) in self
+            .peers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.have.is_empty())
+        {
             let mut have = peer.have.clone();
             for (&index, &source) in &self.isolated {
                 have[index as usize] = source == Some(id);
@@ -491,19 +499,34 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn receive(&mut self, id: usize, event: Event, disk: &mut Queue) -> io::Result<()> {
+    fn receive(&mut self, id: usize, event: Event, disk: &mut Queue, now: u64) -> io::Result<()> {
         match event {
             Event::Connected | Event::Peers(_) => return Ok(()),
+            Event::RequestLimit(limit) => {
+                self.picker.request_limit(id, limit);
+                return Ok(());
+            }
             Event::Closed(error) => {
                 self.disconnect(id, error);
                 return Ok(());
             }
-            Event::Bitfield(map) => self.peers[id].have = map,
+            Event::Bitfield(map) => {
+                if self.isolated.is_empty() {
+                    self.picker.update(id, &map);
+                }
+                self.peers[id].have = map;
+            }
             Event::Have(i) => {
-                if self.peers[id].have[i as usize] {
+                let map = &mut self.peers[id].have;
+                if map.is_empty() {
+                    map.resize(self.have.len(), false);
+                }
+                if std::mem::replace(&mut map[i as usize], true) {
                     return Ok(());
                 }
-                self.peers[id].have[i as usize] = true;
+                if self.isolated.is_empty() {
+                    self.picker.announce(id, i as usize);
+                }
             }
             Event::Choke => {
                 self.peers[id].unchoked = false;
@@ -516,7 +539,7 @@ impl<'a> Session<'a> {
             Event::Block(b, data) => {
                 self.stats.network_bytes += u64::from(b.len);
                 self.stats.by_peer[id] += u64::from(b.len);
-                if let Some((ticket, cancel)) = self.picker.accept(id, b) {
+                if let Some((ticket, cancel)) = self.picker.accept_at(id, b, Some(now)) {
                     if let Some(other) = cancel {
                         let _ = self.peers[other].commands.try_send(Command::Cancel(b));
                     }
@@ -530,11 +553,7 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
         }
-        if self.isolated.is_empty() {
-            self.picker.update(id, &self.peers[id].have);
-        } else {
-            self.refresh_isolated();
-        }
+        self.refresh_isolated();
         Ok(())
     }
 
