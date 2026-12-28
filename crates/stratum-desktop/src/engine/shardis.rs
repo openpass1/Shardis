@@ -398,6 +398,7 @@ fn run(
         stop: state.stop.clone(),
         network: Network {
             scope,
+            transport: shardis_engine::network::PeerTransport::TcpThenUtp,
             pex: true,
             peer_id: Some(request.peer_id),
             monitor: Some(state.clone()),
