@@ -241,7 +241,8 @@ impl<'a> Uploader<'a> {
 /// An explicitly configured peer id is shared across handshakes. Without it
 /// each connection generates its own id. The host must serialize file access
 /// with finalization and close.
-/// A new run always needs a new session and a fresh disk check.
+/// A new run needs a new session. Only a host-certified resume map
+/// can skip reads in the initial check. Each new upload copy is hashed.
 pub struct LiveStorage<'a, 's> {
     upload: Uploader<'a>,
     layout: &'s Layout,

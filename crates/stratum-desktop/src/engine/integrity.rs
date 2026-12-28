@@ -151,8 +151,9 @@ impl Engine {
             return Ok(());
         }
         self.discard_paused(Some(key)).await?;
+        self.checkpoints.take(key);
         let last = match released {
-            Some(run) => self.release(run).await?.failure,
+            Some(run) => self.release(run, false).await?.failure,
             None => None,
         };
         let edit = selection.reserve(&t, &meta, &bytes).and_then(|mut guard| {

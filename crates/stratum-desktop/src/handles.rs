@@ -306,7 +306,7 @@ impl TorrentStorage for Storage {
 // Do not infer immutability just from size and LastWriteTime. An editor
 // can restore both. No usable filesystem change marker means a full scan.
 #[cfg(unix)]
-fn revision(file: &File) -> Option<i128> {
+pub(crate) fn revision(file: &File) -> Option<i128> {
     use std::os::unix::fs::MetadataExt;
     let attr = file.metadata().ok()?;
     Some(i128::from(attr.ctime()) * 1_000_000_000 + i128::from(attr.ctime_nsec()))
@@ -314,7 +314,7 @@ fn revision(file: &File) -> Option<i128> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn revision(file: &File) -> Option<i128> {
+pub(crate) fn revision(file: &File) -> Option<i128> {
     use std::{
         os::windows::io::AsRawHandle,
         ptr::{null, null_mut},
@@ -357,7 +357,7 @@ fn revision(file: &File) -> Option<i128> {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn close_revision(file: &File) -> Option<i128> {
+pub(crate) fn close_revision(file: &File) -> Option<i128> {
     use std::{
         os::windows::io::AsRawHandle,
         ptr::{from_mut, null, null_mut},

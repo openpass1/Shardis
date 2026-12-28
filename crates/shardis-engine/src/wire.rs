@@ -46,7 +46,7 @@ fn invalid(message: &'static str) -> io::Error {
 pub struct V1<'a> {
     pub(crate) info_hash: [u8; 20],
     length: u64,
-    piece_size: u32,
+    pub(crate) piece_size: u32,
     hashes: &'a [[u8; 20]],
 }
 
@@ -93,6 +93,13 @@ impl<'a> V1<'a> {
             piece_size,
             hashes,
         })
+    }
+
+    pub(crate) fn piece_fingerprint(&self) -> [u8; 32] {
+        digest(&ring::digest::SHA256, self.hashes.as_flattened())
+            .as_ref()
+            .try_into()
+            .unwrap()
     }
 
     fn snapshot_len(&self) -> io::Result<usize> {

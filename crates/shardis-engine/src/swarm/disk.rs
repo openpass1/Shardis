@@ -33,7 +33,19 @@ pub(super) enum Target<'a> {
     },
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    pub(super) fn resume(&self, meta: V1<'_>) -> Option<&'a [bool]> {
+        match self {
+            Self::Host {
+                live: Some(_),
+                io,
+                layout,
+                ..
+            } => io.resume_map()?.for_layout(layout, meta),
+            _ => None,
+        }
+    }
+
     pub(super) fn selected(&self, offset: u64, len: u32) -> io::Result<u32> {
         match self {
             Self::Files(storage) => Ok(storage.selected(offset, len)),

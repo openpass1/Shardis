@@ -9,6 +9,11 @@ enum End {
     Tick,
     Stop,
     Exit,
+    QuietStop,
+    QuietExit,
+    RescanStop,
+    RescanExit,
+    Missing,
 }
 
 fn open(home: &Path) -> Result<Engine> {
@@ -24,8 +29,10 @@ fn assert_unverified(engine: &Engine, end: End) {
     assert!(engine.active.is_empty());
     assert_eq!(entry.run_id(), None);
     match end {
-        End::Stop => assert_eq!(entry.status(), Status::Stopped),
-        End::Tick | End::Exit => assert!(matches!(entry.status(), Status::Failed(_))),
+        End::Stop | End::QuietStop | End::RescanStop => assert_eq!(entry.status(), Status::Stopped),
+        End::Tick | End::Exit | End::QuietExit | End::RescanExit | End::Missing => {
+            assert!(matches!(entry.status(), Status::Failed(_)))
+        }
     }
     assert!(!entry.complete(), "stale completion after {end:?}");
     assert_eq!(entry.downloaded(), 0, "stale verified bytes after {end:?}");
@@ -58,6 +65,33 @@ async fn lose_seed(home: &Path, end: End) -> Result<()> {
             _ => {}
         }
     };
+    if matches!(end, End::RescanStop | End::RescanExit | End::Missing) {
+        engine.apply(Input::Stop(job.key.clone())).await?;
+        assert!(engine.queue.entries()[0].complete());
+        if matches!(end, End::Missing) {
+            fs::rename(&job.path, home.join("moved"))?;
+        } else {
+            fs::write(&job.path, &job.data[..BLOCK])?;
+        }
+        engine.apply(Input::Resume(job.key.clone())).await?;
+        if !matches!(end, End::Missing) {
+            let run = engine.queue.entries()[0].run_id().unwrap();
+            let handle = &engine.active[&run].handle;
+            while handle.snapshot()?.phase == crate::engine::Phase::Checking {
+                ticks.tick().await;
+            }
+            assert!(!handle.snapshot()?.finished);
+            if matches!(end, End::RescanStop) {
+                engine.apply(Input::Stop(job.key.clone())).await?;
+            }
+        }
+        engine.shutdown().await?;
+        assert_unverified(&engine, end);
+        drop(engine);
+        let restored = open(home)?;
+        assert_unverified(&restored, end);
+        return Ok(());
+    }
     let Running::Shardis(task) = &engine.active[&run].handle else {
         unreachable!()
     };
@@ -76,6 +110,18 @@ async fn lose_seed(home: &Path, end: End) -> Result<()> {
         .write(true)
         .open(&job.path)?
         .set_len(1)?;
+    if matches!(end, End::QuietStop | End::QuietExit) {
+        // No peer request or scheduler tick between truncation and Stop.
+        if matches!(end, End::QuietStop) {
+            engine.apply(Input::Stop(job.key.clone())).await?;
+        }
+        engine.shutdown().await?;
+        assert_unverified(&engine, end);
+        drop(engine);
+        let restored = open(home)?;
+        assert_unverified(&restored, end);
+        return Ok(());
+    }
     let mut peer = receiver(task.address, job.hash, 0xc0).await?;
     ask(&mut peer, 1, TAIL).await?;
     // Observe only the worker. There must be no queue tick between this
@@ -88,6 +134,7 @@ async fn lose_seed(home: &Path, end: End) -> Result<()> {
         End::Tick => engine.tick().await?,
         End::Stop => engine.apply(Input::Stop(job.key.clone())).await?,
         End::Exit => engine.shutdown().await?,
+        _ => unreachable!(),
     }
     assert_unverified(&engine, end);
     assert_available(&job.path)?;
@@ -118,7 +165,16 @@ async fn lose_seed(home: &Path, end: End) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_seed_source_invalidates_completion_on_tick_stop_and_exit() -> Result<()> {
-    for end in [End::Tick, End::Stop, End::Exit] {
+    for end in [
+        End::Tick,
+        End::Stop,
+        End::Exit,
+        End::QuietStop,
+        End::QuietExit,
+        End::RescanStop,
+        End::RescanExit,
+        End::Missing,
+    ] {
         let home = tempfile::tempdir()?;
         timeout(Duration::from_secs(12), lose_seed(home.path(), end))
             .await

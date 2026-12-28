@@ -152,6 +152,7 @@ impl Engine {
 
     pub(super) async fn stop_for_edit(&mut self, key: &str) -> Result<()> {
         self.apply_inner(Input::Stop(key.into()), false).await?;
+        self.checkpoints.take(key);
         self.discard_paused(Some(key)).await
     }
 }

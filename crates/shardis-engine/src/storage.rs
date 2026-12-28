@@ -3,7 +3,7 @@
 //! belong to the caller. No operation here opens, renames or deletes a path.
 
 mod bridge;
-pub use bridge::{FileIo, Layout};
+pub use bridge::{FileIo, Layout, ResumeMap};
 
 use std::{
     collections::BTreeMap,

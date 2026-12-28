@@ -360,6 +360,9 @@ impl<'a> V1<'a> {
             addresses: peers.to_vec(),
             ..Default::default()
         };
+        let resume = storage
+            .resume(*self)
+            .filter(|map| map.len() == self.hashes.len());
         let mut pieces = Vec::with_capacity(self.hashes.len());
         let mut have = vec![false; self.hashes.len()];
         for (i, present) in have.iter_mut().enumerate() {
@@ -375,11 +378,14 @@ impl<'a> V1<'a> {
             let mut piece =
                 Piece::new(1, i as u32, len, selected).map_err(|_| invalid("invalid selection"))?;
             let check = piece.recheck().expect("new piece has no pending work");
-            let valid = match buffer.read_check(*self, i as u32, &mut storage, &clock) {
-                Ok(valid) => valid,
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
-                Err(e) => return Err(e),
-            };
+            // A certified piece takes the same path through the picker,
+            // progress counters and HAVE journal as a freshly checked one.
+            let valid = resume.is_some_and(|map| map[i])
+                || match buffer.read_check(*self, i as u32, &mut storage, &clock) {
+                    Ok(valid) => valid,
+                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
+                    Err(e) => return Err(e),
+                };
             piece.checked(check, valid);
             *present = piece.verified();
             clock.check()?;

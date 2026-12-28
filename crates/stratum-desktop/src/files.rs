@@ -5,7 +5,10 @@ mod native;
 mod selection;
 pub use audit::Audit;
 pub(crate) use audit::verify;
-pub(crate) use native::{active_options, before_native_start, mark_sparse, open_released};
+pub(crate) use native::{
+    FileProof, Native, active_options, before_native_start, before_shardis_start, mark_sparse,
+    open_released,
+};
 pub(crate) use selection::Selection;
 
 use std::{
@@ -822,7 +825,7 @@ mod tests {
     use super::*;
     use crate::metainfo::File;
 
-    fn preview() -> Preview {
+    pub(super) fn preview() -> Preview {
         Preview {
             bytes: vec![],
             peers: vec![],
@@ -849,7 +852,7 @@ mod tests {
         }
     }
 
-    fn reserve_native(home: &Path, preview: &Preview, ids: Vec<u32>) -> Result<Torrent> {
+    pub(super) fn reserve_native(home: &Path, preview: &Preview, ids: Vec<u32>) -> Result<Torrent> {
         let cache = home.join("profile/torrents");
         let plan = Plan::new(preview, &cache, home, ids, false, &HashSet::new())?;
         plan.reserve(preview, &cache)?.committed = true;

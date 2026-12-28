@@ -124,11 +124,12 @@ impl Backend {
         meta: &Meta,
         bytes: Vec<u8>,
         peers: &[SocketAddr],
+        checkpoint: Option<Vec<u8>>,
     ) -> Result<(Running, Handles)> {
         let folder = t.directory.as_deref().context("Не указана папка")?;
         match self {
             Self::Shardis(session) => {
-                let (task, handles) = session.start(t, meta, &bytes, peers)?;
+                let (task, handles) = session.start(t, meta, &bytes, peers, checkpoint)?;
                 Ok((Running::Shardis(task), handles))
             }
             Self::Libtorrent(session) => {

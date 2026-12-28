@@ -8,7 +8,7 @@ mod model;
 mod scheduler;
 mod store;
 
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 pub use model::*;
 use scheduler::State;
@@ -37,14 +37,36 @@ pub enum Error {
 pub struct Queue {
     state: State,
     store: Store,
+    shardis_checkpoints: HashMap<String, Vec<u8>>,
 }
 
 impl Queue {
     /// Restore settings and the ordered queue before allowing any transfers.
     /// Send a tick once the backend is ready to accept new runs.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let (store, state) = Store::open(path.as_ref())?;
-        Ok(Self { state, store })
+        let (store, state, shardis_checkpoints) = Store::open(path.as_ref())?;
+        Ok(Self {
+            state,
+            store,
+            shardis_checkpoints,
+        })
+    }
+
+    /// Take the previous clean shutdown's opaque snapshots once at startup.
+    /// The engine must validate them against the actual files before use.
+    pub fn take_shardis_checkpoints(&mut self) -> HashMap<String, Vec<u8>> {
+        std::mem::take(&mut self.shardis_checkpoints)
+    }
+
+    /// Save as the last step of a clean shutdown, after flushing all files.
+    /// Only current Shardis jobs fit for the next session are retained, in
+    /// queue order, up to 4 MiB per snapshot and 32 MiB for the whole queue.
+    pub fn save_shardis_checkpoints(
+        &mut self,
+        checkpoints: &HashMap<String, Vec<u8>>,
+    ) -> Result<(), Error> {
+        self.store
+            .save_shardis_checkpoints(&self.state, checkpoints)
     }
 
     pub fn settings(&self) -> &Settings {

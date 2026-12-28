@@ -87,6 +87,7 @@ pub struct Engine {
     pub meta: HashMap<String, Arc<Meta>>,
     active: HashMap<RunId, Active>,
     paused: Option<resume::Paused>,
+    checkpoints: shardis::Checkpoints,
     integrity: integrity::Integrity,
     pub log: VecDeque<String>,
     swarms: crate::swarm::Swarms,
@@ -109,7 +110,7 @@ impl Engine {
             .expect("librqbit rate setters are infallible")
     }
 
-    fn with_backend(queue: Queue, backend: Backend, cache: PathBuf) -> Result<Self> {
+    fn with_backend(mut queue: Queue, backend: Backend, cache: PathBuf) -> Result<Self> {
         let meta = queue
             .entries()
             .iter()
@@ -120,6 +121,10 @@ impl Engine {
             })
             .collect();
         let mut engine = Self {
+            checkpoints: shardis::Checkpoints::new(
+                &mut queue,
+                matches!(backend, Backend::Shardis(_)),
+            ),
             default_ssd: Self::default_ssd(&queue),
             queue,
             backend,
@@ -218,6 +223,13 @@ impl Engine {
         }
     }
 
+    /// An abnormal service exit still has to drain the workers and queue.
+    /// Only a clean exit can publish a new set of resume maps.
+    pub async fn shutdown_after_error(&mut self) -> Result<()> {
+        self.checkpoints.disable();
+        self.shutdown().await
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         // Notify every worker before waiting for any joins. Distinguish
         // pre-existing failures from interruption caused by shutdown.
@@ -233,7 +245,7 @@ impl Engine {
         }
         self.integrity.shutdown().await;
         for (run, terminating) in runs {
-            let last = self.release(run).await?;
+            let last = self.release(run, !terminating).await?;
             if let Some(Failure::Invalidated(reason)) = last.failure {
                 self.pending
                     .push_back(Input::Report(run, Report::Invalidated(reason)));
@@ -269,6 +281,12 @@ impl Engine {
         while let Some(input) = self.pending.front() {
             self.queue.apply(now(), input.clone())?;
             self.pending.pop_front();
+        }
+        // Optional cache only. Failure leaves the next session with a full scan.
+        if let Err(error) = self.checkpoints.save(&mut self.queue) {
+            self.record(format!(
+                "Не удалось сохранить карту проверенных частей · {error}"
+            ));
         }
         Ok(())
     }
@@ -327,6 +345,7 @@ impl Engine {
         if matches!(self.backend, Backend::Shardis(_)) {
             shardis::validated(&preview.meta, &preview.bytes)?;
         }
+        self.checkpoints.take(key);
         let mut reserved = plan.reserve(preview, &self.cache)?;
         let effects = self.queue.apply(
             now(),
@@ -402,6 +421,9 @@ impl Engine {
     }
 
     async fn start(&mut self, t: &Torrent, repair: Option<u32>) -> Result<Active> {
+        // Consume before opening or changing any file. Failed launches and
+        // alternate repair scopes must never leave an old map for a retry.
+        let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
         if let Some(active) = self.resume_paused(t, &meta, repair).await? {
@@ -426,7 +448,18 @@ impl Engine {
             .get(&t.key)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let (handle, handles) = self.backend.start(t, &meta, bytes, peers).await?;
+        let (handle, handles) = self
+            .backend
+            .start(t, &meta, bytes, peers, checkpoint)
+            .await?;
+        if let Running::Shardis(task) = &handle
+            && task.restored > 0
+        {
+            self.record(format!(
+                "Быстрое продолжение · {} · подтверждено частей {}",
+                meta.name, task.restored
+            ));
+        }
         self.meta.insert(t.key.clone(), Arc::new(meta));
         Ok(Active {
             handle,
@@ -437,7 +470,7 @@ impl Engine {
         })
     }
 
-    async fn release(&mut self, run: RunId) -> Result<FinalState> {
+    async fn release(&mut self, run: RunId, checkpoint: bool) -> Result<FinalState> {
         let Some(active) = self.active.get(&run) else {
             return Ok(FinalState::default());
         };
@@ -457,15 +490,44 @@ impl Engine {
         // the next tick. Do not checkpoint bytes from a changed release.
         // A restored librqbit run already has released files even before
         // its first poll. A fresh run has none to check at that point.
-        let check_released = match active.latest.as_ref() {
-            Some(s) => s.phase != Phase::Checking && !s.finished,
-            None => matches!(active.handle, Running::Rqbit(..)),
-        };
-        let changed = if check_released {
+        // A quiet Shardis seed may have lost a released file without any
+        // new peer asking for it. Never persist its old completion on Stop.
+        let check_released = matches!(active.handle, Running::Shardis(_))
+            || match active.latest.as_ref() {
+                Some(s) => s.phase != Phase::Checking && !s.finished,
+                None => matches!(active.handle, Running::Rqbit(..)),
+            };
+        let entry = self
+            .queue
+            .entries()
+            .iter()
+            .find(|e| e.run_id() == Some(run));
+        // A former seed can finish its local scan just before Stop or exit,
+        // before a scheduler tick publishes VerifiedIncomplete.
+        let changed = if entry.is_some_and(|e| e.complete())
+            && let Running::Shardis(task) = &active.handle
+            && task
+                .snapshot()
+                .is_ok_and(|s| s.phase == Phase::Ready && !s.finished)
+        {
+            Some(anyhow::anyhow!(
+                "Повторная проверка обнаружила неполную раздачу"
+            ))
+        } else if check_released {
             active.handles.validate_released().err()
         } else {
             None
         };
+        // Only after all writes and uploads have stopped, while the file
+        // owner can still flush its own writers and prove file identity.
+        if checkpoint
+            && active.invalidated.is_none()
+            && changed.is_none()
+            && let Running::Shardis(task) = &active.handle
+            && entry.is_some_and(|e| e.repair_file().is_none())
+        {
+            self.checkpoints.remember(task);
+        }
         active.handles.close();
         let mut last = match &active.handle {
             Running::Shardis(task) => FinalState {
@@ -489,7 +551,7 @@ impl Engine {
     }
 
     async fn end_run(&mut self, run: RunId, failure: Option<String>) -> Result<()> {
-        let last = self.release(run).await?;
+        let last = self.release(run, failure.is_none()).await?;
         let report = match last.failure {
             Some(Failure::Invalidated(reason)) => Report::Invalidated(reason),
             _ => terminal(last.verified, failure),
@@ -545,7 +607,21 @@ impl Engine {
             Input::Stop(key) if allow_pause => self.pause_candidate(key),
             _ => None,
         };
+        let previous = self.queue.settings().engine;
+        match &input {
+            Input::Repair { key, .. }
+            | Input::ChangeFiles { key, .. }
+            | Input::Checked { key, .. }
+            | Input::CheckFailed { key, .. }
+            | Input::Forget(key) => {
+                self.checkpoints.take(key);
+            }
+            _ => {}
+        }
         let mut effects = self.queue.apply(at, input)?;
+        if previous != self.queue.settings().engine {
+            self.checkpoints.disable();
+        }
         if let Some((run, torrent)) = pause
             && effects.contains(&Effect::Stop { run })
             && self.try_pause(run, torrent).await
@@ -610,8 +686,16 @@ impl Engine {
                         }
                         Err(e) => {
                             self.record(format!("{name} · {e:#}"));
-                            self.pending
-                                .push_back(Input::Report(run, Report::Failed(format!("{e:#}"))));
+                            let failure = if transfer == Transfer::Seed
+                                && matches!(self.backend, Backend::Shardis(_))
+                            {
+                                // A saved seed that no longer opens cannot
+                                // certify completion of its current files.
+                                Report::Invalidated(format!("{e:#}"))
+                            } else {
+                                Report::Failed(format!("{e:#}"))
+                            };
+                            self.pending.push_back(Input::Report(run, failure));
                         }
                     }
                 }

@@ -4,6 +4,8 @@
 mod concurrent;
 mod discovery;
 mod disk;
+mod fast_resume;
+pub(super) use fast_resume::Checkpoints;
 #[cfg(test)]
 mod inbound;
 #[cfg(test)]
@@ -38,6 +40,7 @@ use shardis_engine::{
     tracker::Announce,
     wire::{LiveStorage, SwarmOptions},
 };
+use shardis_libtorrent::Storage;
 use stratum_core::Torrent;
 
 use super::{Peer, Phase, Snapshot};
@@ -196,14 +199,21 @@ impl Session {
         meta: &Meta,
         bytes: &[u8],
         peers: &[SocketAddr],
+        checkpoint: Option<Vec<u8>>,
     ) -> Result<(Task, Handles)> {
         let torrent = validated(meta, bytes)?;
         let scope = self.scope;
         let listener = listen(scope)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
-        let (storage, handles) = files::before_native_start(t, meta)?;
+        let storage = files::before_shardis_start(t, meta)?;
         let layout = Layout::new(&torrent.info, &storage.layout(), &t.files)?;
+        let binding = fast_resume::Binding::new(t, bytes)?;
+        let resume = checkpoint
+            .as_deref()
+            .and_then(|bytes| binding.restore(bytes, &layout, &storage));
+        let restored = resume.as_ref().map_or(0, |map| map.verified_count());
+        let disk_storage = storage.clone();
         let state = Arc::new(State::new(
             scope,
             self.limits.clone(),
@@ -214,6 +224,8 @@ impl Session {
         }
         state.extend(peers);
         let shared = state.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let requested = stopping.clone();
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("shardis-transfer".into())
@@ -223,11 +235,14 @@ impl Session {
                     &torrent,
                     listener,
                     &layout,
-                    &Disk(storage, shared.stop.clone()),
+                    &Disk(disk_storage, shared.stop.clone(), resume),
                     &shared,
                     rx,
                 );
-                if let Err(e) = result {
+                if let Err(e) = result
+                    && !(e.kind() == io::ErrorKind::Interrupted
+                        && requested.load(Ordering::Acquire))
+                {
                     shared.fail(format!("Shardis · {e}"));
                 }
             })?;
@@ -236,19 +251,27 @@ impl Session {
         Ok((
             Task {
                 key: t.key.clone(),
+                storage: storage.clone(),
+                binding,
+                restored,
+                stopping,
                 state,
                 tx,
                 join: Mutex::new(Some(join)),
                 #[cfg(test)]
                 address,
             },
-            handles,
+            storage,
         ))
     }
 }
 
 pub(super) struct Task {
     key: String,
+    storage: Arc<files::Native>,
+    binding: fast_resume::Binding,
+    pub(super) restored: usize,
+    stopping: Arc<AtomicBool>,
     state: Arc<State>,
     tx: mpsc::Sender<()>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
@@ -307,6 +330,7 @@ impl Task {
     // A disk failure sets stop before joining the discovery and upload
     // workers. Its error may only be available once the join completes.
     pub(super) fn cancel(&self) -> bool {
+        self.stopping.store(true, Ordering::Release);
         let already_stopping = self.state.stop.swap(true, Ordering::AcqRel);
         let _ = self.tx.send(());
         already_stopping

@@ -1,5 +1,9 @@
 //! Libtorrent receives indices and lengths only. Shardis owns all path
 //! resolution, including storage for the skipped half of a shared piece.
+mod proof;
+
+pub(crate) use proof::FileProof;
+use proof::Tracking;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -25,6 +29,15 @@ use crate::{
 };
 
 pub(crate) fn before_native_start(t: &Torrent, meta: &Meta) -> Result<(Arc<dyn Storage>, Handles)> {
+    let storage = prepare_native(t, meta, false)?;
+    Ok((storage.clone(), storage))
+}
+
+pub(crate) fn before_shardis_start(t: &Torrent, meta: &Meta) -> Result<Arc<Native>> {
+    prepare_native(t, meta, true)
+}
+
+fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>> {
     let mut plan = prepare_storage(t, meta)?;
     let mut slots = BTreeMap::new();
     let mut layout = Vec::with_capacity(meta.files.len());
@@ -51,21 +64,21 @@ pub(crate) fn before_native_start(t: &Torrent, meta: &Meta) -> Result<(Arc<dyn S
                 selected,
                 size: f.size,
                 access: Access::Idle,
+                tracking: Tracking::new(shardis),
             },
         );
     }
-    let storage = Arc::new(Native {
+    Ok(Arc::new(Native {
         hash: meta.key.clone(),
         layout,
         files: Mutex::new(Some(Files {
             slots,
             guard: plan.guard,
         })),
-    });
-    Ok((storage.clone(), storage))
+    }))
 }
 
-struct Native {
+pub(crate) struct Native {
     hash: String,
     layout: Vec<(u32, u64)>,
     // The disk worker serializes I/O. Share this barrier with the control
@@ -117,7 +130,10 @@ impl Storage for Native {
                 return Err(Error::from(ErrorKind::Interrupted).into());
             }
             self.with_files(|files| {
-                let slot = files.slots.get(&id).context("Неизвестный индекс файла")?;
+                let slot = files
+                    .slots
+                    .get_mut(&id)
+                    .context("Неизвестный индекс файла")?;
                 slot.validate_cached().with_context(|| {
                     format!(
                         "Не удалось подтвердить состояние файла при смене пиров — {}",
@@ -169,17 +185,19 @@ fn record(guard: Option<&WriteLog>, id: u32) -> Result<()> {
 
 impl HandleControl for Native {
     fn validate_released(&self) -> Result<()> {
-        let guard = self
+        let mut guard = self
             .files
             .lock()
             .map_err(|_| anyhow::anyhow!("Ошибка дискового потока"))?;
         // A failed writer may already have closed its storage. Merely
         // losing the handle set is not evidence of a changed file.
-        let Some(files) = guard.as_ref() else {
+        let Some(files) = guard.as_mut() else {
             return Ok(());
         };
-        for slot in files.slots.values() {
-            if slot.selected && matches!(slot.access, Access::Verified) {
+        for slot in files.slots.values_mut() {
+            if matches!(slot.access, Access::Verified)
+                && (slot.selected || matches!(slot.tracking, Tracking::Known(_)))
+            {
                 slot.validate_cached().with_context(|| {
                     format!(
                         "Не удалось подтвердить готовый файл — {}",
@@ -220,6 +238,7 @@ struct Slot {
     selected: bool,
     size: u64,
     access: Access,
+    tracking: Tracking,
 }
 
 enum Access {
@@ -270,14 +289,19 @@ impl Slot {
     // Called at the reconnect barrier with no outstanding disk operations.
     // Follow the authorized path again, even when a handle is still open:
     // on some systems it may now point to an unlinked file.
-    fn validate_cached(&self) -> Result<()> {
+    fn validate_cached(&mut self) -> Result<()> {
         let Some(expected) = &self.expected else {
             // Unallocated scratch contains no cached bytes. Its first write
             // still requires an exclusive create.
             return Ok(());
         };
         let writing = matches!(self.access, Access::Writing { .. });
-        let (_reader, current) = open_current(&self.path, writing)?;
+        let (reader, current) = open_current(&self.path, writing)?;
+        if matches!(self.access, Access::Verified) {
+            self.tracking.check_released(&reader)?;
+        } else if !writing {
+            self.tracking.check(&reader)?;
+        }
         let unchanged = if cfg!(windows) && writing {
             // The writer already denies external writes and renames. Windows
             // may defer its own LastWriteTime until this handle is closed.
@@ -289,8 +313,15 @@ impl Slot {
         Ok(())
     }
 
-    fn checked_open(&self, write: bool) -> Result<File> {
-        let file = if matches!(self.access, Access::Verified) {
+    fn checked_open(&mut self, write: bool) -> Result<File> {
+        if self.tracking.enabled() {
+            check_directory(self.path.parent().context("У файла нет папки")?)?;
+            ensure!(
+                attributes(&self.path)?.is_some_and(|attr| attr.is_file()),
+                "Файл отсутствует"
+            );
+        }
+        let file = if matches!(self.access, Access::Verified) && !self.tracking.enabled() {
             File::open(&self.path)?
         } else {
             active_options(write).open(&self.path)?
@@ -301,6 +332,11 @@ impl Slot {
             "Файл раздачи изменён — {}",
             self.path.display()
         );
+        if matches!(self.access, Access::Verified) {
+            self.tracking.check_released(&file)?;
+        } else {
+            self.tracking.check(&file)?;
+        }
         Ok(file)
     }
 
@@ -316,7 +352,9 @@ impl Slot {
             return Err(Error::from(ErrorKind::UnexpectedEof).into());
         }
         if matches!(self.access, Access::Idle) {
-            self.access = Access::Reading(self.checked_open(false)?);
+            let file = self.checked_open(false)?;
+            self.tracking.opened(&file);
+            self.access = Access::Reading(file);
         }
         match &self.access {
             Access::Reading(file) | Access::Writing { file, .. } => file.pread_exact(offset, buf),
@@ -339,6 +377,7 @@ impl Slot {
         {
             expected.modified = modified;
         }
+        self.record_write();
         Ok(())
     }
 
@@ -360,11 +399,15 @@ impl Slot {
                 file
             };
             let sparse = mark_sparse(&file);
+            #[cfg(all(unix, test, not(feature = "engine-lab")))]
+            self.tracking.opened(&file);
             self.access = Access::Writing { file, sparse };
         }
         let Access::Writing { file, sparse } = &self.access else {
             unreachable!()
         };
+        #[cfg(all(unix, test, not(feature = "engine-lab")))]
+        self.tracking.check(file)?;
         // A skipped multi-GB file may contribute just a few trailing bytes.
         // Never allocate its entire prefix on a volume without sparse holes.
         ensure!(
@@ -384,9 +427,11 @@ impl Slot {
         if self.selected && expected.size > self.size {
             let size = self.size;
             self.writer(0)?.set_len(size)?;
+            self.record_write();
             record(guard, id)?;
         }
         let wrote = matches!(self.access, Access::Writing { .. });
+        self.tracking = self.before_release();
         self.access = Access::Verified; // Windows finalizes last-write time on close.
         let current = inspect_file(&self.path)?.context("Файл исчез во время загрузки")?;
         let expected = self.expected.as_ref().context("Нет сведений о файле")?;
@@ -448,6 +493,7 @@ mod tests {
             selected: true,
             size: 6,
             access: Access::Idle,
+            tracking: Tracking::new(false),
         })
     }
 
