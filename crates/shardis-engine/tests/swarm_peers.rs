@@ -493,12 +493,20 @@ fn mixed_failure(choke_during_retry: bool) -> io::Result<()> {
                         bad.socket.write_all(&[0, 0, 0, 5, 4, 0, 0, 0, 1])?;
                     }
                     bad.request(1, 1)?;
-                    if attempt + 1 == mixed_attempts {
+                    if !choke_during_retry {
                         bad.block(1, &[3])?;
                     }
                     ready.send(()).unwrap();
                 }
-                if !choke_during_retry {
+                if choke_during_retry {
+                    // Keep the transfer alive until the replacement's piece
+                    // is verified. Neither another REQUEST nor a premature
+                    // disconnect of a mixed contributor is acceptable.
+                    let mut have = [0; 9];
+                    bad.socket.read_exact(&mut have)?;
+                    assert_eq!(have, [0, 0, 0, 5, 4, 0, 0, 0, 0]);
+                    bad.block(1, &[3])?;
+                } else {
                     // Peer 0 fails the isolated retry on its own.
                     bad.expect_range(6, 0, 0, SIZE)?;
                     bad.expect_range(6, 0, SIZE, SIZE)?;
@@ -525,7 +533,10 @@ fn mixed_failure(choke_during_retry: bool) -> io::Result<()> {
                 good.expect_range(6, 0, 0, SIZE)?;
                 good.expect_range(6, 0, SIZE, SIZE)?;
                 good.block(0, &[3; SIZE])?;
-                good.block_at(0, SIZE, &[3; SIZE])
+                good.block_at(0, SIZE, &[3; SIZE])?;
+                // Drain HAVE messages. Closing with unread data can reset the
+                // connection before the downloader receives the final block.
+                good.wait_closed()
             }),
         ],
         |peers| download_with_piece_size(peers, &data, &output, &options(), 2 * SIZE),
