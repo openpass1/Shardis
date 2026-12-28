@@ -27,6 +27,7 @@ use crate::{
 };
 
 const NETWORK_QUEUE: usize = 32;
+const REJECT_DELAY_MS: u64 = 250;
 
 enum Outcome {
     Complete,
@@ -55,8 +56,9 @@ struct Peer {
     // still has one entry for each piece and counts as a report.
     have: Vec<bool>,
     unchoked: bool,
-    // Consecutive CHOKEs that actually revoked outstanding requests.
+    // Consecutive refusals that actually revoked outstanding requests.
     refusals: u8,
+    retry_after: u64,
     closed: bool,
     connected: bool,
 }
@@ -123,6 +125,7 @@ impl<'a> Session<'a> {
             have: Vec::new(),
             unchoked: false,
             refusals: 0,
+            retry_after: 0,
             closed: false,
             connected: false,
         });
@@ -199,6 +202,9 @@ impl<'a> Session<'a> {
         mut disk: Queue,
     ) -> io::Result<()> {
         self.network = clock.options.network.clone();
+        if matches!(meta.hashes, crate::wire::Hashes::V2 { .. }) {
+            self.picker.require_replies();
+        }
         let result = self
             .groups(meta, clock, addresses.to_vec(), &mut disk)
             .await;
@@ -594,7 +600,7 @@ impl<'a> Session<'a> {
                 let id = self.cursor;
                 self.cursor = (id + 1) % n;
                 let p = &self.peers[id];
-                if p.closed || !p.unchoked {
+                if p.closed || !p.unchoked || now < p.retry_after {
                     continue;
                 }
                 if !retry_refused && p.refusals >= 2 {
@@ -684,9 +690,50 @@ impl<'a> Session<'a> {
         }
     }
 
+    fn rejected(&mut self, id: usize, block: crate::pieces::Block, now: u64) {
+        let peer = &mut self.peers[id];
+        if !self.picker.reject(id, block) {
+            // A CHOKE already counted the refusal. Back off repeated
+            // CHOKE/REJECT/UNCHOKE cycles without counting them twice.
+            if peer.refusals >= 2 {
+                peer.retry_after = now.saturating_add(REJECT_DELAY_MS);
+            }
+            return;
+        }
+        // A whole request window may be rejected at once. Count one
+        // refusal per burst and give another source the first retry.
+        if now >= peer.retry_after {
+            peer.refusals = peer.refusals.saturating_add(1);
+            peer.retry_after = now.saturating_add(REJECT_DELAY_MS);
+        }
+        if peer.refusals >= 3 && self.picker.in_flight(id) == 0 {
+            self.disconnect(id, io::Error::other("peer repeatedly rejected requests"));
+        }
+    }
+
+    fn decline(&mut self, id: usize, command: Command) {
+        if self.peers[id].commands.try_send(command).is_err() {
+            self.disconnect(id, ErrorKind::WouldBlock.into());
+        }
+    }
+
     fn receive(&mut self, id: usize, event: Event, disk: &mut Queue, now: u64) -> io::Result<()> {
         match event {
             Event::Connected | Event::Peers(_) => return Ok(()),
+            Event::Reject(block) => {
+                self.rejected(id, block, now);
+                return Ok(());
+            }
+            Event::Decline(block) => {
+                self.decline(id, Command::Reject(block));
+                return Ok(());
+            }
+            Event::HashRequest(request) => {
+                // Outbound download-only connections never unchoke peers.
+                // Hash requests must still receive an explicit answer.
+                self.decline(id, Command::HashReject(request));
+                return Ok(());
+            }
             Event::RequestLimit(limit) => {
                 self.picker.request_limit(id, limit);
                 return Ok(());

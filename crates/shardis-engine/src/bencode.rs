@@ -64,13 +64,24 @@ pub(crate) fn parse(data: &[u8]) -> io::Result<Value<'_>> {
     Ok(value)
 }
 
+/// Extract the original info bytes while decoding. BEP 52 also requires
+/// ordered dictionary keys. Legacy v1 and extension messages may be unsorted.
+pub(crate) fn torrent(data: &[u8]) -> io::Result<(Value<'_>, &[u8], bool)> {
+    if data.len() > MAX_BYTES {
+        return Err(invalid());
+    }
+    let mut decoder = Decoder::new(data);
+    let fields = decoder.value(0)?;
+    if !decoder.rest.is_empty() || !matches!(fields, Value::Dict(_)) {
+        return Err(invalid());
+    }
+    Ok((fields, decoder.info.ok_or_else(invalid)?, decoder.sorted))
+}
+
 /// BEP 9 data messages append an opaque block after the bencoded header.
 pub(crate) fn prefix(data: &[u8]) -> io::Result<(Value<'_>, usize)> {
     let n = data.len().min(MAX_BYTES);
-    let mut decoder = Decoder {
-        rest: &data[..n],
-        budget: MAX_VALUES,
-    };
+    let mut decoder = Decoder::new(&data[..n]);
     let value = decoder.value(0)?;
     Ok((value, n - decoder.rest.len()))
 }
@@ -78,9 +89,20 @@ pub(crate) fn prefix(data: &[u8]) -> io::Result<(Value<'_>, usize)> {
 struct Decoder<'a> {
     rest: &'a [u8],
     budget: usize,
+    info: Option<&'a [u8]>,
+    sorted: bool,
 }
 
 impl<'a> Decoder<'a> {
+    fn new(rest: &'a [u8]) -> Self {
+        Self {
+            rest,
+            budget: MAX_VALUES,
+            info: None,
+            sorted: true,
+        }
+    }
+
     fn number(&mut self, delimiter: u8) -> io::Result<i64> {
         // At most 20 characters including a minus sign, then the delimiter.
         let end = self
@@ -134,12 +156,22 @@ impl<'a> Decoder<'a> {
             b'd' => {
                 self.rest = &self.rest[1..];
                 let mut fields = BTreeMap::new();
+                let mut previous = None;
                 while self.rest.first() != Some(&b'e') {
                     self.budget = self.budget.checked_sub(1).ok_or_else(invalid)?;
-                    let Entry::Vacant(field) = fields.entry(self.bytes()?) else {
+                    let key = self.bytes()?;
+                    if previous.is_some_and(|last| last > key) {
+                        self.sorted = false;
+                    }
+                    previous = Some(key);
+                    let Entry::Vacant(field) = fields.entry(key) else {
                         return Err(invalid());
                     };
+                    let start = self.rest;
                     field.insert(self.value(depth + 1)?);
+                    if depth == 0 && key == b"info" {
+                        self.info = Some(&start[..start.len() - self.rest.len()]);
+                    }
                 }
                 self.rest = &self.rest[1..];
                 Ok(Value::Dict(fields))

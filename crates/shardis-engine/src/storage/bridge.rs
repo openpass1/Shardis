@@ -54,7 +54,7 @@ struct Entry {
 /// A checked mapping from the torrent's byte stream to host file ids.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Layout {
-    hash: [u8; 20],
+    hash: Box<[u8]>,
     piece_size: u32,
     piece_fingerprint: [u8; 32],
     length: u64,
@@ -119,7 +119,7 @@ impl Layout {
                 matched += 1;
                 useful += spec.len;
             }
-            // Info has already checked the complete sum and v1 geometry.
+            // Info includes alignment gaps in the logical address space.
             let end = cursor + spec.len;
             entries.push(Entry {
                 start: cursor,
@@ -137,7 +137,7 @@ impl Layout {
         }
         let torrent = info.torrent()?;
         Ok(Self {
-            hash: torrent.info_hash,
+            hash: torrent.full_hash().into(),
             piece_size: torrent.piece_size,
             piece_fingerprint: torrent.piece_fingerprint(),
             length: cursor,
@@ -182,8 +182,8 @@ impl Layout {
         })
     }
 
-    pub(crate) fn validate(&self, hash: [u8; 20], length: u64, io: &dyn FileIo) -> io::Result<()> {
-        if self.hash != hash || self.length != length {
+    pub(crate) fn validate(&self, hash: &[u8], length: u64, io: &dyn FileIo) -> io::Result<()> {
+        if self.hash.as_ref() != hash || self.length != length {
             return Err(invalid("file layout belongs to another torrent"));
         }
         io.check_torrent(&data_encoding::HEXLOWER.encode(&self.hash))

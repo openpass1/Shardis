@@ -26,6 +26,8 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub(super) enum Command {
+    Reject(Block),
+    HashReject(super::hashes::Request),
     Request(Block),
     Cancel(Block),
     Have(u32),
@@ -35,6 +37,9 @@ pub(super) enum Command {
 
 #[derive(Debug)]
 pub(super) enum Event {
+    Reject(Block),
+    Decline(Block),
+    HashRequest(super::hashes::Request),
     Connected,
     RequestLimit(usize),
     Peers(Vec<SocketAddr>),
@@ -51,6 +56,9 @@ type Events = mpsc::Sender<(usize, Event)>;
 type Exchange = (pex::Receiver, pex::Publisher);
 
 struct Policy {
+    // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
+    // CHOKE. Keep these receipts independent of picker reservations.
+    pending: std::sync::Mutex<Vec<Block>>,
     network: Network,
     addr: SocketAddr,
     private: Option<Scope>,
@@ -58,8 +66,28 @@ struct Policy {
 }
 
 impl Policy {
+    fn sent(&self, block: Block) -> io::Result<()> {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.len() >= 2 * crate::picker::MAX_REQUESTS {
+            return Err(invalid("too many unanswered v2 requests"));
+        }
+        pending.push(block);
+        Ok(())
+    }
+
+    fn reply(&self, block: Block) -> io::Result<()> {
+        let mut pending = self.pending.lock().unwrap();
+        let pos = pending
+            .iter()
+            .position(|b| *b == block)
+            .ok_or_else(|| invalid("unsolicited v2 reply"))?;
+        pending.swap_remove(pos);
+        Ok(())
+    }
+
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
         Self {
+            pending: Default::default(),
             network: network.clone(),
             addr,
             private,
@@ -122,7 +150,7 @@ pub(super) fn spawn(
         let result = tokio::select! {
             _ = events.closed() => return,
             result = async {
-                let connect = connect(geometry, &policy);
+                let connect = connect(&geometry, &policy);
                 let (socket, exchange) = timeout(IDLE, connect).await??;
                 if events.send((id, Event::Connected)).await.is_err() {
                     return Ok(());
@@ -143,7 +171,7 @@ pub(super) fn spawn(
 }
 
 async fn connect(
-    geometry: Geometry,
+    geometry: &Geometry,
     policy: &Policy,
 ) -> io::Result<(Connection, Option<Exchange>)> {
     let mut hello = geometry.handshake(policy.network.peer_id)?;
@@ -193,7 +221,7 @@ async fn session(
     let (receiver, publisher) = exchange.unzip();
     // Keep a single continuous reader. Selecting on each read_exact separately
     // would lose a partial prefix or payload when a command becomes ready.
-    let incoming = receive(reader, geometry, id, events, receiver, &policy);
+    let incoming = receive(reader, geometry.clone(), id, events, receiver, &policy);
     tokio::pin!(incoming);
     tokio::select! {
         result = &mut incoming => result,
@@ -222,6 +250,7 @@ async fn receive(
 ) -> io::Result<()> {
     let mut buffer = vec![0; FRAME_CAPACITY];
     let mut first = true;
+    let mut hash_budget = super::hashes::Budget::default();
     loop {
         // A rate-limited public connection may wait for a keepalive. Once a
         // frame starts, a single short deadline covers its remaining bytes.
@@ -258,11 +287,24 @@ async fn receive(
             continue;
         }
         let event = match geometry.decode(&mut first, &buffer[..len])? {
+            codec::Event::HashRequest(request) => {
+                while !hash_budget.allow() {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Event::HashRequest(*request)
+            }
             codec::Event::Bitfield(bits) => Event::Bitfield(bits),
             codec::Event::Have(index) => Event::Have(index),
             codec::Event::Choke => Event::Choke,
             codec::Event::Unchoke => Event::Unchoke,
+            codec::Event::Reject(b) => {
+                policy.reply(b)?;
+                Event::Reject(b)
+            }
             codec::Event::Block(b, data) => {
+                if geometry.is_v2() {
+                    policy.reply(b)?;
+                }
                 // A slow peer cannot hold a slot with an incomplete frame.
                 // Waiting here leaves the writer and the coordinator runnable.
                 let permit = match &policy.blocks {
@@ -295,6 +337,7 @@ async fn receive(
                 )
             }
             // This outbound connection has never unchoked the remote peer.
+            codec::Event::Request(b) if geometry.is_v2() => Event::Decline(b),
             codec::Event::Request(_) => return Err(invalid("request from a choked peer")),
             _ => continue,
         };
@@ -327,8 +370,13 @@ async fn transmit(
             return Ok(());
         };
         let data = match command {
+            Command::HashReject(request) => super::hashes::reject(&request),
+            Command::Reject(b) => codec::reject(b),
             Command::Request(b) => {
                 geometry.validate_block(b)?;
+                if geometry.is_v2() {
+                    policy.sent(b)?;
+                }
                 codec::request(b)
             }
             Command::Cancel(b) => {
@@ -337,6 +385,11 @@ async fn transmit(
             }
             Command::Have(index) => {
                 geometry.validate_piece(index)?;
+                // Only the upload side can service blocks and hash proofs.
+                // Do not announce pieces on download-only v2 connections.
+                if geometry.is_v2() {
+                    continue;
+                }
                 codec::have(index)
             }
             Command::Peers(peers) => {
@@ -369,15 +422,19 @@ mod tests {
         }
 
         async fn with_network(network: &Network) -> io::Result<Self> {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let hashes = [[1; 20], [2; 20]];
             let spec = V1::new([3; 20], 16386, 16384, &hashes)?;
+            Self::torrent(network, spec).await
+        }
+
+        async fn torrent(network: &Network, spec: V1<'_>) -> io::Result<Self> {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let (sender, mut events) = mpsc::channel(1);
             let (commands, task) = spawn(7, listener.local_addr()?, &spec, sender, network);
             let (mut peer, _) = listener.accept().await?;
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
-            assert_eq!(hello[28..48], [3; 20]);
+            assert_eq!(hello[28..48], spec.info_hash);
             assert_eq!(hello[20..28], [0; 8]);
             hello[48..].fill(4);
             peer.write_all(&hello[..7]).await?;
@@ -399,6 +456,50 @@ mod tests {
             assert_eq!(id, 7);
             value
         }
+    }
+
+    #[tokio::test]
+    async fn v2_cancel_and_choke_keep_exactly_one_receipt_per_request() -> io::Result<()> {
+        timeout(Duration::from_secs(5), async {
+            let raw = concat!(
+                "d4:infod9:file treed1:xd0:d6:lengthi3e11:pieces root32:",
+                "0123456789abcdef0123456789abcdefeee12:meta versioni2e",
+                "4:name1:x12:piece lengthi16384ee12:piece layersdee"
+            );
+            let t =
+                crate::metainfo::TorrentFile::parse_for_session(raw.as_bytes(), Scope::Loopback)?;
+            let mut pair = Pair::torrent(&Network::default(), t.info.torrent()?).await?;
+            let block = Block {
+                index: 0,
+                begin: 0,
+                len: 3,
+            };
+            pair.commands.send(Command::Have(0)).await.unwrap();
+            for cancel in [false, true] {
+                pair.commands.send(Command::Request(block)).await.unwrap();
+                let mut req = [0; 17];
+                pair.peer.read_exact(&mut req).await?;
+                // No HAVE on download-only connections.
+                assert_eq!(req.as_slice(), codec::request(block));
+                if cancel {
+                    pair.commands.send(Command::Cancel(block)).await.unwrap();
+                    pair.peer.read_exact(&mut req).await?;
+                    assert_eq!(req.as_slice(), codec::cancel(block));
+                } else {
+                    pair.peer.write_all(&[0, 0, 0, 1, 0]).await?;
+                    assert!(matches!(pair.event().await, Event::Choke));
+                }
+                pair.peer.write_all(&codec::reject(block)).await?;
+                assert!(matches!(pair.event().await,Event::Reject(b) if b == block));
+            }
+            pair.peer.write_all(&codec::piece(block, b"abc")).await?;
+            assert!(
+                matches!(pair.event().await,Event::Closed(e) if e.kind() == ErrorKind::InvalidData)
+            );
+            pair.task.await?;
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! Experimental BitTorrent v1 engine. Keep peer I/O separate from the
+//! Experimental BitTorrent v1 and v2 engine. Keep peer I/O separate from the
 //! deterministic model so cancellation and disk completion can be reordered
 //! freely in tests.
 

@@ -230,7 +230,7 @@ fn execute(
     match job {
         Job::Revalidate => {
             if let Target::Host { layout, io, .. } = storage {
-                layout.validate(meta.info_hash, meta.length, *io)?;
+                layout.validate(meta.full_hash(), meta.length, *io)?;
                 io.validate_cached()?;
             }
             Ok(Done::Revalidated)

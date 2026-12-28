@@ -241,6 +241,7 @@ impl<'a> V1<'a> {
         files: Vec<Part>,
         options: &SwarmOptions,
     ) -> io::Result<DiskResult<'a>> {
+        self.require_flat_layout()?;
         let layout = files.iter().map(|p| (p.len, p.selected)).collect();
         let (have, stats) = self.transfer(
             Some(peers),
@@ -294,7 +295,7 @@ impl<'a> V1<'a> {
         live: Option<&super::PieceLog>,
         mut report: impl FnMut(&Progress),
     ) -> io::Result<DiskResult<'a>> {
-        layout.validate(self.info_hash, self.length, io)?;
+        layout.validate(self.full_hash(), self.length, io)?;
         let target = disk::Target::Host {
             live,
             layout,

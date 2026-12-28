@@ -1,8 +1,10 @@
-//! Verified BEP 9 metadata. This module never opens files. The caller must
+//! Verified v1 and BEP 52 metadata. This module never opens files. The caller must
 //! still verify the chosen directory, file identities and overwrite consent.
 
 mod torrent;
+mod v2;
 pub use torrent::TorrentFile;
+pub(crate) use v2::{V2File, V2Pieces};
 
 use std::{io, str};
 
@@ -14,26 +16,38 @@ use crate::{
     wire::V1,
 };
 
-/// An entry in v1 byte-stream order. For multi-file torrents, `path` is
+/// An entry in piece address order. For multi-file torrents, `path` is
 /// relative to the torrent root. For a single file it contains its name.
 #[derive(Debug, Eq, PartialEq)]
 pub struct FileSpec {
     pub len: u64,
     pub path: Vec<String>,
-    /// Never materialize or select this name. Supply separate, unselected
-    /// scratch storage for each padding entry, even for repeated .pad names.
+    /// Never materialize or select padding. V2 alignment gaps have no path.
     pub padding: bool,
 }
 
 #[derive(Debug)]
+enum Digests {
+    V1 {
+        hash: [u8; 20],
+        pieces: Vec<[u8; 20]>,
+    },
+    V2 {
+        hash: [u8; 32],
+        pieces: V2Pieces,
+    },
+}
+
+#[derive(Debug)]
 pub struct Info {
-    hash: [u8; 20],
+    digests: Digests,
     private_scope: Option<Scope>,
+    multi: bool,
     name: String,
     files: Vec<FileSpec>,
     length: u64,
+    payload_length: u64,
     piece_size: u32,
-    hashes: Vec<[u8; 20]>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -44,25 +58,17 @@ impl Info {
     /// `raw` is the complete, original bencoded info dictionary. Hash these
     /// exact bytes before interpreting fields, including any unknown keys.
     pub fn parse(expected: [u8; 20], raw: &[u8]) -> io::Result<Self> {
-        Self::parse_info(expected, raw, None)
-    }
-
-    fn parse_info(expected: [u8; 20], raw: &[u8], session: Option<Scope>) -> io::Result<Self> {
         if raw.len() > bencode::MAX_BYTES {
             return Err(invalid("metadata exceeds 2 MiB"));
         }
         if digest(&SHA1_FOR_LEGACY_USE_ONLY, raw).as_ref() != expected {
             return Err(invalid("metadata does not match the requested info hash"));
         }
-        let info = bencode::parse(raw)?;
-        let private_scope = match info.get(b"private") {
-            None | Some(Value::Int(0)) => None,
-            Some(Value::Int(1)) => Some(
-                session
-                    .ok_or_else(|| invalid("private torrents require a tracker-only session"))?,
-            ),
-            Some(_) => return Err(invalid("invalid private flag")),
-        };
+        Self::parse_v1(expected, &bencode::parse(raw)?, None)
+    }
+
+    fn parse_v1(expected: [u8; 20], info: &Value<'_>, session: Option<Scope>) -> io::Result<Self> {
+        let private_scope = private_scope(info, session)?;
         if info.get(b"meta version").is_some()
             || info.get(b"file tree").is_some()
             || info.get(b"piece layers").is_some()
@@ -70,11 +76,11 @@ impl Info {
             return Err(invalid("v2 and hybrid torrents are unsupported"));
         }
 
-        let name = component(field(&info, b"name", b"name.utf-8")?)?;
-        let padding = attributes(&info)?;
+        let name = component(field(info, b"name", b"name.utf-8")?)?;
+        let padding = attributes(info)?;
         let files = match (info.get(b"length"), info.get(b"files")) {
             (Some(_), None) => vec![FileSpec {
-                len: file_length(&info)?,
+                len: file_length(info)?,
                 path: vec![name.clone()],
                 padding,
             }],
@@ -104,11 +110,7 @@ impl Info {
             sum.checked_add(f.len)
                 .ok_or_else(|| invalid("file length overflow"))
         })?;
-        let piece_size = info
-            .get(b"piece length")
-            .and_then(Value::int)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| invalid("missing or invalid piece length"))?;
+        let piece_size = piece_size(info)?;
         let (hashes, tail) = info
             .get(b"pieces")
             .and_then(Value::bytes)
@@ -122,18 +124,27 @@ impl Info {
         V1::new(expected, length, piece_size, hashes)
             .map_err(|_| invalid("invalid v1 piece geometry"))?;
         Ok(Self {
-            hash: expected,
+            digests: Digests::V1 {
+                hash: expected,
+                pieces: hashes.to_vec(),
+            },
             private_scope,
+            multi: info.get(b"files").is_some(),
             name,
             files,
             length,
+            payload_length: length,
             piece_size,
-            hashes: hashes.to_vec(),
         })
     }
 
     pub fn torrent(&self) -> io::Result<V1<'_>> {
-        let mut meta = V1::new(self.hash, self.length, self.piece_size, &self.hashes)?;
+        let mut meta = match &self.digests {
+            Digests::V1 { hash, pieces } => V1::new(*hash, self.length, self.piece_size, pieces)?,
+            Digests::V2 { hash, pieces } => {
+                V1::from_v2(*hash, self.length, self.piece_size, pieces)?
+            }
+        };
         meta.private_scope = self.private_scope;
         Ok(meta)
     }
@@ -142,6 +153,47 @@ impl Info {
         self.private_scope.is_some()
     }
 
+    /// The full info hash, including all 32 bytes for BEP 52 identities.
+    pub fn full_hash(&self) -> &[u8] {
+        match &self.digests {
+            Digests::V1 { hash, .. } => hash,
+            Digests::V2 { hash, .. } => hash,
+        }
+    }
+
+    pub fn is_v2(&self) -> bool {
+        matches!(self.digests, Digests::V2 { .. })
+    }
+
+    pub fn is_multi(&self) -> bool {
+        self.multi
+    }
+
+    pub fn piece_size(&self) -> u32 {
+        self.piece_size
+    }
+
+    /// Verify a complete piece. A short v2 file tail excludes alignment gaps.
+    pub fn check_piece(&self, index: u32, bytes: &[u8]) -> bool {
+        match &self.digests {
+            Digests::V2 { pieces, .. } => pieces.matches(index, bytes),
+            Digests::V1 { pieces, .. } => {
+                let Some(hash) = pieces.get(index as usize) else {
+                    return false;
+                };
+                let size = u64::from(self.piece_size);
+                bytes.len() as u64 == size.min(self.length - u64::from(index) * size)
+                    && digest(&SHA1_FOR_LEGACY_USE_ONLY, bytes).as_ref() == hash
+            }
+        }
+    }
+
+    /// V1 byte-stream length or the sum of actual file lengths in v2.
+    pub fn payload_length(&self) -> u64 {
+        self.payload_length
+    }
+
+    /// Address space through the last payload byte, including alignment gaps.
     pub fn length(&self) -> u64 {
         self.length
     }
@@ -153,6 +205,23 @@ impl Info {
     pub fn files(&self) -> &[FileSpec] {
         &self.files
     }
+}
+
+fn private_scope(info: &Value<'_>, session: Option<Scope>) -> io::Result<Option<Scope>> {
+    match info.get(b"private") {
+        None | Some(Value::Int(0)) => Ok(None),
+        Some(Value::Int(1)) => session
+            .map(Some)
+            .ok_or_else(|| invalid("private torrents require a tracker-only session")),
+        Some(_) => Err(invalid("invalid private flag")),
+    }
+}
+
+fn piece_size(info: &Value<'_>) -> io::Result<u32> {
+    info.get(b"piece length")
+        .and_then(Value::int)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| invalid("missing or invalid piece length"))
 }
 
 fn file_length(entry: &Value<'_>) -> io::Result<u64> {
@@ -167,6 +236,10 @@ fn attributes(entry: &Value<'_>) -> io::Result<bool> {
     if entry.get(b"pieces root").is_some() {
         return Err(invalid("v2 file entries are unsupported"));
     }
+    padding_attribute(entry)
+}
+
+fn padding_attribute(entry: &Value<'_>) -> io::Result<bool> {
     let attr = match entry.get(b"attr") {
         None => &[][..],
         Some(value) => value
