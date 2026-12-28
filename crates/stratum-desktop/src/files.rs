@@ -408,10 +408,31 @@ impl Reservations {
             tempfile::NamedTempFile::new_in(path.parent().context("Нет папки метаданных")?)?;
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
+        // Keep a reader on the original object through the rename. Closing
+        // the writer first lets Windows finalize LastWriteTime. NTFS can
+        // then inherit CreationTime from a previously deleted destination
+        // name (file system tunneling). Never adopt a stamp from a new path.
+        let reader = fs::File::open(tmp.path())?;
+        let written = read_stamp(tmp.path(), &tmp.as_file().metadata()?, Some(tmp.as_file()))?;
         let tmp = tmp.into_temp_path();
-        let stamp = inspect_file(&tmp)?.context("Созданный файл недоступен")?;
+        let before = read_stamp(&tmp, &reader.metadata()?, Some(&reader))?;
+        ensure!(
+            written.same_file(&before) && before.size == bytes.len() as u64,
+            "Временный файл метаданных изменился"
+        );
         tmp.persist_noclobber(path).map_err(|e| e.error)?;
-        self.created.push((path.to_owned(), stamp));
+        // Keep a rollback entry even if querying the published handle fails.
+        self.created.push((path.to_owned(), before.clone()));
+        let stamp = read_stamp(path, &reader.metadata()?, Some(&reader))?;
+        ensure!(
+            stamp.size == before.size && stamp.modified == before.modified,
+            "Файл метаданных изменился при сохранении"
+        );
+        self.created.last_mut().unwrap().1 = stamp.clone();
+        ensure!(
+            inspect_file(path)?.as_ref() == Some(&stamp),
+            "После сохранения файл метаданных заменён"
+        );
         Ok(())
     }
 
@@ -1196,6 +1217,29 @@ mod tests {
         remove_selected(t, &preview.meta, &HashSet::new())?;
         assert!(!last.exists());
         assert_eq!(fs::read(first)?, b"edited after confirmation");
+        Ok(())
+    }
+
+    #[test]
+    fn private_cache_rollback_tracks_the_published_file_on_reused_names() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        for ext in ["torrent", "targets"] {
+            let path = home.path().join(format!("job.private.{ext}"));
+            fs::write(&path, b"old")?;
+            fs::remove_file(&path)?;
+            let mut guard = Reservations::default();
+            guard.write_new(&path, b"new")?;
+            assert_eq!(inspect_file(&path)?.as_ref(), Some(&guard.created[0].1));
+            drop(guard);
+            assert!(!path.try_exists()?);
+
+            let mut guard = Reservations::default();
+            guard.write_new(&path, b"new")?;
+            fs::rename(&path, path.with_extension(format!("{ext}.moved")))?;
+            fs::write(&path, b"own")?;
+            drop(guard);
+            assert_eq!(fs::read(&path)?, b"own");
+        }
         Ok(())
     }
 
