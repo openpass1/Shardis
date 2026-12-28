@@ -1,4 +1,4 @@
-// Modified by Shardis. Bound the datagram receiver and fix optional sent-byte accounting.
+// Modified by Shardis. Bound datagrams, gate pre-confirmation replies and fix optional metrics.
 #[cfg(test)]
 mod tests;
 
@@ -900,6 +900,16 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         Ok(())
     }
 
+    // A listener can hand the stream to accept() before the peer proves
+    // it saw our initial sequence number. Permit only the first SYN-ACK.
+    fn awaiting_confirmation(&self) -> bool {
+        self.socket_opts.accept_from.is_some()
+            && matches!(
+                self.state,
+                VirtualSocketState::SynReceived | VirtualSocketState::SynAckSent { .. }
+            )
+    }
+
     /// Before dying, ensure cleanup and notifications are done.
     fn just_before_death(&mut self, cx: &mut std::task::Context<'_>, error: Option<&crate::Error>) {
         if let Some(err) = error {
@@ -918,7 +928,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         // This will close the writer.
         self.user_tx.mark_vsock_closed();
 
-        if error.is_some() && !self.state.is_local_fin_or_later() {
+        if error.is_some() && !self.state.is_local_fin_or_later() && !self.awaiting_confirmation() {
             let mut fin = self.outgoing_header();
             fin.set_type(Type::ST_FIN);
             fin.seq_nr = self.seq_nr;
@@ -943,6 +953,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         while let Poll::Ready(msg) = self.rx.poll_recv(cx) {
             let msg = match msg {
                 Some(msg) => msg,
+                None if self.awaiting_confirmation() => return Err(Error::DispatcherDead),
                 None => {
                     // This could happen only when we were removed from socket.streams(), of if socket dispatcher is dead.
                     // This should not have happened!
@@ -1094,6 +1105,10 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                 trace!("state: syn-ack-sent -> established");
                 self.restart_remote_inactivity_timer();
                 self.state = Established;
+            }
+            (SynAckSent { .. }, ST_FIN) if self.awaiting_confirmation() => {
+                // An arbitrary FIN must not elicit a second response.
+                return Ok(Default::default());
             }
             (SynAckSent { .. }, ST_FIN) => {
                 trace!("state: syn-ack-sent -> closed");
@@ -1389,6 +1404,17 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         .min()
     }
 
+    fn arm_next_poll(&mut self, cx: &mut std::task::Context<'_>) {
+        if let Some(instant) = self.next_timer_to_poll() {
+            let duration = instant - self.this_poll.now;
+            trace!(?duration, "will repoll in");
+            if !self.timers.arm_in(cx, duration) {
+                trace!(deadline = ?duration, "failed arming poll timer, waking to repoll");
+                cx.waker().wake_by_ref();
+            }
+        }
+    }
+
     /// If this is an incoming connection, send back an ACK.
     fn maybe_send_syn_ack(&mut self, cx: &mut std::task::Context<'_>) -> crate::Result<()> {
         let sent_count = match self.state {
@@ -1415,6 +1441,11 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                 count: sent_count + 1,
             };
 
+            if self.awaiting_confirmation() {
+                // The initial inactivity deadline still bounds this stream.
+                // Keep the normal data retransmission budget after confirmation.
+                return Ok(());
+            }
             if sent_count > 0 {
                 METRICS.synack_retransmissions.increment(1);
             }
@@ -1487,7 +1518,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
 
             // We must send an immediate ACK per out-of-order segment. If the loop stopped last
             // time on transport pending this will try again without consuming the RX queue.
-            if self.immediate_ack_to_transmit() {
+            if !self.awaiting_confirmation() && self.immediate_ack_to_transmit() {
                 pending_if_cannot_send!(self.send_ack(cx).map(|_| ()));
             }
 
@@ -1507,6 +1538,20 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                 trace!(state=?self.state, "remote was inactive for too long");
                 self.just_before_death(cx, Some(&err));
                 return Poll::Ready(Err(err));
+            }
+
+            if self.awaiting_confirmation() {
+                // Do not emit data, window updates or a FIN on early local close.
+                // A valid ST_STATE or ST_DATA ACK above transitions to Established.
+                update_optional_waker(&mut self.user_tx.locked.write().dispatcher_waker, cx);
+                if (self.user_tx.is_writer_dropped() && self.user_rx.reader_dropped_or_register(cx))
+                    || self.user_tx.is_writer_shutdown()
+                {
+                    self.just_before_death(cx, None);
+                    return Poll::Ready(Ok(()));
+                }
+                self.arm_next_poll(cx);
+                return Poll::Pending;
             }
 
             bail_if_err!(self.split_tx_queue_into_segments(cx));
@@ -1547,16 +1592,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
                 );
             }
 
-            // If there's a timer-based next poll to run, arm the timer.
-            if let Some(instant) = self.next_timer_to_poll() {
-                let duration = instant - self.this_poll.now;
-                trace!(?duration, "will repoll in");
-                if !self.timers.arm_in(cx, duration) {
-                    trace!(deadline = ?duration, "failed arming poll timer, waking to repoll");
-                    cx.waker().wake_by_ref();
-                }
-            }
-
+            self.arm_next_poll(cx);
             return Poll::Pending;
         }
 

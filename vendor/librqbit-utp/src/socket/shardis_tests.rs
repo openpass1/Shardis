@@ -153,3 +153,169 @@ async fn only_the_expected_syn_ack_address_ack_and_connection_id_finish_connect(
     );
     assert_eq!(response.try_recv().unwrap().unwrap().remote_addr(), ADDR_2);
 }
+
+fn listener(interface: &Arc<MockInterface>, max: usize) -> crate::test_util::MockDispatcher {
+    let (_, mut listener) = interface.create_socket_with_dispatcher(ADDR_1);
+    Arc::get_mut(&mut listener.socket).unwrap().opts = SocketOpts {
+        accept_from: Some(|addr| addr == ADDR_2),
+        max_live_vsocks: NonZeroUsize::new(max),
+        ..Default::default()
+    }
+    .validate()
+    .unwrap();
+    listener
+}
+
+async fn syn(listener: &mut crate::test_util::MockDispatcher, remote: SocketAddr, id: u16) {
+    let mut buffer = [0; 64];
+    let len = UtpHeader {
+        htype: Type::ST_SYN,
+        connection_id: id.into(),
+        ..Default::default()
+    }
+    .serialize(&mut buffer)
+    .unwrap();
+    listener
+        .on_datagram(Ok((len, remote)), &buffer)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn filtered_listener_checks_the_source_before_accepting_or_forwarding() {
+    use std::io::ErrorKind;
+    let interface = MockInterface::new();
+    let mut listener = listener(&interface, 2);
+    let (tx, mut accepted) = oneshot::channel();
+    listener
+        .socket
+        .accept_requests
+        .try_send(Acceptor::new(tx))
+        .unwrap();
+
+    syn(&mut listener, ADDR_1, 7).await;
+    assert!(listener.streams.is_empty() && listener.accept_queue.syns.is_empty());
+    assert!(matches!(
+        accepted.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    // An acceptor waiting in rx is usable even before the next select.
+    syn(&mut listener, ADDR_2, 7).await;
+    let _starter = accepted.try_recv().unwrap();
+    assert!(listener.streams.contains_key(&(ADDR_2, 8.into())));
+    syn(&mut listener, ADDR_2, 7).await;
+    assert!(listener.accept_queue.syns.is_empty());
+
+    // Even an existing connection ID does not exempt a packet from filtering.
+    let (blocked, denied) = datagram_queue();
+    let (allowed, mut active) = datagram_queue();
+    listener.streams.insert((ADDR_1, 13.into()), blocked);
+    listener.streams.insert((ADDR_2, 13.into()), allowed);
+    let mut packet = [0; 64];
+    let len = UtpHeader {
+        htype: Type::ST_DATA,
+        connection_id: 13.into(),
+        ..Default::default()
+    }
+    .serialize(&mut packet)
+    .unwrap()
+        + 1;
+    listener
+        .on_datagram(Ok((len, ADDR_1)), &packet)
+        .await
+        .unwrap();
+    assert!(denied.is_empty());
+    listener
+        .on_datagram(Err(ErrorKind::ConnectionReset.into()), &[])
+        .await
+        .unwrap();
+    listener
+        .on_datagram(Ok((len, ADDR_2)), &packet)
+        .await
+        .unwrap();
+    assert_eq!(active.try_recv().unwrap().payload(), &[0]);
+    assert!(matches!(
+        listener
+            .on_datagram(Err(ErrorKind::PermissionDenied.into()), &[])
+            .await,
+        Err(Error::Recv(_))
+    ));
+
+    let (_, mut outgoing) = MockInterface::new().create_socket_with_dispatcher(ADDR_1);
+    assert!(matches!(
+        outgoing
+            .on_datagram(Err(ErrorKind::ConnectionReset.into()), &[])
+            .await,
+        Err(Error::Recv(_))
+    ));
+}
+
+#[tokio::test]
+async fn syn_backlog_never_exceeds_free_slots_or_sends_resets() {
+    for slots in [1, ACCEPT_QUEUE_MAX_SYNS + 1] {
+        let interface = MockInterface::new();
+        let mut listener = listener(&interface, slots);
+        let (peer, _keep_open) = interface.create_socket_with_dispatcher(ADDR_2);
+        // No accept() yet. Duplicate SYNs share a slot even at ID wraparound.
+        syn(&mut listener, ADDR_2, u16::MAX).await;
+        syn(&mut listener, ADDR_2, u16::MAX).await;
+        assert_eq!(listener.accept_queue.syns.len(), 1);
+        for id in 0..64 {
+            syn(&mut listener, ADDR_2, id).await;
+        }
+        let count = slots.min(ACCEPT_QUEUE_MAX_SYNS);
+        assert_eq!(listener.accept_queue.syns.len(), count);
+        let (tx, mut accepted) = oneshot::channel();
+        listener
+            .socket
+            .accept_requests
+            .try_send(Acceptor::new(tx))
+            .unwrap();
+        listener.cleanup_accept_queue().unwrap();
+        let _starter = accepted.try_recv().unwrap();
+        assert_eq!(listener.accept_queue.syns.len(), count - 1);
+        assert!(listener.streams.contains_key(&(ADDR_2, 0.into())));
+        if slots == 1 {
+            syn(&mut listener, ADDR_2, 72).await;
+            assert!(listener.accept_queue.syns.is_empty());
+        }
+        let mut buffer = [0; 128];
+        assert!(
+            peer.transport
+                .recv_from(&mut buffer)
+                .now_or_never()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_syn_ack_send_releases_only_that_stream() {
+    let interface = MockInterface::new();
+    let mut listener = listener(&interface, 1);
+    let (tx, mut accepted) = oneshot::channel();
+    listener
+        .socket
+        .accept_requests
+        .try_send(Acceptor::new(tx))
+        .unwrap();
+    // Without a socket at ADDR_2 the mock transport fails the first send.
+    syn(&mut listener, ADDR_2, 20).await;
+    let _stream = accepted.try_recv().unwrap().start();
+    let cleanup = tokio::time::timeout(Duration::from_secs(5), listener.control_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(cleanup, ControlRequest::Shutdown((ADDR_2, id)) if id == 21.into()));
+    listener.on_control(cleanup).await;
+    assert!(listener.streams.is_empty());
+
+    let (tx, mut next) = oneshot::channel();
+    listener
+        .socket
+        .accept_requests
+        .try_send(Acceptor::new(tx))
+        .unwrap();
+    syn(&mut listener, ADDR_2, 22).await;
+    assert!(next.try_recv().is_ok());
+}

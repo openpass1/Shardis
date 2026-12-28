@@ -1,5 +1,6 @@
 //! Five backlogged loopback peers competing for one upload budget.
 mod blocked;
+mod utp;
 
 use std::{
     fs,

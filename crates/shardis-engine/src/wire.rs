@@ -11,6 +11,9 @@ mod memory;
 mod net;
 #[path = "swarm.rs"]
 mod swarm;
+#[path = "utp.rs"]
+mod utp;
+pub use utp::{UtpListener, UtpPeer};
 
 pub(crate) use availability::{Availability, PieceLog};
 pub use memory::MemoryBudget;

@@ -10,7 +10,7 @@ use std::{
 
 use shardis_engine::{
     network::Scope,
-    wire::{DiskVerified, LiveStorage, UploadEvent},
+    wire::{DiskVerified, LiveStorage, UploadEvent, UtpListener, UtpPeer},
 };
 
 use super::State;
@@ -20,7 +20,7 @@ const POLL: Duration = Duration::from_millis(20);
 
 struct Upload<'scope> {
     addr: SocketAddr,
-    socket: TcpStream,
+    socket: Option<TcpStream>,
     worker: ScopedJoinHandle<'scope, bool>,
 }
 
@@ -37,30 +37,96 @@ impl Upload<'_> {
     }
 }
 
+enum Peer {
+    Tcp(TcpStream),
+    Utp(UtpPeer),
+}
+
+async fn next_utp(listener: &mut Option<UtpListener>) -> io::Result<UtpPeer> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn upload(peer: Peer, addr: SocketAddr, transfer: &LiveStorage<'_, '_>, state: &State) -> bool {
+    let mut connected = false;
+    let reserve = |bytes| state.reserve(bytes);
+    let observe = |event| match event {
+        UploadEvent::Connected => {
+            state.connect(addr);
+            connected = true;
+        }
+        UploadEvent::Sent(bytes) => state.sent(addr, bytes),
+    };
+    let result = match peer {
+        Peer::Tcp(stream) => transfer.serve(stream, reserve, observe),
+        Peer::Utp(stream) => transfer.serve_utp(stream, reserve, observe),
+    };
+    // Never let a malformed request or a network failure stop other uploads.
+    if let Err(error) = result
+        && DiskVerified::is_source_error(&error)
+    {
+        source_failed(state, error);
+    }
+    connected
+}
+
 pub(super) fn serve(
     listener: &TcpListener,
     scope: Scope,
     transfer: &LiveStorage<'_, '_>,
     state: &State,
 ) -> io::Result<()> {
+    // The existing listener thread drives both protocols. Disk I/O,
+    // hashing and waiting for the shared upload budget stay on workers.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     thread::scope(|workers| {
         let mut active: Vec<Upload<'_>> = Vec::with_capacity(MAX_UPLOADS);
-        let mut result = (|| {
+        let mut result = runtime.block_on(async {
+            // UDP may be unavailable on the TCP port. Keep TCP serving
+            // on the exact port already announced to the trackers.
+            let mut utp = UtpListener::bind(listener.local_addr()?, scope, MAX_UPLOADS).ok();
             while !state.stop.load(Ordering::Acquire) {
                 for i in (0..active.len()).rev() {
                     if active[i].worker.is_finished() {
                         active.swap_remove(i).finish(state)?;
                     }
                 }
-
-                // Bound each accept batch even if the listen queue never
-                // empties. Excess connections get no worker or waiting slot.
-                for _ in 0..MAX_UPLOADS {
-                    if state.stop.load(Ordering::Acquire) {
-                        break;
+                let mut admit = |peer: Peer, addr: SocketAddr| -> io::Result<()> {
+                    // Per-peer statistics are keyed by endpoint across both
+                    // protocols. Do not let a duplicate replace a live entry.
+                    if active.len() == MAX_UPLOADS
+                        || state.stopped()
+                        || !scope.allows(addr)
+                        || active.iter().any(|u| u.addr == addr)
+                    {
+                        return Ok(());
                     }
-                    let (stream, addr) = match listener.accept() {
-                        Ok(pair) => pair,
+                    let socket = match &peer {
+                        Peer::Tcp(stream) => Some(stream.try_clone()?),
+                        Peer::Utp(_) => None,
+                    };
+                    let worker = thread::Builder::new()
+                        .name("shardis-upload".into())
+                        .spawn_scoped(workers, move || upload(peer, addr, transfer, state))?;
+                    active.push(Upload {
+                        addr,
+                        socket,
+                        worker,
+                    });
+                    Ok(())
+                };
+
+                // Accept directly on the original nonblocking listener.
+                // The upload worker's interruptible mio poller is the only
+                // reactor ever to register the accepted Winsock socket.
+                // Bound the batch even if the TCP backlog never empties.
+                for _ in 0..MAX_UPLOADS {
+                    match listener.accept() {
+                        Ok((stream, addr)) => admit(Peer::Tcp(stream), addr)?,
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e)
                             if matches!(
@@ -73,52 +139,28 @@ pub(super) fn serve(
                             continue;
                         }
                         Err(e) => return Err(e),
-                    };
-                    if active.len() == MAX_UPLOADS || !scope.allows(addr) {
-                        continue;
                     }
-                    stream.set_nonblocking(false)?;
-                    let socket = stream.try_clone()?;
-                    let worker = thread::Builder::new()
-                        .name("shardis-upload".into())
-                        .spawn_scoped(workers, move || {
-                            let mut connected = false;
-                            let result = transfer.serve(
-                                stream,
-                                |bytes| state.reserve(bytes),
-                                |event| match event {
-                                    UploadEvent::Connected => {
-                                        state.connect(addr);
-                                        connected = true;
-                                    }
-                                    UploadEvent::Sent(bytes) => state.sent(addr, bytes),
-                                },
-                            );
-                            // Never let a peer's malformed request or socket
-                            // failure stop other uploads of valid data.
-                            if let Err(error) = result
-                                && DiskVerified::is_source_error(&error)
-                            {
-                                source_failed(state, error);
-                            }
-                            connected
-                        })?;
-                    active.push(Upload {
-                        addr,
-                        socket,
-                        worker,
-                    });
                 }
-                thread::sleep(POLL);
+                // Keep driving UDP and its timers even with all workers busy.
+                match tokio::time::timeout(POLL, next_utp(&mut utp)).await {
+                    Ok(Ok(stream)) => {
+                        let addr = stream.remote_addr();
+                        admit(Peer::Utp(stream), addr)?;
+                    }
+                    Ok(Err(_)) => utp = None,
+                    Err(_) => {}
+                }
             }
             Ok(())
-        })();
+        });
 
         state.stop.store(true, Ordering::Release);
-        // Interrupt *all* socket waits before joining the first worker, also
-        // on listener or thread creation errors. No callback outlives serve.
+        // Dropping the µTP listener above cancels all its streams. Wake
+        // every TCP worker too before joining the first worker.
         for upload in &active {
-            let _ = upload.socket.shutdown(Shutdown::Both);
+            if let Some(socket) = &upload.socket {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
         }
         for upload in active {
             if let Err(e) = upload.finish(state)

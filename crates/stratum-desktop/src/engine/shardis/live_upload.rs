@@ -13,7 +13,7 @@ use librqbit_sha1_wrapper::{ISha1, Sha1};
 use shardis_engine::metainfo::TorrentFile;
 use stratum_core::{Input, Queue, RunId, Status};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::{interval, timeout},
 };
@@ -26,7 +26,11 @@ use crate::{
 pub(super) const BLOCK: usize = 16_384;
 pub(super) const TAIL: usize = 37;
 
-pub(super) async fn handshake(peer: &mut TcpStream, hash: [u8; 20], id: u8) -> Result<()> {
+pub(super) async fn handshake(
+    peer: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    hash: [u8; 20],
+    id: u8,
+) -> Result<()> {
     let mut hello = [0; 68];
     hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
     hello[28..48].copy_from_slice(&hash);
@@ -39,7 +43,7 @@ pub(super) async fn handshake(peer: &mut TcpStream, hash: [u8; 20], id: u8) -> R
     Ok(())
 }
 
-pub(super) async fn frame(peer: &mut TcpStream) -> Result<Vec<u8>> {
+pub(super) async fn frame(peer: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let len = peer.read_u32().await? as usize;
     ensure!((1..=BLOCK + 9).contains(&len));
     let mut message = vec![0; len];
@@ -65,14 +69,22 @@ pub(super) async fn send_piece(peer: &mut TcpStream, index: u32, bytes: &[u8]) -
     Ok(())
 }
 
-pub(super) async fn ask(peer: &mut TcpStream, index: u32, length: usize) -> Result<()> {
+pub(super) async fn ask(
+    peer: &mut (impl AsyncWrite + Unpin),
+    index: u32,
+    length: usize,
+) -> Result<()> {
     let message = request(index, length);
     peer.write_u32(message.len() as u32).await?;
     peer.write_all(&message).await?;
     Ok(())
 }
 
-pub(super) async fn expect_piece(peer: &mut TcpStream, index: u32, expected: &[u8]) -> Result<()> {
+pub(super) async fn expect_piece(
+    peer: &mut (impl AsyncRead + Unpin),
+    index: u32,
+    expected: &[u8],
+) -> Result<()> {
     let piece = frame(peer).await?;
     ensure!(piece.len() == expected.len() + 9);
     assert_eq!(piece[0], 7);

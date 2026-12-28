@@ -196,7 +196,7 @@ impl<'a> Uploader<'a> {
 
     fn serve_checked(
         &self,
-        stream: TcpStream,
+        stream: impl Into<codec::PeerSocket>,
         availability: Availability<'_>,
         mut load: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
@@ -308,6 +308,26 @@ impl<'a, 's> LiveStorage<'a, 's> {
     pub fn serve(
         &self,
         stream: TcpStream,
+        reserve: impl FnMut(u32) -> io::Result<()>,
+        observe: impl FnMut(UploadEvent),
+    ) -> io::Result<u64> {
+        self.serve_peer(stream.into(), reserve, observe)
+    }
+
+    /// Serve a µTP connection on an ordinary blocking worker thread.
+    /// Keep the listener runtime active on its own thread during the call.
+    pub fn serve_utp(
+        &self,
+        peer: crate::wire::UtpPeer,
+        reserve: impl FnMut(u32) -> io::Result<()>,
+        observe: impl FnMut(UploadEvent),
+    ) -> io::Result<u64> {
+        self.serve_peer(codec::PeerSocket::Utp(peer), reserve, observe)
+    }
+
+    fn serve_peer(
+        &self,
+        stream: codec::PeerSocket,
         reserve: impl FnMut(u32) -> io::Result<()>,
         observe: impl FnMut(UploadEvent),
     ) -> io::Result<u64> {
