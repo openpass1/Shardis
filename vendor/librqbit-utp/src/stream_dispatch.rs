@@ -548,15 +548,15 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
             }
 
             // Retransmit FIN if needed.
-            if let Some(our_fin) = self.state.our_fin_if_unacked() {
-                if rec.high_rxt == our_fin - 1 {
-                    // Rewind last_sent_seq_nr to re-send FIN
-                    self.last_sent_seq_nr = our_fin - 1;
-                    rec.high_rxt = our_fin;
-                    rec.increment_total_transmitted_segments();
-                    // No reason to do anything further.
-                    return Ok(());
-                }
+            if let Some(our_fin) = self.state.our_fin_if_unacked()
+                && rec.high_rxt == our_fin - 1
+            {
+                // Rewind last_sent_seq_nr to re-send FIN
+                self.last_sent_seq_nr = our_fin - 1;
+                rec.high_rxt = our_fin;
+                rec.increment_total_transmitted_segments();
+                // No reason to do anything further.
+                return Ok(());
             }
         }
 

@@ -5,7 +5,7 @@ use tokio::io::AsyncWriteExt;
 async fn unconfirmed() -> TestVsock {
     let mut t = make_test_vsock(
         SocketOpts {
-            accept_from: Some(|_| true),
+            accept_from: Some(crate::AddressFilter::new(|_| true)),
             remote_inactivity_timeout: Some(Duration::from_secs(8)),
             ..Default::default()
         },

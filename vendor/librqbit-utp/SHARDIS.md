@@ -12,6 +12,8 @@ Shardis comment. Only `shardis-engine` selects this copy by path.
 
 ## Changes
 
+- Apply Clippy's equivalent let chains and nonzero division to the socket,
+  stream and drop guard code.
 - `src/socket.rs` and `src/stream_dispatch.rs` limit each incoming stream
   queue to 128 datagrams. A full queue drops the new packet without waiting.
   A closed receiver removes the stream. The control channel is unchanged.
@@ -20,8 +22,13 @@ Shardis comment. Only `shardis-engine` selects this copy by path.
   `WSAEMSGSIZE`. This permits the default link MTU of 1500 bytes.
 - An outgoing connection accepts a SYN-ACK only when the remote address,
   acknowledgment number and connection ID match the pending SYN.
+- A private socket reserves separate incoming and outgoing slots via
+  `SocketOpts::outgoing_slots`. Pending dials count against the outbound
+  quota. Both directions still share the total stream limit.
 - `SocketOpts::accept_from` defaults to `None`. When set on a listener, the
   dispatcher checks every datagram's source before parsing or routing it.
+  Each listener can consult a different set of tracker-approved endpoints.
+  Queued SYNs, control replies and payload sends recheck this policy.
   Rejected addresses receive no response. A receive-side connection reset
   from a closed UDP port leaves the shared listener running. A send failure
   still fails the affected stream. Outgoing sockets keep their error handling.

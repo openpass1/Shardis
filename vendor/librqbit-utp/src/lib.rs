@@ -36,7 +36,7 @@ mod utils;
 pub use error::{Error, Result};
 pub use librqbit_dualstack_sockets::BindDevice;
 pub use socket::{
-    CongestionConfig, CongestionControllerKind, SocketOpts, UtpSocket, UtpSocketUdp,
+    AddressFilter, CongestionConfig, CongestionControllerKind, SocketOpts, UtpSocket, UtpSocketUdp,
     UtpSocketUdpOpts,
 };
 pub use stream::UtpStream;

@@ -80,12 +80,35 @@ impl CongestionConfig {
     }
 }
 
+/// Each listener can consult a different set of permitted endpoints.
+#[derive(Clone)]
+pub struct AddressFilter(Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>);
+
+impl AddressFilter {
+    pub fn new(allow: impl Fn(SocketAddr) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(allow))
+    }
+
+    fn allows(&self, addr: SocketAddr) -> bool {
+        (self.0)(addr)
+    }
+}
+
+impl std::fmt::Debug for AddressFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AddressFilter")
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct SocketOpts {
     /// Optional listener policy applied to every datagram before parsing.
     /// A filtered listener only queues SYNs for available slots and never
     /// retransmits its SYN-ACK before the peer confirms the return path.
-    pub accept_from: Option<fn(SocketAddr) -> bool>,
+    pub accept_from: Option<AddressFilter>,
+    /// Reserve part of max_live_vsocks for outgoing streams on a shared
+    /// port. The remaining slots are exclusively for incoming streams.
+    pub outgoing_slots: Option<NonZeroUsize>,
 
     pub link_mtu: Option<NonZeroUsize>,
 
@@ -160,7 +183,8 @@ impl SocketOpts {
         }
 
         Ok(ValidatedSocketOpts {
-            accept_from: self.accept_from,
+            accept_from: self.accept_from.clone(),
+            outgoing_slots: self.outgoing_slots,
             link_mtu,
             vsock_rx_bufsize: max_user_rx_buffered_bytes,
             nagle: !self.disable_nagle,
@@ -188,7 +212,8 @@ impl SocketOpts {
 
 #[derive(Clone)]
 pub(crate) struct ValidatedSocketOpts {
-    pub accept_from: Option<fn(SocketAddr) -> bool>,
+    pub accept_from: Option<AddressFilter>,
+    outgoing_slots: Option<NonZeroUsize>,
     pub link_mtu: u16,
     pub vsock_rx_bufsize: NonZeroUsize,
     pub vsock_tx_bufsize_bytes_initial: NonZeroUsize,
@@ -282,11 +307,12 @@ impl ConnectingPerAddr {
 
     fn pop(&mut self, ack: SeqNr, id: ConnectionId) -> Option<Connecting> {
         for slot in self.slots.iter_mut() {
-            if let Some(c) = slot {
-                if c.seq_nr == ack && c.connection_id == id {
-                    self.len -= 1;
-                    return slot.take();
-                }
+            if let Some(c) = slot
+                && c.seq_nr == ack
+                && c.connection_id == id
+            {
+                self.len -= 1;
+                return slot.take();
             }
         }
         None
@@ -294,11 +320,11 @@ impl ConnectingPerAddr {
 
     fn pop_by_token(&mut self, token: ConnectToken) -> Option<Connecting> {
         for slot in self.slots.iter_mut() {
-            if let Some(c) = slot {
-                if c.token == token {
-                    self.len -= 1;
-                    return slot.take();
-                }
+            if let Some(c) = slot
+                && c.token == token
+            {
+                self.len -= 1;
+                return slot.take();
             }
         }
         None
@@ -351,6 +377,7 @@ pub(crate) struct Dispatcher<T: Transport, E: UtpEnvironment> {
 
     // TODO: we need to insert here only once!
     pub(crate) streams: HashMap<StreamRecvKey, mpsc::Sender<UtpMessage>>,
+    outgoing: std::collections::HashSet<StreamRecvKey>,
     connecting: HashMap<SocketAddr, ConnectingPerAddr>,
     control_rx: UnboundedReceiver<ControlRequest>,
     next_connection_id: SeqNr,
@@ -393,7 +420,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
         recv: std::io::Result<(usize, SocketAddr)>,
         read_buf: &[u8],
     ) -> crate::Result<()> {
-        let filter = self.socket.opts.accept_from;
+        let filter = self.socket.opts.accept_from.as_ref();
         let (len, addr) = match recv {
             Ok(packet) => packet,
             // Winsock can report a closed peer's UDP port as WSAECONNRESET
@@ -406,7 +433,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
             Err(e) if e.raw_os_error() == Some(10040) => return Ok(()),
             Err(e) => return Err(Error::Recv(e)),
         };
-        if filter.is_some_and(|allow| !allow(addr)) {
+        if filter.is_some_and(|policy| !policy.allows(addr)) {
             return Ok(());
         }
         // Keep the 16 KiB receive buffer larger than the admission limit.
@@ -423,7 +450,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
 
     // Get into a state where we can't match acceptors with cached SYNs anymore.
     fn cleanup_accept_queue(&mut self) -> crate::Result<()> {
-        if self.streams_full() {
+        if self.incoming_full(0) {
             return Ok(());
         }
         while let Some(syn) = self.accept_queue.syns.pop_front() {
@@ -466,7 +493,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
     async fn on_control(&mut self, msg: ControlRequest) {
         match msg {
             ControlRequest::ConnectRequest(addr, token, sender) => {
-                if self.streams_full() {
+                if self.outgoing_full(true) {
                     debug!(?addr, "too many connections, dropping connect request");
                     let _ = sender.tx.send(Err(Error::TooManyActiveConnections));
                     return;
@@ -485,7 +512,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 };
                 let mut buf = [0u8; UTP_HEADER as usize];
                 header.serialize(&mut buf).unwrap();
-                match self.socket.transport.send_to(&buf, addr).await {
+                match self.socket.send_control(&buf, addr).await {
                     Ok(len) if len == buf.len() => {}
                     Ok(len) => {
                         // Never seen this happen yet, so can be warn.
@@ -529,17 +556,35 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
             ControlRequest::Shutdown(key) => {
                 trace!(?key, "removing stream");
                 self.streams.remove(&key);
+                self.outgoing.remove(&key);
             }
         }
     }
 
-    fn streams_full(&self) -> bool {
-        self.streams.len() >= self.socket.opts.max_active_streams.get()
+    fn incoming_full(&self, queued: usize) -> bool {
+        let max = self.socket.opts.max_active_streams.get();
+        let reserved = self.socket.opts.outgoing_slots.map_or(0, NonZeroUsize::get);
+        self.streams.len() - self.outgoing.len() + queued >= max.saturating_sub(reserved)
+    }
+
+    fn outgoing_full(&self, include_pending: bool) -> bool {
+        let max = self.socket.opts.max_active_streams.get();
+        if self.streams.len() >= max {
+            return true;
+        }
+        self.socket.opts.outgoing_slots.is_some_and(|limit| {
+            let pending = if include_pending {
+                self.connecting.values().map(|v| v.len).sum::<usize>()
+            } else {
+                0
+            };
+            self.outgoing.len() + pending >= limit.get().min(max)
+        })
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(addr, seq_nr=?msg.header.seq_nr, ack_nr=?msg.header.ack_nr))]
     fn on_maybe_connect_ack(&mut self, addr: SocketAddr, msg: UtpMessage) -> crate::Result<()> {
-        if self.streams_full() {
+        if self.outgoing_full(false) {
             trace!(
                 active_streams = self.streams.len(),
                 ?msg,
@@ -587,6 +632,9 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
 
         let stream = UtpStreamStarter::new(&self.socket, addr, rx, args).start();
         if conn.requester.tx.send(Ok(stream)).is_ok() {
+            if self.socket.opts.outgoing_slots.is_some() {
+                self.outgoing.insert(recv_key);
+            }
             trace!(?recv_key, "created stream and passed to connector");
         } else {
             debug!(?recv_key, "connecting receiver is dead. dropping");
@@ -601,10 +649,13 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
         syn: Syn,
         accept: Acceptor<T, E>,
     ) -> MatchSynWithAccept<T, E> {
-        if self.streams_full() {
+        if self.incoming_full(0) {
             return MatchSynWithAccept::Full(syn, accept);
         }
 
+        if self.socket.check_destination(syn.remote).is_err() {
+            return MatchSynWithAccept::SynInvalid(accept);
+        }
         let recv_key = (syn.remote, syn.header.connection_id + 1);
         if self.streams.contains_key(&recv_key) {
             debug!(?recv_key, "SYN clashes with an existing stream, ignoring");
@@ -640,10 +691,10 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
             ack_nr: syn.header.seq_nr,
             ..Default::default()
         };
-        if let Ok(len) = packet.serialize(&mut buf[..]) {
-            if let Err(e) = self.socket.transport.send_to(&buf[..len], syn.remote).await {
-                debug!(remote=?syn.remote, "error sending ST_RESET: {e:#}");
-            }
+        if let Ok(len) = packet.serialize(&mut buf[..])
+            && let Err(e) = self.socket.send_control(&buf[..len], syn.remote).await
+        {
+            debug!(remote=?syn.remote, "error sending ST_RESET: {e:#}");
         }
     }
 
@@ -657,8 +708,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
             // A SYN can arrive before accept() is polled. Reserve at most
             // one queue entry per free stream slot and per connection ID.
             let id = syn.header.connection_id;
-            if self.streams.len() + self.accept_queue.syns.len()
-                >= self.socket.opts.max_active_streams.get()
+            if self.incoming_full(self.accept_queue.syns.len())
                 || self.streams.contains_key(&(remote, id + 1))
                 || self
                     .accept_queue
@@ -717,6 +767,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.streams.remove(&key);
+                    self.outgoing.remove(&key);
                 }
             }
             return Ok(());
@@ -885,6 +936,7 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
 
         let dispatcher = Dispatcher {
             streams: Default::default(),
+            outgoing: Default::default(),
             connecting: Default::default(),
             next_connection_id: env.random_u16().into(),
             control_rx,
@@ -969,6 +1021,28 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
         stream_or_err
     }
 
+    async fn send_control(&self, buf: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        // A pending UDP send may outlive an address in a private tracker reply.
+        std::future::poll_fn(|cx| {
+            self.check_destination(addr)?;
+            self.transport.poll_send_to(cx, buf, addr)
+        })
+        .await
+    }
+
+    // Include queued replies and retransmissions in a policy change.
+    fn check_destination(&self, addr: SocketAddr) -> std::io::Result<()> {
+        if self
+            .opts
+            .accept_from
+            .as_ref()
+            .is_some_and(|p| !p.allows(addr))
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     /// Returns true if saw Poll::Pending
     pub(crate) fn try_poll_send_to(
         &self,
@@ -980,6 +1054,7 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
         // if rand::Rng::gen_bool(&mut rand::thread_rng(), 0.01) {
         //     return Ok(true);
         // }
+        self.check_destination(addr)?;
         match self.transport.poll_send_to(cx, buf, addr) {
             Poll::Ready(Ok(sz)) => {
                 if sz != buf.len() {
@@ -1015,6 +1090,7 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
         addr: SocketAddr,
         total_len: usize,
     ) -> std::io::Result<bool> {
+        self.check_destination(addr)?;
         match self.transport.poll_send_to_vectored(cx, bufs, addr) {
             Poll::Ready(Ok(sz)) => {
                 if sz != total_len {
