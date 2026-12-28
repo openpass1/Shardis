@@ -180,7 +180,7 @@ async fn repair(
     Ok(())
 }
 
-async fn exercise_corruption(engine: &mut Engine, folder: &Path) -> Result<()> {
+pub(super) async fn exercise_corruption(engine: &mut Engine, folder: &Path) -> Result<()> {
     let limits = configure(engine, JOBS).await?;
     let ready = Arc::new(Barrier::new(JOBS + 1));
     let mut runs = Vec::new();

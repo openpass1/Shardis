@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/engine-comparison.yml'
       - 'crates/stratum-desktop/src/engine/tests/comparison.rs'
+      - 'crates/stratum-desktop/src/engine/shardis/concurrent.rs'
+      - 'crates/stratum-desktop/src/engine/shardis/concurrent/*.rs'
       - 'docs/engine-2b/lab/*.py'
 
 permissions:
@@ -35,10 +37,25 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         run: >-
           python -B docs/engine-2b/lab/compare.py
-          --output engine-results --mib 32 --repeats 3 --storage github-hosted-windows
+          --output "$env:RUNNER_TEMP/engine-results" --mib 32 --repeats 3 --storage github-hosted-windows
       - uses: actions/upload-artifact@v6
         with:
           name: Shardis-engine-comparison-Windows-x64
-          path: engine-results/
+          path: ${{ runner.temp }}/engine-results/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify continued service through repairs, session restarts and faulty peers
+        id: soak
+        timeout-minutes: 9
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: >-
+          python -B docs/engine-2b/lab/soak.py
+          --seconds 180 --output "$env:RUNNER_TEMP/soak-results"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && (steps.soak.outcome == 'success' || steps.soak.outcome == 'failure') }}
+        with:
+          name: Shardis-integrity-soak-Windows-x64
+          path: ${{ runner.temp }}/soak-results/
           if-no-files-found: error
           retention-days: 30

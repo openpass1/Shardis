@@ -270,6 +270,8 @@ pub(super) struct State {
     // At completion the scheduler must authorize seeding again, after
     // closing writers and applying the user's seed-after-completion option.
     awaiting_seed: AtomicBool,
+    #[cfg(all(test, feature = "engine-lab"))]
+    pub(super) seed_wait_observed: AtomicBool,
     pub downloaded: AtomicU64,
     pub uploaded: AtomicU64,
     pub left: AtomicU64,
@@ -299,6 +301,8 @@ impl State {
             stop: Arc::default(),
             started: false.into(),
             awaiting_seed: false.into(),
+            #[cfg(all(test, feature = "engine-lab"))]
+            seed_wait_observed: false.into(),
             downloaded: 0.into(),
             uploaded: 0.into(),
             left: length.into(),
@@ -521,6 +525,8 @@ impl State {
                 }
                 // The scheduler has not authorized seeding yet. Rejoin at
                 // the back if resumed, without holding up unrelated jobs.
+                #[cfg(all(test, feature = "engine-lab"))]
+                self.seed_wait_observed.store(true, Ordering::Release);
                 drop(up);
                 thread::sleep(POLL);
                 up = self.limits.up.lock().unwrap();

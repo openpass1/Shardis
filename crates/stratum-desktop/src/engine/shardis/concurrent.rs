@@ -1,6 +1,10 @@
 //! Download and serve five distinct v1 torrents on loopback with one or five slots.
 mod churn;
 mod corruption;
+#[cfg(feature = "engine-lab")]
+mod soak;
+#[cfg(feature = "engine-lab")]
+mod soak_cycle;
 use std::{
     fs,
     num::NonZeroU32,
