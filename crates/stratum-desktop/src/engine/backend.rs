@@ -36,6 +36,7 @@ pub enum Phase {
 /// last successful replies. A later failure leaves those counts intact.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sources {
+    pub private: bool,
     pub connecting: u32,
     pub quarantined: u32,
     /// Network checks rejected during this run, including repeated failures.
@@ -93,6 +94,21 @@ pub(super) async fn rqbit_session(profile: &Path, metadata_only: bool) -> Result
 }
 
 impl Backend {
+    pub(super) fn check_private(&self, meta: &Meta) -> Result<()> {
+        if meta.private && !matches!(self, Self::Shardis(_)) {
+            bail!("Для приватной раздачи выберите движок Shardis");
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, meta: &Meta, bytes: &[u8]) -> Result<()> {
+        self.check_private(meta)?;
+        if let Self::Shardis(session) = self {
+            shardis::validated(meta, bytes, session.scope)?;
+        }
+        Ok(())
+    }
+
     pub async fn open(choice: EngineKind, profile: &Path, local: bool) -> Result<Self> {
         match choice {
             EngineKind::Shardis => Ok(Self::Shardis(shardis::Session::new(local))),
@@ -126,9 +142,11 @@ impl Backend {
         peers: &[SocketAddr],
         checkpoint: Option<Vec<u8>>,
     ) -> Result<(Running, Handles)> {
+        self.check_private(meta)?;
         let folder = t.directory.as_deref().context("Не указана папка")?;
         match self {
             Self::Shardis(session) => {
+                let peers = if meta.private { &[][..] } else { peers };
                 let (task, handles) = session.start(t, meta, &bytes, peers, checkpoint)?;
                 Ok((Running::Shardis(task), handles))
             }

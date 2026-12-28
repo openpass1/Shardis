@@ -11,6 +11,8 @@ mod inbound;
 #[cfg(test)]
 mod live_upload;
 #[cfg(test)]
+mod private;
+#[cfg(test)]
 mod reconnect;
 mod seed;
 mod state;
@@ -103,7 +105,7 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
     let _guard = Cancel::new(&stop);
     tokio::task::spawn_blocking(move || {
         let preview = match source {
-            Source::File(path) => metainfo::inspect_file(&path)?,
+            Source::File(path) => metainfo::inspect_shardis_file(&path)?,
             Source::Magnet(uri) => {
                 let magnet = Magnet::parse_in(scope, &uri)
                     .context("Shardis поддерживает magnet v1 с трекером или адресом пира")?;
@@ -120,7 +122,7 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
                 metainfo::preview(bytes, resolved.peers, None)?
             }
         };
-        validated(&preview.meta, &preview.bytes)?;
+        validated(&preview.meta, &preview.bytes, scope)?;
         Ok(preview)
     })
     .await?
@@ -128,9 +130,12 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
 
 /// The native storage journal and the wire engine must agree on every file
 /// and on its original index, including gaps occupied by padding.
-pub(super) fn validated(meta: &Meta, bytes: &[u8]) -> Result<TorrentFile> {
-    let torrent = TorrentFile::parse(bytes)
-        .context("Для Shardis нужен публичный торрент v1 без гибридной разметки")?;
+pub(super) fn validated(meta: &Meta, bytes: &[u8], scope: Scope) -> Result<TorrentFile> {
+    let torrent = TorrentFile::parse_for_session(bytes, scope).context(if meta.private {
+        "Для приватной раздачи Shardis нужен файл .torrent v1 с корректным списком трекеров"
+    } else {
+        "Для Shardis нужен торрент v1 без гибридной разметки"
+    })?;
     let paths = torrent
         .info
         .files()
@@ -141,6 +146,7 @@ pub(super) fn validated(meta: &Meta, bytes: &[u8]) -> Result<TorrentFile> {
         data_encoding::HEXLOWER
             .encode(&torrent.hash)
             .eq_ignore_ascii_case(&meta.key)
+            && torrent.info.is_private() == meta.private
             && torrent.info.name() == meta.name
             && paths
                 .map(|(i, f)| (i, f.path.join("/"), f.len))
@@ -201,8 +207,8 @@ impl Session {
         peers: &[SocketAddr],
         checkpoint: Option<Vec<u8>>,
     ) -> Result<(Task, Handles)> {
-        let torrent = validated(meta, bytes)?;
         let scope = self.scope;
+        let torrent = validated(meta, bytes, scope)?;
         let listener = listen(scope)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
@@ -214,10 +220,11 @@ impl Session {
             .and_then(|bytes| binding.restore(bytes, &layout, &storage));
         let restored = resume.as_ref().map_or(0, |map| map.verified_count());
         let disk_storage = storage.clone();
-        let state = Arc::new(State::new(
+        let state = Arc::new(State::for_torrent(
             scope,
             self.limits.clone(),
             torrent.info.length(),
+            torrent.info.is_private(),
         ));
         if let Some(blocked) = self.quarantines.get(&t.key) {
             state.restore_quarantine(blocked);
@@ -399,7 +406,7 @@ fn run(
         network: Network {
             scope,
             transport: shardis_engine::network::PeerTransport::TcpThenUtp,
-            pex: true,
+            pex: !torrent.info.is_private(),
             peer_id: Some(request.peer_id),
             monitor: Some(state.clone()),
         },
@@ -414,7 +421,9 @@ fn run(
             .name("shardis-discovery".into())
             .spawn_scoped(threads, move || {
                 while !state.stopped() {
-                    if state.started.load(Ordering::Acquire) {
+                    if state.started.load(Ordering::Acquire)
+                        && (!state.private || state.connector.get().is_some())
+                    {
                         discovery::discover(scope, torrent, request, state);
                         break;
                     }

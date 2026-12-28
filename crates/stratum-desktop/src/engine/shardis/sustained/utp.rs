@@ -247,7 +247,23 @@ async fn idle_listeners(engine: &mut Engine, folder: &Path) -> Result<()> {
     for seed in &seeds {
         assert_eq!(seed.state.connected().len(), 2);
     }
+    for (_, partial, _) in &mut held {
+        assert!(
+            timeout(Duration::from_millis(30), partial.read_u8())
+                .await
+                .is_err()
+        );
+    }
     timeout(Duration::from_secs(3), engine.shutdown()).await??;
+    for (_, partial, _) in &mut held {
+        let closed = timeout(Duration::from_secs(1), partial.read_u8())
+            .await?
+            .unwrap_err();
+        assert!(matches!(
+            closed.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+        ));
+    }
     for seed in &seeds {
         assert!(seed.state.stopped() && seed.state.connected().is_empty());
         assert_eq!(seed.state.uploaded.load(Ordering::Acquire), 0);

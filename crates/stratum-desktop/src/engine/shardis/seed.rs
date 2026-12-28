@@ -3,13 +3,13 @@
 use std::{
     io::{self, ErrorKind},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     thread::{self, ScopedJoinHandle},
     time::Duration,
 };
 
 use shardis_engine::{
-    network::Scope,
+    network::{Monitor, Scope},
     wire::{DiskVerified, LiveStorage, UploadEvent, UtpListener, UtpPeer},
 };
 
@@ -76,7 +76,7 @@ pub(super) fn serve(
     listener: &TcpListener,
     scope: Scope,
     transfer: &LiveStorage<'_, '_>,
-    state: &State,
+    state: &Arc<State>,
 ) -> io::Result<()> {
     // The existing listener thread drives both protocols. Disk I/O,
     // hashing and waiting for the shared upload budget stay on workers.
@@ -88,8 +88,30 @@ pub(super) fn serve(
         let mut result = runtime.block_on(async {
             // UDP may be unavailable on the TCP port. Keep TCP serving
             // on the exact port already announced to the trackers.
-            let mut utp = UtpListener::bind(listener.local_addr()?, scope, MAX_UPLOADS).ok();
+            let local = listener.local_addr()?;
+            let mut utp = if state.private {
+                UtpListener::bind_private(local, scope, MAX_UPLOADS, state.clone())
+            } else {
+                UtpListener::bind(local, scope, MAX_UPLOADS)
+            }
+            .ok();
+            if state.private {
+                let _ = state
+                    .connector
+                    .set(utp.as_ref().and_then(UtpListener::private_connector));
+            }
+            let mut tcp_first = false;
             while !state.stop.load(Ordering::Acquire) {
+                // Drive UDP even when all slots are occupied. Reap workers
+                // after waiting so both protocols see newly freed slots.
+                let mut ready = match tokio::time::timeout(POLL, next_utp(&mut utp)).await {
+                    Ok(Ok(stream)) => Some(stream),
+                    Ok(Err(_)) => {
+                        utp = None;
+                        continue;
+                    }
+                    Err(_) => None,
+                };
                 for i in (0..active.len()).rev() {
                     if active[i].worker.is_finished() {
                         active.swap_remove(i).finish(state)?;
@@ -101,6 +123,7 @@ pub(super) fn serve(
                     if active.len() == MAX_UPLOADS
                         || state.stopped()
                         || !scope.allows(addr)
+                        || (state.private && !state.allows_private_peer(addr))
                         || active.iter().any(|u| u.addr == addr)
                     {
                         return Ok(());
@@ -120,6 +143,15 @@ pub(super) fn serve(
                     Ok(())
                 };
 
+                // Alternate priority when a ready µTP stream competes
+                // with TCP for the last worker.
+                if ready.is_some() {
+                    tcp_first = !tcp_first;
+                    if !tcp_first && let Some(stream) = ready.take() {
+                        let addr = stream.remote_addr();
+                        admit(Peer::Utp(stream), addr)?;
+                    }
+                }
                 // Accept directly on the original nonblocking listener.
                 // The upload worker's interruptible mio poller is the only
                 // reactor ever to register the accepted Winsock socket.
@@ -141,14 +173,9 @@ pub(super) fn serve(
                         Err(e) => return Err(e),
                     }
                 }
-                // Keep driving UDP and its timers even with all workers busy.
-                match tokio::time::timeout(POLL, next_utp(&mut utp)).await {
-                    Ok(Ok(stream)) => {
-                        let addr = stream.remote_addr();
-                        admit(Peer::Utp(stream), addr)?;
-                    }
-                    Ok(Err(_)) => utp = None,
-                    Err(_) => {}
+                if let Some(stream) = ready {
+                    let addr = stream.remote_addr();
+                    admit(Peer::Utp(stream), addr)?;
                 }
             }
             Ok(())
