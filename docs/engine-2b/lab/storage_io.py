@@ -114,6 +114,8 @@ def environment(args):
         "storage": args.storage,
         "cache": "Fresh process and files per case. OS file cache uncontrolled.",
         "network": "TCP loopback",
+        "receiver": "FileIo over a private regular file, one buffer pool per transfer.",
+        "joined": "Adaptive. Write cost score 0..5, +1 if >=250 us, -1 otherwise. Join at >=2.",
         "jobs": JOBS, "mib_per_job": args.mib, "tail_bytes_per_job": TAIL,
         "piece_bytes": PIECE, "repeats": args.repeats, "delay_us_per_write": DELAYS,
         "order": "plain then joined on odd trials, reversed on even trials",

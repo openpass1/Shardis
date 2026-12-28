@@ -11,7 +11,6 @@ use std::{
     cell::RefCell,
     io::ErrorKind,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
 };
 use tokio::sync::Semaphore;
 
@@ -52,6 +51,11 @@ fn address(id: u32, offset: u64) -> usize {
 impl FileIo for Host {
     fn coalesce_writes(&self) -> bool {
         self.mode != Mode::Plain
+    }
+    fn validate_cached(&self) -> io::Result<()> {
+        // Terminal guard for the late-sender tests. A missing scratch
+        // failure must fail the assertion instead of blocking on recv().
+        Err(ErrorKind::InvalidData.into())
     }
     fn read(&self, id: u32, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         self.reads.borrow_mut().push(dst.len());
@@ -127,6 +131,9 @@ fn exercise(mode: Mode, order: &[usize]) -> io::Result<(Host, Vec<io::Result<Don
         sent.push(req);
     }
     assert_eq!(queue.pending(), order.len());
+    if mode == Mode::FailedScratch {
+        queue.send(Job::Revalidate)?;
+    }
     let Queue {
         jobs, mut reports, ..
     } = queue;
@@ -150,7 +157,13 @@ fn exercise(mode: Mode, order: &[usize]) -> io::Result<(Host, Vec<io::Result<Don
         },
         report: &mut |_| panic!("unverified data announced"),
     };
-    worker.work(&clock, meta, &mut target, &mut Buffer::Disk(cache));
+    worker.work(
+        &clock,
+        meta,
+        &mut target,
+        &mut Buffer::Disk(cache),
+        WriteCost(5),
+    );
     drop(worker.reports);
     assert_eq!(host.slots.available_permits(), CAPACITY);
     let mut results = Vec::new();
@@ -184,6 +197,30 @@ fn exercise(mode: Mode, order: &[usize]) -> io::Result<(Host, Vec<io::Result<Don
         }
     }
     Ok((host, results))
+}
+
+#[test]
+fn isolated_stalls_do_not_turn_on_copying_and_fast_writes_turn_it_off_again() {
+    let mut cost = WriteCost::default();
+    let slow = Duration::from_micros(250);
+    let fast = Duration::from_micros(249);
+    for _ in 0..20 {
+        cost.observe(slow);
+        assert!(!cost.join());
+        cost.observe(fast);
+    }
+    cost.observe(slow);
+    cost.observe(slow);
+    assert!(cost.join());
+    for _ in 0..1_000 {
+        cost.observe(slow);
+    }
+    for _ in 0..3 {
+        cost.observe(fast);
+        assert!(cost.join());
+    }
+    cost.observe(fast);
+    assert!(!cost.join());
 }
 
 #[test]

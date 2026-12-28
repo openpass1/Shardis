@@ -7,6 +7,7 @@ use std::{
     net::SocketAddr,
     sync::mpsc::{self as sync, SyncSender},
     thread,
+    time::{Duration, Instant},
 };
 
 use tokio::{runtime::Builder, sync::mpsc};
@@ -291,6 +292,26 @@ fn join_writes(
     Ok(count)
 }
 
+// Copying blocks is counterproductive on a fast cached volume. A single
+// stall (opening a file, for example) should not change the policy. Only
+// time completed write operations, never network waits or verification.
+#[derive(Default)]
+struct WriteCost(u8);
+
+impl WriteCost {
+    fn observe(&mut self, elapsed: Duration) {
+        if elapsed >= Duration::from_micros(250) {
+            self.0 = (self.0 + 1).min(5);
+        } else {
+            self.0 = self.0.saturating_sub(1);
+        }
+    }
+
+    fn join(&self) -> bool {
+        self.0 >= 2
+    }
+}
+
 impl Worker {
     fn work(
         &self,
@@ -298,6 +319,7 @@ impl Worker {
         meta: V1<'_>,
         storage: &mut Target<'_>,
         buffer: &mut Buffer<'_>,
+        mut cost: WriteCost,
     ) {
         let join = matches!(storage, Target::Host { io, .. } if io.coalesce_writes());
         let mut ready = VecDeque::with_capacity(CAPACITY);
@@ -310,11 +332,16 @@ impl Worker {
                 break;
             }
             let result = clock.check().and_then(|_| {
-                if join && matches!(ready.front(), Some(Job::Write(..))) {
+                let start =
+                    (join && matches!(ready.front(), Some(Job::Write(..)))).then(Instant::now);
+                if let Some(start) = start
+                    && cost.join()
+                {
                     ready.extend(self.jobs.try_iter().take(CAPACITY - ready.len()));
                     if ready.len() >= 2 {
                         let written = join_writes(meta, &ready, storage, buffer)?;
                         if written != 0 {
+                            cost.observe(start.elapsed());
                             clock.check()?;
                             // One credit and one original ticket per block.
                             for job in ready.drain(..written) {
@@ -328,6 +355,9 @@ impl Worker {
                     }
                 }
                 let done = execute(clock, meta, ready.pop_front().unwrap(), storage, buffer)?;
+                if let Some(start) = start {
+                    cost.observe(start.elapsed());
+                }
                 clock.check()?;
                 if let Done::Checked(check, true) = &done
                     && !self.reports.is_closed()
@@ -368,7 +398,7 @@ pub(super) fn run(
                     .build()?
                     .block_on(session.run(&meta, clock, peers, queue))
             })?;
-        worker.work(clock, meta, storage, buffer);
+        worker.work(clock, meta, storage, buffer, WriteCost::default());
         // A successful completion queued just before a write failure can
         // still enqueue its hash check. Keep jobs open until the network
         // consumes the real error instead of seeing a disconnected queue.
