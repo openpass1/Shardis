@@ -244,6 +244,45 @@ async fn denied_endgame_request_never_reaches_the_wire_or_extends_the_original()
 }
 
 #[tokio::test]
+async fn isolated_replacement_only_releases_undelivered_blocks_on_disconnect() {
+    for delivered_tail in [false, true] {
+        let mut have = [false];
+        let mut stats = SwarmStats::default();
+        let mut pair = Pair::with_blocks(&mut have, &mut stats, 2);
+        // A mixed failure selected peer 0. CHOKE transfers the retry to
+        // peer 1, which must keep it through peer 0's subsequent UNCHOKE.
+        pair.session.isolated.entry(0).or_default();
+        pair.session.refresh_isolated();
+        assert_eq!(pair.session.isolated[&0].selected, Some(0));
+        pair.choke(0);
+        pair.session.refresh_isolated();
+        assert_eq!(pair.session.isolated[&0].selected, Some(1));
+        pair.session.peers[0].unchoked = true;
+        pair.session.picker.unchoke(0);
+        pair.session.refresh_isolated();
+        let first = pair.grant(0, 1);
+        let tail = pair.grant(1, 1);
+        pair.session.picker.accept(1, first).unwrap();
+        if delivered_tail {
+            pair.session.picker.accept(1, tail).unwrap();
+        }
+
+        // Even after the endgame delay the original peer must stay idle.
+        pair.session.network.monitor = None;
+        let now = crate::picker::ENDGAME_DELAY_MS + 1;
+        pair.session.assign(now, 1_000, &mut pair.turn);
+        assert!(pair.wires.iter().all(mpsc::Receiver::is_empty));
+        pair.session
+            .disconnect(1, std::io::ErrorKind::ConnectionReset.into());
+        pair.session.assign(now, 1_000, &mut pair.turn);
+        if !delivered_tail {
+            assert!(matches!(pair.wires[0].try_recv(), Ok(Command::Request(b)) if b == tail));
+        }
+        assert!(pair.wires.iter().all(mpsc::Receiver::is_empty));
+    }
+}
+
+#[tokio::test]
 async fn a_full_group_waits_for_maps_flights_and_choked_isolated_sources() {
     let mut have = [false];
     let mut stats = SwarmStats::default();

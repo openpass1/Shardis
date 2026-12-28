@@ -1,5 +1,6 @@
 //! Download and serve five distinct v1 torrents on loopback with one or five slots.
 mod churn;
+mod corruption;
 use std::{
     fs,
     num::NonZeroU32,
@@ -31,12 +32,12 @@ fn check_intervals(
     width: usize,
     events: &[(Instant, u32)],
     rate: usize,
-    tails: usize,
+    (blocks, tails): (usize, usize),
 ) -> Result<()> {
-    assert_eq!(events.len(), JOBS + tails);
+    assert_eq!(events.len(), blocks + tails);
     assert_eq!(
         events.iter().filter(|e| e.1 as usize == BLOCK).count(),
-        JOBS
+        blocks
     );
     assert_eq!(
         events.iter().filter(|e| e.1 as usize == TAIL).count(),
@@ -87,7 +88,7 @@ fn check_queue(engine: &Engine, runs: &[RunId], finished: usize) -> Result<()> {
     Ok(())
 }
 
-async fn exercise(engine: &mut Engine, folder: &std::path::Path, width: usize) -> Result<()> {
+async fn configure(engine: &mut Engine, width: usize) -> Result<std::sync::Arc<super::Limits>> {
     let mut settings = engine.queue.settings().clone();
     settings.max_downloads = NonZeroU32::new(width as u32);
     settings.download_kib_per_sec = NonZeroU32::new(DOWN_KIB);
@@ -101,6 +102,43 @@ async fn exercise(engine: &mut Engine, folder: &std::path::Path, width: usize) -
     };
     let limits = session.limits.clone();
     limits.record_reservations();
+    Ok(limits)
+}
+
+async fn finish_repairs(
+    engine: &mut Engine,
+    runs: &[RunId],
+    mut repairs: JoinSet<Result<()>>,
+    uploaded: usize,
+) -> Result<()> {
+    let mut ticks = interval(Duration::from_millis(20));
+    while !repairs.is_empty() {
+        tokio::select! {
+            Some(result) = repairs.join_next() => result??,
+            _ = ticks.tick() => {
+                engine.tick().await?;
+                for (i, entry) in engine.queue.entries().iter().enumerate() {
+                    assert_eq!(entry.run_id(), Some(runs[i]));
+                    ensure!(matches!(entry.status(), Status::Downloading | Status::Seeding));
+                }
+            }
+        }
+    }
+    engine.tick().await?;
+    check_queue(engine, runs, JOBS)?;
+    let total = (BLOCK + TAIL) as u64;
+    for (i, &run) in runs.iter().enumerate() {
+        let stats = engine.snapshot(run).context("missing seeding statistics")?;
+        assert_eq!(engine.queue.entries()[i].downloaded(), total);
+        assert_eq!(engine.pieces(run)?, [true, true]);
+        assert_eq!(stats.file_progress, [total]);
+        assert_eq!(stats.uploaded_bytes, uploaded as u64);
+    }
+    Ok(())
+}
+
+async fn exercise(engine: &mut Engine, folder: &std::path::Path, width: usize) -> Result<()> {
+    let limits = configure(engine, width).await?;
     let mut jobs = Vec::new();
     for i in 0..JOBS {
         let name = format!("job-{i}.bin");
@@ -217,8 +255,14 @@ async fn exercise(engine: &mut Engine, folder: &std::path::Path, width: usize) -
     }
     check_queue(engine, &runs, JOBS)?;
     let [down, up] = limits.take_reservations();
-    check_intervals("download", width, &down, DOWN_KIB as usize * 1024, JOBS)?;
-    check_intervals("upload", width, &up, UP_BPS, 1)
+    check_intervals(
+        "download",
+        width,
+        &down,
+        DOWN_KIB as usize * 1024,
+        (JOBS, JOBS),
+    )?;
+    check_intervals("upload", width, &up, UP_BPS, (JOBS, 1))
 }
 
 async fn run(width: usize) -> Result<()> {
@@ -371,7 +415,7 @@ async fn reopen(home: &std::path::Path, folder: &std::path::Path) -> Result<()> 
         let [down, up] = limits.take_reservations();
         assert_eq!(down.len(), 1);
         assert_eq!(down[0].1, TAIL as u32);
-        check_intervals("reseed", JOBS, &up, UP_BPS, JOBS)
+        check_intervals("reseed", JOBS, &up, UP_BPS, (JOBS, JOBS))
     };
     let result = timeout(Duration::from_secs(20), async {
         tokio::try_join!(serve, recover)
