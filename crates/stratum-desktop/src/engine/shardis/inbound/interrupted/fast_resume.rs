@@ -47,6 +47,16 @@ async fn scan(engine: &mut Engine, key: &str, expected: u64) -> Result<usize> {
     .await?
 }
 
+fn check_reuse(restored: usize) {
+    if cfg!(all(unix, not(feature = "engine-lab")))
+        || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some()
+    {
+        assert_eq!(restored, PREFIX);
+    } else if cfg!(unix) {
+        assert_eq!(restored, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_then_clean_restart_reuses_only_confirmed_pieces() -> Result<()> {
     for end in [End::Stop, End::Exit] {
@@ -55,16 +65,14 @@ async fn stop_then_clean_restart_reuses_only_confirmed_pieces() -> Result<()> {
         if matches!(end, End::Stop) {
             let restored = scan(&mut engine, &key, VERIFIED).await?;
             println!("verified map after Stop: {restored}/{PREFIX}");
-            #[cfg(all(unix, not(feature = "engine-lab")))]
-            assert_eq!(restored, PREFIX);
+            check_reuse(restored);
             engine.shutdown().await?;
         }
         drop(engine);
         let mut reopened = open(home.path())?;
         let restored = scan(&mut reopened, &key, VERIFIED).await?;
         println!("verified map after restart: {restored}/{PREFIX}");
-        #[cfg(all(unix, not(feature = "engine-lab")))]
-        assert_eq!(restored, PREFIX);
+        check_reuse(restored);
         reopened.shutdown().await?;
         assert_available(&job.path)?;
     }

@@ -11,6 +11,9 @@ use std::{fs, path::Path};
 
 fn seal(storage: &Native) -> Option<FileProof> {
     let proof = storage.seal();
+    if std::env::var_os("SHARDIS_TEST_JOURNAL").is_some() {
+        assert!(proof.is_some(), "expected an NTFS checkpoint");
+    }
     assert!(storage.seal().is_none());
     assert!(storage.read(0, 0, &mut [0]).is_err());
     storage.close();

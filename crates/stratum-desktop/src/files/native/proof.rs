@@ -52,7 +52,12 @@ pub(super) struct Marker {
 impl Marker {
     #[cfg(windows)]
     fn read(file: &File) -> Option<Self> {
-        let revision = crate::handles::revision(file)?;
+        let revision = crate::handles::revision(file);
+        #[cfg(test)]
+        if revision.is_none() {
+            eprintln!("No readable file USN: {}", std::io::Error::last_os_error());
+        }
+        let revision = revision?;
         Some(Self {
             journal: journal(file, revision)?,
             revision,
@@ -113,6 +118,13 @@ fn journal(file: &File, revision: i128) -> Option<u64> {
             name.len() as u32,
         )
     };
+    #[cfg(test)]
+    if ok == 0 {
+        eprintln!(
+            "GetVolumeInformationByHandleW failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
     if ok == 0 || !name[..5].iter().copied().eq("NTFS\0".encode_utf16()) {
         return None;
     }
@@ -129,6 +141,11 @@ fn journal(file: &File, revision: i128) -> Option<u64> {
             )
         } as usize;
         if length == 0 || length > 32_768 {
+            #[cfg(test)]
+            eprintln!(
+                "GetFinalPathNameByHandleW failed: {}",
+                std::io::Error::last_os_error()
+            );
             return None;
         }
         if length < path.len() {
@@ -144,11 +161,12 @@ fn journal(file: &File, revision: i128) -> Option<u64> {
         return None;
     }
     // FSCTL_QUERY_USN_JOURNAL requires no volume data access.
-    let volume = OpenOptions::new()
-        .read(true)
-        .access_mode(0)
-        .open(volume)
-        .ok()?;
+    let volume = OpenOptions::new().read(true).access_mode(0).open(volume);
+    #[cfg(test)]
+    if let Err(e) = &volume {
+        eprintln!("open NTFS volume failed: {e}");
+    }
+    let volume = volume.ok()?;
     let mut data = USN_JOURNAL_DATA_V0::default();
     let mut returned = 0;
     // SAFETY: the synchronous volume handle and both writable output
@@ -165,6 +183,19 @@ fn journal(file: &File, revision: i128) -> Option<u64> {
             null_mut(),
         )
     };
+    #[cfg(test)]
+    if ok == 0 {
+        eprintln!(
+            "FSCTL_QUERY_USN_JOURNAL failed: {}",
+            std::io::Error::last_os_error()
+        );
+    } else if std::env::var_os("SHARDIS_TEST_JOURNAL").is_some() {
+        eprintln!(
+            "NTFS journal bytes={returned}, version_ok={}, revision_in_range={}",
+            data.UsnJournalID != 0,
+            (i128::from(data.LowestValidUsn)..i128::from(data.NextUsn)).contains(&revision)
+        );
+    }
     (ok != 0
         && returned as usize == size_of::<USN_JOURNAL_DATA_V0>()
         && data.UsnJournalID != 0
@@ -248,6 +279,11 @@ impl Slot {
         #[cfg(windows)]
         {
             let Some(revision) = crate::handles::close_revision(file) else {
+                #[cfg(test)]
+                eprintln!(
+                    "No writer close revision: {}",
+                    std::io::Error::last_os_error()
+                );
                 return Tracking::Off;
             };
             let Some(journal) = journal(file, revision) else {
@@ -281,6 +317,8 @@ impl Slot {
             if let Tracking::Known(previous) = before
                 && previous != marker
             {
+                #[cfg(all(test, windows))]
+                eprintln!("NTFS file revision changed on close");
                 return None;
             }
             Some((current, marker))
