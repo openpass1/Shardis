@@ -51,5 +51,7 @@ resvg = { version = "0.49", default-features = false }
 slint-build = "=1.19.1"
 
 [dev-dependencies]
+# Independent, unmodified peer for the desktop upload tests.
+librqbit-utp = "=0.7.0"
 png = "0.18"
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }

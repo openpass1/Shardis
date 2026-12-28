@@ -16,7 +16,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use super::{BLOCK_SIZE, Block, V1, invalid};
 use crate::network::Scope;
 
-const HEADER: &[u8] = b"\x13BitTorrent protocol";
+pub(super) const HEADER: &[u8] = b"\x13BitTorrent protocol";
 pub(super) const IDLE: Duration = Duration::from_secs(10);
 pub(super) const PUBLIC_IDLE: Duration = Duration::from_secs(180);
 pub(super) const TRANSFER_LIMIT: Duration = Duration::from_secs(60);
@@ -97,7 +97,19 @@ impl Interruptible {
     }
 }
 
+pub(super) enum PeerSocket {
+    Tcp(TcpStream),
+    Utp(super::UtpPeer),
+}
+
+impl From<TcpStream> for PeerSocket {
+    fn from(stream: TcpStream) -> Self {
+        Self::Tcp(stream)
+    }
+}
+
 enum Socket {
+    Utp(super::UtpPeer),
     Timed(TcpStream),
     Cancellable(Interruptible),
 }
@@ -309,7 +321,7 @@ impl Connection {
             return Err(ErrorKind::PermissionDenied.into());
         }
         Self::open(
-            TcpStream::connect_timeout(&addr, IDLE)?,
+            TcpStream::connect_timeout(&addr, IDLE)?.into(),
             meta,
             true,
             TRANSFER_LIMIT,
@@ -320,18 +332,18 @@ impl Connection {
     }
 
     pub(super) fn accept(
-        stream: TcpStream,
+        stream: impl Into<PeerSocket>,
         meta: &V1<'_>,
         limit: Duration,
         scope: Scope,
         peer_id: Option<[u8; 20]>,
         stop: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        Self::open(stream, meta, false, limit, scope, peer_id, stop)
+        Self::open(stream.into(), meta, false, limit, scope, peer_id, stop)
     }
 
     fn open(
-        socket: TcpStream,
+        socket: PeerSocket,
         meta: &V1<'_>,
         outgoing: bool,
         limit: Duration,
@@ -339,11 +351,19 @@ impl Connection {
         peer_id: Option<[u8; 20]>,
         stop: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        endpoints(scope, socket.local_addr()?, socket.peer_addr()?)?;
-        socket.set_nodelay(true)?;
-        let socket = match stop {
-            None => Socket::Timed(socket),
-            Some(stop) => Socket::Cancellable(Interruptible::new(socket, stop)?),
+        let socket = match socket {
+            PeerSocket::Tcp(socket) => {
+                endpoints(scope, socket.local_addr()?, socket.peer_addr()?)?;
+                socket.set_nodelay(true)?;
+                match stop {
+                    None => Socket::Timed(socket),
+                    Some(stop) => Socket::Cancellable(Interruptible::new(socket, stop)?),
+                }
+            }
+            PeerSocket::Utp(mut peer) => {
+                peer.prepare(scope, stop)?;
+                Socket::Utp(peer)
+            }
         };
         let mut peer = Self {
             socket,
@@ -363,8 +383,13 @@ impl Connection {
         if outgoing {
             peer.write_all(&hello)?;
         }
-        let mut remote = [0; 68];
-        peer.before(Instant::now() + IDLE, |p| p.read_exact(&mut remote))?;
+        let remote = if let Socket::Utp(p) = &peer.socket {
+            p.hello
+        } else {
+            let mut remote = [0; 68];
+            peer.before(Instant::now() + IDLE, |p| p.read_exact(&mut remote))?;
+            remote
+        };
         check_handshake(&hello, &remote)?;
         if !outgoing {
             peer.write_all(&hello)?;
@@ -508,6 +533,7 @@ impl Connection {
                 stream.set_read_timeout(Some(timeout))?;
                 stream.read(buf)
             }
+            Socket::Utp(p) => p.read(buf, timeout),
             Socket::Cancellable(c) => c.perform(timeout, mio::Interest::READABLE, |s| s.read(buf)),
         }
     }
@@ -515,6 +541,9 @@ impl Connection {
     // Waiting for a shared piece buffer observes the same cancellation
     // signal and absolute transfer deadline as socket I/O.
     pub(super) fn check(&self) -> io::Result<()> {
+        if let Socket::Utp(p) = &self.socket {
+            p.check()?;
+        }
         if let Socket::Cancellable(c) = &self.socket
             && c.stop.load(Ordering::Acquire)
         {
@@ -549,12 +578,15 @@ impl Write for Connection {
                 stream.set_write_timeout(Some(timeout))?;
                 stream.write(buf)
             }
+            Socket::Utp(p) => p.write(buf, timeout),
             Socket::Cancellable(c) => c.perform(timeout, mio::Interest::WRITABLE, |s| s.write(buf)),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        let timeout = self.remaining(IDLE)?;
         match &mut self.socket {
+            Socket::Utp(p) => p.flush(timeout),
             Socket::Timed(s) => s.flush(),
             Socket::Cancellable(c) => c.stream.flush(),
         }

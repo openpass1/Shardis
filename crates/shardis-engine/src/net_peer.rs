@@ -3,12 +3,11 @@
 use std::{
     io::{self, ErrorKind},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::NonZeroUsize,
     time::Duration,
 };
 
 use librqbit_dualstack_sockets::{BindOpts, UdpSocket};
-use librqbit_utp::{SocketOpts, UtpSocketUdp, UtpStream};
+use librqbit_utp::{UtpSocketUdp, UtpStream};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -121,15 +120,7 @@ async fn dial_utp(
         return Err(invalid("unexpected UDP endpoint"));
     }
 
-    let options = SocketOpts {
-        max_live_vsocks: NonZeroUsize::new(1),
-        vsock_rx_bufsize_bytes: NonZeroUsize::new(128 * 1024),
-        vsock_tx_bufsize_bytes_initial: NonZeroUsize::new(8 * 1024),
-        vsock_tx_bufsize_bytes_max: NonZeroUsize::new(32 * 1024),
-        remote_inactivity_timeout: Some(codec::PUBLIC_IDLE),
-        disable_nagle: true,
-        ..Default::default()
-    };
+    let options = super::super::utp::options(1);
     let guard = options.cancellation_token.clone().drop_guard();
     let socket =
         UtpSocketUdp::new_with_opts(udp, Default::default(), options).map_err(io::Error::other)?;
