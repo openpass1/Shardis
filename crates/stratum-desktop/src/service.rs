@@ -15,12 +15,18 @@ use tokio::{
 };
 
 use crate::{
-    App, Choice, Options,
+    App, Options,
+    selection::Tree,
     view::{self, View},
 };
 
 pub type Sender = UnboundedSender<Command>;
-pub type Exit = Result<Option<update::Package>>;
+
+pub enum Exit {
+    Quit,
+    Restart,
+    Install(update::Package),
+}
 
 pub enum Command {
     Queue(Input),
@@ -33,6 +39,8 @@ pub enum Command {
     Inspect(Source, i32),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
+    EditFiles(String),
+    ChangeFiles(String, Vec<u32>),
     Sort(i32),
     Verify(String),
     Repair(String, Option<u32>),
@@ -107,17 +115,7 @@ impl Worker {
         match result {
             Ok(p) => {
                 let title = p.meta.name.clone();
-                let rows: Vec<_> = p
-                    .meta
-                    .files
-                    .iter()
-                    .map(|f| Choice {
-                        id: f.id as i32,
-                        name: f.name.as_str().into(),
-                        size: view::bytes(f.size).into(),
-                        checked: p.selected.binary_search(&f.id).is_ok(),
-                    })
-                    .collect();
+                let tree = Tree::new(&p.meta.files, Some(&p.selected));
                 let subfolder = self
                     .engine
                     .queue
@@ -131,12 +129,10 @@ impl Worker {
                         return;
                     }
                     app.set_incoming(title.into());
-                    app.set_choices(view::model(rows));
-                    crate::selection(&app);
                     app.set_folder(app.get_prefs().folder);
                     app.set_subfolder(subfolder);
                     app.set_subfolder_name(name.into());
-                    app.set_modal(3);
+                    tree.show(&app, "");
                 });
             }
             Err(e) => {
@@ -160,13 +156,14 @@ impl Worker {
         Ok(())
     }
 
-    async fn command(&mut self, cmd: Command) -> Result<()> {
+    async fn command(&mut self, cmd: Command) -> Result<Option<Exit>> {
         let mut settings = self.engine.queue.settings().clone();
         let mut save = false;
+        let mut saved_prefs = None;
         let mut close = false;
         let mut recheck = false;
         match cmd {
-            Command::Quit => unreachable!(),
+            Command::Quit => return Ok(Some(Exit::Quit)),
             Command::Remove(key, files) => {
                 self.engine.remove(key, files).await?;
                 close = true;
@@ -221,13 +218,18 @@ impl Worker {
                 save = true;
             }
             Command::Save(p) => {
+                ensure!(self.downloads.is_empty(), "Уже идёт установка обновления");
                 let mut draft = view::settings(p)?;
                 draft.update_channel = settings.update_channel;
                 draft.check_updates = settings.check_updates;
                 draft.columns = settings.columns;
                 draft.create_subfolder = settings.create_subfolder;
-                settings = draft;
-                save = true;
+                self.engine.apply(Input::Configure(draft)).await?;
+                let saved = self.engine.queue.settings();
+                if saved.engine != self.engine.running_engine() {
+                    return Ok(Some(Exit::Restart));
+                }
+                saved_prefs = Some(view::prefs(saved));
                 close = true;
             }
             Command::Inspect(source, request) => {
@@ -243,6 +245,35 @@ impl Worker {
                 self.previews = JoinSet::new();
             }
             Command::Decline => self.replacement = None,
+            Command::EditFiles(key) => {
+                let meta = self
+                    .engine
+                    .meta
+                    .get(&key)
+                    .context("Нет метаданных торрента")?;
+                let torrent = self
+                    .engine
+                    .queue
+                    .entries()
+                    .iter()
+                    .map(|e| e.torrent())
+                    .find(|t| t.key == key)
+                    .context("Торрент удалён")?;
+                let ids = &torrent.files;
+                let tree = Tree::new(&meta.files, (!ids.is_empty()).then_some(ids));
+                let title = meta.name.clone();
+                let _ = self.ui.upgrade_in_event_loop(move |app| {
+                    app.set_pending_action(false);
+                    if app.get_modal() == 0 {
+                        app.set_incoming(title.into());
+                        tree.show(&app, &key);
+                    }
+                });
+            }
+            Command::ChangeFiles(key, ids) => {
+                self.engine.change_files(&key, ids).await?;
+                close = true;
+            }
             Command::Confirm(folder, files, subfolder) => {
                 let preview = self.pending.as_ref().context("Снова откройте торрент")?;
                 let plan = self.engine.plan(preview, &folder, files, subfolder)?;
@@ -322,17 +353,22 @@ impl Worker {
             self.check();
         }
         if close {
-            let _ = self.ui.upgrade_in_event_loop(|app| {
+            let _ = self.ui.upgrade_in_event_loop(move |app| {
+                // End the live preview and publish the saved colors in a single frame.
+                if let Some(prefs) = saved_prefs {
+                    app.set_prefs(prefs);
+                }
                 app.set_pending_action(false);
                 app.set_magnet("".into());
+                app.set_choices(Default::default());
                 app.set_modal(0);
                 app.set_error_message("".into());
             });
         }
-        Ok(())
+        Ok(None)
     }
 
-    async fn run(&mut self, mut rx: UnboundedReceiver<Command>) -> Exit {
+    async fn run(&mut self, mut rx: UnboundedReceiver<Command>) -> Result<Exit> {
         self.engine.tick().await?;
         if self.engine.queue.settings().check_updates {
             self.check();
@@ -342,20 +378,16 @@ impl Worker {
         loop {
             let mut sample = false;
             let result = tokio::select! {
-                cmd=rx.recv()=>match cmd {
-                    None|Some(Command::Quit)=>return Ok(None),
-                    Some(cmd)=>self.command(cmd).await
-                },
-                _=timer.tick()=>{sample=true; self.engine.tick().await},
+                cmd=rx.recv()=>self.command(cmd.unwrap_or(Command::Quit)).await,
+                _=timer.tick()=>{sample=true; self.engine.tick().await.map(|()| None)},
                 Some(p)=self.previews.join_next(), if !self.previews.is_empty()=>{let (request, result) = p?;self.preview(request, result);continue},
                 Some(c)=self.checks.join_next(), if !self.checks.is_empty()=>{self.checked(c?);continue},
                 Some(d)=self.downloads.join_next(), if !self.downloads.is_empty()=>match d? {
                     Ok(file)=>{
                         let _=self.ui.upgrade_in_event_loop(|app|{
                             app.set_update_text("Сохраняем очередь и перезапускаем клиент…".into());
-                            let _=slint::quit_event_loop();
                         });
-                        return Ok(Some(file))
+                        return Ok(Exit::Install(file))
                     }
                     Err(e)=>{
                         let _=self.ui.upgrade_in_event_loop(|app|{
@@ -365,18 +397,26 @@ impl Worker {
                     }
                 }
             };
-            if let Err(e) = result {
-                let _ = self
-                    .ui
-                    .upgrade_in_event_loop(|app| app.set_pending_action(false));
-                error(&self.ui, e);
+            match result {
+                Ok(Some(reason)) => return Ok(reason),
+                Ok(None) => (),
+                Err(e) => {
+                    let _ = self
+                        .ui
+                        .upgrade_in_event_loop(|app| app.set_pending_action(false));
+                    error(&self.ui, e);
+                }
             }
             self.view.render(&self.engine, &self.ui, sample);
         }
     }
 }
 
-pub async fn start(profile: PathBuf, ui: Weak<App>, rx: UnboundedReceiver<Command>) -> Exit {
+pub async fn start(
+    profile: PathBuf,
+    ui: Weak<App>,
+    rx: UnboundedReceiver<Command>,
+) -> Result<Exit> {
     #[cfg(windows)]
     let _documents = crate::launch::pipe::serve(&profile, ui.clone())?;
     let queue = Queue::open(profile.join("queue.sqlite"))?;

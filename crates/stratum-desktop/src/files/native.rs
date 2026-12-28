@@ -231,7 +231,7 @@ enum Access {
 
 // While checking or writing, no external process may edit the earlier
 // verified pieces of the same file or rename the target out from under us.
-fn active_options(write: bool) -> OpenOptions {
+pub(crate) fn active_options(write: bool) -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true).write(write);
     #[cfg(windows)]
@@ -245,7 +245,7 @@ fn active_options(write: bool) -> OpenOptions {
 
 // Inspect the actual handle. Exclude editors of released files whose
 // LastWriteTime Windows may defer until they close the writer.
-fn current_stamp(path: &Path, writing: bool) -> Result<Stamp> {
+fn open_current(path: &Path, writing: bool) -> Result<(File, Stamp)> {
     check_directory(path.parent().context("У файла нет папки")?)?;
     ensure!(
         attributes(path)?.is_some_and(|attr| attr.is_file()),
@@ -257,11 +257,12 @@ fn current_stamp(path: &Path, writing: bool) -> Result<Stamp> {
     } else {
         active_options(false).open(path)?
     };
-    read_stamp(path, &file.metadata()?, Some(&file))
+    let stamp = read_stamp(path, &file.metadata()?, Some(&file))?;
+    Ok((file, stamp))
 }
 
-pub(crate) fn released_stamp(path: &Path) -> Result<Stamp> {
-    current_stamp(path, false)
+pub(crate) fn open_released(path: &Path) -> Result<(File, Stamp)> {
+    open_current(path, false)
         .with_context(|| format!("Не удалось подтвердить готовый файл — {}", path.display()))
 }
 
@@ -276,7 +277,7 @@ impl Slot {
             return Ok(());
         };
         let writing = matches!(self.access, Access::Writing { .. });
-        let current = current_stamp(&self.path, writing)?;
+        let (_reader, current) = open_current(&self.path, writing)?;
         let unchanged = if cfg!(windows) && writing {
             // The writer already denies external writes and renames. Windows
             // may defer its own LastWriteTime until this handle is closed.
@@ -405,7 +406,7 @@ impl Slot {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn mark_sparse(file: &File) -> bool {
+pub(crate) fn mark_sparse(file: &File) -> bool {
     use std::{
         os::windows::io::AsRawHandle,
         ptr::{null, null_mut},
@@ -430,7 +431,7 @@ fn mark_sparse(file: &File) -> bool {
 }
 
 #[cfg(not(windows))]
-fn mark_sparse(_file: &File) -> bool {
+pub(crate) fn mark_sparse(_file: &File) -> bool {
     true
 }
 

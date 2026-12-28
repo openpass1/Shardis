@@ -30,6 +30,7 @@ pub(super) enum Command {
 #[derive(Debug)]
 pub(super) enum Event {
     Connected,
+    RequestLimit(usize),
     Peers(Vec<SocketAddr>),
     Bitfield(Vec<bool>),
     Have(u32),
@@ -173,6 +174,11 @@ async fn receive(
             && let Some(receiver) = &mut pex
         {
             let peers = receiver.receive(data, Instant::now())?;
+            if let Some(limit) = receiver.take_request_limit()
+                && events.send((id, Event::RequestLimit(limit))).await.is_err()
+            {
+                return Ok(());
+            }
             if !peers.is_empty() && events.send((id, Event::Peers(peers))).await.is_err() {
                 return Ok(());
             }

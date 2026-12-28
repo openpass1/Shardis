@@ -1,11 +1,11 @@
 import { Context } from "menus.slint";
 import { Wordmark } from "identity.slint";
-import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, Switch, Palette } from "std-widgets.slint";
-import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter } from "controls.slint";
+import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, Palette } from "std-widgets.slint";
+import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
 import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
-export { Row, Line, Sample }
+import { FileSelection, Choice, ChoiceAction } from "selection.slint";
+export { Row, Line, Sample, Colors, Choice, ChoiceAction }
 
-export struct Choice { name: string, size: string, checked: bool, id: int }
 export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
 export struct Options {
@@ -18,7 +18,7 @@ export struct Options {
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
 export component App inherits Window {
-    title: root.modal == 3 ? "Добавить торрент — Shardis" : logo.product; icon: logo.mark;
+    title: root.modal == 3 ? root.choice-title + " — Shardis" : logo.product; icon: logo.mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
     default-font-family: "Segoe UI"; default-font-size: 13px;
@@ -107,7 +107,12 @@ export component App inherits Window {
     }
     in-out property <int> preview-request;
     in property <string> incoming;
-    in property <[Choice]> choices;
+    in-out property <[Choice]> choices;
+    in property <string> edit-key;
+    in property <bool> has-data;
+    in property <int> marked;
+    private property <bool> editing: edit-key != "";
+    private property <string> choice-title: editing ? "Выбрать файлы" : "Добавить торрент";
     in property <string> selection;
     in property <string> update-text;
     in property <bool> update-ready;
@@ -117,6 +122,8 @@ export component App inherits Window {
     in-out property <Options> draft;
     private property <int> settings-tab;
     private property <bool> return-to-settings;
+    private property <Options> appearance: modal == 4 || return-to-settings ? draft : prefs;
+    private property <bool> change-engine: draft.engine != running-engine;
     private property <length> details-height: 196px;
     private property <length> card-width: 248px;
     private property <bool> wide: root.width >= 1110px;
@@ -127,14 +134,23 @@ export component App inherits Window {
     callback set-tab(int);
     callback set-limit(int);
     callback save(Options);
-    callback toggle-file(int,bool);
+    callback choose(ChoiceAction,int,bool,bool);
+    callback edit-files(string);
+    function request-files(row: Row) {
+        menu = 0;
+        if modal == 0 && !pending-action && row.can-choose && !row.auditing {
+            error-message = "";
+            pending-action = true;
+            edit-files(row.key);
+        }
+    }
 
     function style() {
-        Palette.color-scheme = prefs.theme == 1 ? ColorScheme.light : prefs.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
-        Colors.accent = prefs.accent;
-        Colors.motion = prefs.motion;
+        Palette.color-scheme = appearance.theme == 1 ? ColorScheme.light : appearance.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
+        Colors.accent = appearance.accent;
+        Colors.motion = appearance.motion;
     }
-    changed prefs => { style(); }
+    changed appearance => { style(); }
     init => { style(); }
     public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
     public function cancel() {
@@ -144,6 +160,7 @@ export component App inherits Window {
                 action("decline"); modal = 3; return;
             }
             if modal == 1 || modal == 2 || modal == 3 { magnet = ""; }
+            if modal == 3 { choices = []; }
             if modal == 2 || modal == 3 { action("cancel"); }
             modal = (modal == 5 || modal == 7) && return-to-settings ? 4 : 0;
             return-to-settings = false;
@@ -216,6 +233,7 @@ export component App inherits Window {
                         moved => { if self.pressed { root.details-height = clamp(root.details-height + self.pressed-y - self.mouse-y, 155px, root.height - 300px); } }
                     }
                     Details { height: min(root.details-height,root.height - 300px); item: root.current; pieces: root.pieces; lines: root.lines; tab: root.tab; summary: root.summary; change-tab(i) => { root.set-tab(i); }
+                        edit-files => { root.request-files(root.current); }
                         file-menu(file,x,y) => {
                             root.menu-file = file; root.menu-row = root.current; root.show-menu(2,x,y);
                         }
@@ -246,6 +264,7 @@ export component App inherits Window {
             column(i) => { root.column(i); if i == -1 { root.menu = 0; } }
             choose(name) => {
                 if name == "remove" || name == "purge" { root.request-remove(root.menu-row,name == "purge"); }
+                else if name == "edit-files" { root.request-files(root.menu-row); }
                 else if name == "locks" {
                     root.menu = 0;
                     root.lock-path = root.menu-file.path;
@@ -256,18 +275,18 @@ export component App inherits Window {
         }
     }
     if root.modal != 0: Rectangle {
-        background: #0c193c70;
+        background: (Colors.dark ? #000000 : Colors.text).transparentize(root.modal == 4 && root.settings-tab == 3 ? 0.8 : 0.56);
         TouchArea { clicked => { root.cancel(); } }
         Panel {
-            width: root.modal == 10 ? 726px : 596px;
-            height: root.modal == 10 || root.modal == 4 || root.modal == 3 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 ? 415px : root.modal == 6 ? 300px : 265px;
+            width: root.modal == 3 ? min(900px, root.width - 130px) : root.modal == 10 ? 726px : 596px;
+            height: root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
                 padding: 23px; spacing: 15px;
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
+                        text: root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
                     Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating && !root.pending-action; clicked => { root.cancel(); } }
@@ -301,40 +320,37 @@ export component App inherits Window {
                 if root.modal == 3: VerticalLayout {
                     spacing: 10px;
                     Label { text: root.incoming; font-weight: 600; font-size: 15px; }
-                    HorizontalLayout {
+                    if !root.editing: HorizontalLayout {
                         spacing: 8px;
                         LineEdit { text <=> root.folder; placeholder-text: "Папка загрузки"; horizontal-stretch: 1; }
                         Action { glyph: @image-url("icons/folder.svg"); label: "Обзор"; width: 108px; selected: true; clicked => { root.action("folder"); } }
                     }
-                    HorizontalLayout {
+                    if !root.editing: HorizontalLayout {
                         spacing: 10px;
                         CheckBox { text: "Создать подпапку"; checked <=> root.subfolder; }
                         Hint { text: root.subfolder ? root.subfolder-name : ""; horizontal-stretch: 1; color: Colors.ink; }
                     }
-                    HorizontalLayout {
-                        Hint { text: root.selection; horizontal-stretch: 1; }
-                        Action { height: 28px; label: "Все"; width: 57px; has-icon: false; clicked => { root.action("all"); } }
-                        Action { height: 28px; label: "Снять выбор"; width: 107px; has-icon: false; clicked => { root.action("none"); } }
-                    }
-                    Rule {}
-                    ListView {
+                    FileSelection {
                         vertical-stretch: 1;
-                        for choice[i] in root.choices: Rectangle {
-                            height: 33px;
-                            HorizontalLayout {
-                                spacing: 6px; padding-right: 20px;
-                                CheckBox { checked: choice.checked; toggled => { root.toggle-file(i,self.checked); } }
-                                Label { text: choice.name; horizontal-stretch: 1;
-                                    TouchArea { clicked => { root.toggle-file(i,!choice.checked); } }
-                                }
-                                Hint { text: choice.size; horizontal-alignment: right; }
-                            }
-                        }
+                        rows: root.choices; summary: root.selection; marked: root.marked;
+                        choose(a,i,c,s) => { root.choose(a,i,c,s); }
                     }
                     Rule {}
                     HorizontalLayout { height: 37px;
-                        Hint { text: "Перед перезаписью клиент запросит подтверждение"; horizontal-stretch: 1; }
-                        Action { primary: true; label: "Добавить"; glyph: @image-url("icons/plus.svg"); width: 126px; enabled: !root.pending-action; clicked => { root.action("confirm"); } }
+                        Hint {
+                            horizontal-stretch: 1; wrap: word-wrap;
+                            text: !root.has-data ? "Выберите хотя бы один непустой файл"
+                                : root.editing ? "Снятые с загрузки файлы останутся на диске"
+                                : "Перед перезаписью клиент запросит подтверждение";
+                        }
+                        Action { has-icon: false; label: "Отмена"; enabled: !root.pending-action; clicked => { root.cancel(); } }
+                        Action {
+                            primary: true; width: 126px;
+                            label: root.editing ? "Применить" : "Добавить";
+                            has-icon: !root.editing; glyph: @image-url("icons/plus.svg");
+                            enabled: !root.pending-action && root.has-data;
+                            clicked => { root.action("confirm"); }
+                        }
                     }
                 }
                 if root.modal == 4: VerticalLayout {
@@ -353,7 +369,7 @@ export component App inherits Window {
                             Label { text: "Одновременные загрузки   ·   0 без ограничений"; horizontal-stretch: 1; }
                             SpinBox { width: 158px; minimum: 0; maximum: 999; value: root.draft.limit; edited(v) => { root.draft.limit = v; } }
                         }
-                        Switch { text: "Умная очередь"; checked: root.draft.smart; toggled => { root.draft.smart = self.checked; } }
+                        Toggle { text: "Умная очередь"; checked: root.draft.smart; toggled(v) => { root.draft.smart = v; } }
                         Hint { text: "Если данные перестали поступать, место временно займёт следующая загрузка."; wrap: word-wrap; }
                         HorizontalLayout {
                             Label { text: "Передать место через, с"; horizontal-stretch: 1; }
@@ -372,8 +388,8 @@ export component App inherits Window {
                             LineEdit { text: root.draft.folder; edited(v) => { root.draft.folder = v; } horizontal-stretch: 1; }
                             Action { glyph: @image-url("icons/folder.svg"); label: "Обзор"; width: 108px; selected: true; clicked => { root.action("folder"); } }
                         }
-                        Switch { text: "Запускать новые загрузки автоматически"; checked: root.draft.start; toggled => { root.draft.start = self.checked; } }
-                        Switch { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled => { root.draft.seed = self.checked; } }
+                        Toggle { text: "Запускать новые загрузки автоматически"; checked: root.draft.start; toggled(v) => { root.draft.start = v; } }
+                        Toggle { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled(v) => { root.draft.seed = v; } }
                     }
                     if root.settings-tab == 2: VerticalLayout {
                         spacing: root.show-shardis-info ? 7px : 11px;
@@ -390,10 +406,10 @@ export component App inherits Window {
                             }
                         }
                         Hint {
-                            text: "Сейчас работает " + root.engine-name(root.running-engine) + (root.draft.engine == root.running-engine
-                                ? ". Для смены движка потребуется перезапуск."
-                                : ". После перезапуска включится " + root.engine-name(root.draft.engine) + ".");
-                            color: root.draft.engine == root.running-engine ? Colors.muted : Colors.ink;
+                            text: "Сейчас работает " + root.engine-name(root.running-engine) + (root.change-engine
+                                ? ". После сохранения клиент перезапустится с " + root.engine-name(root.draft.engine) + "."
+                                : ". При смене движка клиент перезапустится.");
+                            color: root.change-engine ? Colors.ink : Colors.muted;
                             wrap: word-wrap;
                         }
                         if root.show-shardis-info: Rectangle {
@@ -462,11 +478,13 @@ export component App inherits Window {
                         }
                         HorizontalLayout {
                             Label { text: "Палитра"; horizontal-stretch: 1; }
+                            Hint { text: root.draft.accent == 1 ? "Холодные серо-синие тона" : root.draft.accent == 4 ? "Оттенки серого" : ""; }
+                            Rectangle { width: 12px; }
                             ComboBox { width: 180px; model: ["Океан", "Графит", "Изумруд", "Индиго", "Нейтральная"]; current-index: root.draft.accent; selected(_) => { root.draft.accent = self.current-index; } }
                         }
-                        Switch { text: "Плавные переходы и живой индикатор загрузки"; checked: root.draft.motion; toggled => { root.draft.motion = self.checked; } }
-                        Switch { text: "Показывать карту частей"; checked: root.draft.map; toggled => { root.draft.map = self.checked; } }
-                        Switch { text: "Сворачивать в трей при закрытии окна"; checked: root.draft.tray; toggled => { root.draft.tray = self.checked; } }
+                        Toggle { text: "Плавные переходы и живой индикатор загрузки"; checked: root.draft.motion; toggled(v) => { root.draft.motion = v; } }
+                        Toggle { text: "Показывать карту частей"; checked: root.draft.map; toggled(v) => { root.draft.map = v; } }
+                        Toggle { text: "Сворачивать в трей при закрытии окна"; checked: root.draft.tray; toggled(v) => { root.draft.tray = v; } }
                         Action { label: "О программе"; has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
                     }
                     if root.settings-tab != 2: Rectangle { vertical-stretch: 1; }
@@ -474,8 +492,12 @@ export component App inherits Window {
                     HorizontalLayout { height: 37px;
                         Action { label: "Обновления"; width: 140px; glyph: @image-url("icons/refresh.svg"); clicked => { root.return-to-settings = true; root.modal = 5; } }
                         Rectangle { horizontal-stretch: 1; }
-                        Action { has-icon: false; label: "Отмена"; clicked => { root.cancel(); } }
-                        Action { has-icon: false; width: 120px; primary: true; label: "Сохранить"; clicked => { root.save(root.draft); } }
+                        Action { has-icon: false; label: "Отмена"; enabled: !root.pending-action; clicked => { root.cancel(); } }
+                        Action {
+                            has-icon: false; width: root.change-engine ? 226px : 120px; primary: true;
+                            label: root.change-engine ? "Сохранить и перезапустить" : "Сохранить";
+                            enabled: !root.pending-action; clicked => { root.save(root.draft); }
+                        }
                     }
                 }
                 if root.modal == 5: VerticalLayout {
@@ -489,7 +511,7 @@ export component App inherits Window {
                         }
                     }
                     Hint { text: root.prefs.preview ? "Включены предварительные сборки. В них возможны ошибки." : "Только стабильные выпуски. Смена канала не понизит версию."; }
-                    Switch { text: "Проверять при запуске"; enabled: !root.updating; checked: root.prefs.automatic; toggled => { root.action("auto"); } }
+                    Toggle { text: "Проверять при запуске"; enabled: !root.updating; checked: root.prefs.automatic; toggled(_) => { root.action("auto"); } }
                     Rule {}
                     Label { text: root.update-text; vertical-stretch: 1; wrap: word-wrap; }
                     if root.updating: Meter { progress: root.update-progress; tone: Colors.ink; live: true; }

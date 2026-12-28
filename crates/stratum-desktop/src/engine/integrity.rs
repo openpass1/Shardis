@@ -129,6 +129,71 @@ impl Engine {
         self.integrity.reports.get(key)
     }
 
+    /// Validate new paths before disturbing a running download. Stop just
+    /// that run and swap its selection in one queue transition so the next
+    /// waiting download doesn't start and immediately get preempted.
+    pub async fn change_files(&mut self, key: &str, ids: Vec<u32>) -> Result<()> {
+        self.drain().await?;
+        ensure!(!self.checking(key), "Дождитесь окончания проверки");
+        let entry = self
+            .queue
+            .entries()
+            .iter()
+            .find(|e| e.torrent().key == key)
+            .context("Торрент уже удалён")?;
+        ensure!(entry.status() != Status::Stopping, "Дождитесь остановки");
+        let t = entry.torrent().clone();
+        let released = entry.run_id();
+        files::check_source(&t, &self.cache)?;
+        let (meta, bytes) = Meta::load(&t)?;
+        let selection = files::Selection::plan(&t, &meta, ids, &self.cache, &self.occupied(key)?)?;
+        if selection.files == t.files {
+            return Ok(());
+        }
+        self.discard_paused(Some(key)).await?;
+        let last = match released {
+            Some(run) => self.release(run).await?.failure,
+            None => None,
+        };
+        let edit = selection.reserve(&t, &meta, &bytes).and_then(|mut guard| {
+            let effects = self.queue.apply(
+                super::now(),
+                Input::ChangeFiles {
+                    key: key.to_owned(),
+                    files: selection.files,
+                    released,
+                },
+            )?;
+            guard.committed = true;
+            Ok(effects)
+        });
+        let effects = match edit {
+            Ok(effects) => effects,
+            Err(e) => {
+                if let Some(run) = released {
+                    // The old selection remains durable, but its worker is
+                    // gone. Keep this notification across SQLite failures.
+                    let report = match last {
+                        Some(super::Failure::Invalidated(reason)) => {
+                            stratum_core::Report::Invalidated(reason)
+                        }
+                        _ => stratum_core::Report::Failed(format!(
+                            "Не удалось изменить выбор файлов — {e:#}"
+                        )),
+                    };
+                    self.pending.push_back(Input::Report(run, report));
+                    self.drain().await?;
+                }
+                return Err(e);
+            }
+        };
+        self.integrity.clear(key);
+        self.record(format!("Изменён выбор файлов · {}", meta.name));
+        self.meta.insert(key.to_owned(), Arc::new(meta));
+        self.effects(effects).await?;
+        self.drain().await
+    }
+
     pub async fn verify(&mut self, key: String) -> Result<()> {
         let seed = self
             .queue
@@ -140,7 +205,7 @@ impl Engine {
 
     pub(super) async fn begin_check(&mut self, key: String, seed: bool) -> Result<()> {
         ensure!(!self.checking(&key), "Проверка уже запущена");
-        self.apply(Input::Stop(key.clone())).await?;
+        self.stop_for_edit(&key).await?;
         let t = self.transfer(&key)?;
         let cache = self.cache.clone();
         let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
@@ -169,7 +234,7 @@ impl Engine {
         } else {
             None
         };
-        self.apply(Input::Stop(key.clone())).await?;
+        self.stop_for_edit(&key).await?;
         let mut guard = files::reserve_repair(&t, &meta, file)?;
         // Repeating the file menu command resumes the previous selection
         // unless we just had to create a new, empty file on disk.
@@ -287,7 +352,17 @@ impl Engine {
                     .filter(|f| files::selected(&t.files, f.id) && !missing.contains(&f.id))
                     .map(|f| f.size)
                     .sum::<u64>();
-                let verified = entry.downloaded().min(remaining);
+                // Stop may revoke the entire checkpoint when a released file
+                // disappears. Never publish the older, pre-stop counter.
+                self.stop_for_edit(key).await?;
+                let verified = self
+                    .queue
+                    .entries()
+                    .iter()
+                    .find(|e| e.torrent().key == *key)
+                    .context("Торрент уже удалён")?
+                    .downloaded()
+                    .min(remaining);
                 let mut report = self.integrity.reports.remove(key).unwrap_or_default();
                 // Files returned from outside have unknown contents until rechecked.
                 report
@@ -295,7 +370,6 @@ impl Engine {
                     .extend(report.missing.difference(&missing).copied());
                 report.missing = missing;
                 report.verified = verified;
-                self.apply(Input::Stop(key.clone())).await?;
                 self.publish_check(key.clone(), report, false).await?;
             }
         }

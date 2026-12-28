@@ -1,6 +1,7 @@
 use super::*;
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
-use slint::LogicalSize;
+use shardis::metainfo::File;
+use slint::{LogicalSize, Model};
 
 fn capture(app: &impl ComponentHandle, name: &str) -> Result<()> {
     slint::platform::update_timers_and_animations();
@@ -76,6 +77,9 @@ fn desktop_views() -> Result<()> {
     bind_documents(&app, tx.clone());
     bind(&app, tx);
     let mut prefs = view::prefs(&stratum_core::Settings::default());
+    // Exercise both alternatives starting from an existing libtorrent profile.
+    prefs.engine = EngineChoice::Libtorrent;
+    app.set_running_engine(prefs.engine);
     prefs.folder = r"C:\Downloads".into();
     prefs.card = true;
     prefs.motion = false;
@@ -168,6 +172,7 @@ fn desktop_views() -> Result<()> {
             seeds: ["12 (158)", "—", "—", "—", "—", "0 (94)", "0 (27)", "—"][i].into(),
             peers: ["32 (86)", "—", "—", "—", "—", "9 (23)", "5 (—)", "—"][i].into(),
             file_count: 2,
+            can_choose: true,
             magnet: "magnet:?xt=urn:btih:example".into(),
             stop: true,
             raise: i > 0 && state == 2,
@@ -260,7 +265,7 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_current().key.as_str(), "1");
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
     capture(&app, "menu")?;
-    click(&app, 460., 576.);
+    click(&app, 460., 611.);
     assert_eq!(app.get_modal(), 6);
     assert_eq!(app.get_remove_row().key.as_str(), "1");
     assert!(!app.get_with_files());
@@ -313,6 +318,10 @@ fn desktop_views() -> Result<()> {
     app.set_lines(view::model(files));
     app.set_tab(1);
     capture(&app, "files")?;
+    click(&app, 895., 575.);
+    assert!(matches!(rx.try_recv(),Ok(Command::EditFiles(key)) if key=="0"));
+    app.set_pending_action(false);
+    file_selection(&app, &mut rx)?;
     app.window().set_size(LogicalSize::new(930., 600.));
     capture(&app, "files-compact")?;
     app.window().set_size(LogicalSize::new(1240., 762.));
@@ -342,6 +351,9 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_modal(), 4);
     assert_eq!(app.get_draft().limit, 1);
     capture(&app, "settings")?;
+    preview_appearance(&app)?;
+    assert!(rx.try_recv().is_err());
+    app.invoke_show_settings();
     network_controls(&app, &mut rx)?;
     prefs.theme = 2;
     app.set_prefs(prefs);
@@ -359,21 +371,23 @@ fn desktop_views() -> Result<()> {
     app.invoke_cancel();
     app.set_incoming("Файлы для проверки".into());
     app.set_folder(r"C:\Downloads".into());
-    app.set_choices(view::model(vec![
-        Choice {
-            name: "data.bin".into(),
-            size: "2 МБ".into(),
-            checked: true,
-            id: 0,
-        },
-        Choice {
-            name: "index.txt".into(),
-            size: "1 КБ".into(),
-            checked: true,
-            id: 2,
-        },
-    ]));
-    app.invoke_toggle_file(0, false);
+    selection::Tree::new(
+        &[
+            File {
+                name: "data.bin".into(),
+                size: 2 * 1024 * 1024,
+                id: 0,
+            },
+            File {
+                name: "index.txt".into(),
+                size: 1024,
+                id: 2,
+            },
+        ],
+        None,
+    )
+    .show(&app, "");
+    app.invoke_choose(ChoiceAction::Toggle, 0, false, false);
     app.set_modal(8);
     app.set_conflict_root(r"C:\Downloads\Example".into());
     app.set_conflicts(view::model(vec!["index.txt".into()]));
@@ -385,7 +399,7 @@ fn desktop_views() -> Result<()> {
     app.set_modal(3);
     app.set_subfolder_name("Файлы для проверки".into());
     capture(&app, "choose-flat")?;
-    click(&app, 225., 221.);
+    click(&app, 138., 184.);
     assert!(app.get_subfolder());
     i_slint_backend_testing::testing_backend::mock_elapsed_time(350);
     capture(&app, "choose")?;
@@ -407,6 +421,84 @@ fn desktop_views() -> Result<()> {
     assert!(matches!(actions.try_recv(),Ok((name,key)) if name=="folder" && key=="1"));
     peer_examples(&app, first)?;
     app.hide()?;
+    Ok(())
+}
+
+fn file_selection(app: &App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Result<()> {
+    let files = [
+        File {
+            id: 0,
+            name: "readme.txt".into(),
+            size: 123,
+        },
+        File {
+            id: 2,
+            name: "docs/B.pdf".into(),
+            size: 100_000,
+        },
+        File {
+            id: 3,
+            name: "docs/A.pdf".into(),
+            size: 530_200,
+        },
+        File {
+            id: 6,
+            name: "docs/examples/demo.rs".into(),
+            size: 2300,
+        },
+    ];
+    app.set_incoming("Документация".into());
+    selection::Tree::new(&files, Some(&[0, 3])).show(app, "0");
+    let rows = app.get_choices();
+    assert!(rows.row_data(0).unwrap().partial);
+    assert_eq!(rows.row_count(), 6);
+    capture(app, "file-selection")?;
+    click(app, 203., 188.);
+    assert_eq!(rows.row_count(), 2);
+    click(app, 230., 188.);
+    assert_eq!(selection::ids(app), [0, 2, 3, 6]);
+    click(app, 999., 146.);
+    assert!(!app.get_has_data());
+    app.invoke_action("confirm".into());
+    assert!(rx.try_recv().is_err());
+    click(app, 203., 188.);
+    click(app, 304., 218.);
+    assert_eq!(app.get_marked(), 1);
+    for (modifier, y) in [
+        (slint::platform::Key::Shift, 251.),
+        (slint::platform::Key::Control, 343.),
+    ] {
+        use slint::platform::WindowEvent;
+        app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: modifier.into(),
+        });
+        click(app, 304., y);
+        app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: modifier.into(),
+        });
+    }
+    assert_eq!(app.get_marked(), 3);
+    click(app, 750., 637.);
+    assert_eq!(selection::ids(app), [0, 2, 3]);
+    click(app, 955., 637.);
+    assert!(selection::ids(app).is_empty());
+    click(app, 246., 218.);
+    assert_eq!(selection::ids(app), [0, 2, 3]);
+    capture(app, "file-selection-marked")?;
+    // A worker refresh may change the selected row while editing.
+    let current = app.get_current();
+    app.set_current(app.get_rows().row_data(1).unwrap());
+    app.invoke_action("confirm".into());
+    app.invoke_action("confirm".into());
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::ChangeFiles(key, ids)) if key == "0" && ids == [0, 2, 3])
+    );
+    assert!(rx.try_recv().is_err());
+    app.set_pending_action(false);
+    app.invoke_cancel();
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+    assert_eq!(app.get_choices().row_count(), 0);
+    app.set_current(current);
     Ok(())
 }
 
@@ -482,6 +574,61 @@ fn peer_examples(app: &App, first: Row) -> Result<()> {
     capture(app, "peers-recovery")
 }
 
+fn preview_appearance(app: &App) -> Result<()> {
+    let colors = app.global::<Colors>();
+    let original = app.get_prefs();
+    let before = (colors.get_bg(), colors.get_paper(), colors.get_motion());
+    click(app, 825., 210.);
+    click(app, 362., 355.);
+    assert_ne!(colors.get_motion(), original.motion);
+    for theme in [1, 2] {
+        click(app, 800., 272.);
+        click(app, 800., 276. + 40. * theme as f32);
+        assert_eq!(app.get_draft().theme, theme);
+        let mut backgrounds = Vec::new();
+        let mut panels = Vec::new();
+        for accent in 0..5 {
+            click(app, 800., 318.);
+            click(app, 800., 321. + 40. * accent as f32);
+            assert_eq!(colors.get_dark(), theme == 2);
+            assert_eq!(colors.get_accent(), accent);
+            assert_ne!(colors.get_motion(), original.motion);
+            assert_eq!(app.get_prefs(), original);
+            assert!(!backgrounds.contains(&colors.get_bg()));
+            assert!(!panels.contains(&colors.get_paper()));
+            backgrounds.push(colors.get_bg());
+            panels.push(colors.get_paper());
+            if accent == 1 || accent == 4 {
+                let bg = colors.get_bg();
+                assert_eq!(bg.red() == bg.blue(), accent == 4);
+                i_slint_backend_testing::testing_backend::mock_elapsed_time(350);
+                capture(app, &format!("appearance-{theme}-{accent}"))?;
+            }
+        }
+    }
+    // Nested dialogs and a worker refresh must leave the preview in place.
+    let draft = app.get_draft();
+    click(app, 400., 600.);
+    assert_eq!(app.get_modal(), 5);
+    let mut refreshed = original;
+    refreshed.automatic = !refreshed.automatic;
+    app.set_prefs(refreshed.clone());
+    slint::platform::update_timers_and_animations();
+    assert_eq!(colors.get_accent(), draft.accent);
+    app.invoke_cancel();
+    assert_eq!(app.get_modal(), 4);
+    assert_eq!(app.get_draft(), draft);
+    app.invoke_cancel();
+    slint::platform::update_timers_and_animations();
+    assert_eq!(app.get_modal(), 0);
+    assert_eq!(app.get_prefs(), refreshed);
+    assert_eq!(
+        (colors.get_bg(), colors.get_paper(), colors.get_motion()),
+        before
+    );
+    Ok(())
+}
+
 fn network_controls(
     app: &App,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -515,10 +662,15 @@ fn network_controls(
     assert_eq!(app.get_draft().upload_mbps, 11);
     click(app, 650., 367.);
     click(app, 677., 520.);
+    assert!(app.get_pending_action());
+    assert!(!app.invoke_open_document("during-restart.torrent".into()));
+    app.invoke_save(app.get_draft());
     assert!(
         matches!(rx.try_recv(), Ok(Command::Save(p)) if p.engine == EngineChoice::Rqbit
         && p.upload_mode == UploadMode::Unlimited && p.download == 0)
     );
+    assert!(rx.try_recv().is_err());
+    app.set_pending_action(false);
     app.invoke_cancel();
     assert_eq!(app.get_prefs().engine, EngineChoice::Libtorrent);
 
@@ -544,6 +696,7 @@ fn network_controls(
     assert_eq!(saved.engine, EngineChoice::Shardis);
     assert_eq!(saved.upload_mode, UploadMode::Legacy);
     assert_eq!(saved.legacy_kib.as_str(), "17");
+    app.set_pending_action(false);
     app.invoke_cancel();
     // Saving a preference must not switch the currently running engine.
     app.set_prefs(saved);
@@ -612,6 +765,83 @@ fn magnet_without_sources(
 }
 
 #[test]
+fn restarted_process_can_lock_the_profile() -> Result<()> {
+    use std::{env, fs::File, process::Command};
+
+    const CHILD: &str = "SHARDIS_TEST_RESTART_LOCK";
+    if let Some(path) = env::var_os(CHILD) {
+        let file = File::options().read(true).write(true).open(path)?;
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        return Ok(());
+    }
+
+    let profile = tempfile::tempdir()?;
+    let path = profile.path().join("session.lock");
+    let guard = File::create(&path)?;
+    fs2::FileExt::try_lock_exclusive(&guard)?;
+    let mut command = Command::new(env::current_exe()?);
+    command
+        .args([
+            "--exact",
+            "ui_tests::restarted_process_can_lock_the_profile",
+        ])
+        .env(CHILD, &path);
+    assert!(restart(guard, command)?.wait()?.success());
+
+    let guard = File::open(&path)?;
+    fs2::FileExt::try_lock_exclusive(&guard)?;
+    let missing = Command::new(profile.path().join("missing.exe"));
+    assert!(restart(guard, missing).is_err());
+    fs2::FileExt::try_lock_exclusive(&File::open(path)?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_only_after_saving_a_different_engine() -> Result<()> {
+    use stratum_core::{EngineKind, Queue, Settings, Theme};
+
+    for (choice, invalid) in [
+        (EngineKind::Shardis, false),
+        (EngineKind::Rqbit, true),
+        (EngineKind::Rqbit, false),
+        (EngineKind::Libtorrent, false),
+    ] {
+        let profile = tempfile::tempdir()?;
+        let database = profile.path().join("queue.sqlite");
+        let settings = Settings {
+            default_directory: Some(profile.path().to_string_lossy().into_owned()),
+            engine: EngineKind::Shardis,
+            check_updates: false,
+            ..Default::default()
+        };
+        Queue::open(&database)?.apply(0, Input::Configure(settings.clone()))?;
+        let mut draft = view::prefs(&settings);
+        draft.engine = choice.into();
+        draft.theme = 2;
+        if invalid {
+            draft.folder = "".into();
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Command::Save(draft)).unwrap();
+        tx.send(Command::Quit).unwrap();
+        let exit = service::start(profile.path().into(), slint::Weak::default(), rx).await?;
+        if !invalid && choice != settings.engine {
+            assert!(matches!(exit, service::Exit::Restart));
+        } else {
+            assert!(matches!(exit, service::Exit::Quit));
+        }
+        let reopened = Queue::open(&database)?;
+        if invalid {
+            assert_eq!(reopened.settings(), &settings);
+        } else {
+            assert_eq!(reopened.settings().engine, choice);
+            assert_eq!(reopened.settings().theme, Theme::Dark);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn network_preferences_roundtrip() -> Result<()> {
     use std::num::NonZeroU32;
     use stratum_core::{EngineKind, Settings, UploadLimit};
@@ -674,7 +904,7 @@ fn saved_engine_names_remain_compatible() -> Result<()> {
     use stratum_core::{EngineKind, Settings};
 
     for (profile, expected) in [
-        ("{}", EngineKind::Libtorrent),
+        ("{}", EngineKind::Rqbit),
         (r#"{"engine":"Libtorrent"}"#, EngineKind::Libtorrent),
         (r#"{"engine":"Rqbit"}"#, EngineKind::Rqbit),
         (r#"{"engine":"Shardis"}"#, EngineKind::Shardis),

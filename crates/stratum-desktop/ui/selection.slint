@@ -1,0 +1,100 @@
+import { ListView, CheckBox } from "std-widgets.slint";
+import { Action, Label, Hint, Glyph, Rule, Colors } from "controls.slint";
+
+export struct Choice {
+    name: string, size: string, depth: int, count: string,
+    folder: bool, folded: bool, checked: bool, partial: bool, marked: bool,
+}
+export enum ChoiceAction { mark, toggle, fold, all, none-checked, include, exclude }
+
+export component FileSelection inherits VerticalLayout {
+    in property <[Choice]> rows;
+    in property <string> summary;
+    in property <int> marked;
+    callback choose(ChoiceAction, int, bool, bool);
+    spacing: 6px;
+    HorizontalLayout {
+        height: 30px; spacing: 4px;
+        Label { text: root.summary; font-weight: 600; horizontal-stretch: 1; min-width: 0px; }
+        Action { has-icon: false; label: "Все"; width: 52px; clicked => { root.choose(ChoiceAction.all,0,false,false); } }
+        Action { has-icon: false; label: "Снять все"; width: 91px; clicked => { root.choose(ChoiceAction.none-checked,0,false,false); } }
+    }
+    Rule {}
+    ListView {
+        vertical-stretch: 1;
+        for row[i] in root.rows: Rectangle {
+            height: 31px; border-radius: 5px;
+            background: row.marked ? Colors.selected : mouse.has-hover ? Colors.hover : transparent;
+            mouse := TouchArea {
+                accessible-role: list-item;
+                accessible-label: row.name;
+                accessible-item-selectable: true;
+                accessible-item-selected: row.marked;
+                accessible-item-index: i;
+                accessible-action-default => { root.choose(ChoiceAction.mark, i, false, false); }
+                pointer-event(e) => {
+                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                        root.choose(ChoiceAction.mark, i, e.modifiers.control, e.modifiers.shift);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 16px * min(12, row.depth); padding-right: 22px; spacing: 7px;
+                Rectangle {
+                    width: 21px;
+                    if row.folder: Glyph {
+                        source: row.folded ? @image-url("icons/play.svg") : @image-url("icons/down.svg");
+                        width: 15px; height: 15px;
+                    }
+                    if row.folder: TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: row.folded ? "Развернуть папку" : "Свернуть папку";
+                        accessible-action-default => { root.choose(ChoiceAction.fold,i,false,false); }
+                        clicked => { root.choose(ChoiceAction.fold,i,false,false); }
+                    }
+                }
+                Rectangle {
+                    width: 18px; height: 18px; cross-axis-self-alignment: center;
+                    CheckBox {
+                        checked: row.checked;
+                        accessible-label: row.name;
+                        toggled => { root.choose(ChoiceAction.toggle,i,false,false); }
+                    }
+                    if row.partial: Rectangle { width: 10px; height: 2px; background: Colors.ink; }
+                }
+                Glyph {
+                    source: row.folder ? @image-url("icons/folder.svg") : @image-url("icons/file.svg");
+                    width: 16px; height: 16px; cross-axis-self-alignment: center;
+                    colorize: row.folder ? Colors.ink : Colors.muted;
+                }
+                Label {
+                    text: row.name; min-width: 0px; horizontal-stretch: 1;
+                    font-weight: row.folder ? 600 : 400;
+                    color: row.checked || row.partial ? Colors.text : Colors.muted;
+                }
+                Hint { text: row.count; color: Colors.ink; }
+                Hint { text: row.size; width: 92px; horizontal-alignment: right; }
+            }
+        }
+    }
+    Rule {}
+    HorizontalLayout {
+        height: 30px; spacing: 5px;
+        Hint {
+            horizontal-stretch: 1;
+            text: root.marked > 0 ? "Выделено файлов   " + root.marked : "Ctrl — отдельные строки, Shift — диапазон";
+            color: root.marked > 0 ? Colors.ink : Colors.muted;
+        }
+        Action {
+            has-icon: false; label: "Скачать выделенные"; width: 170px;
+            enabled: root.marked > 0; selected: self.enabled;
+            clicked => { root.choose(ChoiceAction.include,0,false,false); }
+        }
+        Action {
+            has-icon: false; label: "Пропустить выделенные"; width: 185px;
+            enabled: root.marked > 0; selected: self.enabled;
+            clicked => { root.choose(ChoiceAction.exclude,0,false,false); }
+        }
+    }
+}
