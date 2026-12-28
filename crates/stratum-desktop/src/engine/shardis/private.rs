@@ -82,6 +82,15 @@ async fn announced(
     path: &str,
     event: &str,
 ) -> Result<(TcpStream, SocketAddr, usize)> {
+    announced_hash(server, path, event, None).await
+}
+
+async fn announced_hash(
+    server: &Server,
+    path: &str,
+    event: &str,
+    hash: Option<&str>,
+) -> Result<(TcpStream, SocketAddr, usize)> {
     let (mut stream, addr) = timeout(Duration::from_secs(5), server.accept())
         .await
         .with_context(|| format!("missing {event} on {path}"))??;
@@ -100,6 +109,9 @@ async fn announced(
     );
     let target = line.split_whitespace().nth(1).unwrap();
     let field = |key| target.split('&').find_map(|v| v.strip_prefix(key));
+    if let Some(hash) = hash {
+        assert_eq!(field("info_hash="), Some(hash));
+    }
     ensure!(
         field("event=").unwrap_or_default() == event,
         "expected {event} on {path}"
@@ -438,17 +450,29 @@ async fn start_client(engine: &mut Engine, home: &Path, raw: &[u8]) -> Result<Ar
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_clients_exchange_using_only_announced_endpoints() -> Result<()> {
-    exchange_clients(false).await
+    exchange_clients(Format::V1).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_v2_clients_skip_gaps_in_tracker_and_transfer_counters() -> Result<()> {
-    exchange_clients(true).await
+    exchange_clients(Format::V2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_hybrid_uses_one_tracker_identity_and_excludes_padding() -> Result<()> {
+    exchange_clients(Format::Hybrid).await
+}
+
+#[derive(PartialEq)]
+enum Format {
+    V1,
+    V2,
+    Hybrid,
 }
 
 const TAIL: &[u8] = b"short tail";
 
-fn private_v2(server: SocketAddr) -> Vec<u8> {
+fn private_v2(server: SocketAddr, hybrid: bool) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let url = format!("http://{server}/primary/path-token?passkey=query-token");
     let mut raw = format!("d8:announce{}:{url}4:infod9:file treed", url.len()).into_bytes();
@@ -457,27 +481,64 @@ fn private_v2(server: SocketAddr) -> Vec<u8> {
         raw.extend(Sha256::digest(bytes));
         raw.extend(b"ee");
     }
-    raw.extend(
-        b"e12:meta versioni2e4:name4:demo12:piece lengthi16384e7:privatei1ee12:piece layersdee",
-    );
+    raw.push(b'e');
+    if hybrid {
+        raw.extend(b"5:filesl");
+        for (name, data) in [("a.bin", DATA), ("b.bin", TAIL)] {
+            let pad = 16384 - data.len();
+            raw.extend(format!("d6:lengthi{}e4:pathl5:{name}ee", data.len()).bytes());
+            raw.extend(format!("d4:attr1:p6:lengthi{pad}e4:pathl4:.pad5:{pad}ee").bytes());
+        }
+        raw.push(b'e');
+    }
+    raw.extend(b"12:meta versioni2e4:name4:demo12:piece lengthi16384e");
+    if hybrid {
+        raw.extend(b"6:pieces40:");
+        for data in [DATA, TAIL] {
+            let mut piece = data.to_vec();
+            piece.resize(16384, 0);
+            let mut sha = Sha1::new();
+            sha.update(&piece);
+            raw.extend(sha.finish());
+        }
+    }
+    raw.extend(b"7:privatei1ee12:piece layersdee");
     raw
 }
 
-async fn exchange_clients(v2: bool) -> Result<()> {
+async fn exchange_clients(format: Format) -> Result<()> {
     let server = Server::bind(LOCAL).await?;
     let trap = Server::bind(LOCAL).await?;
     let from = tempfile::tempdir()?;
     let to = tempfile::tempdir()?;
     fs::write(from.path().join("a.bin"), DATA)?;
+    let v2 = format != Format::V1;
     let (raw, total) = if v2 {
         fs::write(from.path().join("b.bin"), TAIL)?;
-        (private_v2(server.local_addr()?), DATA.len() + TAIL.len())
+        (
+            private_v2(server.local_addr()?, format == Format::Hybrid),
+            DATA.len() + TAIL.len(),
+        )
     } else {
         (
             metadata(server.local_addr()?, trap.local_addr()?),
             DATA.len(),
         )
     };
+    let torrent = TorrentFile::parse_for_session(&raw, Scope::Loopback)?;
+    let id = torrent
+        .info
+        .v1_hash()
+        .unwrap_or_else(|| torrent.info.full_hash()[..20].try_into().unwrap());
+    let mut encoded = String::new();
+    for b in id {
+        use std::fmt::Write;
+        if b.is_ascii_alphanumeric() {
+            encoded.push(b as char);
+        } else {
+            write!(encoded, "%{b:02X}")?;
+        }
+    }
     let mut seed = client(from.path())?;
     let mut leech = client(to.path())?;
     let source = start_client(&mut seed, from.path(), &raw).await?;
@@ -487,8 +548,8 @@ async fn exchange_clients(v2: bool) -> Result<()> {
     assert_eq!(key, &seed.queue.entries()[0].torrent().key);
     assert!(source.private && sink.private);
     let tracker = async {
-        let a = announced(&server, "primary", "started").await?;
-        let b = announced(&server, "primary", "started").await?;
+        let a = announced_hash(&server, "primary", "started", Some(&encoded)).await?;
+        let b = announced_hash(&server, "primary", "started", Some(&encoded)).await?;
         let (s, l) = if a.2 == 0 { (a, b) } else { (b, a) };
         ensure!(s.2 == 0 && l.2 == total && s.1 != l.1);
         ensure!(source.private_connector().is_some() && sink.private_connector().is_some());
@@ -500,7 +561,8 @@ async fn exchange_clients(v2: bool) -> Result<()> {
         // Neither tracker nor test knows the ephemeral TCP source port.
         // The downloader must use the listener's own UDP port on fallback.
         reply(l.0, &[s.1], 300).await?;
-        let (stream, peer, left) = announced(&server, "primary", "completed").await?;
+        let (stream, peer, left) =
+            announced_hash(&server, "primary", "completed", Some(&encoded)).await?;
         ensure!(peer == l.1 && left == 0 && sink.allows_private_peer(s.1));
         reply(stream, &[], 300).await?;
         while sink.snapshot()?.phase != Phase::Live
@@ -536,7 +598,10 @@ async fn exchange_clients(v2: bool) -> Result<()> {
     assert_eq!(sink.snapshot()?.progress_bytes, total as u64);
     tokio::try_join!(seed.shutdown(), leech.shutdown(), async {
         for _ in 0..2 {
-            reply(announce(&server, "primary", "stopped", 0).await?, &[], 60).await?;
+            let (stream, _, left) =
+                announced_hash(&server, "primary", "stopped", Some(&encoded)).await?;
+            ensure!(left == 0);
+            reply(stream, &[], 60).await?;
         }
         Ok::<_, anyhow::Error>(())
     })?;

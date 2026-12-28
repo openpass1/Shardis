@@ -1,6 +1,7 @@
 //! Verified v1 and BEP 52 metadata. This module never opens files. The caller must
 //! still verify the chosen directory, file identities and overwrite consent.
 
+mod hybrid;
 mod torrent;
 mod v2;
 pub use torrent::TorrentFile;
@@ -22,7 +23,7 @@ use crate::{
 pub struct FileSpec {
     pub len: u64,
     pub path: Vec<String>,
-    /// Never materialize or select padding. V2 alignment gaps have no path.
+    /// Never materialize or select padding. Pure v2 gaps have no path.
     pub padding: bool,
 }
 
@@ -73,52 +74,13 @@ impl Info {
             || info.get(b"file tree").is_some()
             || info.get(b"piece layers").is_some()
         {
-            return Err(invalid("v2 and hybrid torrents are unsupported"));
+            return Err(invalid("v2 and hybrid torrents require a torrent session"));
         }
 
         let name = component(field(info, b"name", b"name.utf-8")?)?;
-        let padding = attributes(info)?;
-        let files = match (info.get(b"length"), info.get(b"files")) {
-            (Some(_), None) => vec![FileSpec {
-                len: file_length(info)?,
-                path: vec![name.clone()],
-                padding,
-            }],
-            (None, Some(entries)) if !padding => {
-                let entries = entries.list().ok_or_else(|| invalid("invalid file list"))?;
-                let mut files = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    let path = field(entry, b"path", b"path.utf-8")?
-                        .list()
-                        .filter(|path| !path.is_empty())
-                        .ok_or_else(|| invalid("missing file path"))?;
-                    files.push(FileSpec {
-                        len: file_length(entry)?,
-                        path: path.iter().map(component).collect::<io::Result<_>>()?,
-                        padding: attributes(entry)?,
-                    });
-                }
-                check_paths(&name, &files)?;
-                files
-            }
-            _ => return Err(invalid("expected either a length or a file list")),
-        };
-        if !files.iter().any(|f| !f.padding && f.len > 0) {
-            return Err(invalid("no nonempty data files"));
-        }
-        let length = files.iter().try_fold(0u64, |sum, f| {
-            sum.checked_add(f.len)
-                .ok_or_else(|| invalid("file length overflow"))
-        })?;
+        let (files, length) = v1_layout(info, &name)?;
         let piece_size = piece_size(info)?;
-        let (hashes, tail) = info
-            .get(b"pieces")
-            .and_then(Value::bytes)
-            .ok_or_else(|| invalid("invalid piece hashes"))?
-            .as_chunks::<20>();
-        if !tail.is_empty() {
-            return Err(invalid("truncated piece hash"));
-        }
+        let hashes = v1_hashes(info)?;
         // Check the same piece size, count and total as the wire engine
         // before copying any hashes or returning paths to the caller.
         V1::new(expected, length, piece_size, hashes)
@@ -165,6 +127,18 @@ impl Info {
         matches!(self.digests, Digests::V2 { .. })
     }
 
+    /// SHA-1 over the original info dictionary for v1 and hybrid torrents.
+    pub fn v1_hash(&self) -> Option<[u8; 20]> {
+        match &self.digests {
+            Digests::V1 { hash, .. } => Some(*hash),
+            Digests::V2 { pieces, .. } => pieces.v1_hash(),
+        }
+    }
+
+    pub fn is_hybrid(&self) -> bool {
+        self.is_v2() && self.v1_hash().is_some()
+    }
+
     pub fn is_multi(&self) -> bool {
         self.multi
     }
@@ -193,7 +167,7 @@ impl Info {
         self.payload_length
     }
 
-    /// Address space through the last payload byte, including alignment gaps.
+    /// Address space including alignment gaps and any declared final v1 pad.
     pub fn length(&self) -> u64 {
         self.length
     }
@@ -205,6 +179,55 @@ impl Info {
     pub fn files(&self) -> &[FileSpec] {
         &self.files
     }
+}
+
+fn v1_layout(info: &Value<'_>, name: &str) -> io::Result<(Vec<FileSpec>, u64)> {
+    let padding = attributes(info)?;
+    let files = match (info.get(b"length"), info.get(b"files")) {
+        (Some(_), None) => vec![FileSpec {
+            len: file_length(info)?,
+            path: vec![name.to_owned()],
+            padding,
+        }],
+        (None, Some(entries)) if !padding => {
+            let entries = entries.list().ok_or_else(|| invalid("invalid file list"))?;
+            let mut files = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let path = field(entry, b"path", b"path.utf-8")?
+                    .list()
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| invalid("missing file path"))?;
+                files.push(FileSpec {
+                    len: file_length(entry)?,
+                    path: path.iter().map(component).collect::<io::Result<_>>()?,
+                    padding: attributes(entry)?,
+                });
+            }
+            check_paths(name, &files)?;
+            files
+        }
+        _ => return Err(invalid("expected either a length or a file list")),
+    };
+    if !files.iter().any(|f| !f.padding && f.len > 0) {
+        return Err(invalid("no nonempty data files"));
+    }
+    let length = files.iter().try_fold(0u64, |sum, f| {
+        sum.checked_add(f.len)
+            .ok_or_else(|| invalid("file length overflow"))
+    })?;
+    Ok((files, length))
+}
+
+fn v1_hashes<'a>(info: &Value<'a>) -> io::Result<&'a [[u8; 20]]> {
+    let (hashes, tail) = info
+        .get(b"pieces")
+        .and_then(Value::bytes)
+        .ok_or_else(|| invalid("invalid piece hashes"))?
+        .as_chunks::<20>();
+    if !tail.is_empty() {
+        return Err(invalid("truncated piece hash"));
+    }
+    Ok(hashes)
 }
 
 fn private_scope(info: &Value<'_>, session: Option<Scope>) -> io::Result<Option<Scope>> {

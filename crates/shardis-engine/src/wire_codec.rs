@@ -22,6 +22,7 @@ pub(super) const PUBLIC_IDLE: Duration = Duration::from_secs(180);
 pub(super) const TRANSFER_LIMIT: Duration = Duration::from_secs(60);
 pub(super) const FRAME_CAPACITY: usize = BLOCK_SIZE as usize + 9;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const V2_UPGRADE: u8 = 0x10; // BEP 52, fourth most significant bit in reserved[7]
 
 pub(super) enum Event<'a> {
     Control,
@@ -133,6 +134,7 @@ impl Authorization {
 
 pub(super) struct Connection {
     socket: Socket,
+    geometry: Geometry,
     authorization: Authorization,
     deadline: Instant,
     frame_idle: Duration,
@@ -196,13 +198,13 @@ fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Re
             client.write_all(&INTERESTED[1..])
         });
         assert!(matches!(
-            peer.receive_with_idle(&meta, &mut frame, |_| Ok(true))?,
+            peer.receive_with_idle(&mut frame, |_| Ok(true))?,
             Event::Interested
         ));
         rest.join().unwrap()
     })?;
     peer.frame_idle = POLL_INTERVAL * 2;
-    let idle = peer.receive_with_idle(&meta, &mut frame, |p| {
+    let idle = peer.receive_with_idle(&mut frame, |p| {
         p.announce(0)?;
         Ok(true)
     });
@@ -215,11 +217,39 @@ fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Re
     // the (much later) session deadline.
     let deadline = peer.deadline;
     client.write_all(&INTERESTED[..4])?;
-    let partial = peer.receive_with_idle(&meta, &mut frame, |_| Ok(true));
+    let partial = peer.receive_with_idle(&mut frame, |_| Ok(true));
     assert!(matches!(partial, Err(e) if e.kind() == ErrorKind::TimedOut));
     assert_eq!(deadline, peer.deadline);
     assert!(Instant::now() < deadline);
     Ok(())
+}
+
+/// Negotiated framing for a single connection. Strict v1 peers (including
+/// librqbit) need complete 16 KiB blocks even across an explicit pad file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Protocol {
+    #[default]
+    V1,
+    V2,
+    HybridV1 {
+        last: u32,
+        last_size: u32,
+    },
+}
+
+impl Protocol {
+    /// Only translate a request for an actual block. The picker never
+    /// schedules an all-padding block or asks across a piece boundary.
+    pub(super) fn on_wire(self, mut block: Block) -> Block {
+        if let Self::HybridV1 { last, last_size } = self {
+            block.len = if block.index == last {
+                BLOCK_SIZE.min(last_size.saturating_sub(block.begin))
+            } else {
+                BLOCK_SIZE
+            };
+        }
+        block
+    }
 }
 
 // Copy only the geometry needed to validate frames. No worker owns or borrows
@@ -227,6 +257,7 @@ fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Re
 #[derive(Clone)]
 pub(super) struct Geometry {
     info_hash: [u8; 20],
+    hybrid_v2: Option<[u8; 20]>,
     count: usize,
     piece_size: u32,
     last_size: u32,
@@ -239,6 +270,12 @@ impl From<&V1<'_>> for Geometry {
     fn from(meta: &V1<'_>) -> Self {
         Self {
             info_hash: meta.info_hash,
+            hybrid_v2: match meta.hashes {
+                super::Hashes::V2 { full, pieces } if pieces.v1_hash().is_some() => {
+                    Some(full[..20].try_into().unwrap())
+                }
+                _ => None,
+            },
             count: meta.hashes.len(),
             piece_size: meta.piece_size,
             last_size: ((meta.length - 1) % u64::from(meta.piece_size) + 1) as u32,
@@ -251,13 +288,29 @@ impl From<&V1<'_>> for Geometry {
 }
 
 impl Geometry {
+    pub(super) fn protocol(&self) -> Protocol {
+        if self.is_v2() {
+            Protocol::V2
+        } else if self.hybrid_v2.is_some() {
+            Protocol::HybridV1 {
+                last: self.count as u32 - 1,
+                last_size: self.last_size,
+            }
+        } else {
+            Protocol::V1
+        }
+    }
+
     pub(super) fn is_v2(&self) -> bool {
-        self.lengths.is_some()
+        self.lengths.is_some() && self.hybrid_v2.is_none_or(|prefix| prefix == self.info_hash)
     }
 
     pub(super) fn handshake(&self, peer_id: Option<[u8; 20]>) -> io::Result<[u8; 68]> {
         let mut hello = [0; 68];
         hello[..20].copy_from_slice(HEADER);
+        if self.hybrid_v2.is_some() && !self.is_v2() {
+            hello[27] |= V2_UPGRADE;
+        }
         hello[28..48].copy_from_slice(&self.info_hash);
         if let Some(id) = peer_id {
             hello[48..].copy_from_slice(&id);
@@ -270,6 +323,31 @@ impl Geometry {
         Ok(hello)
     }
 
+    /// A hybrid can use either protocol on the same listener. Only the
+    /// two identifiers of the already reconciled info dictionary qualify.
+    /// Selecting the v1 framing never disables v2 verification on disk.
+    pub(super) fn negotiate(
+        &mut self,
+        hello: &[u8; 68],
+        remote: &[u8; 68],
+        outgoing: bool,
+    ) -> io::Result<()> {
+        if &remote[..20] != HEADER || remote[48..] == hello[48..] {
+            return Err(invalid("unexpected BitTorrent handshake"));
+        }
+        let id = &remote[28..48];
+        if let Some(prefix) = self.hybrid_v2
+            && (id == prefix || (id == self.info_hash && !outgoing && remote[27] & V2_UPGRADE != 0))
+        {
+            self.info_hash = prefix;
+            return Ok(());
+        }
+        if id != self.info_hash {
+            return Err(invalid("unexpected BitTorrent handshake"));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_piece(&self, index: u32) -> io::Result<()> {
         if index as usize >= self.count {
             return Err(invalid("unknown piece index"));
@@ -278,8 +356,16 @@ impl Geometry {
     }
 
     pub(super) fn validate_block(&self, block: Block) -> io::Result<()> {
+        self.validate_range(block, false)
+    }
+
+    fn validate_range(&self, block: Block, request: bool) -> io::Result<()> {
         self.validate_piece(block.index)?;
-        let len = if let Some(lengths) = &self.lengths {
+        // libtorrent requests whole blocks over an explicit BEP 47 gap
+        // even after upgrade. Replies to our own v2 reads must be short.
+        let len = if let Some(lengths) = &self.lengths
+            && !(request && self.hybrid_v2.is_some())
+        {
             lengths[block.index as usize]
         } else if block.index as usize + 1 == self.count {
             self.last_size
@@ -294,13 +380,6 @@ impl Geometry {
         }
         Ok(())
     }
-}
-
-pub(super) fn check_handshake(hello: &[u8; 68], remote: &[u8; 68]) -> io::Result<()> {
-    if &remote[..20] != HEADER || remote[28..48] != hello[28..48] || remote[48..] == hello[48..] {
-        return Err(invalid("unexpected BitTorrent handshake"));
-    }
-    Ok(())
 }
 
 fn frame(id: u8, fields: &[u32], payload: &[u8]) -> Vec<u8> {
@@ -339,6 +418,18 @@ pub(super) fn cancel(b: Block) -> Vec<u8> {
 
 pub(super) fn piece(b: Block, bytes: &[u8]) -> Vec<u8> {
     frame(7, &[b.index, b.begin], bytes)
+}
+
+/// Only for validated requests reaching an explicit hybrid pad file.
+pub(super) fn padded_piece(block: Block, bytes: &[u8]) -> Vec<u8> {
+    debug_assert!(bytes.len() <= block.len as usize);
+    let mut data = piece(block, bytes);
+    if bytes.len() < block.len as usize {
+        let size = 9 + block.len;
+        data[..4].copy_from_slice(&size.to_be_bytes());
+        data.resize(4 + size as usize, 0);
+    }
+    data
 }
 
 pub(super) fn have(index: u32) -> Vec<u8> {
@@ -407,6 +498,7 @@ impl Connection {
         };
         let mut peer = Self {
             socket,
+            geometry: Geometry::from(meta),
             authorization: Authorization(meta.private_scope.map(|_| (network.clone(), address))),
             deadline: Instant::now()
                 .checked_add(limit)
@@ -420,7 +512,7 @@ impl Connection {
             choked: true,
             have: vec![false; meta.hashes.len()],
         };
-        let hello = Geometry::from(meta).handshake(network.peer_id)?;
+        let mut hello = peer.geometry.handshake(network.peer_id)?;
         if outgoing {
             peer.write_all(&hello)?;
         }
@@ -431,8 +523,10 @@ impl Connection {
             peer.before(Instant::now() + IDLE, |p| p.read_exact(&mut remote))?;
             remote
         };
-        check_handshake(&hello, &remote)?;
+        peer.geometry.negotiate(&hello, &remote, outgoing)?;
         if !outgoing {
+            hello[27] &= !V2_UPGRADE;
+            hello[28..48].copy_from_slice(&peer.geometry.info_hash);
             peer.write_all(&hello)?;
         }
         Ok(peer)
@@ -475,19 +569,18 @@ impl Connection {
         !self.choked && self.have[index as usize]
     }
 
-    pub(super) fn receive<'a>(
-        &mut self,
-        meta: &V1<'_>,
-        buffer: &'a mut [u8],
-    ) -> io::Result<Event<'a>> {
-        self.receive_with_idle(meta, buffer, |_| Ok(false))
+    pub(super) fn is_v2(&self) -> bool {
+        self.geometry.is_v2()
+    }
+
+    pub(super) fn receive<'a>(&mut self, buffer: &'a mut [u8]) -> io::Result<Event<'a>> {
+        self.receive_with_idle(buffer, |_| Ok(false))
     }
 
     // The callback sends pending announcements and returns true while
     // more pieces may become available, even without an incoming request.
     pub(super) fn receive_with_idle<'a>(
         &mut self,
-        meta: &V1<'_>,
         buffer: &'a mut [u8],
         update: impl FnMut(&mut Self) -> io::Result<bool>,
     ) -> io::Result<Event<'a>> {
@@ -495,7 +588,7 @@ impl Connection {
             return Ok(Event::Closed);
         };
         let frame = &buffer[..len];
-        let event = Geometry::from(meta).decode(&mut self.first, frame)?;
+        let event = self.geometry.decode(&mut self.first, frame)?;
         match &event {
             Event::Choke => self.choked = true,
             Event::Unchoke => self.choked = false,
@@ -692,13 +785,13 @@ pub(super) fn frame_slice(buffer: &mut [u8], len: usize) -> io::Result<&mut [u8]
 }
 
 impl Geometry {
-    fn range(&self, body: &[u8], len: u32) -> io::Result<Block> {
+    fn range(&self, body: &[u8], len: u32, request: bool) -> io::Result<Block> {
         let block = Block {
             index: number(&body[..4]),
             begin: number(&body[4..8]),
             len,
         };
-        self.validate_block(block)?;
+        self.validate_range(block, request)?;
         Ok(block)
     }
 
@@ -732,7 +825,7 @@ impl Geometry {
                 Ok(Event::Bitfield(have))
             }
             [id @ (6 | 8), body @ ..] if body.len() == 12 => {
-                let b = self.range(body, number(&body[8..]))?;
+                let b = self.range(body, number(&body[8..]), true)?;
                 // No upload queue. A cancellation can only arrive after send.
                 if *id == 6 {
                     Ok(Event::Request(b))
@@ -742,15 +835,30 @@ impl Geometry {
             }
             [7, body @ ..] if body.len() > 8 => {
                 let bytes = &body[8..];
-                let b = self.range(body, bytes.len() as u32)?;
-                Ok(Event::Block(b, bytes))
+                let legacy = matches!(self.protocol(), Protocol::HybridV1 { .. });
+                let mut b = self.range(body, bytes.len() as u32, legacy)?;
+                if legacy {
+                    let length = self.lengths.as_ref().unwrap()[b.index as usize];
+                    let real = length.saturating_sub(b.begin).min(b.len);
+                    if !b.begin.is_multiple_of(BLOCK_SIZE)
+                        || self.protocol().on_wire(b) != b
+                        || real == 0
+                        || bytes[real as usize..].iter().any(|&byte| byte != 0)
+                    {
+                        return Err(invalid("invalid hybrid v1 block or padding"));
+                    }
+                    b.len = real;
+                }
+                Ok(Event::Block(b, &bytes[..b.len as usize]))
             }
-            [21, body @ ..] if self.lengths.is_some() && body.len() == 48 => {
+            [21, body @ ..] if self.is_v2() && body.len() == 48 => {
                 Ok(Event::HashRequest(body.try_into().unwrap()))
             }
-            [16, body @ ..] if self.is_v2() && body.len() == 12 => {
-                Ok(Event::Reject(self.range(body, number(&body[8..]))?))
-            }
+            [16, body @ ..] if self.is_v2() && body.len() == 12 => Ok(Event::Reject(self.range(
+                body,
+                number(&body[8..]),
+                false,
+            )?)),
             _ => Err(invalid("unsupported or malformed message")),
         }
     }

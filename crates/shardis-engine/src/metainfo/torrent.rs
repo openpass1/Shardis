@@ -13,7 +13,8 @@ use crate::{
 
 pub struct TorrentFile {
     pub info: Info,
-    /// Peer and tracker identifier. Use Info::full_hash for durable identity.
+    /// Primary peer and tracker identifier (v1 for hybrid torrents).
+    /// Use Info::full_hash for durable identity.
     pub hash: [u8; 20],
     pub trackers: Vec<Url>,
 }
@@ -25,7 +26,7 @@ impl TorrentFile {
         Self::parse_file(bytes, None)
     }
 
-    /// Admit pure v1 or v2. Private files need a complete, validated tracker list.
+    /// Admit v1, v2 or hybrid. Private files need a complete, validated tracker list.
     /// This does no DNS or I/O. Use a single tracker per private session.
     pub fn parse_for_session(bytes: &[u8], scope: Scope) -> io::Result<Self> {
         Self::parse_file(bytes, Some(scope))
@@ -59,7 +60,9 @@ impl TorrentFile {
                 Info::parse_v1(hash, dict, session)?
             }
         };
-        let hash = info.full_hash()[..20].try_into().unwrap();
+        let hash = info
+            .v1_hash()
+            .unwrap_or_else(|| info.full_hash()[..20].try_into().unwrap());
         if let Some(scope) = info.private_scope {
             return Ok(Self {
                 info,

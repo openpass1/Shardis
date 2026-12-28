@@ -100,7 +100,10 @@ async fn private_outbound_and_inbound_streams_share_one_port_and_close_independe
         assert_eq!(outgoing.remote_addr(), client.local_addr());
         hello[48..].fill(43);
         outgoing.stream.write_all(&hello).await?;
-        assert!(matches!(events.recv().await, Some((1, Event::Connected))));
+        assert!(matches!(
+            events.recv().await,
+            Some((1, Event::Connected(crate::wire::codec::Protocol::V1)))
+        ));
 
         let extra = client.private_connector().unwrap();
         let refused = extra.connect(&network, third.local_addr()).await;

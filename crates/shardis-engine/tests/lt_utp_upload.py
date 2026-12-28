@@ -75,6 +75,10 @@ def main(port, piece_size, length):
                             for a in session.pop_alerts()))
     if (target / "fixture.bin").read_bytes() != data:
         raise RuntimeError("libtorrent received different data")
+    # Drop the torrent connection while the UDP reactor is still alive.
+    # Destroying the entire session here can lose the final uTP datagram.
+    handle.pause()
+    wait(handle, Path("upload-closed").exists)
     session.pause()
 
 

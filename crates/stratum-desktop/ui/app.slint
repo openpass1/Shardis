@@ -297,7 +297,7 @@ export component App inherits Window {
                         alignment: start; spacing: 14px;
                         Action { label: "Открыть файл .torrent"; glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
                         if root.running-engine == EngineChoice.shardis: Hint {
-                            text: "Публичные и приватные файлы v1 и v2";
+                            text: "Файлы .torrent v1, v2 и гибридные";
                         }
                     }
                     Hint {
@@ -423,7 +423,7 @@ export component App inherits Window {
                                         Hint { text: "Экспериментальный движок Shardis"; font-weight: 600; color: Colors.text; horizontal-stretch: 1; }
                                         Hint { text: "TCP  ·  µTP"; color: Colors.ink; }
                                     }
-                                    Hint { text: "v2 и приватные раздачи — из .torrent. В приватных нет DHT и PEX."; }
+                                    Hint { text: "Для v2, гибридов и приватных раздач нужен .torrent. В приватных нет DHT и PEX."; }
                                     Hint { text: root.magnet-hint; }
                                 }
                             }

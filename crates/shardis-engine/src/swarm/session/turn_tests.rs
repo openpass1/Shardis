@@ -53,6 +53,7 @@ impl<'a> Pair<'a> {
         let wires = std::array::from_fn(|id| {
             let (commands, rx) = mpsc::channel(super::MAX_REQUESTS);
             session.peers.push(Peer {
+                protocol: Default::default(),
                 commands,
                 task: tokio::spawn(async {}),
                 have: vec![true],
@@ -87,6 +88,24 @@ impl<'a> Pair<'a> {
     fn choke(&mut self, id: usize) {
         self.session.choke(id);
     }
+}
+
+#[tokio::test]
+async fn legacy_hybrid_reserves_the_full_wire_block_for_a_short_file() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 1);
+    let mut picker = Picker::new(vec![Some(Piece::new(1, 0, 3, 3).unwrap())]);
+    picker.update(0, &[true]);
+    picker.unchoke(0);
+    pair.session.picker = picker;
+    pair.session.peers[0].protocol = super::Protocol::HybridV1 {
+        last: 0,
+        last_size: BLOCK_SIZE,
+    };
+    // Gate::try_reserve_request asserts a 16 KiB charge, but only three
+    // bytes can reach the picker and the host.
+    assert_eq!(pair.grant(0, 0).len, 3);
 }
 
 #[tokio::test]
@@ -136,7 +155,7 @@ async fn v2_choke_then_reject_counts_once_and_cannot_trigger_a_retry_loop() {
     let mut stats = SwarmStats::default();
     let mut pair = Pair::with_blocks(&mut have, &mut stats, 1);
     pair.choke(1);
-    pair.session.picker.require_replies();
+    pair.session.picker.require_replies(0);
     for now in [1, 2] {
         let block = pair.grant(now, 0);
         pair.choke(0);
@@ -376,6 +395,7 @@ async fn a_full_group_waits_for_maps_flights_and_choked_isolated_sources() {
     for _ in s.peers.len()..super::super::MAX_PEERS {
         let (commands, _) = mpsc::channel(1);
         s.peers.push(Peer {
+            protocol: Default::default(),
             commands,
             task: tokio::spawn(async {}),
             have: Vec::new(),

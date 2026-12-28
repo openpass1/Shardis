@@ -209,7 +209,7 @@ impl<'a> Uploader<'a> {
         let mut piece = cache.acquire(size, || peer.check())?;
         if piece.verified() != Some(index) {
             load(self.meta.piece_offset(index), &mut piece).map_err(source_error)?;
-            if !self.meta.matches(index, &piece) {
+            if !self.meta.check(index, &piece).map_err(source_error)? {
                 return Err(source_error(invalid("seed piece checksum mismatch")));
             }
             piece.mark_verified(index);
@@ -239,13 +239,19 @@ impl<'a> Uploader<'a> {
             .serve(peer, availability, observe, |peer, request| {
                 let (frame, charge) = match request {
                     Upload::Piece(block) => {
-                        let piece =
-                            self.verified_piece(&mut cache, peer, block.index, &mut load)?;
-                        let begin = block.begin as usize;
-                        (
-                            codec::piece(block, &piece[begin..begin + block.len as usize]),
-                            block.len,
-                        )
+                        // A range entirely in an advertised BEP 47 gap
+                        // contains no disk bytes. Do not evict a useful
+                        // cache entry or hash a large piece for this case.
+                        let frame = if block.begin >= self.meta.piece_len(block.index)? {
+                            codec::padded_piece(block, &[])
+                        } else {
+                            let piece =
+                                self.verified_piece(&mut cache, peer, block.index, &mut load)?;
+                            let begin = block.begin as usize;
+                            let end = (begin + block.len as usize).min(piece.len());
+                            codec::padded_piece(block, &piece[begin..end])
+                        };
+                        (frame, block.len)
                     }
                     Upload::Hashes(request, have) => {
                         let Hashes::V2 { pieces, .. } = self.meta.hashes else {

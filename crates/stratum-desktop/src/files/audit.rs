@@ -192,8 +192,8 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
     Ok(result)
 }
 
-// Each v2 file starts on a piece boundary. A short tail authenticates only
-// actual file bytes. The next file starts a new piece even after a short tail.
+// Each v2 file starts on a piece boundary. Supply only actual bytes to
+// check_piece. For hybrids it also verifies the v1 proof with virtual zeroes.
 fn verify_v2(
     t: &Torrent,
     meta: &Meta,

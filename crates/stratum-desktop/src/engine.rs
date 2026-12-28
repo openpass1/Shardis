@@ -20,7 +20,7 @@ use stratum_core::{Effect, EngineKind, Input, Queue, Report, RunId, Status, Torr
 
 use crate::{
     files::{self, Plan},
-    metainfo::{Meta, Preview},
+    metainfo::{Meta, Preview, cache_binding},
 };
 
 pub fn now() -> u64 {
@@ -191,21 +191,8 @@ impl Engine {
         // Check the durable queue, not the metadata cache. Even a missing
         // .torrent must not expose a known hash in a fresh magnet lookup.
         let preflight = match &source {
-            crate::metainfo::Source::Magnet(url) => {
-                crate::metainfo::magnet_key(url, own).and_then(|key| {
-                    // v2 uses a truncated hash on the wire. A v1 magnet for
-                    // that prefix must not rediscover a known private swarm.
-                    ensure!(
-                        !self.queue.entries().iter().any(|entry| {
-                            let stored = &entry.torrent().key;
-                            stored.len() == 64
-                                && stored.as_bytes()[..40].eq_ignore_ascii_case(key.as_bytes())
-                        }),
-                        "Торрент уже в списке"
-                    );
-                    self.ensure_new(&key)
-                })
-            }
+            crate::metainfo::Source::Magnet(url) => crate::metainfo::magnet_key(url, own)
+                .and_then(|key| self.check_identity(&key, None, false)),
             crate::metainfo::Source::File(_) => Ok(()),
         };
         let cache = self.cache.clone();
@@ -330,16 +317,34 @@ impl Engine {
         Ok(names)
     }
 
-    fn ensure_new(&self, key: &str) -> Result<()> {
-        ensure!(
-            !self
-                .queue
-                .entries()
-                .iter()
-                .any(|e| e.torrent().key.eq_ignore_ascii_case(key)),
-            "Торрент уже в списке"
-        );
+    // v2 has a 20-byte wire prefix. A hybrid also has an independent v1
+    // info hash. Neither swarm ID can belong to another job in this queue.
+    fn check_identity(&self, key: &str, btih: Option<&str>, existing: bool) -> Result<()> {
+        let wire = key.get(..40).unwrap_or(key);
+        for entry in self.queue.entries() {
+            let other = entry.torrent();
+            if existing && other.key == key {
+                continue;
+            }
+            let prefix = other.key.get(..40).unwrap_or(&other.key);
+            let alias = cache_binding(other).and_then(|binding| binding.btih);
+            let conflict = |id: &str| {
+                prefix.eq_ignore_ascii_case(id)
+                    || alias.is_some_and(|hash| hash.eq_ignore_ascii_case(id))
+            };
+            ensure!(
+                !conflict(wire) && !btih.is_some_and(conflict),
+                "Торрент уже в списке"
+            );
+        }
         Ok(())
+    }
+
+    fn ensure_new(&self, preview: &Preview) -> Result<()> {
+        let btih = preview
+            .hybrid_btih
+            .map(|hash| data_encoding::HEXLOWER.encode(&hash));
+        self.check_identity(&preview.meta.key, btih.as_deref(), false)
     }
 
     pub fn plan(
@@ -349,7 +354,7 @@ impl Engine {
         ids: Vec<u32>,
         subfolder: bool,
     ) -> Result<Plan> {
-        self.ensure_new(&preview.meta.key)?;
+        self.ensure_new(preview)?;
         Plan::new(
             preview,
             &self.cache,
@@ -363,12 +368,15 @@ impl Engine {
     pub async fn commit(&mut self, preview: &Preview, plan: Plan) -> Result<()> {
         self.drain().await?;
         let key = &preview.meta.key;
+        self.ensure_new(preview)?;
         ensure!(
-            &plan.torrent.key == key
-                && !self.queue.entries().iter().any(|e| &e.torrent().key == key),
+            &plan.torrent.key == key,
             "Список изменился, повторите добавление"
         );
-        self.backend.validate(&preview.meta, &preview.bytes)?;
+        ensure!(
+            self.backend.validate(&preview.meta, &preview.bytes)? == preview.hybrid_btih,
+            "Изменился хеш v1 гибридной раздачи"
+        );
         self.checkpoints.take(key);
         let mut reserved = plan.reserve(preview, &self.cache)?;
         let effects = self.queue.apply(
@@ -452,6 +460,11 @@ impl Engine {
         let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
+        self.check_identity(
+            &t.key,
+            cache_binding(t).and_then(|binding| binding.btih),
+            true,
+        )?;
         self.backend.check_format(&meta)?;
         if let Some(active) = self.resume_paused(t, &meta, repair).await? {
             self.meta.insert(t.key.clone(), Arc::new(meta));
@@ -841,6 +854,7 @@ mod tests {
     #[cfg(feature = "engine-lab")]
     mod comparison;
     mod hash_pause;
+    mod hybrid;
     mod private;
     mod resume;
     mod selection;

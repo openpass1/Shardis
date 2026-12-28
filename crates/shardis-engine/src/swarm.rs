@@ -196,7 +196,7 @@ impl Buffer<'_> {
             }
         };
         storage.read(offset, slice)?;
-        Ok(meta.matches(index, slice))
+        meta.check(index, slice)
     }
 }
 

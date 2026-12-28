@@ -15,6 +15,7 @@ use tokio::{
 
 use super::{
     super::{
+        codec::Protocol,
         invalid,
         net::{self, Command, Event},
     },
@@ -50,6 +51,7 @@ impl Deferred {
 }
 
 struct Peer {
+    protocol: Protocol,
     commands: mpsc::Sender<Command>,
     task: JoinHandle<()>,
     // Empty until the first availability report. An all-false bitfield
@@ -118,6 +120,7 @@ impl<'a> Session<'a> {
         let id = self.peers.len();
         let (commands, task) = net::spawn(id, addr, meta, sender.clone(), &self.network);
         self.peers.push(Peer {
+            protocol: Protocol::default(),
             commands,
             task,
             // Wait for a bitfield or the first HAVE. Failed handshakes
@@ -202,9 +205,6 @@ impl<'a> Session<'a> {
         mut disk: Queue,
     ) -> io::Result<()> {
         self.network = clock.options.network.clone();
-        if matches!(meta.hashes, crate::wire::Hashes::V2 { .. }) {
-            self.picker.require_replies();
-        }
         let result = self
             .groups(meta, clock, addresses.to_vec(), &mut disk)
             .await;
@@ -510,7 +510,11 @@ impl<'a> Session<'a> {
                     }
                     if !self.peers[id].closed {
                         match event{
-                            Event::Connected=>{
+                            Event::Connected(protocol)=>{
+                                self.peers[id].protocol = protocol;
+                                if protocol == Protocol::V2 {
+                                    self.picker.require_replies(id);
+                                }
                                 self.peers[id].connected=true;
                                 self.changed=true;
                                 if let Some(m)=&self.network.monitor {
@@ -619,7 +623,7 @@ impl<'a> Session<'a> {
                     .network
                     .monitor
                     .as_ref()
-                    .is_some_and(|m| !turn.reserve(m.as_ref(), block.len))
+                    .is_some_and(|m| !turn.reserve(m.as_ref(), p.protocol.on_wire(block).len))
                 {
                     // Keep our turn, but never leave an unsent flight to expire.
                     self.picker.withdraw(id, block);
@@ -719,7 +723,7 @@ impl<'a> Session<'a> {
 
     fn receive(&mut self, id: usize, event: Event, disk: &mut Queue, now: u64) -> io::Result<()> {
         match event {
-            Event::Connected | Event::Peers(_) => return Ok(()),
+            Event::Connected(_) | Event::Peers(_) => return Ok(()),
             Event::Reject(block) => {
                 self.rejected(id, block, now);
                 return Ok(());
@@ -770,8 +774,9 @@ impl<'a> Session<'a> {
                 return Ok(());
             }
             Event::Block(b, data) => {
-                self.stats.network_bytes += u64::from(b.len);
-                self.stats.by_peer[id] += u64::from(b.len);
+                let received = u64::from(self.peers[id].protocol.on_wire(b).len);
+                self.stats.network_bytes += received;
+                self.stats.by_peer[id] += received;
                 if let Some((ticket, cancel)) = self.picker.accept_at(id, b, Some(now)) {
                     if let Some(other) = cancel {
                         let _ = self.peers[other].commands.try_send(Command::Cancel(b));

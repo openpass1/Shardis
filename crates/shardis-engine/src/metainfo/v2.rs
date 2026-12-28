@@ -9,7 +9,7 @@ use ring::digest::{SHA256, digest};
 
 use super::{
     Digests, FileSpec, Info, Scope, V1, Value, attributes, bencode, component, field, file_length,
-    invalid, padding_attribute, piece_size, private_scope,
+    hybrid, invalid, padding_attribute, piece_size, private_scope,
 };
 use crate::pieces::BLOCK_SIZE;
 
@@ -33,6 +33,7 @@ pub(crate) struct V2Pieces {
     by_root: BTreeMap<Hash, usize>,
     lengths: Arc<[u32]>,
     blocks_per_piece: usize,
+    v1: Option<hybrid::V1Proof>,
 }
 
 impl fmt::Debug for V2Pieces {
@@ -45,6 +46,10 @@ impl fmt::Debug for V2Pieces {
 }
 
 impl V2Pieces {
+    pub(crate) fn v1_hash(&self) -> Option<[u8; 20]> {
+        self.v1.as_ref().map(|proof| proof.hash)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.lengths.len()
     }
@@ -67,8 +72,13 @@ impl V2Pieces {
     }
 
     pub(crate) fn matches(&self, index: u32, data: &[u8]) -> bool {
+        self.check(index, data).unwrap_or(false)
+    }
+
+    /// A disagreement between authenticated formats cannot be fixed by retrying a peer.
+    pub(crate) fn check(&self, index: u32, data: &[u8]) -> io::Result<bool> {
         if data.is_empty() || data.len() != self.piece_len(index) as usize {
-            return false;
+            return Ok(false);
         }
         let next = self
             .files()
@@ -82,14 +92,20 @@ impl V2Pieces {
         } else {
             self.blocks_per_piece
         };
-        merkle(0, width, &|i| {
+        let matches_v2 = merkle(0, width, &|i| {
             let start = i * BLOCK;
             if start >= data.len() {
                 [0; 32]
             } else {
                 sha256(&data[start..data.len().min(start + BLOCK)])
             }
-        }) == expected
+        }) == expected;
+        if let Some(proof) = &self.v1
+            && proof.matches(index, data) != matches_v2
+        {
+            return Err(invalid("inconsistent hybrid piece hashes"));
+        }
+        Ok(matches_v2)
     }
 }
 
@@ -121,14 +137,8 @@ pub(super) fn parse(
     layers: Option<&Value<'_>>,
     scope: Scope,
 ) -> io::Result<Info> {
-    if [b"length".as_slice(), b"files", b"pieces", b"piece layers"]
-        .iter()
-        .any(|key| info.get(key).is_some())
-        || attributes(info)?
-    {
-        return Err(invalid(
-            "hybrid torrents and explicit v2 padding are unsupported",
-        ));
+    if info.get(b"piece layers").is_some() || attributes(info)? {
+        return Err(invalid("misplaced v2 piece layers or padding"));
     }
     let private_scope = private_scope(info, Some(scope))?;
     let name = component(field(info, b"name", b"name.utf-8")?)?;
@@ -159,6 +169,17 @@ pub(super) fn parse(
         return Err(invalid("empty torrent or unreferenced v2 piece layers"));
     }
     tree.pieces.lengths = tree.lengths.into();
+    let has_files = info.get(b"files").is_some();
+    let multi = if has_files || info.get(b"length").is_some() || info.get(b"pieces").is_some() {
+        let (files, proof) =
+            hybrid::parse(info, raw, &name, piece_size, &tree.files, tree.pieces.len())?;
+        tree.files = files;
+        tree.length = proof.length;
+        tree.pieces.v1 = Some(proof);
+        has_files
+    } else {
+        tree.files.len() != 1 || tree.files[0].path.len() != 1
+    };
     let hash = sha256(raw);
     V1::from_v2(hash, tree.length, piece_size, &tree.pieces)?;
     Ok(Info {
@@ -167,7 +188,7 @@ pub(super) fn parse(
             pieces: tree.pieces,
         },
         private_scope,
-        multi: tree.files.len() != 1 || tree.files[0].path.len() != 1,
+        multi,
         name,
         files: tree.files,
         length: tree.length,
