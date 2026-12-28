@@ -93,8 +93,8 @@ fn journal(file: &File, revision: i128) -> Option<u64> {
     };
     use windows_sys::Win32::{
         Storage::FileSystem::{
-            FILE_NAME_OPENED, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-            VOLUME_NAME_GUID,
+            FILE_NAME_OPENED, FILE_TRAVERSE, GetFinalPathNameByHandleW,
+            GetVolumeInformationByHandleW, VOLUME_NAME_GUID,
         },
         System::{
             IO::DeviceIoControl,
@@ -160,8 +160,13 @@ fn journal(file: &File, revision: i128) -> Option<u64> {
     if guid.len() != 36 || !guid.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
         return None;
     }
-    // FSCTL_QUERY_USN_JOURNAL requires no volume data access.
-    let volume = OpenOptions::new().read(true).access_mode(0).open(volume);
+    // A zero-access open of the volume can bypass the filesystem and send
+    // this FSCTL to the device (ERROR_INVALID_FUNCTION). Request traversal
+    // so NTFS gets the query, without requesting raw data reads or writes.
+    let volume = OpenOptions::new()
+        .read(true)
+        .access_mode(FILE_TRAVERSE)
+        .open(volume);
     #[cfg(test)]
     if let Err(e) = &volume {
         eprintln!("open NTFS volume failed: {e}");
