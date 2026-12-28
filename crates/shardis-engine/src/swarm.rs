@@ -27,7 +27,7 @@ use crate::{
     storage::{FileIo, Layout, Part, Storage},
 };
 
-use super::{V1, Verified, codec, invalid};
+use super::{V1, Verified, codec, invalid, memory::PieceCache};
 
 // One contributor bit per connection in Session.
 const MAX_PEERS: usize = u32::BITS as usize;
@@ -83,6 +83,7 @@ impl Default for SwarmOptions {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Clock<'a> {
     options: &'a SwarmOptions,
     start: Instant,
@@ -160,19 +161,41 @@ pub struct DiskResult<'a> {
 // transfers share one scratch slice between resume checks and the disk queue.
 enum Buffer<'a> {
     Snapshot(&'a mut [u8]),
-    Disk(&'a mut [u8]),
+    Disk(PieceCache),
 }
 
 impl Buffer<'_> {
-    fn piece(&mut self, meta: V1<'_>, index: u32) -> io::Result<&mut [u8]> {
+    fn disk(options: &SwarmOptions) -> Self {
+        let memory = options
+            .network
+            .monitor
+            .as_ref()
+            .and_then(|m| m.memory_budget());
+        Self::Disk(memory.cloned().unwrap_or_default().cache())
+    }
+
+    fn read_check(
+        &mut self,
+        meta: V1<'_>,
+        index: u32,
+        storage: &mut disk::Target<'_>,
+        clock: &Clock<'_>,
+    ) -> io::Result<bool> {
+        let offset = meta.piece_offset(index);
         let len = meta.piece_len(index)? as usize;
-        Ok(match self {
+        let mut lease;
+        let slice = match self {
             Self::Snapshot(bytes) => {
-                let at = meta.piece_offset(index) as usize;
+                let at = offset as usize;
                 &mut bytes[at..at + len]
             }
-            Self::Disk(scratch) => &mut scratch[..len],
-        })
+            Self::Disk(cache) => {
+                lease = cache.acquire(len, || clock.check())?;
+                &mut *lease
+            }
+        };
+        storage.read(offset, slice)?;
+        Ok(meta.matches(index, slice))
     }
 }
 
@@ -218,12 +241,11 @@ impl<'a> V1<'a> {
         options: &SwarmOptions,
     ) -> io::Result<DiskResult<'a>> {
         let layout = files.iter().map(|p| (p.len, p.selected)).collect();
-        let mut scratch = vec![0; self.piece_len(0)? as usize];
         let (have, stats) = self.transfer(
             Some(peers),
             disk::Target::Files(Storage::new(self.length, files)?),
             options,
-            &mut Buffer::Disk(&mut scratch),
+            &mut Buffer::disk(options),
         )?;
         Ok(DiskResult {
             verified: DiskVerified {
@@ -285,9 +307,7 @@ impl<'a> V1<'a> {
             },
             report: &mut report,
         };
-        let mut scratch = vec![0; self.piece_len(0)? as usize];
-        let (have, stats) =
-            self.transfer(peers, target, options, &mut Buffer::Disk(&mut scratch))?;
+        let (have, stats) = self.transfer(peers, target, options, &mut Buffer::disk(options))?;
         Ok(DiskResult {
             verified: DiskVerified {
                 upload: seed::Uploader::new(*self, options),
@@ -345,8 +365,7 @@ impl<'a> V1<'a> {
         for (i, present) in have.iter_mut().enumerate() {
             clock.check()?;
             let offset = self.piece_offset(i as u32);
-            let slice = buffer.piece(*self, i as u32)?;
-            let len = slice.len() as u32;
+            let len = self.piece_len(i as u32)?;
             let selected = storage.selected(offset, len)?;
             if selected == 0 {
                 pieces.push(None);
@@ -356,8 +375,8 @@ impl<'a> V1<'a> {
             let mut piece =
                 Piece::new(1, i as u32, len, selected).map_err(|_| invalid("invalid selection"))?;
             let check = piece.recheck().expect("new piece has no pending work");
-            let valid = match storage.read(offset, slice) {
-                Ok(()) => self.matches(i as u32, slice),
+            let valid = match buffer.read_check(*self, i as u32, &mut storage, &clock) {
+                Ok(valid) => valid,
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
                 Err(e) => return Err(e),
             };

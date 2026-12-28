@@ -5,12 +5,15 @@
 mod availability;
 #[path = "wire_codec.rs"]
 mod codec;
+#[path = "wire_memory.rs"]
+mod memory;
 #[path = "net.rs"]
 mod net;
 #[path = "swarm.rs"]
 mod swarm;
 
 pub(crate) use availability::{Availability, PieceLog};
+pub use memory::MemoryBudget;
 pub use swarm::{
     DiskResult, DiskVerified, LiveStorage, Progress, SwarmOptions, SwarmResult, SwarmStats,
 };

@@ -200,6 +200,11 @@ impl Scope {
 
 /// Called by the coordinator. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
+    /// Share a single buffer budget across all transfers in a client session.
+    /// Return the same instance throughout a transfer, including reconnects.
+    fn memory_budget(&self) -> Option<&crate::wire::MemoryBudget> {
+        None
+    }
     /// Once before attempting any connections in the initial or a replacement group.
     fn group_started(&self) {}
     /// Number of new PEX candidates admitted to this group after filtering.

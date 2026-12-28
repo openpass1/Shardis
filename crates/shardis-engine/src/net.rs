@@ -1,12 +1,12 @@
 //! One bounded, outbound BEP 3 connection per swarm peer.
 //! Request ownership, per-block deadlines and retries live in the scheduler.
 
-use std::{io, net::SocketAddr};
+use std::{io, net::SocketAddr, sync::Arc};
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, tcp::ReadHalf, tcp::WriteHalf},
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -16,7 +16,10 @@ use super::{
     codec::{self, FRAME_CAPACITY, Geometry, IDLE},
     invalid,
 };
-use crate::{network::Scope, pex};
+use crate::{
+    network::{Network, Scope},
+    pex,
+};
 
 #[derive(Debug, Clone)]
 pub(super) enum Command {
@@ -36,33 +39,61 @@ pub(super) enum Event {
     Have(u32),
     Choke,
     Unchoke,
-    Block(Block, Vec<u8>),
+    WaitingForBuffer(Block),
+    Block(Block, Payload),
     Closed(io::Error),
 }
 
 type Events = mpsc::Sender<(usize, Event)>;
 type Exchange = (pex::Receiver, pex::Publisher);
 
+struct Incoming {
+    scope: Scope,
+    blocks: Option<Arc<Semaphore>>,
+}
+
+// Move the permit with the bytes through both queues and the disk write.
+// Drop the allocation first, including on late replies and failed sends.
+#[derive(Debug)]
+pub(super) struct Payload {
+    bytes: Vec<u8>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Payload {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 pub(super) fn spawn(
     id: usize,
     addr: SocketAddr,
     meta: &V1<'_>,
     events: Events,
-    scope: Scope,
-    pex: bool,
-    peer_id: Option<[u8; 20]>,
+    network: &Network,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let geometry = Geometry::from(meta);
+    let incoming = Incoming {
+        scope: network.scope,
+        blocks: network
+            .monitor
+            .as_ref()
+            .and_then(|m| m.memory_budget())
+            .map(|budget| budget.blocks.clone()),
+    };
+    let (pex, peer_id) = (network.pex, network.peer_id);
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         let result = tokio::select! {
             _ = events.closed() => return,
             result = async {
-                let (socket, exchange) = timeout(IDLE, connect(addr, geometry, scope, pex, peer_id)).await??;
+                let connect = connect(addr, geometry, incoming.scope, pex, peer_id);
+                let (socket, exchange) = timeout(IDLE, connect).await??;
                 if events.send((id, Event::Connected)).await.is_err() {
                     return Ok(());
                 }
-                session(id, socket, geometry, &events, commands, exchange, scope).await
+                session(id, socket, geometry, &events, commands, exchange, incoming).await
             } => result,
         };
         if let Err(error) = result {
@@ -115,13 +146,13 @@ async fn session(
     events: &Events,
     commands: mpsc::Receiver<Command>,
     exchange: Option<Exchange>,
-    scope: Scope,
+    policy: Incoming,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
     let (reader, writer) = socket.split();
     // Keep a single continuous reader. Selecting on each read_exact separately
     // would lose a partial prefix or payload when a command becomes ready.
-    let incoming = receive(reader, geometry, id, events, receiver, scope);
+    let incoming = receive(reader, geometry, id, events, receiver, policy);
     tokio::pin!(incoming);
     tokio::select! {
         result = &mut incoming => result,
@@ -145,7 +176,7 @@ async fn receive(
     id: usize,
     events: &Events,
     mut pex: Option<pex::Receiver>,
-    scope: Scope,
+    incoming: Incoming,
 ) -> io::Result<()> {
     let mut buffer = vec![0; FRAME_CAPACITY];
     let mut first = true;
@@ -153,7 +184,7 @@ async fn receive(
         // A rate-limited public connection may wait for a keepalive. Once a
         // frame starts, a single short deadline covers its remaining bytes.
         let mut prefix = [0; 4];
-        let offset = if scope == Scope::Public {
+        let offset = if incoming.scope == Scope::Public {
             timeout(codec::PUBLIC_IDLE, reader.read_exact(&mut prefix[..1])).await??;
             1
         } else {
@@ -189,7 +220,38 @@ async fn receive(
             codec::Event::Have(index) => Event::Have(index),
             codec::Event::Choke => Event::Choke,
             codec::Event::Unchoke => Event::Unchoke,
-            codec::Event::Block(b, data) => Event::Block(b, data.to_vec()),
+            codec::Event::Block(b, data) => {
+                // A slow peer cannot hold a slot with an incomplete frame.
+                // Waiting here leaves the writer and the coordinator runnable.
+                let permit = match &incoming.blocks {
+                    Some(slots) => Some(match slots.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(TryAcquireError::NoPermits) => {
+                            // The frame is complete. Further replies on this
+                            // socket can't be read until we hand it off.
+                            if events.send((id, Event::WaitingForBuffer(b))).await.is_err() {
+                                return Ok(());
+                            }
+                            slots
+                                .clone()
+                                .acquire_owned()
+                                .await
+                                .map_err(|_| io::Error::other("block budget closed"))?
+                        }
+                        Err(TryAcquireError::Closed) => {
+                            return Err(io::Error::other("block budget closed"));
+                        }
+                    }),
+                    None => None,
+                };
+                Event::Block(
+                    b,
+                    Payload {
+                        bytes: data.to_vec(),
+                        _permit: permit,
+                    },
+                )
+            }
             // This outbound connection has never unchoked the remote peer.
             codec::Event::Request(_) => return Err(invalid("request from a choked peer")),
             _ => continue,
@@ -260,19 +322,15 @@ mod tests {
 
     impl Pair {
         async fn open() -> io::Result<Self> {
+            Self::with_network(&Network::default()).await
+        }
+
+        async fn with_network(network: &Network) -> io::Result<Self> {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let hashes = [[1; 20], [2; 20]];
             let spec = V1::new([3; 20], 16386, 16384, &hashes)?;
             let (sender, mut events) = mpsc::channel(1);
-            let (commands, task) = spawn(
-                7,
-                listener.local_addr()?,
-                &spec,
-                sender,
-                Scope::Loopback,
-                false,
-                None,
-            );
+            let (commands, task) = spawn(7, listener.local_addr()?, &spec, sender, network);
             let (mut peer, _) = listener.accept().await?;
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
@@ -327,7 +385,7 @@ mod tests {
             request[4] = 8;
             assert_eq!(cancel, request);
             pair.peer.write_all(&[24,0,0,0,1,0,0,0]).await?;
-            assert!(matches!(pair.event().await, Event::Block(x, bytes) if b == x && bytes == [42,24]));
+            assert!(matches!(pair.event().await, Event::Block(x, bytes) if b == x && bytes.as_slice() == [42,24]));
             assert!(matches!(pair.event().await, Event::Choke));
             pair.peer.shutdown().await?;
             assert!(matches!(pair.event().await, Event::Closed(e) if e.kind() == ErrorKind::UnexpectedEof));
@@ -376,6 +434,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_block_budget_keeps_control_messages_and_shutdown_live() -> io::Result<()> {
+        use crate::{network::Monitor, wire::MemoryBudget};
+        struct Shared(MemoryBudget);
+        impl Monitor for Shared {
+            fn memory_budget(&self) -> Option<&MemoryBudget> {
+                Some(&self.0)
+            }
+        }
+
+        timeout(Duration::from_secs(5), async {
+            let budget = MemoryBudget::for_test(16384, 1);
+            let network = Network {
+                monitor: Some(Arc::new(Shared(budget.clone()))),
+                ..Network::default()
+            };
+            let mut first = Pair::with_network(&network).await?;
+            let mut second = Pair::with_network(&network).await?;
+            let block = [0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, 42, 24];
+            first.peer.write_all(&block).await?;
+            let Event::Block(expected, held) = first.event().await else {
+                panic!("expected the first payload");
+            };
+            assert_eq!(budget.blocks.available_permits(), 0);
+
+            second.peer.write_all(&[0, 0, 0, 1, 1]).await?;
+            second.peer.write_all(&block).await?;
+            assert!(matches!(second.event().await, Event::Unchoke));
+            assert!(matches!(second.event().await, Event::WaitingForBuffer(b) if b == expected));
+            second.commands.send(Command::Have(0)).await.unwrap();
+            let mut have = [0; 9];
+            second.peer.read_exact(&mut have).await?;
+            assert_eq!(have, [0, 0, 0, 5, 4, 0, 0, 0, 0]);
+            assert!(second.events.is_empty());
+            drop(held);
+            let Event::Block(_, next) = second.event().await else {
+                panic!("expected the waiting payload");
+            };
+            assert_eq!(next.as_slice(), [42, 24]);
+
+            // Closing the event channel interrupts a wait even if another
+            // task still owns the entire budget.
+            first.peer.write_all(&block).await?;
+            assert!(matches!(first.event().await, Event::WaitingForBuffer(b) if b == expected));
+            first.events.close();
+            first.task.await.unwrap();
+            assert_eq!(budget.blocks.available_permits(), 0);
+            drop(next);
+            // Fill the mailbox with a control event. The pending send now
+            // owns the only permit and must release it on cancellation.
+            second.peer.write_all(&[0, 0, 0, 1, 0]).await?;
+            second.peer.write_all(&block).await?;
+            while budget.blocks.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+            second.events.close();
+            second.task.await.unwrap();
+            assert_eq!(budget.blocks.available_permits(), 1);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn failed_have_cannot_discard_the_last_incoming_block() -> io::Result<()> {
         timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -390,7 +511,11 @@ mod tests {
             let (sender, mut events) = mpsc::channel(1);
             let (commands, receiver) = mpsc::channel(1);
             let task = tokio::spawn(async move {
-                session(7, local, geometry, &sender, receiver, None, Scope::Loopback).await
+                let incoming = Incoming {
+                    scope: Scope::Loopback,
+                    blocks: None,
+                };
+                session(7, local, geometry, &sender, receiver, None, incoming).await
             });
             peer.write_all(&[0, 0, 0, 1, 1]).await?;
             peer.write_all(&[0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, 42, 24])
@@ -404,7 +529,7 @@ mod tests {
             assert!(matches!(events.recv().await, Some((7, Event::Unchoke))));
             assert!(
                 matches!(events.recv().await, Some((7, Event::Block(b, bytes)))
-                if b.index == 1 && bytes == [42, 24])
+                if b.index == 1 && bytes.as_slice() == [42, 24])
             );
             assert!(task.await.unwrap().is_err());
             Ok(())

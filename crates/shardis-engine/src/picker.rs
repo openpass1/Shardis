@@ -35,6 +35,8 @@ struct Peer {
     have: Vec<bool>,
     unchoked: bool,
     flights: Vec<Flight>,
+    // One sequential reader per connection, blocked on a complete reply.
+    buffer_wait: Option<(Block, u64)>,
     extra: usize,
     // BEP 10 reqq can also limit peers to less than the initial window.
     request_limit: Option<usize>,
@@ -59,8 +61,12 @@ impl Peer {
         }
     }
 
+    fn can_request(&self) -> bool {
+        self.unchoked && !self.have.is_empty() && self.buffer_wait.is_none()
+    }
+
     fn next_rank(&mut self, ready: &BTreeSet<Rank>) -> Option<Rank> {
-        if !self.unchoked || self.have.is_empty() {
+        if !self.can_request() {
             return None;
         }
         let rank = ready
@@ -258,7 +264,7 @@ impl Picker {
     pub fn next(&mut self, peer: usize, now_ms: u64, timeout_ms: u64) -> Option<Block> {
         self.refresh();
         let p = self.peers.get_mut(&peer)?;
-        if !p.unchoked || p.have.is_empty() || p.flights.len() >= p.window() {
+        if !p.can_request() || p.flights.len() >= p.window() {
             return None;
         }
         let deadline = now_ms.saturating_add(timeout_ms);
@@ -305,7 +311,7 @@ impl Picker {
         let (other, i, _) = self
             .peers
             .iter()
-            .filter(|&(&id, _)| id != peer)
+            .filter(|&(&id, p)| id != peer && p.buffer_wait.is_none())
             .flat_map(|(&id, p)| p.flights.iter().enumerate().map(move |(i, f)| (id, i, f)))
             .filter(|(_, _, f)| have[f.ticket.block.index as usize] && f.ready_to_duplicate(now))
             .min_by_key(|(_, _, f)| f.sent)?;
@@ -326,6 +332,21 @@ impl Picker {
         Some((other, f.ticket))
     }
 
+    /// Only a complete reply to a live request can pause this connection.
+    /// Unsolicited frames cannot buy a peer more time.
+    pub(crate) fn begin_buffer_wait(&mut self, peer: usize, block: Block, now_ms: u64) {
+        if let Some(p) = self.peers.get_mut(&peer)
+            && p.buffer_wait.is_none()
+            && p.flights.iter().any(|f| f.ticket.block == block)
+        {
+            p.buffer_wait = Some((block, now_ms));
+        }
+    }
+
+    pub(crate) fn has_buffer_wait(&self) -> bool {
+        self.peers.values().any(|p| p.buffer_wait.is_some())
+    }
+
     /// Authorize exactly one disk write. If a second copy was pending,
     /// return the losing peer to which the caller should send CANCEL.
     /// BEP 3 identifies replies only by connection and range. A reissued
@@ -340,7 +361,20 @@ impl Picker {
         block: Block,
         now_ms: Option<u64>,
     ) -> Option<(Request, Option<usize>)> {
-        let f = self.peers.get_mut(&peer)?.remove(block)?;
+        let p = self.peers.get_mut(&peer)?;
+        // Resume even if an endgame copy already won and removed the
+        // reservation. Keep each request's original age and remaining time.
+        if let Some((waiting, since)) = p.buffer_wait
+            && waiting == block
+        {
+            p.buffer_wait = None;
+            let delay = now_ms.unwrap_or(since).saturating_sub(since);
+            for f in &mut p.flights {
+                f.sent = f.sent.saturating_add(delay);
+                f.deadline = f.deadline.saturating_add(delay);
+            }
+        }
+        let f = p.remove(block)?;
         if let Some(other) = f.other {
             self.peers
                 .get_mut(&other)?
@@ -380,6 +414,7 @@ impl Picker {
     pub fn expired(&self, now_ms: u64) -> Vec<usize> {
         self.peers
             .iter()
+            .filter(|(_, p)| p.buffer_wait.is_none())
             .filter_map(|(&id, p)| p.flights.iter().any(|f| now_ms >= f.deadline).then_some(id))
             .collect()
     }
@@ -409,6 +444,58 @@ mod tests {
             picker.unchoke(id);
         }
         picker
+    }
+
+    #[test]
+    fn block_budget_wait_preserves_request_age_and_expires_a_silent_neighbor() {
+        let mut picker = connected(4 * BLOCK_SIZE);
+        let first = picker.next(0, 0, 1000).unwrap();
+        picker.next(0, 10, 1000).unwrap();
+        picker.next(1, 20, 1000).unwrap();
+        picker.begin_buffer_wait(1, first, 40); // not requested from this peer
+        assert!(!picker.has_buffer_wait());
+        picker.begin_buffer_wait(0, first, 50);
+        assert!(picker.has_buffer_wait());
+        assert!(picker.next(0, 60, 1000).is_none());
+        assert!(picker.expired(1019).is_empty());
+        assert_eq!(picker.expired(1020), [1]);
+        picker.disconnect(1);
+
+        assert!(picker.expired(2050).is_empty());
+        assert!(picker.accept_at(0, first, Some(2050)).is_some());
+        assert!(!picker.has_buffer_wait());
+        assert_eq!(picker.peers[&0].window(), WINDOW + 1);
+        assert!(picker.next(0, 2050, 1000).is_some());
+        assert!(picker.expired(3009).is_empty());
+        assert_eq!(picker.expired(3010), [0]);
+    }
+
+    #[test]
+    fn block_budget_wait_prevents_endgame_copies_until_disconnect() {
+        let mut picker = connected(BLOCK_SIZE);
+        let block = picker.next(0, 0, 1000).unwrap();
+        picker.begin_buffer_wait(0, block, 10);
+        assert!(picker.next(1, ENDGAME_DELAY_MS, 1000).is_none());
+        picker.disconnect(0);
+        assert!(!picker.has_buffer_wait());
+        assert_eq!(picker.next(1, ENDGAME_DELAY_MS, 1000), Some(block));
+    }
+
+    #[test]
+    fn block_budget_wait_resumes_after_a_lost_endgame_race() {
+        let mut picker = connected(2 * BLOCK_SIZE);
+        let head = picker.next(0, 0, 1000).unwrap();
+        let tail = picker.next(0, 100, 1000).unwrap();
+        assert_eq!(picker.next(1, ENDGAME_DELAY_MS, 1000), Some(head));
+        picker.begin_buffer_wait(0, head, 300);
+        assert_eq!(picker.accept_at(1, head, Some(310)).unwrap().1, Some(0));
+        assert!(picker.next(1, 500, 1000).is_none());
+        assert!(picker.expired(2300).is_empty());
+        assert!(picker.accept_at(0, head, Some(2300)).is_none());
+        assert!(!picker.has_buffer_wait());
+        assert!(picker.next(1, 2349, 1000).is_none());
+        assert_eq!(picker.next(1, 2350, 1000), Some(tail));
+        assert_eq!(picker.expired(3100), [0]);
     }
 
     #[test]

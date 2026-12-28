@@ -126,7 +126,7 @@ fn pressure(failure: Option<ErrorKind>) -> io::Result<()> {
                 // Bytes on disk alone do not authorize a HAVE. Stop between
                 // the physical writes and the coordinator's acknowledgements.
                 for job in batch {
-                    execute(meta, job, &mut storage, &mut buffer)?;
+                    execute(&clock, meta, job, &mut storage, &mut buffer)?;
                 }
                 options.stop.store(true, Ordering::Release);
             } else {
@@ -143,7 +143,7 @@ fn pressure(failure: Option<ErrorKind>) -> io::Result<()> {
             let _ = server.join().unwrap();
         } else {
             for job in batch.into_iter().chain(jobs) {
-                let report = execute(meta, job, &mut storage, &mut buffer)?;
+                let report = execute(&clock, meta, job, &mut storage, &mut buffer)?;
                 assert!(reports.try_send(Ok(report)).is_ok());
             }
             network.join().unwrap()?;

@@ -127,7 +127,7 @@ impl Target<'_> {
 
 enum Job {
     Revalidate,
-    Write(Request, Vec<u8>),
+    Write(Request, crate::wire::net::Payload),
     Check(Check),
 }
 
@@ -174,7 +174,7 @@ impl Queue {
         Ok(())
     }
 
-    pub fn write(&mut self, req: Request, data: Vec<u8>) -> io::Result<()> {
+    pub fn write(&mut self, req: Request, data: crate::wire::net::Payload) -> io::Result<()> {
         self.send(Job::Write(req, data))
     }
 
@@ -207,6 +207,7 @@ impl Queue {
 }
 
 fn execute(
+    clock: &Clock<'_>,
     meta: V1<'_>,
     job: Job,
     storage: &mut Target<'_>,
@@ -221,14 +222,12 @@ fn execute(
             Ok(Done::Revalidated)
         }
         Job::Write(req, data) => {
-            storage.write(meta.offset(req.block), &data)?;
+            storage.write(meta.offset(req.block), data.as_slice())?;
             Ok(Done::Written(req))
         }
         Job::Check(check) => {
-            let index = check.index();
-            let piece = buffer.piece(meta, index)?;
-            storage.read(meta.piece_offset(index), piece)?;
-            Ok(Done::Checked(check, meta.matches(index, piece)))
+            let valid = buffer.read_check(meta, check.index(), storage, clock)?;
+            Ok(Done::Checked(check, valid))
         }
     }
 }
@@ -257,7 +256,7 @@ pub(super) fn run(
             }
             let result = clock
                 .check()
-                .and_then(|_| execute(meta, job, storage, buffer))
+                .and_then(|_| execute(clock, meta, job, storage, buffer))
                 .and_then(|done| {
                     clock.check()?;
                     if let Done::Checked(check, true) = &done

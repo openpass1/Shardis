@@ -288,6 +288,10 @@ pub(super) fn cancel(b: Block) -> Vec<u8> {
     frame(8, &[b.index, b.begin, b.len], &[])
 }
 
+pub(super) fn piece(b: Block, bytes: &[u8]) -> Vec<u8> {
+    frame(7, &[b.index, b.begin], bytes)
+}
+
 pub(super) fn have(index: u32) -> Vec<u8> {
     let mut message = Vec::with_capacity(9);
     append_have(&mut message, index);
@@ -398,7 +402,7 @@ impl Connection {
     }
 
     pub(super) fn send_block(&mut self, b: Block, bytes: &[u8]) -> io::Result<()> {
-        self.write_all(&frame(7, &[b.index, b.begin], bytes))
+        self.write_all(&piece(b, bytes))
     }
 
     pub(super) fn can_request(&self, index: u32) -> bool {
@@ -506,6 +510,17 @@ impl Connection {
             }
             Socket::Cancellable(c) => c.perform(timeout, mio::Interest::READABLE, |s| s.read(buf)),
         }
+    }
+
+    // Waiting for a shared piece buffer observes the same cancellation
+    // signal and absolute transfer deadline as socket I/O.
+    pub(super) fn check(&self) -> io::Result<()> {
+        if let Socket::Cancellable(c) = &self.socket
+            && c.stop.load(Ordering::Acquire)
+        {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        self.remaining(IDLE).map(|_| ())
     }
 
     fn remaining(&self, idle: Duration) -> io::Result<Duration> {

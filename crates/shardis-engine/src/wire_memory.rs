@@ -1,0 +1,225 @@
+//! Per-client memory for whole pieces and queued block payloads. Keep these
+//! pools independent: a disk Check must be able to run even when all the
+//! block tokens belong to Writes queued behind it.
+use std::{
+    collections::VecDeque,
+    io,
+    ops::{Deref, DerefMut},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+
+use crate::pieces::BLOCK_SIZE;
+
+const MIB: usize = 1024 * 1024;
+
+/// Share one budget between the client's disk transfers via
+/// [`Monitor::memory_budget`](crate::network::Monitor::memory_budget).
+/// At most 16 MiB of checked pieces (including idle upload copies) and
+/// 4 MiB of received blocks waiting on the coordinator or disk. This is
+/// not an RSS limit. Socket frames, metadata and snapshots are separate.
+#[derive(Clone, Debug)]
+pub struct MemoryBudget {
+    pieces: Arc<Mutex<Pool>>,
+    pub(crate) blocks: Arc<Semaphore>,
+}
+
+impl Default for MemoryBudget {
+    fn default() -> Self {
+        Self::new(16 * MIB, 4 * MIB / BLOCK_SIZE as usize)
+    }
+}
+
+impl MemoryBudget {
+    fn new(piece_bytes: usize, block_slots: usize) -> Self {
+        Self {
+            pieces: Arc::new(Mutex::new(Pool {
+                limit: piece_bytes,
+                ..Pool::default()
+            })),
+            blocks: Arc::new(Semaphore::new(block_slots)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(piece_bytes: usize, block_slots: usize) -> Self {
+        Self::new(piece_bytes, block_slots)
+    }
+
+    pub(super) fn cache(&self) -> PieceCache {
+        PieceCache {
+            pool: self.pieces.clone(),
+            owner: Arc::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    limit: usize,
+    bytes: usize,
+    idle: VecDeque<CopyBuffer>,
+    waiting: VecDeque<Arc<Condvar>>,
+}
+
+// Avoid dumping cached file data into debug logs.
+impl std::fmt::Debug for Pool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pool")
+            .field("limit", &self.limit)
+            .field("bytes", &self.bytes)
+            .field("idle", &self.idle.len())
+            .field("waiting", &self.waiting.len())
+            .finish()
+    }
+}
+
+struct CopyBuffer {
+    owner: Arc<Condvar>,
+    verified: Option<u32>,
+    bytes: Box<[u8]>,
+}
+
+impl Pool {
+    fn take(&mut self, owner: &Arc<Condvar>) -> Option<CopyBuffer> {
+        let i = self
+            .idle
+            .iter()
+            .position(|b| Arc::ptr_eq(&b.owner, owner))?;
+        self.idle.remove(i)
+    }
+
+    fn wake(&self) {
+        if let Some(next) = self.waiting.front() {
+            next.notify_one();
+        }
+    }
+}
+
+// One owner per transfer or incoming connection. A hit on another peer's
+// checked copy would let a fresh connection bypass source validation.
+pub(super) struct PieceCache {
+    pool: Arc<Mutex<Pool>>,
+    owner: Arc<Condvar>,
+}
+
+impl PieceCache {
+    // Only the synchronous disk and upload workers may wait here. No mutex
+    // is held across allocation, disk I/O, hashing, callbacks or network I/O.
+    pub(super) fn acquire(
+        &mut self,
+        size: usize,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Lease<'_>> {
+        let mut pool = self.pool.lock().unwrap();
+        if size > pool.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "piece exceeds buffer budget",
+            ));
+        }
+        pool.waiting.push_back(self.owner.clone());
+        loop {
+            // Only local atomic stop flags and monotonic deadlines.
+            if let Err(error) = check() {
+                pool.waiting.retain(|w| !Arc::ptr_eq(w, &self.owner));
+                pool.wake();
+                return Err(error);
+            }
+            if pool
+                .waiting
+                .front()
+                .is_some_and(|w| Arc::ptr_eq(w, &self.owner))
+            {
+                let mut hit = pool.take(&self.owner);
+                if let Some(previous) = &hit
+                    && previous.bytes.len() != size
+                {
+                    pool.bytes -= previous.bytes.len();
+                    hit = None;
+                }
+                while hit.is_none() && pool.bytes > pool.limit - size {
+                    let Some(old) = pool.idle.pop_front() else {
+                        break;
+                    };
+                    pool.bytes -= old.bytes.len();
+                }
+                if hit.is_some() || pool.bytes <= pool.limit - size {
+                    if hit.is_none() {
+                        pool.bytes += size;
+                    }
+                    pool.waiting.pop_front();
+                    pool.wake();
+                    drop(pool);
+                    let copy = hit.unwrap_or_else(|| CopyBuffer {
+                        owner: self.owner.clone(),
+                        verified: None,
+                        bytes: vec![0; size].into_boxed_slice(),
+                    });
+                    return Ok(Lease { cache: self, copy });
+                }
+            }
+            pool = self
+                .owner
+                .wait_timeout(pool, Duration::from_millis(20))
+                .unwrap()
+                .0;
+        }
+    }
+}
+
+impl Drop for PieceCache {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().unwrap();
+        if let Some(old) = pool.take(&self.owner) {
+            pool.bytes -= old.bytes.len();
+            pool.wake();
+        }
+    }
+}
+
+pub(super) struct Lease<'a> {
+    cache: &'a mut PieceCache,
+    copy: CopyBuffer,
+}
+
+impl Lease<'_> {
+    pub(super) fn verified(&self) -> Option<u32> {
+        self.copy.verified
+    }
+
+    pub(super) fn mark_verified(&mut self, index: u32) {
+        self.copy.verified = Some(index);
+    }
+}
+
+impl Deref for Lease<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.copy.bytes
+    }
+}
+
+impl DerefMut for Lease<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.copy.verified = None;
+        &mut self.copy.bytes
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut pool = self.cache.pool.lock().unwrap();
+        pool.idle.push_back(CopyBuffer {
+            owner: self.copy.owner.clone(),
+            verified: self.copy.verified,
+            bytes: std::mem::take(&mut self.copy.bytes),
+        });
+        pool.wake();
+    }
+}
+
+#[cfg(test)]
+#[path = "wire_memory_tests.rs"]
+mod tests;
