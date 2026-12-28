@@ -1,0 +1,25 @@
+{
+  "commit": "793b72f1adcd2c60806308b0c0b8de94249f0316",
+  "dirty": false,
+  "os": "Linux 6.18.64 x86_64",
+  "logical_cpus": 5,
+  "cpu_max": "400000 100000",
+  "python": "3.12.14",
+  "rust": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "profile": "release",
+  "shardis": "0.2.0-alpha.29",
+  "librqbit": "9.1.0",
+  "libtorrent_headers": "2.0.11.0",
+  "jobs": [
+    1,
+    5
+  ],
+  "mib_per_job": 32,
+  "piece_bytes": 262144,
+  "repeats": 6,
+  "network": "IPv4 TCP loopback, one seed, no shaping or discovery",
+  "cache": "fresh files and process, OS cache uncontrolled",
+  "storage": "cloud-overlay",
+  "cpu_clock": "process kernel + user time; percent of one logical CPU",
+  "rss": "process lifetime high-water mark up to completion, including test harness"
+}
