@@ -42,15 +42,31 @@ struct Limits {
 
 struct Active {
     handle: Running,
+    // Retain an invalidation across an interrupted stop/join.
+    invalidated: Option<String>,
     latest: Option<Snapshot>,
     ssd: bool,
     handles: crate::handles::Handles,
 }
 
+#[derive(Clone)]
+enum Failure {
+    Transfer(String),
+    Invalidated(String),
+}
+
+impl Failure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Transfer(message) | Self::Invalidated(message) => message,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FinalState {
     verified: Option<u64>,
-    failure: Option<String>,
+    failure: Option<Failure>,
 }
 
 fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
@@ -215,10 +231,14 @@ impl Engine {
             };
             runs.push((run, terminating));
         }
+        self.integrity.shutdown().await;
         for (run, terminating) in runs {
             let last = self.release(run).await?;
-            if terminating && last.failure.is_some() {
-                let report = terminal(last.verified, last.failure);
+            if let Some(Failure::Invalidated(reason)) = last.failure {
+                self.pending
+                    .push_back(Input::Report(run, Report::Invalidated(reason)));
+            } else if terminating && let Some(Failure::Transfer(reason)) = last.failure {
+                let report = terminal(last.verified, Some(reason));
                 self.pending.push_back(Input::Report(run, report));
             } else if let Some(downloaded) = last.verified
                 && let Some(entry) = self
@@ -410,6 +430,7 @@ impl Engine {
         self.meta.insert(t.key.clone(), Arc::new(meta));
         Ok(Active {
             handle,
+            invalidated: None,
             handles,
             latest: None,
             ssd,
@@ -427,8 +448,26 @@ impl Engine {
             handle => self.integrated_checkpoint(run, handle),
         };
         active.handle.stop().await?;
+        if let (Backend::Shardis(session), Running::Shardis(task)) =
+            (&mut self.backend, &active.handle)
+        {
+            session.remember_quarantine(task);
+        }
+        // The disk worker may already have finished the last piece before
+        // the next tick. Do not checkpoint bytes from a changed release.
+        // A restored librqbit run already has released files even before
+        // its first poll. A fresh run has none to check at that point.
+        let check_released = match active.latest.as_ref() {
+            Some(s) => s.phase != Phase::Checking && !s.finished,
+            None => matches!(active.handle, Running::Rqbit(..)),
+        };
+        let changed = if check_released {
+            active.handles.validate_released().err()
+        } else {
+            None
+        };
         active.handles.close();
-        let last = match &active.handle {
+        let mut last = match &active.handle {
             Running::Shardis(task) => FinalState {
                 verified: task.last_verified(),
                 failure: task.failure(),
@@ -438,14 +477,24 @@ impl Engine {
                 failure: None,
             },
         };
-        self.active.remove(&run);
+        if let Some(reason) = self
+            .active
+            .remove(&run)
+            .and_then(|a| a.invalidated)
+            .or_else(|| changed.map(|error| format!("{error:#}")))
+        {
+            last.failure = Some(Failure::Invalidated(reason));
+        }
         Ok(last)
     }
 
     async fn end_run(&mut self, run: RunId, failure: Option<String>) -> Result<()> {
         let last = self.release(run).await?;
-        self.pending
-            .push_back(Input::Report(run, terminal(last.verified, failure)));
+        let report = match last.failure {
+            Some(Failure::Invalidated(reason)) => Report::Invalidated(reason),
+            _ => terminal(last.verified, failure),
+        };
+        self.pending.push_back(Input::Report(run, report));
         Ok(())
     }
 
@@ -456,6 +505,17 @@ impl Engine {
     }
 
     async fn apply_inner(&mut self, input: Input, allow_pause: bool) -> Result<()> {
+        // A check awaiting a SQLite retry still owns its verified count, but
+        // a newer Stop must supersede its request to resume seeding.
+        if let Input::Stop(target) | Input::Forget(target) = &input {
+            for pending in &mut self.pending {
+                if let Input::Checked { key, seed, .. } = pending
+                    && key == target
+                {
+                    *seed = false;
+                }
+            }
+        }
         self.drain().await?;
         self.integrity.before_command(&input).await?;
         let changed_folder = matches!(&input, Input::Configure(s)
@@ -496,10 +556,14 @@ impl Engine {
             self.default_ssd = Self::default_ssd(&self.queue);
         }
         if let Some(t) = forgotten {
+            self.discard_paused(Some(&t.key)).await?;
             let meta = self.meta.remove(&t.key);
             self.integrity.clear(&t.key);
             self.peers.remove(&t.key);
             self.swarms.forget(&t.key);
+            if let Backend::Shardis(session) = &mut self.backend {
+                session.forget(&t.key);
+            }
             files::forget(&self.cache, &t, meta.as_deref());
         }
         self.effects(effects).await?;
@@ -562,6 +626,9 @@ impl Engine {
     }
 
     pub async fn tick(&mut self) -> Result<()> {
+        if let Backend::Shardis(session) = &mut self.backend {
+            session.expire_quarantines(std::time::Instant::now());
+        }
         self.swarms.refresh(|key| self.meta.contains_key(key));
         self.drain().await?;
         self.poll_integrity().await?;
@@ -593,9 +660,19 @@ impl Engine {
                     checkpoint::selected_bytes(meta, entry, &s)
                         .context("Движок вернул неполные сведения о файлах")?
                 };
-                active
-                    .handles
-                    .finish_verified(s.finished, &s.file_progress)?;
+                // Recheck earlier releases once at completion. Reopening
+                // a whole directory on every seeding tick would hold up
+                // every other job and interfere with access to ready files.
+                let already_finished = active
+                    .latest
+                    .as_ref()
+                    .is_some_and(|old| old.phase != Phase::Checking && old.finished);
+                if (!s.finished || !already_finished)
+                    && let Err(error) = active.handles.finish_verified(s.finished, &s.file_progress)
+                {
+                    active.invalidated = Some(format!("{error:#}"));
+                    return Err(error);
+                }
                 Ok((s, downloaded))
             });
             let (stats, downloaded) = match stats {

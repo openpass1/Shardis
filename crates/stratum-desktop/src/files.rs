@@ -5,7 +5,7 @@ mod native;
 mod selection;
 pub use audit::Audit;
 pub(crate) use audit::verify;
-pub(crate) use native::{active_options, before_native_start, mark_sparse};
+pub(crate) use native::{active_options, before_native_start, mark_sparse, open_released};
 pub(crate) use selection::Selection;
 
 use std::{
@@ -35,10 +35,20 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    pub(crate) fn update_after_write(&mut self, metadata: &fs::Metadata) -> Result<()> {
-        self.size = metadata.len();
-        self.modified = metadata.modified()?;
-        Ok(())
+    pub(crate) fn update_after_write(
+        &mut self,
+        path: &Path,
+        required_size: Option<u64>,
+    ) -> Result<fs::File> {
+        // Keep the checked file open until its journal revision is read.
+        let (reader, current) = native::open_released(path)?;
+        ensure!(
+            self.same_file(&current) && required_size.is_none_or(|size| current.size == size),
+            "Файл изменился во время загрузки — {}",
+            path.display()
+        );
+        *self = current;
+        Ok(reader)
     }
 
     pub(crate) fn same_file(&self, other: &Self) -> bool {
@@ -480,16 +490,26 @@ pub(crate) fn reserve_repair(t: &Torrent, meta: &Meta, file: Option<u32>) -> Res
     Ok(guard)
 }
 
-pub(crate) fn missing(t: &Torrent, meta: &Meta) -> BTreeSet<u32> {
-    let Ok(root) = output(t) else {
-        return BTreeSet::new();
-    };
-    meta.files
-        .iter()
-        .filter(|f| selected(&t.files, f.id))
-        .filter(|f| matches!(root.join(&f.name).try_exists(), Ok(false)))
-        .map(|f| f.id)
-        .collect()
+pub(crate) fn missing(
+    t: &Torrent,
+    meta: &Meta,
+    cancelled: impl Fn() -> bool,
+) -> Option<BTreeSet<u32>> {
+    let mut missing = BTreeSet::new();
+    if cancelled() {
+        return None;
+    }
+    if let Ok(root) = output(t) {
+        for f in &meta.files {
+            if cancelled() {
+                return None;
+            }
+            if selected(&t.files, f.id) && matches!(root.join(&f.name).try_exists(), Ok(false)) {
+                missing.insert(f.id);
+            }
+        }
+    }
+    Some(missing)
 }
 
 /// A checked set of paths shared by both adapters. The download folder never
@@ -679,7 +699,9 @@ impl StorageFactory for SelectiveStorage {
                 paths.push(Some((path, stamp)));
             }
         }
-        let storage = self.handles.open(metadata, paths)?;
+        let storage = self
+            .handles
+            .open(metadata, paths, |id| self.plan.paths.contains_key(&id))?;
         if let Some(log) = self.plan.guard.clone() {
             return Ok(Box::new(CheckedStorage {
                 inner: storage,
@@ -896,6 +918,7 @@ mod tests {
         fs::write(&last, b"mine")?;
         assert!(storage.read(2, 0, &mut [0; 4]).is_err());
         storage.write(0, 0, b"ok")?;
+        assert!(handles.finish_verified(true, &[2, 0, 4]).is_err());
         handles.close();
         assert!(storage.write(0, 0, b"no").is_err());
         assert!(before_native_start(&t, &preview.meta).is_err());

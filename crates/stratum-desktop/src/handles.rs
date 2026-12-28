@@ -12,7 +12,7 @@ use librqbit::{
     storage::{TorrentStorage, filesystem::OurFileExt},
 };
 
-use crate::files::{Stamp, active_options, inspect_file, mark_sparse, read_stamp};
+use crate::files::{Stamp, active_options, inspect_file, mark_sparse, open_released, read_stamp};
 
 pub(crate) trait HandleControl: Send + Sync {
     fn park(&self) -> bool {
@@ -21,6 +21,9 @@ pub(crate) trait HandleControl: Send + Sync {
     fn reopen(&self) -> bool {
         false
     }
+    /// Revalidate earlier releases without finalizing incomplete files.
+    fn validate_released(&self) -> Result<()>;
+    /// Called once on the transition to complete, not on every seeding tick.
     fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()>;
     fn close(&self);
 }
@@ -31,6 +34,7 @@ struct Slot {
     path: PathBuf,
     expected: Stamp,
     size: u64,
+    selected: bool,
     writer: Option<File>,
     sparse: OnceLock<bool>,
     finished: bool,
@@ -63,7 +67,7 @@ impl Slot {
         op(file)
     }
 
-    fn release_writer(&mut self) -> Result<()> {
+    fn release_writer(&mut self, finished: bool) -> Result<()> {
         // Windows only finalizes LastWriteTime on close. Until then the
         // writer denies concurrent writes and renames.
         #[cfg(unix)]
@@ -77,13 +81,21 @@ impl Slot {
             }
         });
         self.writer = None;
-        let reader = active_options(false).open(&self.path)?;
-        let attr = reader.metadata()?;
-        let current = read_stamp(&self.path, &attr, Some(&reader))?;
-        ensure!(self.expected.same_file(&current), "Файл раздачи заменён");
-        self.expected.update_after_write(&attr)?;
-        // Don't bless a change in the gap between closing and reopening.
+        // The size contract applies only to a completed selected file.
+        // On Stop data may be partial, and scratch holds just shared spans.
+        let required = (finished && self.selected).then_some(self.size);
+        let reader = self.expected.update_after_write(&self.path, required)?;
+        // A Unix writer cannot exclude other processes. If an editor
+        // changed a previously verified range, even a successful last
+        // piece must not authorize completion of the file.
         self.revision = before.filter(|&value| revision(&reader) == Some(value));
+        #[cfg(unix)]
+        ensure!(
+            self.revision.is_some(),
+            "Файл изменился во время загрузки — {}",
+            self.path.display()
+        );
+        self.finished = finished;
         Ok(())
     }
 
@@ -130,7 +142,7 @@ impl HandleControl for RqbitHandles {
         let mut slots = self.0.write().unwrap();
         !slots.is_empty()
             && slots.iter_mut().flatten().all(|slot| {
-                (slot.finished || slot.release_writer().is_ok()) && slot.revision.is_some()
+                (slot.finished || slot.release_writer(false).is_ok()) && slot.revision.is_some()
             })
     }
 
@@ -139,9 +151,43 @@ impl HandleControl for RqbitHandles {
         !slots.is_empty() && slots.iter_mut().flatten().all(|slot| slot.reopen().is_ok())
     }
 
+    fn validate_released(&self) -> Result<()> {
+        let slots = self.0.read().unwrap();
+        for slot in slots.iter().flatten() {
+            if let Some(_writer) = &slot.writer {
+                #[cfg(unix)]
+                {
+                    let last = slot.last_write.lock().unwrap();
+                    ensure!(
+                        last.is_some() && *last == revision(_writer),
+                        "Файл изменился во время загрузки — {}",
+                        slot.path.display()
+                    );
+                }
+                continue;
+            }
+            let (reader, current) = open_released(&slot.path)?;
+            // On Windows a volume without a usable USN journal still
+            // supports ordinary transfers, but never warm resume.
+            let unchanged = match slot.revision {
+                Some(value) => revision(&reader) == Some(value),
+                None => cfg!(windows),
+            };
+            ensure!(
+                slot.expected == current && unchanged,
+                "Готовый файл изменился — {}",
+                slot.path.display()
+            );
+        }
+        Ok(())
+    }
+
     fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()> {
         if !finished && progress.is_empty() {
             return Ok(());
+        }
+        if finished {
+            self.validate_released()?;
         }
         let mut slots = self.0.write().unwrap();
         for (i, slot) in slots.iter_mut().enumerate() {
@@ -149,8 +195,7 @@ impl HandleControl for RqbitHandles {
                 && slot.writer.is_some()
                 && (finished || progress.get(i) == Some(&slot.size))
             {
-                slot.release_writer()?;
-                slot.finished = true;
+                slot.release_writer(true)?;
             }
         }
         Ok(())
@@ -166,13 +211,14 @@ impl RqbitHandles {
         self: &Arc<Self>,
         metadata: &TorrentMetadata,
         paths: Vec<Option<(PathBuf, Stamp)>>,
+        selected: impl Fn(usize) -> bool,
     ) -> Result<Box<dyn TorrentStorage>> {
         ensure!(
             paths.len() == metadata.file_infos.len(),
             "Изменился список файлов"
         );
         let mut slots = Vec::with_capacity(paths.len());
-        for (target, info) in paths.into_iter().zip(&metadata.file_infos) {
+        for (id, (target, info)) in paths.into_iter().zip(&metadata.file_infos).enumerate() {
             let Some((path, expected)) = target else {
                 slots.push(None);
                 continue;
@@ -190,6 +236,7 @@ impl RqbitHandles {
                 size: info.len,
                 #[cfg(unix)]
                 last_write: std::sync::Mutex::new(revision(&writer)),
+                selected: selected(id),
                 writer: Some(writer),
                 sparse: OnceLock::new(),
                 finished: false,
@@ -336,4 +383,79 @@ fn close_revision(file: &File) -> Option<i128> {
         )
     };
     (ok != 0 && received as usize == size_of::<i64>() && usn > 0).then_some(i128::from(usn))
+}
+
+#[test]
+fn rqbit_rechecks_earlier_releases_at_completion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("released.bin");
+    std::fs::write(&path, b"original")?;
+    let slot = Slot {
+        expected: read_stamp(&path, &path.metadata()?, None)?,
+        size: 8,
+        selected: true,
+        path: path.clone(),
+        writer: None,
+        sparse: OnceLock::new(),
+        finished: true,
+        revision: revision(&File::open(&path)?),
+        #[cfg(unix)]
+        last_write: std::sync::Mutex::new(None),
+    };
+    let mut expected = slot.expected.clone();
+    assert!(expected.update_after_write(&path, Some(7)).is_err());
+    expected.update_after_write(&path, Some(8))?;
+    let handles = RqbitHandles(RwLock::new(vec![Some(slot), None]));
+    handles.finish_verified(true, &[8, 0])?;
+    std::fs::rename(&path, dir.path().join("saved.bin"))?;
+    std::fs::write(&path, b"replaced")?;
+    assert!(expected.update_after_write(&path, Some(8)).is_err());
+    assert!(handles.finish_verified(true, &[8, 0]).is_err());
+    handles.close();
+    assert_eq!(std::fs::read(&path)?, b"replaced");
+    Ok(())
+}
+
+#[test]
+fn rqbit_partial_scratch_is_allowed_but_replacement_is_not() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("0");
+    std::fs::write(&path, [])?;
+    let mut expected = read_stamp(&path, &path.metadata()?, None)?;
+    std::fs::write(&path, [0; 37])?;
+    assert!(expected.update_after_write(&path, Some(16384)).is_err());
+    expected.update_after_write(&path, None)?;
+    std::fs::rename(&path, dir.path().join("saved"))?;
+    std::fs::write(&path, [0; 37])?;
+    assert!(expected.update_after_write(&path, None).is_err());
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn rqbit_does_not_certify_an_external_edit_between_own_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("partial.bin");
+    std::fs::write(&path, b"0000")?;
+    let writer = active_options(true).open(&path)?;
+    let slot = Slot {
+        expected: read_stamp(&path, &writer.metadata()?, Some(&writer))?,
+        size: 4,
+        selected: true,
+        path: path.clone(),
+        last_write: std::sync::Mutex::new(revision(&writer)),
+        writer: Some(writer),
+        sparse: OnceLock::new(),
+        finished: false,
+        revision: None,
+    };
+    slot.write(|f| f.pwrite_all(0, b"ab"))?;
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::fs::write(&path, b"xx00")?;
+    slot.write(|f| f.pwrite_all(2, b"cd"))?;
+    let handles = RqbitHandles(RwLock::new(vec![Some(slot)]));
+    assert!(handles.validate_released().is_err());
+    assert!(handles.finish_verified(false, &[4]).is_err());
+    assert!(handles.finish_verified(true, &[4]).is_err());
+    Ok(())
 }

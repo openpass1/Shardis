@@ -62,6 +62,12 @@ fn bare(host: &str) -> &str {
 }
 
 impl Scope {
+    /// Discovered peers share one candidate slot per public IP. Loopback tests use a
+    /// different port for each independent source on the same machine.
+    pub fn same_peer(self, a: SocketAddr, b: SocketAddr) -> bool {
+        a == b || (self == Self::Public && a.ip() == b.ip())
+    }
+
     pub fn allows(&self, addr: SocketAddr) -> bool {
         if addr.port() == 0 || matches!(addr,SocketAddr::V6(v) if v.scope_id()!=0) {
             return false;
@@ -203,6 +209,26 @@ pub trait Monitor: Send + Sync {
     fn candidates(&self) -> Vec<SocketAddr> {
         Vec::new()
     }
+    /// Additional candidates within a running group. Hosts that rotate a
+    /// bounded pool can skip previously attempted peers before batching.
+    /// The limit hints how many slots remain. The coordinator still
+    /// independently checks all offers.
+    fn additional_candidates(&self, _attempted: &[SocketAddr], _limit: usize) -> Vec<SocketAddr> {
+        self.candidates()
+    }
+    /// Opt in to replacing a group whose connection IDs are exhausted
+    /// and whose remaining peers advertise no needed work. The driver
+    /// rechecks these offers before reconnecting and honors retry_delay.
+    /// Returning nothing leaves the existing group running.
+    fn replacement_candidates(&self, _attempted: &[SocketAddr], _limit: usize) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+    /// Optional early retry during a backoff. Return only new candidates
+    /// discovered after retry_delay, never a rotation of existing entries.
+    /// Hosts without late discovery retain the original retry schedule.
+    fn fresh_candidates(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
     /// A peer group stopped making progress. All of its sockets and
     /// outstanding disk work have been drained before this notification.
     fn exhausted(&self) {}
@@ -246,6 +272,10 @@ pub trait Monitor: Send + Sync {
     fn allows_candidate(&self, _addr: SocketAddr) -> bool {
         true
     }
+    /// A complete piece assembled from network data failed verification.
+    /// Report every failed check, even when no single peer can be blamed.
+    /// Initial disk scans and I/O errors do not produce this event.
+    fn hash_failed(&self, _index: u32) {}
     fn corrupt(&self, _source: SocketAddr) {}
 }
 #[derive(Clone, Copy, Debug)]

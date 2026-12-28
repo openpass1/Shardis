@@ -17,16 +17,29 @@ use crate::{
     metainfo::Meta,
 };
 
-struct Check {
-    seed: bool,
+struct Scan<T> {
     cancel: Arc<AtomicBool>,
-    task: JoinHandle<Result<Audit>>,
+    task: JoinHandle<T>,
 }
 
-impl Drop for Check {
+impl<T: Send + 'static> Scan<T> {
+    fn spawn(run: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let task = tokio::task::spawn_blocking(move || run(&flag));
+        Self { cancel, task }
+    }
+}
+
+impl<T> Drop for Scan<T> {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+struct Check {
+    seed: bool,
+    scan: Scan<Result<Audit>>,
 }
 
 type Probe = Vec<(Arc<Meta>, BTreeSet<u32>)>;
@@ -35,19 +48,40 @@ type Probe = Vec<(Arc<Meta>, BTreeSet<u32>)>;
 pub(super) struct Integrity {
     reports: HashMap<String, Audit>,
     checks: HashMap<String, Check>,
-    probe: Option<JoinHandle<Probe>>,
+    probe: Option<Scan<Probe>>,
     next_probe: Option<Instant>,
 }
 
 impl Integrity {
+    // Keep ownership across await, even if a Stop or shutdown future is
+    // dropped. Removing a live spawn_blocking handle detaches the reader.
+    async fn stop_check(&mut self, key: &str) {
+        if let Some(check) = self.checks.get_mut(key) {
+            check.scan.cancel.store(true, Ordering::Relaxed);
+            let _ = (&mut check.scan.task).await;
+            self.checks.remove(key);
+        }
+    }
+
+    pub(super) async fn shutdown(&mut self) {
+        for check in self.checks.values() {
+            check.scan.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(probe) = &self.probe {
+            probe.cancel.store(true, Ordering::Relaxed);
+        }
+        for key in self.checks.keys().cloned().collect::<Vec<_>>() {
+            self.stop_check(&key).await;
+        }
+        if let Some(probe) = &mut self.probe {
+            let _ = (&mut probe.task).await;
+            self.probe = None;
+        }
+    }
+
     pub(super) async fn before_command(&mut self, input: &Input) -> Result<()> {
         match input {
-            Input::Stop(key) => {
-                if let Some(mut check) = self.checks.remove(key) {
-                    check.cancel.store(true, Ordering::Relaxed);
-                    let _ = (&mut check.task).await;
-                }
-            }
+            Input::Stop(key) | Input::Forget(key) => self.stop_check(key).await,
             Input::Resume(key) => {
                 ensure!(
                     !self.checks.contains_key(key),
@@ -83,6 +117,14 @@ impl Engine {
         self.integrity.checks.contains_key(key)
     }
 
+    #[cfg(test)]
+    pub(super) fn check_ready(&self, key: &str) -> bool {
+        self.integrity
+            .checks
+            .get(key)
+            .is_some_and(|job| job.scan.task.is_finished())
+    }
+
     pub fn audit(&self, key: &str) -> Option<&Audit> {
         self.integrity.reports.get(key)
     }
@@ -109,9 +151,10 @@ impl Engine {
             return Ok(());
         }
         self.discard_paused(Some(key)).await?;
-        if let Some(run) = released {
-            self.release(run).await?;
-        }
+        let last = match released {
+            Some(run) => self.release(run).await?.failure,
+            None => None,
+        };
         let edit = selection.reserve(&t, &meta, &bytes).and_then(|mut guard| {
             let effects = self.queue.apply(
                 super::now(),
@@ -130,12 +173,15 @@ impl Engine {
                 if let Some(run) = released {
                     // The old selection remains durable, but its worker is
                     // gone. Keep this notification across SQLite failures.
-                    self.pending.push_back(Input::Report(
-                        run,
-                        stratum_core::Report::Failed(format!(
+                    let report = match last {
+                        Some(super::Failure::Invalidated(reason)) => {
+                            stratum_core::Report::Invalidated(reason)
+                        }
+                        _ => stratum_core::Report::Failed(format!(
                             "Не удалось изменить выбор файлов — {e:#}"
                         )),
-                    ));
+                    };
+                    self.pending.push_back(Input::Report(run, report));
                     self.drain().await?;
                 }
                 return Err(e);
@@ -162,12 +208,8 @@ impl Engine {
         self.stop_for_edit(&key).await?;
         let t = self.transfer(&key)?;
         let cache = self.cache.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        let task = tokio::task::spawn_blocking(move || files::verify(&t, &cache, &flag));
-        self.integrity
-            .checks
-            .insert(key, Check { seed, cancel, task });
+        let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
+        self.integrity.checks.insert(key, Check { seed, scan });
         Ok(())
     }
 
@@ -245,16 +287,19 @@ impl Engine {
             .integrity
             .checks
             .iter()
-            .filter(|(_, job)| job.task.is_finished())
+            .filter(|(_, job)| job.scan.task.is_finished())
             .map(|(key, _)| key.clone())
             .collect();
         for key in ready {
-            let mut check = self.integrity.checks.remove(&key).unwrap();
-            match (&mut check.task)
-                .await
-                .context("Сбой задачи проверки")
-                .and_then(|r| r)
-            {
+            let check = self.integrity.checks.get_mut(&key).unwrap();
+            let outcome = (&mut check.scan.task).await;
+            let check = self.integrity.checks.remove(&key).unwrap();
+            // A cancelled reader can still finish the last hash successfully.
+            // Never restart seeding or publish a spurious failure after Stop.
+            if check.scan.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            match outcome.context("Сбой задачи проверки").and_then(|r| r) {
                 Ok(result) => self.publish_check(key, result, check.seed).await?,
                 Err(error) => {
                     let reason = format!("Проверка не удалась · {error:#}");
@@ -268,9 +313,16 @@ impl Engine {
             .integrity
             .probe
             .as_ref()
-            .is_some_and(|p| p.is_finished())
+            .is_some_and(|p| p.task.is_finished())
         {
-            let results = self.integrity.probe.take().unwrap().await?;
+            let probe = self.integrity.probe.as_mut().unwrap();
+            let outcome = (&mut probe.task).await;
+            let probe = self.integrity.probe.take().unwrap();
+            let results = if probe.cancel.load(Ordering::Relaxed) {
+                Vec::new()
+            } else {
+                outcome?
+            };
             for (meta, missing) in results {
                 let key = &meta.key;
                 if self.checking(key) || !self.meta.get(key).is_some_and(|m| Arc::ptr_eq(&meta, m))
@@ -291,7 +343,7 @@ impl Engine {
                 let t = entry.torrent();
                 // Confirm disappearance before stopping a live job. A disk
                 // access error is not proof that a file has been deleted.
-                if files::missing(t, &meta) != missing {
+                if files::missing(t, &meta, || false).as_ref() != Some(&missing) {
                     continue;
                 }
                 let remaining = meta
@@ -300,7 +352,17 @@ impl Engine {
                     .filter(|f| files::selected(&t.files, f.id) && !missing.contains(&f.id))
                     .map(|f| f.size)
                     .sum::<u64>();
-                let verified = entry.downloaded().min(remaining);
+                // Stop may revoke the entire checkpoint when a released file
+                // disappears. Never publish the older, pre-stop counter.
+                self.stop_for_edit(key).await?;
+                let verified = self
+                    .queue
+                    .entries()
+                    .iter()
+                    .find(|e| e.torrent().key == *key)
+                    .context("Торрент уже удалён")?
+                    .downloaded()
+                    .min(remaining);
                 let mut report = self.integrity.reports.remove(key).unwrap_or_default();
                 // Files returned from outside have unknown contents until rechecked.
                 report
@@ -308,7 +370,6 @@ impl Engine {
                     .extend(report.missing.difference(&missing).copied());
                 report.missing = missing;
                 report.verified = verified;
-                self.stop_for_edit(key).await?;
                 self.publish_check(key.clone(), report, false).await?;
             }
         }
@@ -336,17 +397,25 @@ impl Engine {
                 .collect();
             self.integrity.next_probe = Some(Instant::now() + Duration::from_secs(3));
             if !tasks.is_empty() {
-                self.integrity.probe = Some(tokio::task::spawn_blocking(move || {
-                    tasks
-                        .into_iter()
-                        .filter_map(|(t, meta, prior)| {
-                            let missing = files::missing(&t, &meta);
-                            (missing != prior).then_some((meta, missing))
-                        })
-                        .collect()
+                self.integrity.probe = Some(Scan::spawn(move |cancel| {
+                    let mut changes = Vec::new();
+                    for (t, meta, prior) in tasks {
+                        let Some(missing) =
+                            files::missing(&t, &meta, || cancel.load(Ordering::Relaxed))
+                        else {
+                            break;
+                        };
+                        if missing != prior {
+                            changes.push((meta, missing));
+                        }
+                    }
+                    changes
                 }));
             }
         }
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod shutdown;

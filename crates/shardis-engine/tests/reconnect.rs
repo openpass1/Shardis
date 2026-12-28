@@ -1,6 +1,9 @@
 //! A single desktop-style transfer. Peer B is undiscoverable until all
 //! sockets from A's batch are gone and its pending disk work has settled.
 
+#[path = "reconnect/full_stale.rs"]
+mod full_stale;
+
 use std::{
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -30,8 +33,10 @@ struct Trace {
     revalidated: Vec<(usize, usize)>,
     discovery: [Option<usize>; 2],
     exhausted: Vec<(usize, usize)>,
+    lost_with_payload: bool,
     delays: Vec<u32>,
     corrupt: Vec<SocketAddr>,
+    rejected: Vec<u32>,
 }
 
 struct Host {
@@ -96,6 +101,11 @@ impl Monitor for Host {
 
     fn peers(&self, peers: &[Peer]) {
         let mut trace = self.trace.lock().unwrap();
+        if peers.iter().any(|p| p.received > 0)
+            && peers.iter().all(|p| !p.connected && !p.connecting)
+        {
+            trace.lost_with_payload = true;
+        }
         if peers.is_empty() {
             trace.events.push("drained");
         } else if peers[0].connecting && trace.events.last() != Some(&"connecting") {
@@ -109,6 +119,9 @@ impl Monitor for Host {
 
     fn candidates(&self) -> Vec<SocketAddr> {
         let mut trace = self.trace.lock().unwrap();
+        // Once peer A has delivered data the next group must cross
+        // exhausted / retry / revalidate even if a new peer is available.
+        assert!(!trace.lost_with_payload || !trace.exhausted.is_empty());
         let batch = usize::from(!trace.exhausted.is_empty());
         let count = trace.reads.len();
         trace.discovery[batch].get_or_insert(count);
@@ -127,6 +140,10 @@ impl Monitor for Host {
         trace.events.push("retry");
         trace.delays.push(failures);
         (trace.delays.len() == 1).then_some(Duration::ZERO)
+    }
+
+    fn hash_failed(&self, index: u32) {
+        self.trace.lock().unwrap().rejected.push(index);
     }
 
     fn corrupt(&self, addr: SocketAddr) {
@@ -274,6 +291,10 @@ fn exercise(pieces: usize, piece_size: usize, bad_first_block: bool) -> io::Resu
     assert!(
         trace.corrupt.is_empty(),
         "misattributed a mixed-source failure"
+    );
+    assert_eq!(
+        trace.rejected,
+        if bad_first_block { vec![0] } else { vec![] }
     );
     let end_a = pieces + usize::from(piece_size == BLOCK);
     assert_eq!(trace.exhausted, [(end_a, 1)]);

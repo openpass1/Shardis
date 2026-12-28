@@ -98,6 +98,16 @@ impl Engine {
         let Some(bytes) = self.integrated_checkpoint(run, &active.handle) else {
             return false;
         };
+        // The warm path skips release(). Apply the same invalidation
+        // barrier before accepting a checkpoint for a partial download.
+        if active.invalidated.is_some() {
+            return false;
+        }
+        if let Err(error) = active.handles.validate_released() {
+            let active = self.active.get_mut(&run).expect("just paused this run");
+            active.invalidated = Some(format!("{error:#}"));
+            return false;
+        }
         if !active.handles.park() || self.discard_paused(None).await.is_err() {
             return false;
         }
