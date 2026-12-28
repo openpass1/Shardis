@@ -219,7 +219,7 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
             }
         }
         if !state.stop.load(Ordering::Acquire) {
-            thread::sleep(POLL);
+            thread::park_timeout(POLL);
         }
     }
     counters(&mut request, state);
@@ -283,6 +283,35 @@ mod tests {
             incomplete,
             peers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn cancellation_wakes_idle_discovery_before_joining() {
+        use std::sync::{Arc, atomic::AtomicBool, mpsc};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let (progress, events) = mpsc::channel();
+        thread::scope(|threads| {
+            let mut cancel = super::super::Cancel::new(&flag);
+            let worker = threads.spawn(|| {
+                progress.send(()).unwrap();
+                // Always park at least once, even if cancellation already
+                // happened. This also checks a wake posted before the wait.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                    if flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "stop flag never set");
+                }
+                progress.send(()).unwrap();
+            });
+            cancel.discovery = Some(worker.thread().clone());
+            events.recv_timeout(Duration::from_secs(3)).unwrap();
+            drop(cancel);
+            events.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
     }
 
     #[test]
@@ -388,8 +417,9 @@ mod tests {
         };
         thread::scope(|threads| {
             // Drop this before joining the worker, even if an assertion fails.
-            let stop = super::super::Cancel(state.stop.clone());
-            threads.spawn(|| discover(Scope::Loopback, &torrent, request, &state));
+            let mut stop = super::super::Cancel::new(&state.stop);
+            let worker = threads.spawn(|| discover(Scope::Loopback, &torrent, request, &state));
+            stop.discovery = Some(worker.thread().clone());
             exchange("/first", Some("started"), "8", Some(1));
             exchange("/first", None, "8", None);
             exchange("/second", Some("started"), "8", Some(2));
