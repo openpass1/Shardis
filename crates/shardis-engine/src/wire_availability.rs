@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     io::{self, Write},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use super::{Connection, MAX_PIECES, codec, invalid};
@@ -17,6 +17,19 @@ struct Published {
     indices: Vec<u32>,
     bits: Vec<u8>,
     finished: bool,
+    readers: Vec<Weak<codec::PieceSignal>>,
+}
+
+impl Published {
+    fn notify(&mut self) {
+        self.readers.retain(|reader| {
+            let Some(signal) = reader.upgrade() else {
+                return false;
+            };
+            signal.post();
+            true
+        });
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +38,17 @@ pub(crate) struct PieceLog(Arc<Mutex<Published>>);
 impl PieceLog {
     pub(super) fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn watch(&self, signal: &Arc<codec::PieceSignal>) {
+        let mut published = self.0.lock().unwrap();
+        if !published.finished {
+            // Reconnects without any new pieces must not accumulate entries.
+            published
+                .readers
+                .retain(|reader| reader.strong_count() != 0);
+            published.readers.push(Arc::downgrade(signal));
+        }
     }
 
     // Called only by the verifier, once per successful false -> true change.
@@ -38,6 +62,7 @@ impl PieceLog {
         }
         published.bits[byte] |= 0x80 >> (index % 8);
         published.indices.push(index);
+        published.notify();
     }
 
     pub(super) fn verified_at(&self, pos: usize) -> Option<u32> {
@@ -63,7 +88,10 @@ impl PieceLog {
     }
 
     pub(crate) fn finish(&self) {
-        self.0.lock().unwrap().finished = true;
+        let mut published = self.0.lock().unwrap();
+        published.finished = true;
+        published.notify();
+        published.readers.clear();
     }
 }
 

@@ -457,6 +457,9 @@ impl WireTorrent<'_> {
         mut send: impl FnMut(&mut Connection, Upload<'_>) -> io::Result<()>,
     ) -> io::Result<u64> {
         observe(UploadEvent::Connected);
+        if let Availability::Live(log) = availability {
+            peer.watch_pieces(log);
+        }
         let mut advertised = availability.start(self.hashes.len())?;
         // A peer can send NOT_INTERESTED based on the old bitfield just
         // as our last HAVE is leaving the socket. Keep accepting renewed
