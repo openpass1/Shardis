@@ -255,6 +255,10 @@ pub trait Monitor: Send + Sync {
     }
     /// Once before attempting any connections in the initial or a replacement group.
     fn group_started(&self) {}
+
+    /// Per-torrent request target and actual outstanding count. Old requests
+    /// drain normally if the target shrinks. Both reset on group teardown.
+    fn request_window(&self, _limit: usize, _active: usize) {}
     /// Number of new PEX candidates admitted to this group after filtering.
     /// Empty batches and offers from other discovery sources are not reported.
     fn pex_added(&self, _count: usize) {}

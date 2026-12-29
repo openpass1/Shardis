@@ -6,7 +6,7 @@ use thiserror::Error;
 
 pub const BLOCK_SIZE: u32 = 16 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Block {
     pub index: u32,
     pub begin: u32,

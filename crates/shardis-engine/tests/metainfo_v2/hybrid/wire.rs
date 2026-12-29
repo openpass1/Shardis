@@ -324,7 +324,7 @@ fn duplex_charges_hybrid_padding_but_only_credits_real_bytes() -> io::Result<()>
         reply[25] = 0x10;
         peer.write_all(&reply)?;
         assert_eq!(read::<6>(&mut peer)?, [0, 0, 0, 2, 5, 128]);
-        const EXTENDED: &[u8] = b"\x14\0d1:md6:ut_pexi3ee4:reqqi192ee";
+        const EXTENDED: &[u8] = b"\x14\0d1:md6:ut_pexi3ee4:reqqi2048ee";
         assert_eq!(
             u32::from_be_bytes(read::<4>(&mut peer)?) as usize,
             EXTENDED.len()

@@ -100,6 +100,9 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
             hash_failures: 2,
             incoming: 1,
             group_slots: 32,
+            request_window: 128,
+            requests_in_flight: 109,
+            peak_requests: 2048,
             ..Default::default()
         }),
         peer_rows: Some(vec![Peer {
@@ -137,7 +140,11 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     let raw = serde_json::to_string(&sample)?;
     assert!(!raw.contains("SECRET") && !raw.contains("111111111") && !raw.contains("private"));
     let v = serde_json::to_value(&sample)?;
-    assert_eq!(v["tasks"][0]["stats"]["shardis"]["hash_failures"], 2);
+    let health = &v["tasks"][0]["stats"]["shardis"];
+    assert_eq!(health["hash_failures"], 2);
+    assert_eq!(health["request_window"], 128);
+    assert_eq!(health["requests_in_flight"], 109);
+    assert_eq!(health["peak_requests"], 2048);
     assert_eq!(v["tasks"][0]["stats"]["upload_bytes_per_s"], 75);
     let tmp = tempfile::tempdir()?;
     let (file, path) = create_log(tmp.path())?;

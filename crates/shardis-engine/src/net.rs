@@ -13,7 +13,12 @@ mod duplex;
 pub(super) use duplex::{Duplex, Packet, Query, Work};
 
 use peer::Connection;
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque, hash_map::Entry},
+    io,
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -64,11 +69,88 @@ pub(super) enum Event {
 type Events = mpsc::Sender<(usize, Event)>;
 type Exchange = (pex::Receiver, pex::Publisher);
 
+// Keep the old control/proof flood limit. The additional capacity is
+// exclusively for requests on connections granted an upload slot.
+const CONTROL_QUEUE: usize = 256;
+const RETURN_QUEUE: usize = pex::UPLOAD_REQUESTS + 64;
+
+// Do not double both 2,048-entry queues for one interleaved control frame.
+// One additional slot lets an in-progress job return during detachment.
+fn reserve_control<T>(queue: &mut VecDeque<T>) {
+    if queue.len() == pex::UPLOAD_REQUESTS {
+        queue.reserve_exact(RETURN_QUEUE + 1 - pex::UPLOAD_REQUESTS);
+    }
+}
+
+// CANCEL may legitimately race PIECE or REJECT. Allow a full window of
+// delayed cancellations plus slack, but never let unsolicited CANCELs
+// trigger arbitrarily many scans of a large, paced queue.
+struct CancelBudget(usize);
+
+impl Default for CancelBudget {
+    fn default() -> Self {
+        Self(CONTROL_QUEUE)
+    }
+}
+
+impl CancelBudget {
+    fn request(&mut self) {
+        self.0 = (self.0 + 1).min(pex::UPLOAD_REQUESTS + CONTROL_QUEUE);
+    }
+
+    fn cancel(&mut self) -> io::Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or_else(|| invalid("excessive CANCEL messages"))?;
+        Ok(())
+    }
+}
+
+// Match replies by exact range, including out-of-order replies. One count
+// per receipt, even when two identical ranges were sent. No payloads here.
+#[derive(Default)]
+struct Receipts {
+    counts: HashMap<Block, u32>,
+    outstanding: usize,
+}
+
+impl Receipts {
+    fn sent(&mut self, b: Block) -> io::Result<()> {
+        if self.outstanding >= 2 * crate::picker::MAX_REQUESTS {
+            return Err(invalid("too many unanswered requests"));
+        }
+        *self.counts.entry(b).or_default() += 1;
+        self.outstanding += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, b: Block) -> bool {
+        let Entry::Occupied(mut entry) = self.counts.entry(b) else {
+            return false;
+        };
+        if *entry.get() == 1 {
+            entry.remove();
+        } else {
+            *entry.get_mut() -= 1;
+        }
+        self.outstanding -= 1;
+        true
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Block> {
+        self.outstanding = 0;
+        self.counts
+            .drain()
+            .flat_map(|(b, n)| std::iter::repeat_n(b, n as usize))
+    }
+}
+
 struct Policy {
     duplex: Option<Duplex>,
     // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
     // CHOKE. Keep these receipts independent of picker reservations.
-    pending: std::sync::Mutex<Vec<Block>>,
+    pending: std::sync::Mutex<Receipts>,
     network: Network,
     addr: SocketAddr,
     private: Option<Scope>,
@@ -77,22 +159,16 @@ struct Policy {
 
 impl Policy {
     fn sent(&self, block: Block) -> io::Result<()> {
-        let mut pending = self.pending.lock().unwrap();
-        if pending.len() >= 2 * crate::picker::MAX_REQUESTS {
-            return Err(invalid("too many unanswered v2 requests"));
-        }
-        pending.push(block);
-        Ok(())
+        self.pending.lock().unwrap().sent(block)
     }
 
     fn reply(&self, block: Block) -> io::Result<()> {
-        let mut pending = self.pending.lock().unwrap();
-        let pos = pending
-            .iter()
-            .position(|b| *b == block)
-            .ok_or_else(|| invalid("unsolicited v2 reply"))?;
-        pending.swap_remove(pos);
-        Ok(())
+        self.pending
+            .lock()
+            .unwrap()
+            .remove(block)
+            .then_some(())
+            .ok_or_else(|| invalid("unsolicited v2 reply"))
     }
 
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
@@ -248,9 +324,9 @@ async fn session(
     policy: Policy,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
-    let (inbox, requests) = duplex::Inbox::channel();
+    let inbox = duplex::Inbox::new(geometry.is_v2());
     let (ready, replies) = mpsc::channel(1);
-    let upload = duplex::serve(&policy, geometry.is_v2(), requests, ready);
+    let upload = duplex::serve(&policy, &inbox, ready);
     // Keep a single continuous reader. Selecting on each read_exact separately
     // would lose a partial prefix or payload when a command becomes ready.
     let incoming = receive(
@@ -260,7 +336,7 @@ async fn session(
         events,
         receiver,
         &policy,
-        inbox,
+        &inbox,
     );
     tokio::pin!(incoming);
     tokio::select! {
@@ -288,7 +364,7 @@ async fn receive(
     events: &Events,
     mut pex: Option<pex::Receiver>,
     policy: &Policy,
-    mut inbox: duplex::Inbox,
+    inbox: &duplex::Inbox,
 ) -> io::Result<()> {
     let mut buffer = vec![0; FRAME_CAPACITY];
     let mut first = true;
@@ -466,6 +542,58 @@ mod tests {
     use super::*;
     use std::{io::ErrorKind, net::Ipv4Addr, time::Duration};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn late_cancellations_are_bounded_by_request_traffic() -> io::Result<()> {
+        let mut budget = CancelBudget::default();
+        for _ in 0..2 * pex::UPLOAD_REQUESTS {
+            budget.request();
+        }
+        for _ in 0..pex::UPLOAD_REQUESTS + CONTROL_QUEUE {
+            budget.cancel()?;
+        }
+        assert!(budget.cancel().is_err());
+        budget.request();
+        budget.cancel()?;
+        assert!(budget.cancel().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn receipts_count_duplicates_and_match_shuffled_replies_exactly() -> io::Result<()> {
+        let mut receipts = Receipts::default();
+        assert_eq!(receipts.counts.capacity(), 0);
+        let block = |index| Block {
+            index,
+            begin: 0,
+            len: 16384,
+        };
+        for copy in 0..2 {
+            for i in 0..crate::picker::MAX_REQUESTS as u32 {
+                receipts.sent(block(i))?;
+            }
+            assert_eq!(
+                receipts.outstanding,
+                (copy + 1) * crate::picker::MAX_REQUESTS
+            );
+        }
+        assert!(receipts.sent(block(0)).is_err());
+        assert!(!receipts.remove(Block { len: 1, ..block(0) }));
+        for i in (0..crate::picker::MAX_REQUESTS as u32).rev() {
+            assert!(receipts.remove(block(i)));
+            assert!(receipts.remove(block(i)));
+            assert!(!receipts.remove(block(i)));
+        }
+        for i in [3, 5, 3] {
+            receipts.sent(block(i))?;
+        }
+        let mut retired = receipts.drain().collect::<Vec<_>>();
+        retired.sort();
+        assert_eq!(retired, [block(3), block(3), block(5)]);
+        assert!(!receipts.remove(block(3)));
+        assert_eq!(receipts.outstanding, 0);
+        Ok(())
+    }
 
     struct Pair {
         peer: TcpStream,

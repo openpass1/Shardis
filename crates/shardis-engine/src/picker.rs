@@ -2,6 +2,8 @@
 //! unique while events from an old socket might still arrive. The driver
 //! supplies monotonic milliseconds and owns sockets, files and backpressure.
 
+mod window;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
@@ -10,7 +12,9 @@ use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 /// responsive peers, without allocating any additional payload buffers.
 pub const WINDOW: usize = 8;
 pub(crate) const BASE_REQUESTS: usize = 64;
-pub(crate) const MAX_REQUESTS: usize = 192;
+/// Active block requests per torrent across all peers, including endgame
+/// copies and both transports. Retired v2 receipts are tracked separately.
+pub(crate) const MAX_REQUESTS: usize = 32 * 1024 * 1024 / BLOCK_SIZE as usize;
 pub const ENDGAME_DELAY_MS: u64 = 250;
 // At most one extra copy per block, even with many spare peers. Two
 // stalled initial windows must not hold up the last 256 KiB for 25 s.
@@ -51,16 +55,13 @@ struct Peer {
     have: Vec<bool>,
     require_replies: bool,
     unchoked: bool,
-    flights: Vec<Flight>,
+    flights: BTreeMap<Block, Flight>,
     // BEP 52 still requires one response after CHOKE or CANCEL. Do not
     // reissue the same range while the previous reply is ambiguous.
-    retired: Vec<(Block, u64)>,
+    retired: BTreeMap<Block, u64>,
     // One sequential reader per connection, blocked on a complete reply.
     buffer_wait: Option<(Block, u64)>,
-    extra: usize,
-    // Lowest full-block turnaround on this unchoke. The additional time
-    // spent behind other blocks is not propagation delay.
-    baseline_ms: Option<u64>,
+    pipeline: window::Window,
     backup_after: u64,
     // BEP 10 reqq can also limit peers to less than the initial window.
     request_limit: Option<usize>,
@@ -69,38 +70,16 @@ struct Peer {
 }
 
 impl Peer {
-    fn ceiling(&self) -> usize {
-        // One 16 KiB block per ms covers 100 Mbit/s plus headroom. Keep
-        // the original 1 MiB cap on short paths. No payload is allocated
-        // here: the receive and disk queues retain their separate limits.
-        self.baseline_ms
-            .unwrap_or_default()
-            .clamp(BASE_REQUESTS as u64, MAX_REQUESTS as u64) as usize
-    }
-
     fn window(&self) -> usize {
-        (WINDOW + self.extra)
-            .min(self.ceiling())
+        self.pipeline
+            .slots()
             .min(self.request_limit.unwrap_or(MAX_REQUESTS))
     }
 
-    fn delivered(&mut self, elapsed_ms: u64) {
-        // Grow by at most one slot per useful reply (doubling per RTT).
-        // Long queues on slow peers hand slots back as their replies arrive.
-        // Leave hysteresis for variable network and disk latency.
-        let baseline = self
-            .baseline_ms
-            .map_or(elapsed_ms, |ms| ms.min(elapsed_ms))
-            .min(250);
-        self.baseline_ms = Some(baseline);
-        if elapsed_ms <= 200.max(baseline + 100) {
-            let limit = self
-                .request_limit
-                .unwrap_or(MAX_REQUESTS)
-                .min(self.ceiling());
-            self.extra = (self.extra + 1).min(limit.saturating_sub(WINDOW));
-        } else if elapsed_ms >= 350.max(baseline + 180) {
-            self.extra = self.extra.saturating_sub(1);
+    fn delivered(&mut self, now: u64, elapsed: u64) {
+        self.pipeline.delivered(now, elapsed);
+        if let Some(limit) = self.request_limit {
+            self.pipeline.limit(limit);
         }
     }
 
@@ -112,7 +91,7 @@ impl Peer {
     }
 
     fn timely(&self, now: u64) -> bool {
-        now >= self.backup_after && !self.flights.iter().any(|f| f.late(now))
+        now >= self.backup_after && !self.flights.values().any(|f| f.late(now))
     }
 
     fn next_rank(&mut self, ready: &BTreeSet<Rank>) -> Option<Rank> {
@@ -128,12 +107,10 @@ impl Peer {
     }
 
     fn remove(&mut self, block: Block) -> Option<Flight> {
-        if let Some(i) = self.retired.iter().position(|&(old, _)| old == block) {
-            self.retired.swap_remove(i);
+        if self.retired.remove(&block).is_some() {
             return None;
         }
-        let i = self.flights.iter().position(|f| f.ticket.block == block)?;
-        Some(self.flights.swap_remove(i))
+        self.flights.remove(&block)
     }
 }
 
@@ -188,18 +165,18 @@ impl Picker {
     /// The group earns additional slots from useful replies. New or
     /// choked peers cannot inflate it by completing handshakes alone.
     pub(crate) fn request_budget(&self) -> usize {
-        let mut ceiling = BASE_REQUESTS;
-        let mut earned = BASE_REQUESTS;
+        let mut earned = 0;
         for peer in self.peers.values() {
             if peer.buffer_wait.is_some() {
                 return BASE_REQUESTS;
             }
-            if peer.extra > 0 {
-                ceiling = ceiling.max(peer.ceiling());
-                earned += peer.extra;
+            // Even a peer with reqq <= 8 can help the aggregate window
+            // once it has actually delivered a full block.
+            if peer.unchoked && peer.pipeline.baseline_ms.is_some() {
+                earned += peer.window();
             }
         }
-        ceiling.min(earned)
+        earned.clamp(BASE_REQUESTS, MAX_REQUESTS)
     }
 
     /// For disk completions only. Use Picker for all network events. The
@@ -239,12 +216,12 @@ impl Picker {
         }
         assert_eq!(have.len(), self.pieces.len(), "invalid peer map");
         let mut p = self.peers.remove(&peer).unwrap_or_default();
-        for f in p
+        for (_, f) in p
             .flights
-            .extract_if(.., |f| !have[f.ticket.block.index as usize])
+            .extract_if(.., |block, _| !have[block.index as usize])
         {
             if p.require_replies {
-                p.retired.push(f.receipt());
+                p.retired.extend([f.receipt()]);
             }
             self.release(f);
         }
@@ -274,7 +251,7 @@ impl Picker {
         let Some(p) = self.peers.remove(&peer) else {
             return;
         };
-        for f in p.flights {
+        for f in p.flights.into_values() {
             self.release(f);
         }
         for (index, present) in p.have.into_iter().enumerate() {
@@ -289,12 +266,11 @@ impl Picker {
             return;
         };
         p.unchoked = false;
-        p.extra = 0;
-        p.baseline_ms = None;
+        p.pipeline = window::Window::default();
         if p.require_replies {
-            p.retired.extend(p.flights.iter().map(Flight::receipt));
+            p.retired.extend(p.flights.values().map(Flight::receipt));
         }
-        for f in std::mem::take(&mut p.flights) {
+        for f in std::mem::take(&mut p.flights).into_values() {
             self.release(f);
         }
     }
@@ -310,14 +286,14 @@ impl Picker {
         // deadlines are still valid even if the handshake was updated late.
         let p = self.peers.entry(peer).or_default();
         p.request_limit = Some(limit.min(MAX_REQUESTS));
-        p.extra = p.extra.min(limit.saturating_sub(WINDOW));
+        p.pipeline.limit(limit);
     }
 
     fn release(&mut self, flight: Flight) {
         if let Some(other) = flight.other {
             // The surviving copy retains its own original deadline.
             let p = self.peers.get_mut(&other).expect("endgame peer");
-            let survivor = p.flights.iter_mut().find(|f| f.ticket == flight.ticket);
+            let survivor = p.flights.get_mut(&flight.ticket.block);
             survivor.expect("endgame flight").other = None;
         } else {
             self.outstanding -= 1;
@@ -373,12 +349,16 @@ impl Picker {
             let (other, ticket) = self.duplicate(peer, now_ms)?;
             (ticket, Some(other))
         };
-        self.peers.get_mut(&peer)?.flights.push(Flight {
-            ticket,
-            sent: now_ms,
-            deadline,
-            other,
-        });
+        let old = self.peers.get_mut(&peer)?.flights.insert(
+            ticket.block,
+            Flight {
+                ticket,
+                sent: now_ms,
+                deadline,
+                other,
+            },
+        );
+        debug_assert!(old.is_none());
         Some(ticket.block)
     }
 
@@ -399,6 +379,7 @@ impl Picker {
         let Some(flight) = self.peers.get_mut(&peer).and_then(|p| p.remove(block)) else {
             return false;
         };
+        self.peers.get_mut(&peer).unwrap().pipeline = window::Window::default();
         self.release(flight);
         true
     }
@@ -409,7 +390,7 @@ impl Picker {
             .peers
             .iter()
             .filter(|&(&id, p)| id != peer && p.buffer_wait.is_none())
-            .flat_map(|(&id, p)| p.flights.iter().enumerate().map(move |(i, f)| (id, i, f)))
+            .flat_map(|(&id, p)| p.flights.iter().map(move |(&i, f)| (id, i, f)))
             .filter(|(_, _, f)| have[f.ticket.block.index as usize] && f.ready_to_duplicate(now))
             .min_by_key(|(_, _, f)| f.sent)?;
         // A cancellation opens a slot on a stalled sender. Don't let it
@@ -436,7 +417,7 @@ impl Picker {
         {
             return None;
         }
-        let f = &mut self.peers.get_mut(&other)?.flights[i];
+        let f = self.peers.get_mut(&other)?.flights.get_mut(&i)?;
         f.other = Some(peer);
         Some((other, f.ticket))
     }
@@ -446,8 +427,7 @@ impl Picker {
     pub(crate) fn begin_buffer_wait(&mut self, peer: usize, block: Block, now_ms: u64) {
         if let Some(p) = self.peers.get_mut(&peer)
             && p.buffer_wait.is_none()
-            && (p.flights.iter().any(|f| f.ticket.block == block)
-                || p.retired.iter().any(|&(old, _)| old == block))
+            && (p.flights.contains_key(&block) || p.retired.contains_key(&block))
         {
             p.buffer_wait = Some((block, now_ms));
         }
@@ -479,11 +459,11 @@ impl Picker {
         {
             p.buffer_wait = None;
             let delay = now_ms.unwrap_or(since).saturating_sub(since);
-            for f in &mut p.flights {
+            for f in p.flights.values_mut() {
                 f.sent = f.sent.saturating_add(delay);
                 f.deadline = f.deadline.saturating_add(delay);
             }
-            for (_, deadline) in &mut p.retired {
+            for deadline in p.retired.values_mut() {
                 *deadline = deadline.saturating_add(delay);
             }
         }
@@ -496,7 +476,7 @@ impl Picker {
                 loser.backup_after = now.saturating_add(ENDGAME_DELAY_MS);
             }
             if loser.require_replies {
-                loser.retired.push(copy.receipt());
+                loser.retired.extend([copy.receipt()]);
             }
         }
         self.outstanding -= 1;
@@ -507,7 +487,7 @@ impl Picker {
         {
             self.peers
                 .get_mut(&peer)?
-                .delivered(now.saturating_sub(f.sent));
+                .delivered(now, now.saturating_sub(f.sent));
         }
         Some((winner, f.other))
     }
@@ -534,8 +514,8 @@ impl Picker {
             .iter()
             .filter(|(_, p)| p.buffer_wait.is_none())
             .filter_map(|(&id, p)| {
-                (p.flights.iter().any(|f| now_ms >= f.deadline)
-                    || p.retired.iter().any(|&(_, deadline)| now_ms >= deadline))
+                (p.flights.values().any(|f| now_ms >= f.deadline)
+                    || p.retired.values().any(|&deadline| now_ms >= deadline))
                 .then_some(id)
             })
             .collect()
@@ -699,9 +679,13 @@ mod tests {
     fn timely_replies_fill_the_pipeline_and_slow_replies_return_slots() {
         let mut picker = connected(256 * BLOCK_SIZE);
         let mut now = 0;
-        for (window, delay) in [(8, 60), (16, 60), (32, 60), (64, 60), (64, 500), (8, 60)] {
+        for (window, delay) in [(8, 60), (16, 60), (32, 60), (64, 60), (0, 500), (8, 60)] {
             let requests: Vec<_> = std::iter::from_fn(|| picker.next(0, now, 1000)).collect();
-            assert_eq!(requests.len(), window);
+            if delay == 500 {
+                assert!(requests.len() > BASE_REQUESTS);
+            } else {
+                assert_eq!(requests.len(), window);
+            }
             now += delay;
             for block in requests {
                 let (ticket, cancel) = picker.accept_at(0, block, Some(now)).unwrap();
@@ -720,32 +704,51 @@ mod tests {
     #[test]
     fn synthetic_round_trips_grow_the_budget_only_with_full_block_deliveries() {
         for (rtt, limit, peak) in [
-            (0, None, 64),
-            (60, None, 64),
-            (100, None, 100),
-            (200, None, 192),
+            (0, None, BASE_REQUESTS), // no elapsed time to measure a rate
+            (60, None, MAX_REQUESTS),
+            (100, Some(usize::MAX), MAX_REQUESTS),
+            (200, None, MAX_REQUESTS),
             (200, Some(41), 41),
             (500, None, WINDOW),
         ] {
             let len = 256 * BLOCK_SIZE;
             let mut picker = Picker::new(
-                (0..4)
+                (0..64)
                     .map(|i| Some(Piece::new(1, i, len, len).unwrap()))
                     .collect(),
             );
-            picker.update(0, &[true; 4]);
+            picker.update(0, &[true; 64]);
             picker.unchoke(0);
             if let Some(reqq) = limit {
                 picker.request_limit(0, reqq);
             }
             assert_eq!(picker.request_budget(), BASE_REQUESTS);
             let mut now = 0;
-            for round in 0..6 {
+            let mut previous = WINDOW;
+            for round in 0..18 {
                 let issued: Vec<_> = std::iter::from_fn(|| picker.next(0, now, 25_000)).collect();
-                assert_eq!(issued.len(), (WINDOW << round).min(peak));
                 assert!(issued.len() <= picker.request_budget());
+                assert!(issued.len() <= peak);
+                assert!(issued.len() <= 2 * previous);
+                if round == 0 {
+                    assert_eq!(issued.len(), WINDOW);
+                }
+                previous = issued.len();
+                if previous == peak && round > 0 {
+                    // A live REJECT drops the learned window, a late one does not.
+                    let block = issued[0];
+                    let stale = Block {
+                        begin: block.begin + 1,
+                        ..block
+                    };
+                    assert!(!picker.reject(0, stale));
+                    assert_eq!(picker.peers[&0].window(), peak);
+                    assert!(picker.reject(0, block));
+                    assert_eq!(picker.peers[&0].window(), WINDOW);
+                    break;
+                }
                 now += rtt;
-                for block in issued {
+                for block in issued.into_iter().rev() {
                     let (ticket, _) = picker.accept_at(0, block, Some(now)).unwrap();
                     let piece = picker.piece_mut(block.index);
                     if let Some(check) = piece.written(ticket) {
@@ -753,8 +756,10 @@ mod tests {
                     }
                 }
             }
+            assert_eq!(previous, peak, "rtt={rtt} reqq={limit:?}");
             picker.choke(0);
             assert_eq!(picker.request_budget(), BASE_REQUESTS);
+            assert!(!picker.has_requests());
         }
     }
 
@@ -766,8 +771,30 @@ mod tests {
         picker.begin_buffer_wait(0, full, 50);
         picker.accept_at(0, full, Some(450)).unwrap();
         picker.accept_at(0, tail, Some(451)).unwrap();
-        assert_eq!(picker.peers[&0].baseline_ms, Some(50));
+        assert_eq!(picker.peers[&0].pipeline.baseline_ms, Some(50));
         assert_eq!(picker.peers[&0].window(), WINDOW + 1);
+        assert_eq!(picker.request_budget(), BASE_REQUESTS);
+    }
+
+    #[test]
+    fn many_small_negotiated_windows_can_fill_a_large_pipe_together() {
+        let mut picker = connected(256 * BLOCK_SIZE);
+        for id in 0..32 {
+            picker.update(id, &[true]);
+            picker.unchoke(id);
+            picker.request_limit(id, 8);
+        }
+        assert_eq!(picker.request_budget(), BASE_REQUESTS);
+        for id in 0..32 {
+            let b = picker.next(id, 0, 1000).unwrap();
+            let (ticket, _) = picker.accept_at(id, b, Some(100)).unwrap();
+            assert!(picker.piece_mut(0).written(ticket).is_none());
+        }
+        assert_eq!(picker.request_budget(), 32 * 8);
+        for id in 0..32 {
+            assert_eq!(picker.peers[&id].window(), 8);
+            picker.choke(id);
+        }
         assert_eq!(picker.request_budget(), BASE_REQUESTS);
     }
 
