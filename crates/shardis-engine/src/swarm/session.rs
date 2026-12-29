@@ -501,6 +501,7 @@ impl<'a> Session<'a> {
         drop(sender);
         if let Some(monitor) = &self.network.monitor {
             monitor.request_window(0, 0);
+            monitor.request_activity(self.picker.totals());
         }
         if matches!(result, Ok(Outcome::Complete)) {
             self.finish_returns(clock, &mut events).await;
@@ -706,6 +707,9 @@ impl<'a> Session<'a> {
                     .is_none_or(|m| turn.retry_on_tick(m.as_ref()))
             {
                 self.assign(elapsed, request_ms, &mut turn);
+            }
+            if periodic && let Some(monitor) = &self.network.monitor {
+                monitor.request_activity(self.picker.activity(elapsed, pending));
             }
 
             // The global limit must not hide a stalled peer. Deduct only

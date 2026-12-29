@@ -11,10 +11,47 @@ pub(super) struct Window {
     pub(super) baseline_ms: Option<u64>,
     // First late response and minimum latency since, for route changes.
     delayed: Option<(u64, u64)>,
+    jitter: Jitter,
     sample_start: u64,
     replies: u64,
     target: usize,
     previous: usize,
+}
+
+// A fast train following a gap is different from a sender serializing
+// every block slowly. Only compensate the part of a gap that also shows
+// up in a request's turnaround. A short gap alone earns nothing.
+#[derive(Default)]
+struct Jitter {
+    last_reply: u64,
+    candidate: u64,
+    allowance: u64,
+    confirmed_at: u64,
+}
+
+impl Jitter {
+    fn observe(&mut self, now: u64, elapsed: u64, base: u64) -> u64 {
+        let gap = now.saturating_sub(self.last_reply);
+        self.last_reply = now;
+        // Decay in wall time, independent of block rate. Even the maximum
+        // allowance expires in ten seconds without another burst.
+        let remaining = self
+            .allowance
+            .saturating_sub(now.saturating_sub(self.confirmed_at) / 100);
+        let previous = self.candidate;
+        self.candidate = if (20..=350).contains(&gap) && elapsed < 350 {
+            elapsed.saturating_sub(base).min(gap).min(100)
+        } else {
+            0
+        };
+        if previous >= 20 && gap < previous / 2 && previous > remaining {
+            self.allowance = previous;
+            self.confirmed_at = now;
+            previous
+        } else {
+            remaining
+        }
+    }
 }
 
 impl Window {
@@ -51,6 +88,8 @@ impl Window {
                 self.delayed = None;
             }
         }
+        // Keep the route-change detector independent of temporary jitter.
+        let horizon = horizon.saturating_add(self.jitter.observe(now, elapsed, base));
         // Count complete intervals between responses. Counting several
         // responses in one millisecond as a rate sample would amplify bursts.
         let span = now.saturating_sub(self.sample_start);
@@ -131,10 +170,10 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
-    fn busy_ns(delay_ms: impl Fn(u64) -> u64, delivery: impl Fn(u64) -> u64) -> u64 {
-        // Exact 16 KiB serialization at 1 Gbit/s, one sender. Delayed
+    fn busy_ns(mbps: u64, delay_ms: impl Fn(u64) -> u64, delivery: impl Fn(u64) -> u64) -> u64 {
+        // 16 KiB serialization at a fixed rate, one sender. Delayed
         // delivery can bunch up a train of replies but cannot reorder it.
-        const BLOCK_NS: u64 = 131_072;
+        let block_ns = 131_072_000 / mbps;
         let mut w = Window::default();
         let mut pending = std::collections::VecDeque::new();
         let mut now = 0;
@@ -144,7 +183,7 @@ mod tests {
         while now < 18_000 * MS {
             let delay = delay_ms(now);
             while pending.len() < w.slots() {
-                free = free.max(now + delay * MS) + BLOCK_NS;
+                free = free.max(now + delay * MS) + block_ns;
                 arrival = arrival.max(delivery(free));
                 pending.push_back((now / MS, arrival));
             }
@@ -152,10 +191,35 @@ mod tests {
             now = due;
             w.delivered(now / MS, now / MS - sent);
             if (15_000 * MS..18_000 * MS).contains(&now) {
-                delivered += BLOCK_NS;
+                delivered += block_ns;
             }
         }
         delivered
+    }
+
+    #[test]
+    fn a_recurring_short_period_of_low_latency_cannot_starve_the_next_train() {
+        // Every two seconds the delay briefly drops by 60 ms. The route
+        // never spends five continuous seconds above the old minimum.
+        for (rate, base) in [(35, 120), (100, 70), (1000, 100)] {
+            let delay = |now| base + if now / MS % 2000 < 120 { 0 } else { 60 };
+            let busy = busy_ns(rate, delay, |t| t);
+            assert!(busy > 2400 * MS, "{rate} Mbit/s busy {} ms", busy / MS);
+        }
+    }
+
+    #[test]
+    fn jitter_needs_a_burst_and_expires_without_continued_evidence() {
+        let mut j = Jitter::default();
+        for n in 1..=12 {
+            assert_eq!(j.observe(n * 50, 180, 100), 0);
+        }
+        assert_eq!(j.observe(800, 250, 100), 0);
+        assert_eq!(j.observe(801, 250, 100), 100);
+        assert_eq!(j.observe(5801, 200, 100), 50);
+        assert_eq!(j.observe(10801, 200, 100), 0);
+        assert_eq!(j.observe(11101, 500, 100), 0);
+        assert_eq!(j.observe(11102, 500, 100), 0);
     }
 
     #[test]
@@ -168,7 +232,7 @@ mod tests {
                     100 + slower_by
                 }
             };
-            let busy = busy_ns(delay, |t| t);
+            let busy = busy_ns(1000, delay, |t| t);
             assert!(busy > 2_900 * MS, "link busy {} ms of 3000", busy / MS);
         }
     }
@@ -179,7 +243,7 @@ mod tests {
         // delayed by one timer tick. Keep link capacity unchanged.
         let batch = |t| t + (t / (16 * MS) % 2) * 15_625_000;
         for delay in [10, 50, 100, 200] {
-            let busy = busy_ns(|_| delay, batch);
+            let busy = busy_ns(1000, |_| delay, batch);
             assert!(
                 busy > 2_900 * MS,
                 "{delay} ms: busy {} ms of 3000",

@@ -46,6 +46,7 @@ pub struct Sources {
     pub request_window: u32,
     pub requests_in_flight: u32,
     pub peak_requests: u32,
+    pub request_activity: shardis_engine::network::RequestActivity,
     pub connecting: u32,
     pub quarantined: u32,
     /// Network checks rejected during this run, including repeated failures.

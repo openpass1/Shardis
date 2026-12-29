@@ -26,6 +26,80 @@ fn finish(p: &mut Picker, id: usize, block: Block) {
 }
 
 #[test]
+fn three_seeds_work_on_separate_runs_and_a_slow_one_does_not_hold_up_verification() {
+    let mut p = plan(&[4 * BLOCK_SIZE; 32]);
+    for id in 0..3 {
+        connect(&mut p, id, &[true; 32]);
+    }
+    let mut first = Vec::new();
+    for offset in 0..4 {
+        for id in 0..3 {
+            let b = p.next(id, 0, 1000).unwrap();
+            if offset == 0 {
+                first.push(b.index);
+            }
+            assert_eq!(b.index, first[id]);
+            assert_eq!(b.begin, offset * BLOCK_SIZE);
+            if id == 1 {
+                continue; // one seed holds back its entire piece
+            }
+            let (ticket, cancel) = p.accept(id, b).unwrap();
+            assert_eq!(cancel, None);
+            let piece = p.piece_mut(b.index);
+            if let Some(check) = piece.written(ticket) {
+                assert!(piece.checked(check, true));
+            }
+        }
+    }
+    assert_eq!(first, [0, 16, 8]);
+    assert!(p.piece(first[0]).verified() && p.piece(first[2]).verified());
+    assert!(!p.piece(first[1]).verified());
+    assert_eq!(p.in_flight(1), 4);
+    for id in [0, 2] {
+        assert_eq!(p.next(id, 1, 1000).unwrap().index, first[id] + 1);
+    }
+}
+
+#[test]
+fn a_new_rare_piece_preempts_a_run_and_an_abandoned_piece_gets_finished() {
+    let mut p = plan(&[2 * BLOCK_SIZE; 8]);
+    connect(&mut p, 0, &[true; 8]);
+    connect(&mut p, 1, &[true; 8]);
+    let a = p.next(0, 0, 1000).unwrap();
+    let b = p.next(1, 0, 1000).unwrap();
+    assert_ne!(a.index, b.index);
+    let ticket = p.accept(1, b).unwrap().0;
+    assert!(p.piece_mut(b.index).written(ticket).is_none());
+    let mut map = [true; 8];
+    map[7] = false;
+    p.update(1, &map);
+    for _ in 0..2 {
+        assert_eq!(p.next(0, 1, 1000).unwrap().index, 7);
+    }
+    p.disconnect(1);
+    let mut rescued: Vec<_> = (0..2).map(|_| p.next(0, 2, 1000).unwrap()).collect();
+    rescued.sort_by_key(|b| b.index);
+    assert_eq!(rescued[0].index, a.index);
+    assert_eq!(rescued[1].index, b.index);
+    assert_eq!(rescued[1].begin, BLOCK_SIZE);
+    finish(&mut p, 0, rescued[1]);
+}
+
+#[test]
+fn a_peer_with_no_alternative_can_share_a_piece_across_unselected_holes() {
+    let mut p = plan(&[2 * BLOCK_SIZE, 0, 2 * BLOCK_SIZE, 0]);
+    connect(&mut p, 0, &[true; 4]);
+    connect(&mut p, 1, &[true, true, false, false]);
+    p.update(2, &[false, true, true, true]);
+    let a = p.next(0, 0, 1000).unwrap();
+    let b = p.next(1, 0, 1000).unwrap();
+    assert_eq!((a.index, b.index), (0, 0));
+    assert_ne!(a.begin, b.begin);
+    assert!(p.next(1, 0, 1000).is_none());
+    assert_eq!(p.next(0, 1, 1000).unwrap().index, 2);
+}
+
+#[test]
 fn rarest_first_tracks_have_withdrawals_and_choked_sources() {
     let mut p = plan(&[0, 100, 200, 300, 400]);
     p.update(0, &[true; 5]);

@@ -259,6 +259,7 @@ struct Requests {
     target: u32,
     active: u32,
     peak: u32,
+    sample: network::RequestActivity,
 }
 
 pub(super) struct State {
@@ -430,6 +431,7 @@ impl State {
             request_window: requests.target,
             requests_in_flight: requests.active,
             peak_requests: requests.peak,
+            request_activity: requests.sample,
             hash_failures: last.hash_failures,
             unrecovered_pieces: last.unrecovered.len() as u32,
             connecting: last
@@ -784,6 +786,9 @@ impl Monitor for State {
         requests.target = limit as u32;
         requests.active = active as u32;
         requests.peak = requests.peak.max(requests.active);
+    }
+    fn request_activity(&self, sample: network::RequestActivity) {
+        self.requests.lock().unwrap().sample = sample;
     }
     fn request_waited(&self, elapsed: Duration) {
         let mut activity = self.activity.lock().unwrap();
