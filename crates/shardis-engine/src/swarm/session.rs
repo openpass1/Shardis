@@ -29,7 +29,7 @@ use crate::{
 
 #[path = "session/rotation.rs"]
 mod rotation;
-use rotation::{Origin, Recent};
+use rotation::{Origin, Recent, Redial};
 
 const NETWORK_QUEUE: usize = 32;
 const REJECT_DELAY_MS: u64 = 250;
@@ -72,6 +72,7 @@ struct Peer {
     // Consecutive refusals that actually revoked outstanding requests.
     refusals: u8,
     retry_after: u64,
+    redial: Option<Redial>,
     closed: bool,
     connected: bool,
 }
@@ -98,6 +99,7 @@ impl Peer {
             unchoked: false,
             refusals: 0,
             retry_after: 0,
+            redial: None,
             closed: false,
             connected: incoming,
         }
@@ -155,6 +157,7 @@ pub(super) struct Session<'a> {
     verified: usize,
     recent: Recent,
     next_slot: usize,
+    last_redial_poll: Option<Instant>,
     spare_pex: Vec<SocketAddr>,
     isolated: BTreeMap<u32, Isolation>,
     cursor: usize,
@@ -176,6 +179,7 @@ impl<'a> Session<'a> {
             verified: have.iter().filter(|&&b| b).count(),
             recent: Recent::default(),
             next_slot: 0,
+            last_redial_poll: None,
             spare_pex: Vec::new(),
             remaining: stats.selected_bytes - stats.reused_bytes,
             have,
@@ -497,6 +501,7 @@ impl<'a> Session<'a> {
         drop(sender);
         if let Some(monitor) = &self.network.monitor {
             monitor.request_window(0, 0);
+            monitor.request_activity(self.picker.totals());
         }
         if matches!(result, Ok(Outcome::Complete)) {
             self.finish_returns(clock, &mut events).await;
@@ -649,28 +654,15 @@ impl<'a> Session<'a> {
             // A whole batch can fail its handshakes before the next periodic
             // discovery tick. Publish those failures, then try unused slots
             // once. After any payload, keep the normal revalidation boundary.
-            let refill = !active && pending == 0 && self.stats.by_peer.iter().all(|&n| n == 0);
-            if !stalled
-                && ((active && periodic) || refill)
+            let refill = !active
+                && pending == 0
                 && self.peers.len() < super::MAX_PEERS
-                && let Some(monitor) = self.network.monitor.clone()
-            {
+                && self.stats.by_peer.iter().all(|&n| n == 0);
+            if !stalled && ((active && periodic) || refill) {
                 if refill {
                     self.publish(false);
                 }
-                let slots = (super::MAX_PEERS - self.peers.len()).min(8);
-                let candidates = match &self.deferred {
-                    Some(d) if d.active() => {
-                        let mut exclude = self.stats.addresses.clone();
-                        exclude.extend_from_slice(&d.addresses);
-                        monitor.additional_candidates(&exclude, slots)
-                    }
-                    _ => monitor.additional_candidates(&self.stats.addresses, slots),
-                };
-                clock.check()?;
-                active |= self.discover(candidates, meta, sender) > 0;
-            } else if active && periodic && !stalled && self.peers.len() == super::MAX_PEERS {
-                self.refill_closed(clock, meta, sender)?;
+                active |= self.refill_slots(clock, meta, sender)?;
             }
             self.publish(periodic);
             let mut replacements = Vec::new();
@@ -715,6 +707,9 @@ impl<'a> Session<'a> {
                     .is_none_or(|m| turn.retry_on_tick(m.as_ref()))
             {
                 self.assign(elapsed, request_ms, &mut turn);
+            }
+            if periodic && let Some(monitor) = &self.network.monitor {
+                monitor.request_activity(self.picker.activity(elapsed, pending));
             }
 
             // The global limit must not hide a stalled peer. Deduct only
@@ -903,6 +898,7 @@ impl<'a> Session<'a> {
 
     fn disconnect(&mut self, id: usize, reason: io::Error) {
         let peer = &mut self.peers[id];
+        peer.schedule_redial(&reason, Instant::now());
         self.attempts_changed |= !peer.closed && !peer.connected;
         peer.closed = true;
         self.changed |= peer.connected;
@@ -1047,6 +1043,7 @@ impl<'a> Session<'a> {
                         self.decline(other, Command::Cancel(b));
                     }
                     self.peers[id].refusals = 0;
+                    self.peers[id].redial = None;
                     self.contributed(id, b.index);
                     disk.write(ticket, data)?;
                     self.last_block = Instant::now();

@@ -8,10 +8,15 @@ use std::{
 };
 
 use super::super::{MAX_PEERS, extend_candidates};
-use super::{Clock, Event, Session, V1, invalid, mpsc};
+use super::{Clock, Event, Peer, Session, V1, invalid, mpsc};
 
 const BATCH: usize = 8;
 const COOLDOWN: Duration = Duration::from_secs(10);
+const REDIAL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+#[path = "redial_tests.rs"]
+mod redial_tests;
 
 pub(super) type Recent = VecDeque<(Instant, SocketAddr)>;
 
@@ -19,6 +24,55 @@ pub(super) type Recent = VecDeque<(Instant, SocketAddr)>;
 pub(super) enum Origin {
     Single(usize, SocketAddr),
     Mixed,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Redial {
+    due: Instant,
+    delay: Duration,
+}
+
+impl Peer {
+    // Keep the backoff across a successful handshake. Only a useful block
+    // resets it, so a connection that immediately drops cannot spin.
+    pub(super) fn schedule_redial(&mut self, reason: &io::Error, now: Instant) {
+        use io::ErrorKind::*;
+        use librqbit_utp::Error as UtpError;
+        // On a dedicated µTP socket an ICMP port-unreachable response can
+        // stop the dispatcher before connect() observes its own timeout.
+        // Do not generalize this to arbitrary Other or protocol errors.
+        let kind = if !self.connected && reason.kind() == Other {
+            match reason.get_ref().and_then(|e| e.downcast_ref::<UtpError>()) {
+                Some(UtpError::DispatcherDead) => ConnectionAborted,
+                Some(UtpError::ErrorSendingSyn(e)) => e.kind(),
+                _ => Other,
+            }
+        } else {
+            reason.kind()
+        };
+        self.redial = (!self.incoming
+            && matches!(
+                kind,
+                ConnectionRefused
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | TimedOut
+                    | HostUnreachable
+                    | NetworkUnreachable
+                    | BrokenPipe
+                    | UnexpectedEof
+                    | NotConnected
+            ))
+        .then(|| {
+            let delay = self
+                .redial
+                .map_or(COOLDOWN, |r| (r.delay * 2).min(Duration::from_secs(300)));
+            Redial {
+                due: now + delay,
+                delay,
+            }
+        });
+    }
 }
 
 impl Session<'_> {
@@ -43,24 +97,30 @@ impl Session<'_> {
         // A later peer can already own this slot when a checksum arrives.
         if let Some(id) = self.live_slot(token) {
             self.disconnect(id, invalid("corrupt piece"));
+        } else if let Some(peer) = self.peers.get_mut(token % MAX_PEERS)
+            && peer.token == token
+        {
+            peer.redial = None;
         }
     }
 
-    pub(super) fn refill_closed(
+    pub(super) fn refill_slots(
         &mut self,
         clock: &Clock<'_>,
         meta: &V1<'_>,
         sender: &mpsc::Sender<(usize, Event)>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if self.network.monitor.is_none() && self.spare_pex.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         // A peer with no pieces can omit BITFIELD indefinitely. A choked
         // source for an isolated piece is also hidden from the picker.
         // Keep those sockets for later HAVEs/UNCHOKEs without stranding
         // the closed slots. Fully exhausted groups still follow backoff
         // and revalidation before a full rotation.
-        if !self.picker.has_requests()
+        let free = MAX_PEERS - self.peers.len();
+        if free == 0
+            && !self.picker.has_requests()
             && !self.picker.has_unrequested_work()
             && !self.peers.iter().any(|peer| {
                 peer.connected
@@ -68,27 +128,44 @@ impl Session<'_> {
                         || self.isolated.keys().any(|&i| peer.have[i as usize]))
             })
         {
-            return Ok(());
+            return Ok(false);
         }
-        let tokens: Vec<_> = self.peers[self.next_slot..]
-            .iter()
-            .chain(&self.peers[..self.next_slot])
-            .filter(|p| p.closed && p.task.is_finished())
-            .filter_map(|p| p.token.checked_add(MAX_PEERS))
-            .take(BATCH)
-            .collect();
+        let tokens: Vec<_> = if free > 0 {
+            (self.peers.len()..MAX_PEERS).take(BATCH).collect()
+        } else {
+            self.peers[self.next_slot..]
+                .iter()
+                .chain(&self.peers[..self.next_slot])
+                .filter(|p| p.closed && p.task.is_finished())
+                .filter_map(|p| p.token.checked_add(MAX_PEERS))
+                .take(BATCH)
+                .collect()
+        };
         if tokens.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let (accepted, pex) = self.replacement_batch(meta, tokens.len());
+        let (accepted, pex, retry) = self.replacement_batch(meta, tokens.len());
         clock.check()?;
+        if accepted.is_empty() {
+            let Some(token) = retry else { return Ok(false) };
+            let id = token % MAX_PEERS;
+            let backoff = self.peers[id].redial;
+            self.attach(token, meta, sender);
+            self.peers[id].redial = backoff;
+            return Ok(true);
+        }
         for (addr, token) in accepted.into_iter().zip(tokens) {
             let id = token % MAX_PEERS;
-            self.next_slot = (id + 1) % MAX_PEERS;
-            self.recent
-                .push_back((Instant::now(), self.stats.addresses[id]));
-            self.stats.addresses[id] = addr;
-            self.stats.by_peer[id] = 0;
+            if free > 0 {
+                self.stats.addresses.push(addr);
+                self.stats.by_peer.push(0);
+            } else {
+                self.next_slot = (id + 1) % MAX_PEERS;
+                self.recent
+                    .push_back((Instant::now(), self.stats.addresses[id]));
+                self.stats.addresses[id] = addr;
+                self.stats.by_peer[id] = 0;
+            }
             self.attach(token, meta, sender);
         }
         if pex > 0
@@ -96,14 +173,50 @@ impl Session<'_> {
         {
             monitor.pex_added(pex);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    // Reopen at most one exclusion in the host's discovery poll. The host
+    // must still offer the exact endpoint, even for an old PEX candidate.
+    // Never use a peer's inbound source port or a pending checksum as a
+    // reason to trust a replacement. Rotate past withheld addresses too.
+    fn redial_slot(&mut self, now: Instant) -> Option<usize> {
+        if self
+            .last_redial_poll
+            .is_some_and(|last| now.duration_since(last) < REDIAL_INTERVAL)
+            || !self.peers.iter().any(|p| p.connected)
+        {
+            return None;
+        }
+        let peer = self.peers[self.next_slot..]
+            .iter()
+            .chain(&self.peers[..self.next_slot])
+            .find(|p| {
+                p.closed
+                    && !p.incoming
+                    && p.redial.is_some_and(|r| r.due <= now)
+                    && p.task.is_finished()
+            })?;
+        self.last_redial_poll = Some(now);
+        let id = peer.token % MAX_PEERS;
+        self.next_slot = (id + 1) % MAX_PEERS;
+        // Let the disk settle a fully reserved piece before reusing its
+        // sole source. With a missing block this very endpoint may be the
+        // only way to complete it. Data from a new token makes it Mixed.
+        if self.contributors.iter().any(|(&index, &origin)| {
+            matches!(origin, Origin::Single(token, _) if token == peer.token)
+                && !self.picker.piece(index).can_request()
+        }) {
+            return None;
+        }
+        Some(id)
     }
 
     pub(super) fn replacement_batch(
         &mut self,
         meta: &V1<'_>,
         count: usize,
-    ) -> (Vec<SocketAddr>, usize) {
+    ) -> (Vec<SocketAddr>, usize, Option<usize>) {
         let mut exclude = self.stats.addresses.clone();
         if let Some(d) = self.deferred.as_ref().filter(|d| d.active()) {
             exclude.extend_from_slice(&d.addresses);
@@ -113,8 +226,25 @@ impl Session<'_> {
         self.recent.retain(|(when, _)| when.elapsed() < COOLDOWN);
         exclude.extend(self.recent.iter().map(|&(_, addr)| addr));
         let mut accepted = Vec::new();
-        if let Some(monitor) = &self.network.monitor {
-            let offered = monitor.additional_candidates(&exclude, count);
+        let mut retry = None;
+        if let Some(monitor) = self.network.monitor.clone() {
+            let offered = if let Some(id) = self.redial_slot(Instant::now()) {
+                let mut attempted = exclude.clone();
+                let addr = attempted.remove(id);
+                let offers = monitor.additional_candidates(&attempted, (count + 1).min(BATCH));
+                if offers.iter().take(256).any(|&a| a == addr)
+                    && !attempted
+                        .iter()
+                        .any(|&a| self.network.scope.same_peer(a, addr))
+                    && self.network.check_peer(meta.private_scope, addr).is_ok()
+                    && monitor.allows_candidate(addr)
+                {
+                    retry = self.peers[id].token.checked_add(MAX_PEERS);
+                }
+                offers
+            } else {
+                monitor.additional_candidates(&exclude, count)
+            };
             extend_candidates(meta, &self.network, &mut accepted, offered, count, &exclude);
         }
         let host = accepted.len();
@@ -129,6 +259,6 @@ impl Session<'_> {
             );
         }
         let pex = accepted.len() - host;
-        (accepted, pex)
+        (accepted, pex, retry)
     }
 }

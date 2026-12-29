@@ -5,14 +5,16 @@ use std::{
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use shardis_engine::{
+    network::{Monitor, Network},
     storage::Part,
-    wire::{SwarmOptions, V1},
+    wire::{MAX_V1_PIECE_SIZE, MemoryBudget, SwarmOptions, V1},
 };
 use tempfile::{tempdir, tempfile};
 
@@ -162,7 +164,7 @@ fn transfer_over_64_mib_then_repair_only_the_edited_piece() -> io::Result<()> {
 
 #[test]
 fn last_of_65536_pieces_uses_u64_offsets_and_no_snapshot() -> io::Result<()> {
-    const SIZE: u32 = 4 * 1024 * 1024;
+    const SIZE: u32 = MAX_V1_PIECE_SIZE;
     const COUNT: usize = 65_536;
     const PREFIX: u64 = (COUNT - 1) as u64 * SIZE as u64;
     const TAIL: &[u8] = b"selected tail";
@@ -193,7 +195,7 @@ fn last_of_65536_pieces_uses_u64_offsets_and_no_snapshot() -> io::Result<()> {
         ErrorKind::InvalidInput
     );
 
-    // Skip almost 256 GiB without allocating that range in RAM or on disk.
+    // Skip almost 1 TiB without allocating that range in RAM or on disk.
     let layout = |file| -> io::Result<_> {
         Ok(vec![
             Part {
@@ -235,8 +237,53 @@ fn last_of_65536_pieces_uses_u64_offsets_and_no_snapshot() -> io::Result<()> {
 }
 
 #[test]
+fn large_v1_pieces_download_and_seed_in_one_shared_budget() -> io::Result<()> {
+    struct Shared(MemoryBudget);
+    impl Monitor for Shared {
+        fn memory_budget(&self) -> Option<&MemoryBudget> {
+            Some(&self.0)
+        }
+    }
+
+    let options = SwarmOptions {
+        network: Network {
+            monitor: Some(Arc::new(Shared(MemoryBudget::default()))),
+            ..Default::default()
+        },
+        timeout: Duration::from_secs(30),
+        ..Default::default()
+    };
+    for size in [8 * 1024 * 1024, MAX_V1_PIECE_SIZE] {
+        let len = u64::from(size);
+        let mut source = tempfile()?;
+        let mut data = vec![19; size as usize];
+        data[size as usize - 1] = 23;
+        let hashes = [sha1(&data)];
+        source.write_all(&data)?;
+        drop(data);
+        let meta = V1::new([7; 20], len, size, &hashes)?;
+        let open = || Ok(single(source.try_clone()?, len));
+        let seed = meta.download_to_disk(&[], open()?, &options)?;
+        assert_eq!(seed.stats.reused_bytes, len);
+        let target = tempfile()?;
+        let result = exchange(
+            |socket| {
+                assert_eq!(seed.verified.serve_one(socket, open)?, len);
+                Ok(())
+            },
+            |addr| meta.download_to_disk(&[addr], single(target.try_clone()?, len), &options),
+        )?;
+        assert_eq!(result.stats.network_bytes, len);
+        assert!(result.verified.has_piece(0));
+        let checked = meta.download_to_disk(&[], single(target, len), &options)?;
+        assert_eq!(checked.stats.reused_bytes, len);
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_seed_rechecks_entire_piece_before_sending_the_first_block() -> io::Result<()> {
-    const LEN: usize = 32_768;
+    const LEN: usize = MAX_V1_PIECE_SIZE as usize;
     let root = tempdir()?;
     let path = root.path().join("seed");
     let data = vec![19; LEN];
@@ -246,7 +293,7 @@ fn stale_seed_rechecks_entire_piece_before_sending_the_first_block() -> io::Resu
     let open = || Ok(single(exclusive(&path, false)?, LEN as u64));
     let seed = meta.download_to_disk(&[], open()?, &SwarmOptions::default())?;
     {
-        // Modify only the second block, keeping both size and path unchanged.
+        // Modify only the last block, keeping both size and path unchanged.
         let mut file = exclusive(&path, true)?;
         file.seek(SeekFrom::End(-1))?;
         file.write_all(&[0])?;

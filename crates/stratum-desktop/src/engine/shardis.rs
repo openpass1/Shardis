@@ -131,10 +131,13 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
 /// The native storage journal and the wire engine must agree on every file
 /// and on its original index, including gaps occupied by padding.
 pub(super) fn validated(meta: &Meta, bytes: &[u8], scope: Scope) -> Result<TorrentFile> {
-    let torrent = TorrentFile::parse_for_session(bytes, scope).context(if meta.private {
-        "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
-    } else {
-        "Для Shardis нужен корректный торрент v1, v2 или гибрид v1 и v2"
+    let torrent = TorrentFile::parse_for_session(bytes, scope).map_err(|error| {
+        let context = if meta.private {
+            "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
+        } else {
+            "Для Shardis нужен корректный торрент v1, v2 или гибрид v1 и v2"
+        };
+        metainfo::shardis_parse_error(error, context)
     })?;
     let paths = torrent
         .info
@@ -498,6 +501,63 @@ fn run(
             .join()
             .map_err(|_| io::Error::other("Ошибка потока раздачи"))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn v1_tasks_keep_original_metadata_and_report_geometry_when_switching_engines() -> Result<()> {
+    use librqbit_sha1_wrapper::{ISha1, Sha1};
+
+    // Use the ordinary v1 preview and cache writer, then the Shardis start
+    // path. Only the metadata and an empty destination are created.
+    for (length, piece, empty_tail, error) in [
+        (7_400_000_000u64, 8_388_608u32, false, None),
+        (5_100_000_000, 16_777_216, false, None),
+        (16_777_216, 16_777_216, true, None),
+        (5_100_000_000, 33_554_432, false, Some("33554432 байт")),
+        (5_100_000_000, 65_536, false, Some("65536 частей")),
+    ] {
+        let count = length.div_ceil(u64::from(piece)) as usize;
+        let hashes = 20 * (count + usize::from(empty_tail));
+        let mut raw =
+            format!("d4:infod6:lengthi{length}e4:name1:x12:piece lengthi{piece}e6:pieces{hashes}:")
+                .into_bytes();
+        raw.resize(raw.len() + count * 20, 7);
+        if empty_tail {
+            raw.extend(Sha1::new().finish());
+        }
+        raw.extend(b"ee");
+        let preview = metainfo::preview(raw.clone(), vec![], None)?;
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let cache = root.join("profile/torrents");
+        let plan = files::Plan::new(&preview, &cache, root, vec![0], false, &Default::default())?;
+        plan.reserve(&preview, &cache)?.committed = true;
+        let (meta, bytes) = Meta::load(&plan.torrent)?;
+        assert!(bytes == raw);
+        let parsed = validated(&meta, &bytes, Scope::Loopback);
+        if let Some(reason) = error {
+            let failure = parsed.err().unwrap().to_string();
+            assert!(failure.contains(reason), "{failure}");
+            let path = std::path::Path::new(&plan.torrent.source);
+            assert_eq!(
+                metainfo::inspect_shardis_file(path)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                failure
+            );
+        } else {
+            let torrent = parsed?;
+            assert_eq!(torrent.info.length(), length);
+            assert_eq!(torrent.info.piece_size(), piece);
+            assert_eq!(
+                data_encoding::HEXLOWER.encode(&torrent.hash),
+                preview.meta.key
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

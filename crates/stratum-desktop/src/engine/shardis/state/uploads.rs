@@ -130,8 +130,9 @@ impl Meter for Budget {
 }
 
 // Limit the bytes read and hashed on misses independently of the payload
-// sent. Permit four cold 4 MiB pieces immediately, matching the cache size.
+// sent. A cold read must fit into one burst even for the largest v1 piece.
 const READ_BURST: u32 = 16 * 1024 * 1024;
+const _: () = assert!(super::MAX_V1_PIECE_SIZE <= READ_BURST);
 const READ_RATE: u128 = 128 * 1024 * 1024;
 const FULL: u128 = READ_BURST as u128 * UNITS_PER_BYTE;
 

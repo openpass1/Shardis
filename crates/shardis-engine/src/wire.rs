@@ -38,12 +38,51 @@ use codec::{Connection, Event, FRAME_CAPACITY};
 
 const MAX_SNAPSHOT: u64 = 64 * 1024 * 1024;
 const MAX_PIECES: usize = 65_536;
-const MAX_PIECE: u32 = 4 * 1024 * 1024;
+/// Largest v1 piece that fits into one lease in the standard disk pool.
+pub const MAX_V1_PIECE_SIZE: u32 = 16 * 1024 * 1024;
+pub(crate) const MAX_V2_PIECE_SIZE: u32 = 4 * 1024 * 1024;
 const WINDOW: usize = 8;
 const PEER: u64 = 1;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
+}
+
+/// Numeric details safe for a client to display even for private torrents.
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub enum V1GeometryError {
+    #[error("empty v1 torrent")]
+    Empty,
+    #[error("unsupported v1 piece size {0} bytes")]
+    PieceSize(u32),
+    #[error("v1 needs {count} pieces, limit is {limit}")]
+    TooMany { count: u64, limit: usize },
+    #[error("v1 needs {expected} piece hashes, got {supplied}")]
+    HashCount { expected: u64, supplied: usize },
+}
+
+pub(crate) fn validate_v1_geometry(
+    length: u64,
+    piece_size: u32,
+    supplied: usize,
+) -> Result<(), V1GeometryError> {
+    if length == 0 {
+        return Err(V1GeometryError::Empty);
+    }
+    if !(BLOCK_SIZE..=MAX_V1_PIECE_SIZE).contains(&piece_size) {
+        return Err(V1GeometryError::PieceSize(piece_size));
+    }
+    let expected = length.div_ceil(u64::from(piece_size));
+    if expected > MAX_PIECES as u64 {
+        return Err(V1GeometryError::TooMany {
+            count: expected,
+            limit: MAX_PIECES,
+        });
+    }
+    if expected != supplied as u64 {
+        return Err(V1GeometryError::HashCount { expected, supplied });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +136,7 @@ impl std::fmt::Debug for Verified<'_> {
 }
 
 impl<'a> WireTorrent<'a> {
-    /// Bounds the v1 bitfield to 8 KiB and each complete piece to 4 MiB.
+    /// Bounds the v1 bitfield to 8 KiB and each complete piece to 16 MiB.
     /// Use [`Self::download_to_disk`] above the 64 MiB snapshot limit.
     pub fn new(
         info_hash: [u8; 20],
@@ -105,16 +144,8 @@ impl<'a> WireTorrent<'a> {
         piece_size: u32,
         hashes: &'a [[u8; 20]],
     ) -> io::Result<Self> {
-        if length == 0
-            || hashes.len() > MAX_PIECES
-            || !(BLOCK_SIZE..=MAX_PIECE).contains(&piece_size)
-            || length.div_ceil(u64::from(piece_size)) != hashes.len() as u64
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "unsupported v1 geometry",
-            ));
-        }
+        validate_v1_geometry(length, piece_size, hashes.len())
+            .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
         Ok(Self {
             info_hash,
             private_scope: None,
@@ -132,7 +163,7 @@ impl<'a> WireTorrent<'a> {
     ) -> io::Result<Self> {
         if length == 0
             || pieces.len() > MAX_PIECES
-            || !(BLOCK_SIZE..=MAX_PIECE).contains(&piece_size)
+            || !(BLOCK_SIZE..=MAX_V2_PIECE_SIZE).contains(&piece_size)
             || !piece_size.is_power_of_two()
             || length.div_ceil(u64::from(piece_size)) != pieces.len() as u64
         {

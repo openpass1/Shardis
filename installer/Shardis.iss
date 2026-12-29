@@ -15,6 +15,8 @@ DefaultDirName={localappdata}\Programs\Shardis
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\shardis.exe
 ChangesAssociations=yes
+; A normal window close can leave the client running in the tray.
+CloseApplications=no
 RestartApplications=no
 WizardStyle=modern
 SetupIconFile={#ShardisIcon}
@@ -60,3 +62,103 @@ Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1"; Flags: deletekey dontc
 [Run]
 Filename: "{app}\shardis.exe"; Description: "Запустить Shardis"; Flags: nowait postinstall skipifsilent
 Filename: "ms-settings:defaultapps"; Description: "Открыть параметры Windows, чтобы выбрать Shardis для .torrent"; Flags: shellexec nowait postinstall skipifsilent; Tasks: torrent
+
+[Code]
+function OpenEvent(Access: Cardinal; Inherit: BOOL; Name: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(Event: THandle): BOOL;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function CanReplace(const Exe: String): Boolean;
+var
+  Probe: TFileStream;
+begin
+  Result := True;
+  if not FileExists(Exe) then Exit;
+  try
+    { Open existing only, without modifying or truncating the image. Windows
+      denies write access while the executable is mapped into a process. }
+    Probe := TFileStream.Create(Exe, fmOpenReadWrite or fmShareDenyNone);
+    Probe.Free;
+  except
+    Result := False;
+  end;
+end;
+
+function FindExitEvent(const Exe: String): THandle;
+var
+  I: Integer;
+  Profile, Name: String;
+  Endpoint: TFileStream;
+  Session: AnsiString;
+begin
+  Result := 0;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/NOCLOSEAPPLICATIONS') = 0 then Exit;
+
+  { Match profile_dir and launch/upgrade.rs. Never search by window title,
+    image basename or PID. A stale session cannot identify a new instance. }
+  Profile := ExpandConstant('{localappdata}\StratumBiT');
+  if not FileExists(Profile + '\queue.sqlite') then
+    Profile := ExpandConstant('{localappdata}\Shardis');
+  try
+    Endpoint := TFileStream.Create(Profile + '\open.session', fmOpenRead or fmShareDenyWrite);
+    try
+      if Endpoint.Size <> 48 then Exit;
+      SetLength(Session, 48);
+      if Endpoint.Read(Session, 48) <> 48 then Exit;
+    finally
+      Endpoint.Free;
+    end;
+  except
+    Exit;
+  end;
+  Name := 'Local\Shardis.Setup.' + Lowercase(GetSHA256OfString(Utf8Encode(Exe))) +
+          '.' + Lowercase(GetSHA256OfString(Session));
+  Result := OpenEvent($0002, False, Name);  { EVENT_MODIFY_STATE }
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+  Event: THandle;
+  I: Integer;
+begin
+  Result := '';
+  Exe := ExpandConstant('{app}\shardis.exe');
+  if CanReplace(Exe) then Exit;
+  Event := FindExitEvent(Exe);
+  if Event <> 0 then begin
+    try
+      if not WizardSilent then
+        if MsgBox('Закрыть Shardis для обновления? Клиент остановит передачи и сохранит очередь.',
+                  mbConfirmation, MB_OKCANCEL) <> IDOK then begin
+          Result := 'Установка отменена. Shardis продолжает работать.';
+          Exit;
+        end;
+      if SetEvent(Event) then begin
+        Log('Requested normal Shardis exit');
+        for I := 1 to 50 do begin
+          Sleep(100);
+          if CanReplace(Exe) then Exit;
+        end;
+      end;
+    finally
+      CloseHandle(Event);
+    end;
+  end;
+
+  { Older releases have no exit command. Keep the existing installation
+    intact and let the user close the client before retrying. }
+  while not CanReplace(Exe) do begin
+    Result := 'Файл Shardis занят или недоступен для записи. ' +
+      'Щёлкните правой кнопкой мыши по значку Shardis в трее и выберите «Выход». ' +
+      'Крестик окна может только скрыть программу.';
+    if WizardSilent then Exit;
+    if MsgBox(Result + #13#10#13#10 + 'После выхода нажмите «Повторить».',
+        mbInformation, MB_RETRYCANCEL) <> IDRETRY then Exit;
+  end;
+  Result := '';
+end;

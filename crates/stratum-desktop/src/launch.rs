@@ -44,6 +44,9 @@ fn validate(path: &Path) -> Result<()> {
 #[cfg(windows)]
 pub mod pipe;
 
+#[cfg(any(windows, test))]
+mod upgrade;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -198,6 +198,26 @@ impl Scope {
     }
 }
 
+/// Periodic, address-free snapshot of one download group. A connection
+/// may allow requests without actually sending data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RequestActivity {
+    pub unchoked_peers: u32,
+    pub requesting_peers: u32,
+    /// Currently connected peers with an accepted block in the last 5 s.
+    pub recent_senders: u32,
+    pub pieces_in_flight: u32,
+    /// Peers at or above their advertised BEP 10 request queue limit.
+    pub reqq_full_peers: u32,
+    pub disk_jobs: u32,
+    pub buffer_wait_peers: u32,
+    /// Cumulative waits for local block storage in this run.
+    pub buffer_waits: u32,
+    /// Cumulative full-block count and turnaround, excluding buffer waits.
+    pub full_replies: u64,
+    pub reply_time_ms: u64,
+}
+
 /// Called by the coordinator. Private admission checks also run on network
 /// and upload workers. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
@@ -259,6 +279,8 @@ pub trait Monitor: Send + Sync {
     /// Per-torrent request target and actual outstanding count. Old requests
     /// drain normally if the target shrinks. Both reset on group teardown.
     fn request_window(&self, _limit: usize, _active: usize) {}
+    /// Sampled about twice per second. Totals survive group teardown.
+    fn request_activity(&self, _sample: RequestActivity) {}
     /// Number of new PEX candidates admitted to this group after filtering.
     /// Empty batches and offers from other discovery sources are not reported.
     fn pex_added(&self, _count: usize) {}

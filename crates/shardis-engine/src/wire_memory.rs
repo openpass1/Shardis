@@ -13,6 +13,8 @@ use tokio::sync::Semaphore;
 use crate::pieces::BLOCK_SIZE;
 
 const MIB: usize = 1024 * 1024;
+const PIECE_POOL_BYTES: usize = 16 * MIB;
+const _: () = assert!(super::MAX_V1_PIECE_SIZE as usize <= PIECE_POOL_BYTES);
 
 /// Share one budget between the client's disk transfers via
 /// [`Monitor::memory_budget`](crate::network::Monitor::memory_budget).
@@ -27,7 +29,7 @@ pub struct MemoryBudget {
 
 impl Default for MemoryBudget {
     fn default() -> Self {
-        Self::new(16 * MIB, 4 * MIB / BLOCK_SIZE as usize)
+        Self::new(PIECE_POOL_BYTES, 4 * MIB / BLOCK_SIZE as usize)
     }
 }
 

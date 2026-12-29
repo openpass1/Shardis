@@ -1,7 +1,10 @@
 use std::io::{self, ErrorKind};
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
-use shardis_engine::metainfo::Info;
+use shardis_engine::{
+    metainfo::Info,
+    wire::{MAX_V1_PIECE_SIZE, V1GeometryError},
+};
 
 const BLOCK: u32 = 16 * 1024;
 
@@ -168,7 +171,7 @@ fn geometry_and_metadata_have_independent_limits() {
     for (size, count, length) in [
         (0, 1, 1),
         (BLOCK - 1, 1, 1),
-        (4_194_305, 1, 1),
+        (MAX_V1_PIECE_SIZE + 1, 1, 1),
         (BLOCK, 0, 0),
         (BLOCK, 2, 1),
         (BLOCK, 1, 16_385),
@@ -176,9 +179,64 @@ fn geometry_and_metadata_have_independent_limits() {
     ] {
         reject(&info(&format!("4:name1:x6:lengthi{length}e"), size, count));
     }
-    let max = info("4:name1:x6:lengthi274877906944e", 4_194_304, 65_536);
-    assert_eq!(parse(&max).unwrap().length(), 274_877_906_944);
+    let max = info("4:name1:x6:lengthi1099511627776e", 16_777_216, 65_536);
+    assert_eq!(parse(&max).unwrap().length(), 1 << 40);
     reject(b"d4:name1:x6:lengthi1e12:piece lengthi16384e6:pieces1:xe");
     let oversized = format!("4:name1:x6:lengthi1e1:k2097152:{}", "x".repeat(2_097_152));
     reject(&info(&oversized, BLOCK, 1));
+}
+
+#[test]
+fn v1_reports_size_count_and_mismatch_separately() {
+    let problem = |length: u64, size: u32, hashes: usize| {
+        let raw = info(&format!("4:name1:x6:lengthi{length}e"), size, hashes);
+        let error = parse(&raw).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        *error
+            .into_inner()
+            .unwrap()
+            .downcast::<V1GeometryError>()
+            .unwrap()
+    };
+    assert_eq!(problem(1, 0, 1), V1GeometryError::PieceSize(0));
+    assert_eq!(
+        problem(1, 33_554_432, 1),
+        V1GeometryError::PieceSize(33_554_432)
+    );
+    assert_eq!(
+        problem(65_537 * u64::from(BLOCK), BLOCK, 65_537),
+        V1GeometryError::TooMany {
+            count: 65_537,
+            limit: 65_536
+        }
+    );
+    assert_eq!(
+        problem(8_388_609, 8_388_608, 1),
+        V1GeometryError::HashCount {
+            expected: 2,
+            supplied: 1
+        }
+    );
+}
+
+#[test]
+fn v1_accepts_only_one_empty_hash_at_a_full_boundary_without_changing_identity() {
+    let bytes = vec![19; BLOCK as usize];
+    let fixture = |length, hashes: &[[u8; 20]]| {
+        let mut raw = info(&format!("4:name1:x6:lengthi{length}e"), BLOCK, hashes.len());
+        let end = raw.len() - 1;
+        raw[end - hashes.len() * 20..end].copy_from_slice(hashes.as_flattened());
+        raw
+    };
+    let valid = hash(&bytes);
+    let empty = hash(&[]);
+    let raw = fixture(BLOCK, &[valid, empty]);
+    let parsed = parse(&raw).unwrap();
+    assert_eq!(parsed.full_hash(), hash(&raw));
+    assert!(parsed.check_piece(0, &bytes));
+    assert!(!parsed.check_piece(1, &[]));
+    parsed.torrent().unwrap();
+    reject(&fixture(BLOCK, &[valid, valid]));
+    reject(&fixture(BLOCK - 1, &[valid, empty]));
+    reject(&fixture(BLOCK, &[valid, empty, empty]));
 }

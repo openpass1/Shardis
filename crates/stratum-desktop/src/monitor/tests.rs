@@ -103,6 +103,18 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
             request_window: 128,
             requests_in_flight: 109,
             peak_requests: 2048,
+            request_activity: shardis_engine::network::RequestActivity {
+                unchoked_peers: 5,
+                requesting_peers: 4,
+                recent_senders: 3,
+                pieces_in_flight: 8,
+                reqq_full_peers: 2,
+                disk_jobs: 1,
+                buffer_waits: 6,
+                buffer_wait_peers: 2,
+                full_replies: 38,
+                reply_time_ms: 841,
+            },
             ..Default::default()
         }),
         peer_rows: Some(vec![Peer {
@@ -145,6 +157,16 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     assert_eq!(health["request_window"], 128);
     assert_eq!(health["requests_in_flight"], 109);
     assert_eq!(health["peak_requests"], 2048);
+    assert_eq!(health["unchoked_peers"], 5);
+    assert_eq!(health["requesting_peers"], 4);
+    assert_eq!(health["recent_senders"], 3);
+    assert_eq!(health["pieces_in_flight"], 8);
+    assert_eq!(health["reqq_full_peers"], 2);
+    assert_eq!(health["disk_jobs"], 1);
+    assert_eq!(health["buffer_waits"], 6);
+    assert_eq!(health["buffer_wait_peers"], 2);
+    assert_eq!(health["full_replies"], 38);
+    assert_eq!(health["reply_time_ms"], 841);
     assert_eq!(v["tasks"][0]["stats"]["upload_bytes_per_s"], 75);
     let tmp = tempfile::tempdir()?;
     let (file, path) = create_log(tmp.path())?;

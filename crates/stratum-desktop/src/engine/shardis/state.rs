@@ -12,7 +12,7 @@ mod uploads;
 use anyhow::{Result, bail};
 use shardis_engine::{
     network::{self, Monitor, Scope},
-    wire::{MemoryBudget, PrivateConnector, Progress},
+    wire::{MAX_V1_PIECE_SIZE, MemoryBudget, PrivateConnector, Progress},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -34,6 +34,8 @@ use crate::{
 };
 use shardis_engine::pieces::{BLOCK_SIZE, Block};
 use uploads::{Queue, ReadBudget, Slots};
+
+const BLOCK_WORDS: usize = MAX_V1_PIECE_SIZE.div_ceil(BLOCK_SIZE * u64::BITS) as usize;
 
 // Work still owed for the last block. One nanosecond at R bytes/s
 // pays R units. Carry the exact balance through any number of rate
@@ -257,6 +259,7 @@ struct Requests {
     target: u32,
     active: u32,
     peak: u32,
+    sample: network::RequestActivity,
 }
 
 pub(super) struct State {
@@ -277,9 +280,9 @@ pub(super) struct State {
     // Initialized before discovery. None if our UDP port was busy.
     pub(super) connector: OnceLock<Option<PrivateConnector>>,
     pool: Mutex<Pool>,
-    // The engine caps each piece at 4 MiB or 256 blocks. Count a block
-    // towards the idle deadline at most once across corrupt retries.
-    received: Mutex<HashMap<u32, [u64; 4]>>,
+    // Count each block towards the idle deadline only once across corrupt
+    // retries, including the last block of a maximum-size v1 piece.
+    received: Mutex<HashMap<u32, [u64; BLOCK_WORDS]>>,
     limits: Arc<Limits>,
     workers: Slots<{ seed::MAX_UPLOADS }>,
     handshakes: Slots<{ seed::MAX_UPLOADS }>,
@@ -428,6 +431,7 @@ impl State {
             request_window: requests.target,
             requests_in_flight: requests.active,
             peak_requests: requests.peak,
+            request_activity: requests.sample,
             hash_failures: last.hash_failures,
             unrecovered_pieces: last.unrecovered.len() as u32,
             connecting: last
@@ -782,6 +786,9 @@ impl Monitor for State {
         requests.target = limit as u32;
         requests.active = active as u32;
         requests.peak = requests.peak.max(requests.active);
+    }
+    fn request_activity(&self, sample: network::RequestActivity) {
+        self.requests.lock().unwrap().sample = sample;
     }
     fn request_waited(&self, elapsed: Duration) {
         let mut activity = self.activity.lock().unwrap();
@@ -1211,7 +1218,11 @@ fn retry_counter_rounds_up_then_waits_at_zero_until_the_next_group() {
 
 #[test]
 fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
-    let state = State::new(Scope::Loopback, Arc::default(), 32768);
+    let state = State::new(
+        Scope::Loopback,
+        Arc::default(),
+        u64::from(MAX_V1_PIECE_SIZE),
+    );
     let peers = [
         SocketAddr::from(([127, 0, 0, 1], 8080)),
         SocketAddr::from(([127, 0, 0, 1], 8081)),
@@ -1229,11 +1240,13 @@ fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
     assert!(!state.allows_candidate(peers[0]));
     state.downloaded(block);
     assert!(!state.take_activity().new_block);
-    state.downloaded(Block {
-        begin: BLOCK_SIZE,
-        ..block
-    });
-    assert!(state.take_activity().new_block);
+    for begin in [BLOCK_SIZE, MAX_V1_PIECE_SIZE - BLOCK_SIZE] {
+        let next = Block { begin, ..block };
+        state.downloaded(next);
+        assert!(state.take_activity().new_block);
+        state.downloaded(next);
+        assert!(!state.take_activity().new_block);
+    }
 }
 
 #[test]

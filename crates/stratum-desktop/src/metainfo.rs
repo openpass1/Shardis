@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, Magnet, Session, torrent_from_bytes,
 };
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use shardis_engine::{
     metainfo::{Info, TorrentFile},
     network::Scope,
+    wire::V1GeometryError,
 };
 use stratum_core::Torrent;
 
@@ -335,7 +336,39 @@ pub(crate) fn inspect_shardis_file(path: &Path) -> Result<Preview> {
 fn parse_offline(bytes: &[u8]) -> Result<TorrentFile> {
     TorrentFile::parse_for_session(bytes, Scope::Public)
         .or_else(|_| TorrentFile::parse_for_session(bytes, Scope::Loopback))
-        .context("Для Shardis нужен корректный файл .torrent с разметкой v1, v2 или гибридной")
+        .map_err(|error| {
+            shardis_parse_error(
+                error,
+                "Для Shardis нужен корректный файл .torrent с разметкой v1, v2 или гибридной",
+            )
+        })
+}
+
+pub(crate) fn shardis_parse_error(error: std::io::Error, context: &'static str) -> anyhow::Error {
+    // Keep diagnostics numeric. Never copy a path or a tracker URL from
+    // untrusted metadata into a saved failure.
+    match error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<V1GeometryError>())
+    {
+        Some(V1GeometryError::Empty) => anyhow!("Нет данных для загрузки в раздаче v1"),
+        Some(V1GeometryError::PieceSize(bytes)) => anyhow!(
+            "Размер части v1 — {bytes} байт. Shardis поддерживает части от 16 КиБ до 16 МиБ"
+        ),
+        Some(V1GeometryError::TooMany { count, limit }) => {
+            anyhow!("Число частей v1 — {count}. Shardis поддерживает до {limit} частей")
+        }
+        Some(V1GeometryError::HashCount { expected, supplied }) => {
+            hash_count_error(*expected, *supplied as u64)
+        }
+        None => anyhow::Error::new(error).context(context),
+    }
+}
+
+fn hash_count_error(expected: u64, supplied: u64) -> anyhow::Error {
+    anyhow!(
+        "Количество хешей v1 не совпадает с размером раздачи. Ожидалось {expected}, получено {supplied}"
+    )
 }
 
 pub(crate) fn preview(
@@ -556,16 +589,18 @@ impl Meta {
         let piece = u64::from(data.piece_length);
         ensure!(piece > 0 && length > 0, "Неверный размер раздачи v1");
         let count = length.div_ceil(piece);
+        ensure!(
+            hashes.len().is_multiple_of(20),
+            "Неполный хеш v1. Длина списка хешей должна быть кратна 20 байтам"
+        );
         let supplied = (hashes.len() / 20) as u64;
         // librqbit 9.1 may append exactly one empty-piece SHA-1 at a boundary.
+        let empty_tail = supplied.checked_sub(1) == Some(count)
+            && length.is_multiple_of(piece)
+            && hashes.ends_with(&Sha1::new().finish());
         ensure!(
-            hashes.len().is_multiple_of(20)
-                && (supplied == count
-                    || (supplied > 0
-                        && supplied - 1 == count
-                        && length.is_multiple_of(piece)
-                        && hashes.ends_with(&Sha1::new().finish()))),
-            "Неверное количество сегментов v1"
+            supplied == count || empty_tail,
+            hash_count_error(count, supplied)
         );
         // librqbit numbers 16 KiB blocks in u32, restarting alignment on
         // each piece. The count bound above keeps the calculation in u64.
@@ -693,6 +728,17 @@ impl Meta {
         uri.query_pairs_mut().append_pair("dn", &self.name);
         uri.to_string()
     }
+}
+
+#[test]
+fn v1_hash_count_diagnostics_do_not_include_the_torrent_name() {
+    let raw = b"d4:infod6:lengthi16385e4:name6:secret12:piece lengthi16384e6:pieces20:12345678901234567890ee";
+    let saved = preview(raw.to_vec(), vec![], None).err().unwrap();
+    let added = parse_offline(raw).err().unwrap();
+    let message = format!("{saved:#}");
+    assert_eq!(format!("{added:#}"), message);
+    assert!(message.contains("Ожидалось 2, получено 1"));
+    assert!(!message.contains("secret"));
 }
 
 #[test]

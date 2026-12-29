@@ -6,7 +6,8 @@ mod window;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
+use crate::network::RequestActivity;
+use crate::pieces::{BLOCK_SIZE, Block, Piece, Request, State};
 
 /// Initial per-peer window. The swarm can lend spare session slots to
 /// responsive peers, without allocating any additional payload buffers.
@@ -67,6 +68,10 @@ struct Peer {
     request_limit: Option<usize>,
     // No earlier rank is useful to this peer until a rank is inserted.
     cursor: Rank,
+    // A preference, never an exclusive lease. A second peer may help
+    // when it has no equally rare alternative.
+    focus: Option<u32>,
+    last_reply_ms: Option<u64>,
 }
 
 impl Peer {
@@ -119,9 +124,15 @@ pub struct Picker {
     peers: BTreeMap<usize, Peer>,
     availability: Vec<usize>,
     ready: BTreeSet<Rank>,
+    // Subset of ready with work already reserved or written. Recover
+    // abandoned pieces before opening more ranges of the same rarity.
+    partial: BTreeSet<Rank>,
     dirty: HashSet<u32>,
     rewind: bool,
     outstanding: usize, // distinct blocks, excluding duplicates and disk writes
+    replies: u64,
+    reply_time_ms: u64,
+    buffer_waits: u32,
     stopped: bool,
 }
 
@@ -139,9 +150,13 @@ impl Picker {
             pieces,
             peers: BTreeMap::new(),
             ready: BTreeSet::new(),
+            partial: BTreeSet::new(),
             dirty: HashSet::new(),
             rewind: false,
             outstanding: 0,
+            replies: 0,
+            reply_time_ms: 0,
+            buffer_waits: 0,
             stopped: false,
         }
     }
@@ -197,6 +212,7 @@ impl Picker {
         };
         let count = &mut self.availability[index];
         self.ready.remove(&(*count, piece.index()));
+        self.partial.remove(&(*count, piece.index()));
         if present {
             *count += 1;
         } else {
@@ -204,6 +220,9 @@ impl Picker {
         }
         if *count > 0 && piece.can_request() {
             self.ready.insert((*count, piece.index()));
+            if piece.state() == State::Downloading {
+                self.partial.insert((*count, piece.index()));
+            }
             self.rewind = true;
         }
     }
@@ -232,6 +251,7 @@ impl Picker {
             }
         }
         p.have.copy_from_slice(have);
+        p.focus = p.focus.filter(|&index| have[index as usize]);
         self.peers.insert(peer, p);
     }
 
@@ -266,6 +286,7 @@ impl Picker {
             return;
         };
         p.unchoked = false;
+        p.focus = None;
         p.pipeline = window::Window::default();
         if p.require_replies {
             p.retired.extend(p.flights.values().map(Flight::receipt));
@@ -310,8 +331,14 @@ impl Picker {
                 .expect("selected piece");
             if count > 0 && piece.can_request() {
                 self.rewind |= self.ready.insert((count, index));
+                if piece.state() == State::Downloading {
+                    self.partial.insert((count, index));
+                } else {
+                    self.partial.remove(&(count, index));
+                }
             } else {
                 self.ready.remove(&(count, index));
+                self.partial.remove(&(count, index));
             }
         }
         if self.rewind {
@@ -320,6 +347,56 @@ impl Picker {
             }
             self.rewind = false;
         }
+    }
+
+    /// Break ties without changing the rarity cursor. Keep a sender on a
+    /// contiguous run, and give new senders different starting points.
+    /// Limit speculative searches on fragmented bitfields. The original
+    /// rank is always usable, even if everyone must share the last piece.
+    fn prefer(&self, id: usize, first: Rank) -> Rank {
+        let p = &self.peers[&id];
+        let (count, start) = first;
+        if let Some(i) = p.focus
+            && self.partial.contains(&(count, i))
+        {
+            return (count, i);
+        }
+        let available = |i: u32| p.have[i as usize];
+        let end = (count, u32::MAX);
+        const LOOKAHEAD: usize = 32;
+        for &rank @ (_, i) in self.partial.range(first..=end).take(LOOKAHEAD) {
+            if available(i) && !self.peers.values().any(|other| other.focus == Some(i)) {
+                return rank;
+            }
+        }
+        if count == 1 || self.ready.len() == 1 {
+            return first;
+        }
+        let fresh = |rank: &Rank| available(rank.1) && !self.partial.contains(rank);
+        if let Some(next) = p.focus.and_then(|i| i.checked_add(1)) {
+            let neighbor = (count, next);
+            if self.ready.contains(&neighbor) && fresh(&neighbor) {
+                return neighbor;
+            }
+        }
+        // Reverse the bits of the number of existing runs to spread new
+        // ones across the interval (0, 1/2, 1/4, 3/4, ...). Seek directly
+        // into the tree, never scan a whole torrent to find a better tie.
+        let runs = self
+            .peers
+            .values()
+            .filter(|other| other.focus.is_some())
+            .count() as u32;
+        let last = self.ready.range(first..=end).next_back().unwrap().1;
+        let width = u64::from(last - start) + 1;
+        let split = start + ((width * u64::from(runs.reverse_bits())) >> 32) as u32;
+        self.ready
+            .range((count, split)..=end)
+            .chain(self.ready.range(first..(count, split)))
+            .take(LOOKAHEAD)
+            .copied()
+            .find(fresh)
+            .unwrap_or(first)
     }
 
     /// Reserve a block, rarest available piece first. The cursor saves
@@ -332,13 +409,18 @@ impl Picker {
         }
         let deadline = now_ms.saturating_add(timeout_ms);
         let rank = p.next_rank(&self.ready);
-        let (ticket, other) = if let Some(rank @ (_, index)) = rank {
+        let (ticket, other) = if let Some(first) = rank {
+            let rank @ (_, index) = self.prefer(peer, first);
+            self.peers.get_mut(&peer)?.focus = Some(index);
             let piece = self.pieces[index as usize]
                 .as_mut()
                 .expect("selected piece");
             let ticket = piece.request(peer as u64, deadline).expect("ready piece");
             if !piece.can_request() {
                 self.ready.remove(&rank);
+                self.partial.remove(&rank);
+            } else {
+                self.partial.insert(rank);
             }
             self.outstanding += 1;
             (ticket, None)
@@ -430,6 +512,7 @@ impl Picker {
             && (p.flights.contains_key(&block) || p.retired.contains_key(&block))
         {
             p.buffer_wait = Some((block, now_ms));
+            self.buffer_waits = self.buffer_waits.saturating_add(1);
         }
     }
 
@@ -482,12 +565,15 @@ impl Picker {
         self.outstanding -= 1;
         let piece = self.pieces[block.index as usize].as_mut()?;
         let winner = piece.receive_from(f.ticket, block, peer as u64)?;
-        if block.len == BLOCK_SIZE
-            && let Some(now) = now_ms
-        {
-            self.peers
-                .get_mut(&peer)?
-                .delivered(now, now.saturating_sub(f.sent));
+        if let Some(now) = now_ms {
+            let p = self.peers.get_mut(&peer)?;
+            p.last_reply_ms = Some(now);
+            if block.len == BLOCK_SIZE {
+                let elapsed = now.saturating_sub(f.sent);
+                self.replies = self.replies.saturating_add(1);
+                self.reply_time_ms = self.reply_time_ms.saturating_add(elapsed);
+                p.delivered(now, elapsed);
+            }
         }
         Some((winner, f.other))
     }
@@ -505,6 +591,41 @@ impl Picker {
 
     pub fn in_flight(&self, peer: usize) -> usize {
         self.peers.get(&peer).map_or(0, |p| p.flights.len())
+    }
+
+    pub(crate) fn totals(&self) -> RequestActivity {
+        RequestActivity {
+            full_replies: self.replies,
+            reply_time_ms: self.reply_time_ms,
+            buffer_waits: self.buffer_waits,
+            ..Default::default()
+        }
+    }
+
+    // Sample on the slow reporting tick, never enumerate all requests on
+    // each received block. Endgame copies count towards only one piece.
+    pub(crate) fn activity(&self, now: u64, pending: usize) -> RequestActivity {
+        let mut sample = RequestActivity {
+            disk_jobs: pending as u32,
+            ..self.totals()
+        };
+        let mut pieces = HashSet::new();
+        for p in self.peers.values() {
+            sample.unchoked_peers += u32::from(p.unchoked);
+            sample.buffer_wait_peers += u32::from(p.buffer_wait.is_some());
+            sample.recent_senders += u32::from(
+                p.last_reply_ms
+                    .is_some_and(|t| now.saturating_sub(t) < 5000),
+            );
+            if !p.flights.is_empty() {
+                sample.requesting_peers += 1;
+                sample.reqq_full_peers +=
+                    u32::from(p.request_limit.is_some_and(|l| p.flights.len() >= l));
+                pieces.extend(p.flights.keys().map(|b| b.index));
+            }
+        }
+        sample.pieces_in_flight = pieces.len() as u32;
+        sample
     }
 
     /// No implicit reassignment. Disconnect these peers before scheduling
@@ -526,6 +647,7 @@ impl Picker {
         self.stopped = true;
         self.peers.clear();
         self.ready.clear();
+        self.partial.clear();
         self.dirty.clear();
         self.outstanding = 0;
         for piece in self.pieces.iter_mut().flatten() {
@@ -546,6 +668,42 @@ mod tests {
             picker.unchoke(id);
         }
         picker
+    }
+
+    #[test]
+    fn activity_distinguishes_unchoked_senders_reqq_and_buffer_waits() {
+        let mut p = connected(8 * BLOCK_SIZE);
+        p.unchoke(2);
+        p.request_limit(0, 1);
+        let b = p.next(0, 5, 1000).unwrap();
+        let other = p.next(1, 10, 1000).unwrap();
+        let first = p.activity(20, 2);
+        assert_eq!(first.unchoked_peers, 3);
+        assert_eq!(first.requesting_peers, 2);
+        assert_eq!(first.reqq_full_peers, 1);
+        assert_eq!(first.pieces_in_flight, 1);
+        assert_eq!(first.disk_jobs, 2);
+        assert_eq!(first.recent_senders, 0);
+        assert_eq!(first.full_replies, 0);
+        p.begin_buffer_wait(0, b, 25);
+        assert_eq!(p.activity(30, 0).buffer_wait_peers, 1);
+        p.accept_at(1, other, Some(50)).unwrap();
+        p.accept_at(0, b, Some(325)).unwrap();
+        let second = p.activity(400, 0);
+        assert_eq!(second.buffer_waits, 1);
+        assert_eq!(second.buffer_wait_peers, 0);
+        assert_eq!((second.full_replies, second.reply_time_ms), (2, 60));
+        assert_eq!(second.recent_senders, 2);
+        assert_eq!(second.pieces_in_flight, 0);
+        p.disconnect(1);
+        let third = p.activity(500, 0);
+        assert_eq!(third.recent_senders, 1);
+        assert_eq!((third.full_replies, third.reply_time_ms), (2, 60));
+        assert_eq!(third.buffer_waits, 1);
+        assert_eq!(p.activity(5325, 0).recent_senders, 0);
+        let totals = p.totals();
+        assert_eq!(totals.unchoked_peers, 0);
+        assert_eq!(totals.buffer_waits, 1);
     }
 
     #[test]

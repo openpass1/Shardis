@@ -33,10 +33,11 @@ $database = Join-Path $homeDir 'queue.sqlite'
 $first = Join-Path $temp 'Первый файл.torrent'
 $second = Join-Path $temp 'Второй файл.TORRENT'
 
-function Invoke-Installer($Path, $Options) {
+function Invoke-Installer($Path, $Options, $ExpectedExit = 0) {
     Write-Output "Running $(Split-Path -Leaf $Path)"
     $proc = Start-Process -FilePath $Path -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $Options" -PassThru
-    if (!$proc.WaitForExit(60000) -or $proc.ExitCode -ne 0) { throw 'Setup or uninstall failed or stalled' }
+    if (!$proc.WaitForExit(60000)) { throw 'Setup or uninstall stalled' }
+    if ($proc.ExitCode -ne $ExpectedExit) { throw "Setup exited with $($proc.ExitCode), expected $ExpectedExit" }
 }
 
 function Assert-Registration([bool]$Enabled) {
@@ -85,6 +86,7 @@ public static class ShardisShell {
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out int code);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, int message, IntPtr key, IntPtr data);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     public static int Open(string path, string handler, bool forwarded) {
         // CLASSNAME | NOCLOSEPROCESS | NOASYNC | FLAG_NO_UI
         var info = new ExecuteInfo { size = Marshal.SizeOf<ExecuteInfo>(), mask = 0x541,
@@ -130,7 +132,7 @@ with sqlite3.connect(db) as con:
         CREATE TABLE queue(position INTEGER PRIMARY KEY, job TEXT);
         PRAGMA user_version=1;
     """)
-    settings = dict(engine="Shardis", auto_start=False, minimize_to_tray=False, check_updates=False, default_directory=folder)
+    settings = dict(engine="Shardis", auto_start=False, minimize_to_tray=True, check_updates=False, default_directory=folder)
     con.execute("INSERT INTO profile VALUES(1,0,?)", (json.dumps(settings),))
 for i, path in enumerate(samples):
     digest = hashlib.sha1(bytes([i])).digest()
@@ -163,11 +165,69 @@ if ($forwarder -eq $app.Id) { throw 'Expected a separate forwarding process' }
 Wait-ShardisTitle $app 'Добавить торрент — Shardis'
 [ShardisShell]::Escape($app.MainWindowHandle)
 Wait-ShardisTitle $app 'Shardis'
-if (!$app.CloseMainWindow() -or !$app.WaitForExit(30000) -or $app.ExitCode -ne 0) {
-    throw 'Client did not exit cleanly'
-}
 Write-Output 'Shell previews passed for cold launch and forwarding to the same window'
 
+# Track the specific document window. Process.MainWindowHandle can select
+# another top-level window after a close and is not a visibility test.
+$window = $app.MainWindowHandle
+if (![ShardisShell]::IsWindowVisible($window)) { throw 'Expected a visible document window' }
+if (!$app.CloseMainWindow()) { throw 'Cannot close the primary window' }
+$clock = [Diagnostics.Stopwatch]::StartNew()
+do {
+    Start-Sleep -Milliseconds 100
+    $app.Refresh()
+    if ($app.HasExited) { throw 'Closing the window should have kept Shardis in the tray' }
+    if ($clock.Elapsed.TotalSeconds -gt 15) { throw 'Window did not hide in the tray' }
+} while ([ShardisShell]::IsWindowVisible($window))
+Write-Output 'The document window is hidden and the tray process is still running'
+
+# Inno exit 7 means PrepareToInstall refused before modifying the installation.
+# A different installation with a locked image must never close this process.
+$other = New-Item -ItemType Directory -Path (Join-Path $temp 'Other')
+$locked = [IO.File]::Open((Join-Path $other.FullName 'shardis.exe'), 'CreateNew', 'ReadWrite', 'Read')
+try {
+    Invoke-Installer $setup[0].FullName ('/DIR="' + $other.FullName + '" /MERGETASKS="!torrent"') 7
+} finally {
+    $locked.Dispose()
+}
+Assert-Registration $true
+if ($app.HasExited) { throw 'Setup closed a different installation' }
+
+# Model a legacy client without a matching exit event, while the actual tray
+# process keeps the executable mapped. Restore the disposable session afterwards.
+$endpoint = Join-Path $homeDir 'open.session'
+$session = [IO.File]::ReadAllBytes($endpoint)
+if ($session.Length -ne 48) { throw 'Unexpected size of the test session' }
+$exeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($exe)))
+$sessionHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($session))
+$eventName = 'Local\Shardis.Setup.' + $exeHash.ToLowerInvariant() + '.' + $sessionHash.ToLowerInvariant()
+$eventHandle = $null
+if (![Threading.EventWaitHandle]::TryOpenExisting($eventName, [ref]$eventHandle)) {
+    throw 'The installed tray client has no setup event for this executable and profile'
+}
+$eventHandle.Dispose()
+Write-Output 'Verified the setup event for the installed Unicode path and the current session'
+try {
+    [IO.File]::WriteAllBytes($endpoint, [byte[]]::new(48))
+    Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"') 7
+} finally {
+    [IO.File]::WriteAllBytes($endpoint, $session)
+}
+Write-Output 'Legacy session refused replacement. Testing /NOCLOSEAPPLICATIONS'
+Invoke-Installer $setup[0].FullName ($destination + '/NOCLOSEAPPLICATIONS /MERGETASKS="!torrent"') 7
+Assert-Registration $true
+if ($app.HasExited) { throw 'Setup closed a client without a matching session or permission' }
+
+Write-Output 'Requesting normal exit and upgrade of the hidden client'
+Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"')
+if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Tray client did not exit cleanly for setup' }
+Assert-Registration $false
+if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/shardis.exe).Hash) { throw 'Upgrade changed the binary' }
+Write-Output 'Upgrade gracefully closed the installed tray client and respected incompatible sessions'
+
+# Reinstall and restore the handler before testing its removal on uninstall.
+Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
+Assert-Registration $true
 $before = (Get-FileHash $database).Hash
 Invoke-Installer "$appDir\unins000.exe" ''
 Assert-Registration $false
