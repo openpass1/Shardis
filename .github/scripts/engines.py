@@ -86,13 +86,13 @@ def prepare(root, rq=None, lt=None, sha512=None):
     match = re.search(r'REPO arvidn/libtorrent\s+REF "v\$\{VERSION\}"\s+SHA512 ([0-9a-f]{128})\s*\)', files[PORT])
     if not match:
         raise ValueError("Check the pinned source and SHA512 for libtorrent")
-    if version(old_lt)[:2] != (2, 0) or version(old_rq)[0] != 9:
+    if version(old_lt)[:2] != (2, 1) or version(old_rq)[0] != 9:
         raise ValueError("Review the adapter before changing engine series")
     if (lt is None) != (sha512 is None):
         raise ValueError("Supply both --libtorrent and --sha512")
     if lt is not None:
-        if version(lt)[:2] != (2, 0) or version(lt) <= version(old_lt):
-            raise ValueError("Expected a newer libtorrent 2.0.x")
+        if version(lt)[:2] != (2, 1) or version(lt) <= version(old_lt):
+            raise ValueError("Expected a newer libtorrent 2.1.x")
         if not re.fullmatch("[0-9a-fA-F]{128}", sha512):
             raise ValueError("Expected a 128-digit SHA512")
         if sha512.lower() == match[1]:
@@ -120,7 +120,7 @@ def prepare(root, rq=None, lt=None, sha512=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--librqbit", help="new compatible 9.x.y version on crates.io")
-    parser.add_argument("--libtorrent", help="new 2.0.x version on arvidn/libtorrent")
+    parser.add_argument("--libtorrent", help="new 2.1.x version on arvidn/libtorrent")
     parser.add_argument("--sha512", help="reviewed vcpkg source digest for that tag")
     args = parser.parse_args()
     print(prepare(ROOT, args.librqbit, args.libtorrent, args.sha512))

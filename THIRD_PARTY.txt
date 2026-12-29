@@ -1,5 +1,5 @@
 Shardis · Компоненты передачи данных
-libtorrent-rasterbar 2.0.16
+libtorrent-rasterbar 2.1.3
 https://github.com/arvidn/libtorrent
 
 Copyright (c) 2003-2020, Arvid Norberg
@@ -111,7 +111,7 @@ applications, and to alter it and redistribute it freely, subject to the followi
 
 ------------------------------------------------------------------------------
 
-src/sha1.cpp include/libtorrent/sha1.hpp
+src/sha1.cpp include/libtorrent/aux_/sha1.hpp
 
 SHA-1 in C
 By Steve Reid <sreid@sea-to-sky.net>

@@ -16,6 +16,10 @@
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/torrent_status.hpp>
 #include <libtorrent/version.hpp>
+#include <libtorrent/load_torrent.hpp>
+#if LIBTORRENT_VERSION_NUM >= 20100 && TORRENT_USE_RTC
+#error Build the adapter and libtorrent with WebTorrent disabled
+#endif
 
 #include <algorithm>
 #include <array>
@@ -198,9 +202,21 @@ lt::tcp::endpoint endpoint(Endpoint const& input, bool local) {
 std::uint64_t prepare(Metadata const& request, lt::add_torrent_params& p, Shape& shape) {
     lt::load_torrent_limits limits;
     limits.max_buffer_size = 32 * 1024 * 1024;
-    p.ti = std::make_shared<lt::torrent_info>(
+#if LIBTORRENT_VERSION_NUM >= 20100
+    // Admission enforces 100. Keep the 2.0.16 ceiling for queued tasks.
+    limits.max_directory_depth = 101;
+#endif
+    auto parsed = lt::load_torrent_buffer(
         lt::span<char const>{request.metadata, static_cast<std::ptrdiff_t>(request.length)},
-        limits, lt::from_span);
+        limits);
+    // A standalone magnet-uri can parse successfully without an info dict.
+    if (!parsed.ti || !parsed.ti->is_valid() || (parsed.flags & lt::torrent_flags::i2p_torrent))
+        throw std::invalid_argument("Нужен файл .torrent с метаданными публичной раздачи v1");
+    // Allow only the layout and trackers. Do not copy web seed URLs
+    // or other per-torrent overrides from incoming metadata.
+    p.ti = std::move(parsed.ti);
+    p.trackers = std::move(parsed.trackers);
+    p.tracker_tiers = std::move(parsed.tracker_tiers);
     auto const& hashes = p.ti->info_hashes();
     if (p.ti->priv() || !hashes.has_v1() || hashes.has_v2())
         throw std::invalid_argument("Поддерживаются только публичные раздачи BitTorrent v1");
@@ -216,7 +232,11 @@ std::uint64_t prepare(Metadata const& request, lt::add_torrent_params& p, Shape&
 
     // Both parsers must agree on every ordinary file, including skipped
     // files. Padding has no corresponding user file or Rust file handle.
+#if LIBTORRENT_VERSION_NUM >= 20100
+    auto const& files = p.ti->layout();
+#else
     auto const& files = p.ti->files();
+#endif
     shape.num_files = static_cast<std::size_t>(files.num_files());
     shape.num_pieces = static_cast<std::size_t>(p.ti->num_pieces());
     p.file_priorities.resize(shape.num_files, lt::dont_download);
@@ -226,7 +246,7 @@ std::uint64_t prepare(Metadata const& request, lt::add_torrent_params& p, Shape&
         if (files.file_flags(id) & lt::file_storage::flag_symlink)
             throw std::invalid_argument("Символические ссылки не поддерживаются");
         if (files.pad_file_at(id)) continue;
-        if (i == request.num_files || request.files[i].index != static_cast<unsigned>(id)
+        if (i == request.num_files || request.files[i].index != static_cast<unsigned>(static_cast<int>(id))
                 || request.files[i].size != static_cast<std::uint64_t>(files.file_size(id)))
             throw std::invalid_argument("Не совпадает порядок или размер файлов");
         if (request.files[i].selected) {
@@ -246,11 +266,19 @@ std::unique_ptr<Transfer> add(Session& s, Request const& request, Shape& shape) 
     p.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
     // The library performs the initial hash check, then pauses atomically
     // before contacting peers. Only the Shardis queue may resume it.
-    p.flags |= lt::torrent_flags::stop_when_ready | lt::torrent_flags::duplicate_is_error
-            | lt::torrent_flags::override_web_seeds;
-    if (s.loopback)
-        p.flags |= lt::torrent_flags::override_trackers | lt::torrent_flags::disable_pex
-                | lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd;
+    p.flags |= lt::torrent_flags::stop_when_ready | lt::torrent_flags::duplicate_is_error;
+#if LIBTORRENT_VERSION_NUM < 20100
+    p.flags |= lt::torrent_flags::override_web_seeds;
+#endif
+    if (s.loopback) {
+        p.trackers.clear();
+        p.tracker_tiers.clear();
+#if LIBTORRENT_VERSION_NUM < 20100
+        p.flags |= lt::torrent_flags::override_trackers;
+#endif
+        p.flags |= lt::torrent_flags::disable_pex | lt::torrent_flags::disable_dht
+                | lt::torrent_flags::disable_lsd;
+    }
     p.save_path = (std::filesystem::current_path() /
                    ("shardis-storage-" + std::to_string(++s.next_id))).u8string();
     auto t = std::make_unique<Transfer>(s, p, size, request.callbacks);
@@ -388,9 +416,14 @@ int shardis_lt_peers(Transfer* t, void* context, PeerCallback append, Error* err
         t->handle.get_peer_info(peers);
         for (auto const& peer : peers) {
             if (peer.flags & (lt::peer_info::connecting | lt::peer_info::handshake)) continue;
-            auto const host = peer.ip.address().to_string();
-            auto const addr = (peer.ip.address().is_v6() ? "[" + host + "]" : host)
-                                  + ":" + std::to_string(peer.ip.port());
+#if LIBTORRENT_VERSION_NUM >= 20100
+            auto const remote = peer.remote_endpoint();
+#else
+            auto const& remote = peer.ip;
+#endif
+            auto const host = remote.address().to_string();
+            auto const addr = (remote.address().is_v6() ? "[" + host + "]" : host)
+                                  + ":" + std::to_string(remote.port());
             if (append(context, addr.data(), addr.size(), peer.client.data(), peer.client.size(),
                        peer.total_download, peer.total_upload) != 0)
                 throw std::runtime_error("failed to report peer");

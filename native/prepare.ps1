@@ -1,5 +1,5 @@
 # Run from a 64-bit PowerShell with Visual Studio C++ Build Tools installed.
-param([string] $Root = (Join-Path $env:TEMP 'shardis-native'))
+param([string] $Root = (Join-Path $env:TEMP 'shardis-native-2.1'))
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $vcpkg = Join-Path $Root 'vcpkg'
