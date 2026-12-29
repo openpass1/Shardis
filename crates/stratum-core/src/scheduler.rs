@@ -14,7 +14,7 @@ pub(crate) struct State {
 
 impl Entry {
     fn eligible(&self) -> bool {
-        !self.job.complete && self.job.intent == Intent::Enabled
+        !self.forced && !self.job.complete && self.job.intent == Intent::Enabled
     }
 
     fn due(&self, now: u64, smart: bool) -> bool {
@@ -87,6 +87,7 @@ impl State {
                         },
                     },
                     run: None,
+                    forced: false,
                 });
             }
             Input::ChangeFiles {
@@ -172,6 +173,7 @@ impl State {
                     return Err(Error::Invalid("repair file is outside the selection"));
                 }
                 entry.job.repair_file = file;
+                entry.forced = false;
                 entry.job.repair_downloaded = file.map(|_| 0);
                 entry.job.complete = false;
                 if file.is_none() {
@@ -182,6 +184,19 @@ impl State {
             Input::Stop(key) => {
                 let i = self.index(&key)?;
                 self.entries[i].job.intent = Intent::Stopped;
+            }
+            Input::SetForced { key, enabled } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                // A context menu can outlive a completion or an explicit
+                // stop request. Never revive a draining run or a seed.
+                if entry.job.complete || entry.run.is_some_and(|run| run.stopping) {
+                    return Ok(vec![]);
+                }
+                entry.forced = enabled;
+                if enabled {
+                    entry.job.intent = Intent::Enabled;
+                }
             }
             Input::Resume(key) => {
                 let i = self.index(&key)?;
@@ -350,8 +365,12 @@ impl State {
         let mut remaining = self.limit();
         let mut stopping_download = false;
         for (index, entry) in self.entries.iter_mut().enumerate() {
+            // Stop, failure and completion all end the exception, including
+            // transitions that leave a worker draining or switch to seeding.
+            entry.forced &= entry.job.intent == Intent::Enabled && !entry.job.complete;
             let wanted = match entry.job.intent {
                 Intent::Enabled if entry.job.complete => Some(Transfer::Seed),
+                Intent::Enabled if entry.forced => Some(Transfer::Download),
                 Intent::Enabled if remaining > 0 => {
                     remaining -= 1;
                     Some(Transfer::Download)

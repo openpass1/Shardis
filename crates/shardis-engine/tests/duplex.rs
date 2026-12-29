@@ -176,9 +176,11 @@ fn block(id: u8, index: u8) -> Vec<u8> {
 async fn open(peer: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
     let mut hello = [0; 68];
     peer.read_exact(&mut hello).await?;
+    assert_eq!(hello[25], 0x10);
     hello[48..].fill(42);
     peer.write_all(&hello).await?;
     assert_eq!(frame(peer).await?, [5, 0x80]);
+    assert_eq!(frame(peer).await?, b"\x14\0d1:mde4:reqqi2048ee");
     assert_eq!(frame(peer).await?, [2]);
     send(peer, &[5, 0x60]).await?;
     Ok(())
@@ -581,19 +583,27 @@ async fn accepted_socket_receives_blocks_during_return_pacing_and_retires_intere
         });
         let mut hello = [0; 68];
         hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
+        hello[25] = 0x10;
         hello[28..48].copy_from_slice(&torrent(false)?.hash);
         hello[48..].fill(42);
         peer.write_all(&hello).await?;
         peer.read_exact(&mut hello).await?;
+        assert_eq!(hello[25], 0x10);
         assert_eq!(frame(&mut peer).await?, [5, 0x80]);
+        assert_eq!(frame(&mut peer).await?, b"\x14\0d1:mde4:reqqi2048ee");
+        send(&mut peer, b"\x14\0d1:mde4:reqqi1ee").await?;
         send(&mut peer, &[5, 0x60]).await?;
         assert_eq!(frame(&mut peer).await?, [2]);
         send(&mut peer, &[1]).await?;
-        let mut requests = [frame(&mut peer).await?, frame(&mut peer).await?];
-        requests.sort();
-        assert_eq!(requests, [block(6, 1), block(6, 2)]);
+        let first = frame(&mut peer).await?;
+        // While the single slot is occupied our interest must be served
+        // without another request. A larger reqq then unlocks the second one.
         send(&mut peer, &[2]).await?;
         assert_eq!(frame(&mut peer).await?, [1]);
+        send(&mut peer, b"\x14\0d4:reqqi4ee").await?;
+        let mut requests = [first, frame(&mut peer).await?];
+        requests.sort();
+        assert_eq!(requests, [block(6, 1), block(6, 2)]);
         send(&mut peer, &block(6, 0)).await?;
         host.waiting.notified().await;
         send(&mut peer, &block(7, 1)).await?;

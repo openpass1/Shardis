@@ -1,7 +1,8 @@
 //! Application-level pipelining, independent of the TCP/µTP receive window.
-//! Only completed, useful 16 KiB responses clock the controller. No payload
+//! Each 16 KiB of accepted data clocks the controller. No payload
 //! buffers are reserved by sending a request.
 use super::{BASE_REQUESTS, MAX_REQUESTS, WINDOW};
+use crate::pieces::BLOCK_SIZE;
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -12,10 +13,28 @@ pub(super) struct Window {
     // First late response and minimum latency since, for route changes.
     delayed: Option<(u64, u64)>,
     jitter: Jitter,
+    short_bytes: u32,
+    short_time: u128,
+    turnaround: Option<Turnaround>,
     sample_start: u64,
     replies: u64,
     target: usize,
     previous: usize,
+}
+
+// Estimate the usual response time independently from the minimum used
+// for throughput. A peer with consistently high latency is not stalled.
+struct Turnaround {
+    mean: u64,
+    deviation: u64,
+}
+
+impl Turnaround {
+    fn update(&mut self, ms: u64) {
+        let difference = self.mean.abs_diff(ms);
+        self.deviation = self.deviation.saturating_mul(3).saturating_add(difference) / 4;
+        self.mean = self.mean.saturating_mul(7).saturating_add(ms) / 8;
+    }
 }
 
 // A fast train following a gap is different from a sender serializing
@@ -55,6 +74,44 @@ impl Jitter {
 }
 
 impl Window {
+    pub(super) fn backup_delay(&self, large: bool) -> u64 {
+        let floor = if large { 750 } else { super::ENDGAME_DELAY_MS };
+        let Some(t) = &self.turnaround else {
+            return floor;
+        };
+        let slack = t.deviation.saturating_mul(4).max(50);
+        t.mean.saturating_add(slack).max(floor)
+    }
+
+    // Short tails (notably one per small v2 file) may never deliver a
+    // full block. Accumulate useful bytes only, with a byte-weighted
+    // turnaround for each 16 KiB credit. Carry any remainder exactly.
+    pub(super) fn accepted(&mut self, now: u64, elapsed: u64, len: u32) {
+        debug_assert!((1..=BLOCK_SIZE).contains(&len));
+        match &mut self.turnaround {
+            Some(t) => t.update(elapsed),
+            None => {
+                self.turnaround = Some(Turnaround {
+                    mean: elapsed,
+                    deviation: elapsed / 2,
+                })
+            }
+        }
+        if len == BLOCK_SIZE {
+            self.delivered(now, elapsed);
+            return;
+        }
+        let take = len.min(BLOCK_SIZE - self.short_bytes);
+        self.short_time += u128::from(elapsed) * u128::from(take);
+        self.short_bytes += take;
+        if self.short_bytes == BLOCK_SIZE {
+            let mean = (self.short_time / u128::from(BLOCK_SIZE)) as u64;
+            self.short_bytes = len - take;
+            self.short_time = u128::from(elapsed) * u128::from(self.short_bytes);
+            self.delivered(now, mean);
+        }
+    }
+
     pub(super) fn slots(&self) -> usize {
         WINDOW + self.extra
     }
@@ -125,6 +182,22 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_credits_preserve_exact_remainders_and_weight_latency_by_bytes() {
+        let mut w = Window::default();
+        w.accepted(100, 100, BLOCK_SIZE / 4);
+        assert_eq!(w.slots(), WINDOW);
+        w.accepted(200, 200, BLOCK_SIZE - 1);
+        assert_eq!(w.baseline_ms, Some(175));
+        assert_eq!(w.slots(), WINDOW + 1);
+        assert_eq!(w.short_bytes, BLOCK_SIZE / 4 - 1);
+        w.accepted(300, 100, BLOCK_SIZE * 3 / 4);
+        assert_eq!(w.slots(), WINDOW + 1);
+        w.accepted(301, 100, 1);
+        assert_eq!(w.slots(), WINDOW + 2);
+        assert_eq!((w.short_bytes, w.short_time), (0, 0));
+    }
 
     #[test]
     fn slow_and_fast_streams_with_the_same_latency_earn_different_limits() {

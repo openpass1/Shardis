@@ -25,6 +25,13 @@ fn run(q: &Queue, key: &str) -> RunId {
     entry(q, key).run_id().unwrap()
 }
 
+fn force(key: &str, enabled: bool) -> stratum_core::Input {
+    SetForced {
+        key: key.into(),
+        enabled,
+    }
+}
+
 fn limit(n: u32) -> stratum_core::Input {
     Configure(Settings {
         max_downloads: NonZeroU32::new(n),
@@ -44,6 +51,124 @@ fn started(effects: &[Effect]) -> Vec<&str> {
             other => panic!("expected a download, got {other:?}"),
         })
         .collect()
+}
+
+#[test]
+fn forced_downloads_leave_regular_slots_order_and_settings_intact() {
+    let mut q = queue(&["a", "b", "c", "d"]);
+    let a = run(&q, "a");
+    let settings = q.settings().clone();
+    assert_eq!(started(&q.apply(1, force("c", true)).unwrap()), ["c"]);
+    let c = run(&q, "c");
+    assert!(entry(&q, "c").forced());
+    assert_eq!(entry(&q, "b").status(), Status::Queued);
+    assert!(q.apply(2, force("c", true)).unwrap().is_empty());
+    assert!(
+        q.apply(3, Move("c".into(), Direction::Up))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Taking an active download out of the regular queue releases its
+    // slot without interrupting either worker.
+    assert_eq!(started(&q.apply(4, force("a", true)).unwrap()), ["b"]);
+    assert_eq!(run(&q, "a"), a);
+    assert_eq!(run(&q, "c"), c);
+    assert_eq!(entry(&q, "d").status(), Status::Queued);
+    assert_eq!(q.settings(), &settings);
+    assert_eq!(
+        q.entries()
+            .iter()
+            .map(|e| e.torrent().key.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c", "d"]
+    );
+    assert!(
+        q.apply(5, Report(c, Completed { downloaded: 100 }))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(q.apply(6, force("c", true)).unwrap().is_empty());
+    assert_eq!(entry(&q, "c").status(), Status::Seeding);
+    assert!(!entry(&q, "c").forced());
+    assert_eq!(started(&q.apply(7, limit(2)).unwrap()), ["d"]);
+    assert_eq!(run(&q, "a"), a);
+}
+
+#[test]
+fn returning_to_the_queue_drains_writes_and_ignores_stale_commands_and_reports() {
+    let mut q = queue(&["a", "b", "c"]);
+    let a = run(&q, "a");
+    q.apply(0, force("b", true)).unwrap();
+    let b = run(&q, "b");
+    assert_eq!(
+        q.apply(1, force("b", false)).unwrap(),
+        [Effect::Stop { run: b }]
+    );
+    assert!(!entry(&q, "b").forced());
+    assert!(q.apply(2, force("b", true)).unwrap().is_empty());
+    assert!(q.apply(3, force("c", true)).unwrap().is_empty());
+    assert_eq!(entry(&q, "c").status(), Status::Queued);
+    assert_eq!(
+        started(
+            &q.apply(
+                4,
+                Report(
+                    b,
+                    Interrupted {
+                        downloaded: 85,
+                        failure: None
+                    }
+                )
+            )
+            .unwrap()
+        ),
+        ["c"]
+    );
+    assert_eq!(entry(&q, "b").status(), Status::Queued);
+    assert_eq!(entry(&q, "b").downloaded(), 85);
+    assert_eq!(started(&q.apply(5, force("b", true)).unwrap()), ["b"]);
+    let new_b = run(&q, "b");
+    assert!(
+        q.apply(6, Report(b, Failed("late".into())))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(entry(&q, "b").forced());
+    assert_eq!(
+        q.apply(7, Stop("b".into())).unwrap(),
+        [Effect::Stop { run: new_b }]
+    );
+    assert!(!entry(&q, "b").forced());
+    assert!(q.apply(8, Report(new_b, Stopped)).unwrap().is_empty());
+    assert_eq!(entry(&q, "b").status(), Status::Stopped);
+    assert!(q.apply(9, Resume("b".into())).unwrap().is_empty());
+    assert_eq!(entry(&q, "b").status(), Status::Queued);
+    assert_eq!(run(&q, "a"), a);
+}
+
+#[test]
+fn forced_downloads_neither_trigger_nor_take_part_in_idle_rotation() {
+    let mut q = queue(&["a", "b"]);
+    let a = run(&q, "a");
+    q.apply(0, Stop("b".into())).unwrap();
+    q.apply(0, force("b", true)).unwrap();
+    let b = run(&q, "b");
+    assert!(q.apply(120, Tick).unwrap().is_empty());
+    q.apply(121, add("c")).unwrap();
+    assert_eq!(q.apply(122, Tick).unwrap(), [Effect::Stop { run: a }]);
+    assert_eq!(started(&q.apply(123, Report(a, Stopped)).unwrap()), ["c"]);
+    assert_eq!(entry(&q, "a").status(), Status::RetryAt(422));
+    assert_eq!(started(&q.apply(124, force("a", true)).unwrap()), ["a"]);
+    assert_eq!(run(&q, "b"), b);
+    assert!(
+        q.apply(125, Report(b, Failed("disk".into())))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!entry(&q, "b").forced());
+    assert!(matches!(entry(&q, "b").status(), Status::Failed("disk")));
+    assert_eq!(entry(&q, "c").status(), Status::Downloading);
 }
 
 #[test]

@@ -281,11 +281,13 @@ impl View {
     fn snapshot(&mut self, engine: &Engine, sample: bool) -> Snapshot {
         let s = engine.queue.settings();
         let mut counts = vec![0; 6];
+        let mut forced_downloads = 0;
         let (mut down, mut up) = (0, 0);
         let mut rows = vec![];
         let entries = engine.queue.entries();
-        let eligible =
-            |e: &&stratum_core::Entry| matches!(e.status(), Status::Downloading | Status::Queued);
+        let eligible = |e: &&stratum_core::Entry| {
+            !e.forced() && matches!(e.status(), Status::Downloading | Status::Queued)
+        };
         let first = entries.iter().find(eligible).map(|e| &e.torrent().key);
         let last = entries.iter().rfind(eligible).map(|e| &e.torrent().key);
         for (index, entry) in entries.iter().enumerate() {
@@ -309,6 +311,10 @@ impl View {
             down += d;
             up += u;
             let (state, label) = match status {
+                Status::Downloading if entry.forced() => {
+                    forced_downloads += 1;
+                    (1, "Вне очереди")
+                }
                 Status::Downloading => (1, "Загрузка"),
                 Status::Queued => (2, "В очереди"),
                 Status::RetryAt(_) => (2, "Ожидание"),
@@ -361,6 +367,7 @@ impl View {
                 _ if entry.complete() && audit.is_some() => {
                     "Проверено · все выбранные файлы совпадают".into()
                 }
+                Status::Queued if entry.forced() => "Ожидает остановки предыдущей загрузки".into(),
                 Status::Queued => "Ожидает свободного места в очереди".into(),
                 Status::Downloading
                     if connected == 0
@@ -378,6 +385,9 @@ impl View {
                     bytes(n.min(size)),
                     bytes(size)
                 ));
+            }
+            if entry.forced() {
+                note.insert_str(0, "Принудительная загрузка · ");
             }
             let progress = if total > 0 {
                 stored as f64 / total as f64
@@ -452,6 +462,11 @@ impl View {
                             status,
                             Status::Stopped | Status::RetryAt(_) | Status::Failed(_)
                         ),
+                    forced: entry.forced(),
+                    can_force: !auditing
+                        && !entry.complete()
+                        && status != Status::Stopping
+                        && (entry.forced() || (!missing && !mismatch)),
                     stop: auditing
                         || matches!(
                             status,
@@ -649,7 +664,14 @@ impl View {
         } else {
             ""
         };
-        let summary = format!("{hint}Активных загрузок   {} из {limit}", counts[1]);
+        let summary = if forced_downloads == 0 {
+            format!("{hint}Активных загрузок   {} из {limit}", counts[1])
+        } else {
+            format!(
+                "Загрузки   {} из {limit} + {forced_downloads} вне лимита",
+                counts[1] - forced_downloads
+            )
+        };
         Snapshot {
             rows,
             current,
@@ -749,6 +771,61 @@ fn active_and_estimated_counts_are_distinct() {
     assert_eq!(member_count(Some(0), Some(0)).as_str(), "0 (0)");
     assert_eq!(member_count(Some(2), None).as_str(), "2 (—)");
     assert_eq!(member_count(None, None).as_str(), "—");
+}
+
+#[tokio::test]
+async fn forced_download_is_visible_and_counted_separately_across_filters() -> Result<()> {
+    use stratum_core::{Input, Queue, Report, Torrent};
+
+    let profile = tempfile::tempdir()?;
+    let mut q = Queue::open(":memory:")?;
+    q.apply(
+        0,
+        Input::Configure(Settings {
+            engine: EngineKind::Shardis,
+            ..Default::default()
+        }),
+    )?;
+    let mut engine = Engine::open(q, profile.path()).await?;
+    let mut view = View {
+        key: "second".into(),
+        ..Default::default()
+    };
+    for key in ["first", "second", "third"] {
+        engine
+            .queue
+            .apply(0, Input::Add(Torrent::new(key, format!("{key}.torrent"))))?;
+    }
+    let row = view.snapshot(&engine, false).current;
+    assert!(row.can_force && !row.forced && row.raise && row.lower);
+    engine.queue.apply(
+        1,
+        Input::SetForced {
+            key: "second".into(),
+            enabled: true,
+        },
+    )?;
+    let snap = view.snapshot(&engine, false);
+    let row = snap.current;
+    assert_eq!(snap.counts, [3, 2, 1, 0, 0, 0]);
+    assert_eq!(row.status, "Вне очереди");
+    assert!(row.forced && row.stop && row.can_force && !row.raise && !row.lower);
+    assert!(row.note.starts_with("Принудительная загрузка"));
+    view.filter = 2;
+    let queued = view.snapshot(&engine, false);
+    assert_eq!(queued.rows.len(), 1);
+    assert_eq!(queued.current.key, "third");
+    assert_eq!(queued.summary, "Загрузки   1 из 1 + 1 вне лимита");
+
+    let run = engine.queue.entries()[1].run_id().unwrap();
+    engine
+        .queue
+        .apply(2, Input::Report(run, Report::Completed { downloaded: 200 }))?;
+    view.filter = 3;
+    let seed = view.snapshot(&engine, false);
+    assert!(!seed.current.forced && !seed.current.can_force);
+    assert_eq!(seed.summary, "Активных загрузок   1 из 1");
+    Ok(())
 }
 
 #[test]

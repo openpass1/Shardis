@@ -18,6 +18,35 @@ fn order(q: &Queue) -> Vec<&str> {
 }
 
 #[test]
+fn restart_restores_progress_but_drops_the_temporary_download_exception() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("force.sqlite");
+    let mut q = Queue::open(&path).unwrap();
+    q.apply(0, add("first")).unwrap();
+    q.apply(0, add("second")).unwrap();
+    q.apply(
+        1,
+        SetForced {
+            key: "second".into(),
+            enabled: true,
+        },
+    )
+    .unwrap();
+    let run = q.entries()[1].run_id().unwrap();
+    q.apply(2, Report(run, Progress { downloaded: 82 }))
+        .unwrap();
+    drop(q);
+
+    let mut q = Queue::open(path).unwrap();
+    q.apply(3, Tick).unwrap();
+    assert_eq!(order(&q), ["first", "second"]);
+    assert_eq!(q.entries()[0].status(), Status::Downloading);
+    assert_eq!(q.entries()[1].status(), Status::Queued);
+    assert_eq!(q.entries()[1].downloaded(), 82);
+    assert!(!q.entries()[1].forced());
+}
+
+#[test]
 fn restores_five_tasks_with_priority_selection_stops_preferences_and_fresh_runs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Очередь.sqlite");

@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use shardis::{
-    engine::{Engine, Phase, Snapshot, Sources},
+    engine::{Engine, Phase, Snapshot, Sources, TickMicros},
     update,
 };
 use stratum_core::{EngineKind, Entry, Status};
@@ -40,6 +40,8 @@ struct Sample {
     event: &'static str,
     elapsed_ms: u128,
     operation_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tick_us: Option<TickMicros>,
     error: bool,
     missed: u64,
     process: process::Process,
@@ -55,6 +57,7 @@ struct Sample {
 struct Transfer {
     id: u64,
     state: &'static str,
+    forced: bool,
     progress_bytes: u64,
     repair: bool,
     complete: bool,
@@ -200,6 +203,7 @@ impl Ids {
                 rows.push(Transfer {
                     id,
                     state,
+                    forced: e.forced(),
                     progress_bytes: e.transfer_downloaded(),
                     repair: e.repair_file().is_some(),
                     complete: e.complete(),
@@ -287,6 +291,7 @@ impl Recorder {
         event: &'static str,
         duration: Duration,
         error: bool,
+        tick_us: Option<TickMicros>,
     ) {
         if event == "tick"
             && !error
@@ -316,6 +321,7 @@ impl Recorder {
             event,
             elapsed_ms: self.started.elapsed().as_millis(),
             operation_ms: duration.as_millis(),
+            tick_us,
             error,
             missed: std::mem::take(&mut self.missed),
             process: process::read(),

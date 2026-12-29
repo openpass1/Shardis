@@ -438,6 +438,11 @@ impl<'a> Incoming<'a> {
         if let Some(rx) = &mut self.join
             && let Ok(feed) = rx.try_recv()
         {
+            // Apply early BEP 10 hints before the scheduler can issue the
+            // first request, including when the peer already unchoked us.
+            if let Some(limit) = peer.take_request_limit() {
+                feed.post(peer, Event::RequestLimit(limit))?;
+            }
             feed.post(peer, Event::Bitfield(peer.have.clone()))?;
             if !peer.choked {
                 feed.post(peer, Event::Unchoke)?;
@@ -549,6 +554,9 @@ impl<'a> Incoming<'a> {
         let Some(feed) = &self.feed else {
             return Ok(false);
         };
+        if let Some(limit) = peer.take_request_limit() {
+            feed.post(peer, Event::RequestLimit(limit))?;
+        }
         let event = match frame {
             Wire::Choke => Event::Choke,
             Wire::Unchoke => Event::Unchoke,
@@ -572,6 +580,78 @@ impl<'a> Incoming<'a> {
         feed.post(peer, event)?;
         Ok(true)
     }
+}
+
+#[tokio::test]
+async fn accepted_socket_preserves_early_reqq_and_forwards_changes_without_pex() -> io::Result<()> {
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+    };
+
+    let network = Network::default();
+    let spec = super::V1::new([3; 20], 1, 16384, &[[1; 20]])?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let (socket, addr) = listener.accept()?;
+    let mut hello = codec::Geometry::from(&spec).handshake(Some([42; 20]))?;
+    hello[25] = 0x10;
+    client.write_all(&hello)?;
+    let mut peer = Connection::accept(socket, &spec, codec::IDLE, &network, None)?;
+    peer.advertise(&[false], true)?;
+    client.read_exact(&mut hello)?;
+    assert_eq!(hello[25], 0x10);
+    let expected = [
+        codec::bitfield(&[0]),
+        codec::extension(0, b"d1:mde4:reqqi2048ee"),
+    ]
+    .concat();
+    let mut response = vec![0; expected.len()];
+    client.read_exact(&mut response)?;
+    assert_eq!(response, expected);
+
+    let offers = Offers::default();
+    let mut link = Incoming::new(&offers, addr, &network);
+    let mut send =
+        |peer: &mut Connection, link: &mut Incoming<'_>, frame: &[u8]| -> io::Result<()> {
+            client.write_all(frame)?;
+            let mut buf = [0; 128];
+            let event = peer.receive(&mut buf)?;
+            link.receive(peer, &event, &[false], true)?;
+            Ok(())
+        };
+    send(
+        &mut peer,
+        &mut link,
+        &codec::extension(0, b"d1:md6:ut_pexi7ee4:reqqi128ee"),
+    )?;
+    // Neither a map update nor an unsolicited PEX packet can erase
+    // the hint while we wait for a useful bitfield and a scheduler slot.
+    send(&mut peer, &mut link, &codec::extension(0, b"d1:mdee"))?;
+    send(&mut peer, &mut link, &codec::extension(3, b"ignored"))?;
+    send(&mut peer, &mut link, &codec::bitfield(&[0x80]))?;
+    send(&mut peer, &mut link, &[0, 0, 0, 1, 1])?;
+    let (events, mut rx) = mpsc::channel(8);
+    let offer = offers.take().pop().unwrap();
+    let (work, _jobs) = mpsc::channel(1);
+    let (_commands, task) = offer.accept(7, &events, work.downgrade()).unwrap();
+    link.pump(&mut peer, true)?;
+    assert!(matches!(rx.try_recv(), Ok((7, Event::RequestLimit(128)))));
+    assert!(matches!(rx.try_recv(), Ok((7, Event::Bitfield(map))) if map == [true]));
+    assert!(matches!(rx.try_recv(), Ok((7, Event::Unchoke))));
+    for limit in [4, 128] {
+        let update = format!("d4:reqqi{limit}ee");
+        send(
+            &mut peer,
+            &mut link,
+            &codec::extension(0, update.as_bytes()),
+        )?;
+        assert!(matches!(rx.try_recv(), Ok((7, Event::RequestLimit(n))) if n == limit));
+    }
+    assert!(rx.is_empty());
+    task.abort();
+    Ok(())
 }
 
 #[test]

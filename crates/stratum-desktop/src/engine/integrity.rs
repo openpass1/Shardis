@@ -82,7 +82,7 @@ impl Integrity {
     pub(super) async fn before_command(&mut self, input: &Input) -> Result<()> {
         match input {
             Input::Stop(key) | Input::Forget(key) => self.stop_check(key).await,
-            Input::Resume(key) => {
+            Input::Resume(key) | Input::SetForced { key, enabled: true } => {
                 ensure!(
                     !self.checks.contains_key(key),
                     "Дождитесь окончания проверки"

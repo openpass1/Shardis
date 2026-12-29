@@ -14,7 +14,10 @@ use std::{
 use ring::rand::{SecureRandom, SystemRandom};
 
 use super::{BLOCK_SIZE, Block, V1, invalid};
-use crate::network::{Network, Scope};
+use crate::{
+    network::{Network, Scope},
+    pex,
+};
 
 pub(super) const HEADER: &[u8] = b"\x13BitTorrent protocol";
 pub(super) const IDLE: Duration = Duration::from_secs(10);
@@ -141,6 +144,7 @@ pub(super) struct Connection {
     frame_idle: Duration,
     pub(super) upload_poll: Option<Duration>,
     first: bool,
+    extensions: Option<pex::Receiver>,
     pub(super) choked: bool,
     pub(super) have: Vec<bool>,
 }
@@ -516,6 +520,7 @@ impl Connection {
                 IDLE
             },
             first: true,
+            extensions: None,
             choked: true,
             have: vec![false; meta.hashes.len()],
         };
@@ -532,6 +537,12 @@ impl Connection {
         };
         peer.geometry.negotiate(&hello, &remote, outgoing)?;
         if !outgoing {
+            // Accepted sockets can join the download scheduler, but never
+            // participate in peer discovery, even when outbound PEX is on.
+            if meta.private_scope.is_none() && remote[25] & pex::EXTENDED != 0 {
+                hello[25] |= pex::EXTENDED;
+                peer.extensions = Some(pex::Receiver::default());
+            }
             hello[27] &= !V2_UPGRADE;
             hello[28..48].copy_from_slice(&peer.geometry.info_hash);
             peer.write_all(&hello)?;
@@ -551,7 +562,7 @@ impl Connection {
         self.write_all(&have(index))
     }
 
-    pub(super) fn advertise(&mut self, have: &[bool]) -> io::Result<()> {
+    pub(super) fn advertise(&mut self, have: &[bool], duplex: bool) -> io::Result<()> {
         if have.len() != self.have.len() {
             return Err(invalid("wrong number of pieces in local bitfield"));
         }
@@ -561,7 +572,15 @@ impl Connection {
                 bitfield[index / 8] |= 0x80 >> (index % 8);
             }
         }
-        self.write_all(&frame(5, &[], &bitfield))
+        self.write_all(&frame(5, &[], &bitfield))?;
+        if self.extensions.is_some() {
+            self.write_all(&extension(0, pex::handshake(false, duplex).as_bytes()))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_request_limit(&mut self) -> Option<usize> {
+        self.extensions.as_mut()?.take_request_limit()
     }
 
     pub(super) fn unchoke(&mut self) -> io::Result<()> {
@@ -595,6 +614,13 @@ impl Connection {
             return Ok(Event::Closed);
         };
         let frame = &buffer[..len];
+        // BEP 10 can precede the initial bitfield. Do not spend its slot.
+        if let [20, data @ ..] = frame
+            && let Some(receiver) = &mut self.extensions
+        {
+            receiver.receive(data, tokio::time::Instant::now())?;
+            return Ok(Event::Control);
+        }
         let event = self.geometry.decode(&mut self.first, frame)?;
         match &event {
             Event::Choke => self.choked = true,

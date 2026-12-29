@@ -249,6 +249,7 @@ impl<V> RequestWithSpan<V> {
 
 pub(crate) enum ControlRequest {
     ConnectRequest(SocketAddr, ConnectToken, ConnectRequest),
+    RetrySyn(SocketAddr, ConnectToken),
     ConnectDropped(SocketAddr, ConnectToken),
 
     Shutdown(StreamRecvKey),
@@ -259,6 +260,9 @@ impl std::fmt::Debug for ControlRequest {
         match self {
             ControlRequest::ConnectRequest(socket_addr, token, _) => {
                 write!(f, "ConnectRequest({socket_addr}, {token})")
+            }
+            ControlRequest::RetrySyn(socket_addr, token) => {
+                write!(f, "RetrySyn({socket_addr}, {token})")
             }
             ControlRequest::ConnectDropped(socket_addr, token) => {
                 write!(f, "ConnectDropped({socket_addr}, {token})")
@@ -276,7 +280,8 @@ type ConnectToken = u64;
 struct Connecting {
     token: ConnectToken,
     connection_id: ConnectionId,
-    start: Instant,
+    // Karn's rule: a SYN-ACK after retransmission cannot be timed reliably.
+    first_syn: Option<Instant>,
     seq_nr: SeqNr,
     requester: ConnectRequest,
 }
@@ -488,77 +493,95 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
         self.next_connection_id
     }
 
-    // This would only block if the socket TX is full. It will block the dispatcher but it's a resonable tradeoff.
+    fn take_pending(&mut self, addr: SocketAddr, token: ConnectToken) -> Option<Connecting> {
+        let Entry::Occupied(mut entry) = self.connecting.entry(addr) else {
+            return None;
+        };
+        let request = entry.get_mut().pop_by_token(token)?;
+        if entry.get().is_empty() {
+            entry.remove();
+        }
+        Some(request)
+    }
+
     #[tracing::instrument(level = "trace", skip(self))]
     async fn on_control(&mut self, msg: ControlRequest) {
-        match msg {
+        let (addr, mut request) = match msg {
             ControlRequest::ConnectRequest(addr, token, sender) => {
-                if self.outgoing_full(true) {
+                if self.outgoing_full(true)
+                    || self
+                        .connecting
+                        .get(&addr)
+                        .is_some_and(|p| p.len >= MAX_CONNECTING_PER_ADDR)
+                {
                     debug!(?addr, "too many connections, dropping connect request");
                     let _ = sender.tx.send(Err(Error::TooManyActiveConnections));
                     return;
                 }
-                let conn_id = self.get_next_free_conn_id(addr);
-                let header = UtpHeader {
-                    htype: Type::ST_SYN,
-                    connection_id: conn_id,
-                    timestamp_microseconds: (self.env.now() - self.socket.created).as_millis()
-                        as u32,
-                    timestamp_difference_microseconds: 0,
-                    wnd_size: 0,
-                    seq_nr: self.env.random_u16().into(),
-                    ack_nr: 0.into(),
-                    extensions: Default::default(),
-                };
-                let mut buf = [0u8; UTP_HEADER as usize];
-                header.serialize(&mut buf).unwrap();
-                match self.socket.send_control(&buf, addr).await {
-                    Ok(len) if len == buf.len() => {}
-                    Ok(len) => {
-                        // Never seen this happen yet, so can be warn.
-                        warn!(
-                            len,
-                            expected_len = buf.len(),
-                            ?addr,
-                            "did not send full length, dropping"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = sender.tx.send(Err(Error::ErrorSendingSyn(e)));
-                        return;
-                    }
-                }
-                let c = Connecting {
+                let request = Connecting {
                     token,
-                    connection_id: header.connection_id,
-                    seq_nr: header.seq_nr,
+                    connection_id: self.get_next_free_conn_id(addr),
+                    seq_nr: self.env.random_u16().into(),
                     requester: sender,
-                    start: self.env.now(),
+                    first_syn: Some(self.env.now()),
                 };
-                if self.connecting.entry(addr).or_default().insert(c) {
-                    self.next_connection_id += 2;
-                } else {
-                    // This is super rare, can be warn.
-                    warn!("too many concurrent connectins to {addr}");
+                (addr, request)
+            }
+            ControlRequest::RetrySyn(addr, token) => {
+                // A valid SYN-ACK or cancellation may already have retired the token.
+                let Some(mut request) = self.take_pending(addr, token) else {
+                    return;
+                };
+                if request.first_syn.take().is_none() {
+                    self.connecting.entry(addr).or_default().insert(request);
+                    return;
                 }
+                (addr, request)
             }
             ControlRequest::ConnectDropped(addr, token) => {
-                match self.connecting.entry(addr) {
-                    Entry::Occupied(mut occ) => {
-                        if occ.get_mut().pop_by_token(token).is_some() && occ.get().is_empty() {
-                            occ.remove();
-                        }
-                    }
-                    Entry::Vacant(_) => {}
-                };
+                self.take_pending(addr, token);
+                return;
             }
             ControlRequest::Shutdown(key) => {
                 trace!(?key, "removing stream");
                 self.streams.remove(&key);
                 self.outgoing.remove(&key);
+                return;
+            }
+        };
+
+        // A retry reuses both wire identifiers and the original outgoing slot.
+        let header = UtpHeader {
+            htype: Type::ST_SYN,
+            connection_id: request.connection_id,
+            seq_nr: request.seq_nr,
+            timestamp_microseconds: (self.env.now() - self.socket.created).as_micros() as u32,
+            ..Default::default()
+        };
+        let mut buf = [0u8; UTP_HEADER as usize];
+        header.serialize(&mut buf).unwrap();
+        let sent = tokio::select! {
+            biased;
+            _ = request.requester.tx.closed() => return,
+            result = self.socket.send_control(&buf, addr) => result,
+        };
+        match sent {
+            Ok(len) if len == buf.len() => {}
+            Ok(len) => {
+                warn!(len, expected_len = buf.len(), ?addr, "short SYN send");
+                return;
+            }
+            Err(e) => {
+                let _ = request.requester.tx.send(Err(Error::ErrorSendingSyn(e)));
+                return;
             }
         }
+        if let Some(sent) = &mut request.first_syn {
+            *sent = self.env.now();
+            self.next_connection_id += 2;
+        }
+        let inserted = self.connecting.entry(addr).or_default().insert(request);
+        debug_assert!(inserted, "outgoing slot was reserved before sending");
     }
 
     fn incoming_full(&self, queued: usize) -> bool {
@@ -622,7 +645,7 @@ impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
 
         let now = self.env.now();
         let (tx, rx) = datagram_queue();
-        let args = StreamArgs::new_outgoing(&msg.header, conn.start, now)
+        let args = StreamArgs::new_outgoing(&msg.header, conn.first_syn, now)
             .with_parent_span(conn.requester.created_span.clone());
 
         let recv_key = (addr, msg.header.connection_id);
@@ -1011,7 +1034,19 @@ impl<T: Transport, Env: UtpEnvironment> UtpSocket<T, Env> {
             &self.control_requests,
         );
 
-        let stream_or_err = rx.await.ok().ok_or(Error::DispatcherDead)?;
+        // One outbound retry within the caller's existing deadline. No background
+        // task can outlive connect(), and listener SYN-ACKs remain single-shot.
+        let mut rx = rx;
+        let stream_or_err = match tokio::time::timeout(Duration::from_secs(1), &mut rx).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.control_requests
+                    .send(ControlRequest::RetrySyn(remote, token))
+                    .map_err(|_| Error::DispatcherDead)?;
+                rx.await
+            }
+        }
+        .map_err(|_| Error::DispatcherDead)?;
         send_drop_guard.disarm();
         if stream_or_err.is_ok() {
             fail_guard.disarm();

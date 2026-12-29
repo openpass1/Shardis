@@ -2,6 +2,8 @@
 //! unique while events from an old socket might still arrive. The driver
 //! supplies monotonic milliseconds and owns sockets, files and backpressure.
 
+#[cfg(test)]
+mod recovery;
 mod window;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -17,8 +19,8 @@ pub(crate) const BASE_REQUESTS: usize = 64;
 /// copies and both transports. Retired v2 receipts are tracked separately.
 pub(crate) const MAX_REQUESTS: usize = 32 * 1024 * 1024 / BLOCK_SIZE as usize;
 pub const ENDGAME_DELAY_MS: u64 = 250;
-// At most one extra copy per block, even with many spare peers. Two
-// stalled initial windows must not hold up the last 256 KiB for 25 s.
+// Up to two initial windows of backups. Larger tails need evidence
+// of a stall before using even one extra request per silent source.
 const ENDGAME_BLOCKS: usize = 2 * WINDOW;
 
 type Rank = (usize, u32); // number of sources, piece index
@@ -29,6 +31,7 @@ struct Flight {
     deadline: u64,
     // At most one other connection shares this logical block reservation.
     other: Option<usize>,
+    backup: bool,
 }
 
 impl Flight {
@@ -41,12 +44,12 @@ impl Flight {
         )
     }
 
-    fn ready_to_duplicate(&self, now: u64) -> bool {
-        self.other.is_none() && now < self.deadline && self.late(now)
+    fn ready_to_duplicate(&self, now: u64, delay: u64) -> bool {
+        self.other.is_none() && now < self.deadline && self.late(now, delay)
     }
 
-    fn late(&self, now: u64) -> bool {
-        let delay = ENDGAME_DELAY_MS.min((self.deadline - self.sent).div_ceil(2));
+    fn late(&self, now: u64, delay: u64) -> bool {
+        let delay = delay.min((self.deadline - self.sent).div_ceil(2));
         now.saturating_sub(self.sent) >= delay
     }
 }
@@ -72,6 +75,9 @@ struct Peer {
     // when it has no equally rare alternative.
     focus: Option<u32>,
     last_reply_ms: Option<u64>,
+    // Lift the single-probe restriction only if another sender has
+    // actually returned the missing data before this one.
+    lost_probe: bool,
 }
 
 impl Peer {
@@ -81,8 +87,8 @@ impl Peer {
             .min(self.request_limit.unwrap_or(MAX_REQUESTS))
     }
 
-    fn delivered(&mut self, now: u64, elapsed: u64) {
-        self.pipeline.delivered(now, elapsed);
+    fn delivered(&mut self, now: u64, elapsed: u64, len: u32) {
+        self.pipeline.accepted(now, elapsed, len);
         if let Some(limit) = self.request_limit {
             self.pipeline.limit(limit);
         }
@@ -96,7 +102,16 @@ impl Peer {
     }
 
     fn timely(&self, now: u64) -> bool {
-        now >= self.backup_after && !self.flights.values().any(|f| f.late(now))
+        let delay = self.pipeline.backup_delay(false);
+        now >= self.backup_after && !self.flights.values().any(|f| f.late(now, delay))
+    }
+
+    fn silent(&self, now: u64) -> bool {
+        self.buffer_wait.is_none()
+            && !self.flights.is_empty()
+            && self
+                .last_reply_ms
+                .is_none_or(|t| now.saturating_sub(t) >= self.pipeline.backup_delay(true))
     }
 
     fn next_rank(&mut self, ready: &BTreeSet<Rank>) -> Option<Rank> {
@@ -130,6 +145,8 @@ pub struct Picker {
     dirty: HashSet<u32>,
     rewind: bool,
     outstanding: usize, // distinct blocks, excluding duplicates and disk writes
+    copies: usize,
+    disk_busy: bool,
     replies: u64,
     reply_time_ms: u64,
     buffer_waits: u32,
@@ -154,6 +171,8 @@ impl Picker {
             dirty: HashSet::new(),
             rewind: false,
             outstanding: 0,
+            copies: 0,
+            disk_busy: false,
             replies: 0,
             reply_time_ms: 0,
             buffer_waits: 0,
@@ -186,7 +205,7 @@ impl Picker {
                 return BASE_REQUESTS;
             }
             // Even a peer with reqq <= 8 can help the aggregate window
-            // once it has actually delivered a full block.
+            // once it has actually delivered a full block's worth of data.
             if peer.unchoked && peer.pipeline.baseline_ms.is_some() {
                 earned += peer.window();
             }
@@ -287,6 +306,7 @@ impl Picker {
         };
         p.unchoked = false;
         p.focus = None;
+        p.lost_probe = false;
         p.pipeline = window::Window::default();
         if p.require_replies {
             p.retired.extend(p.flights.values().map(Flight::receipt));
@@ -312,10 +332,13 @@ impl Picker {
 
     fn release(&mut self, flight: Flight) {
         if let Some(other) = flight.other {
+            self.copies -= 1;
             // The surviving copy retains its own original deadline.
             let p = self.peers.get_mut(&other).expect("endgame peer");
             let survivor = p.flights.get_mut(&flight.ticket.block);
-            survivor.expect("endgame flight").other = None;
+            let survivor = survivor.expect("endgame flight");
+            survivor.other = None;
+            survivor.backup = false;
         } else {
             self.outstanding -= 1;
             self.piece_mut(flight.ticket.block.index)
@@ -411,7 +434,9 @@ impl Picker {
         let rank = p.next_rank(&self.ready);
         let (ticket, other) = if let Some(first) = rank {
             let rank @ (_, index) = self.prefer(peer, first);
-            self.peers.get_mut(&peer)?.focus = Some(index);
+            let sender = self.peers.get_mut(&peer)?;
+            sender.focus = Some(index);
+            sender.lost_probe = false;
             let piece = self.pieces[index as usize]
                 .as_mut()
                 .expect("selected piece");
@@ -425,10 +450,11 @@ impl Picker {
             self.outstanding += 1;
             (ticket, None)
         } else {
-            if self.outstanding == 0 || self.outstanding > ENDGAME_BLOCKS {
+            if self.outstanding == 0 || self.copies >= ENDGAME_BLOCKS {
                 return None;
             }
             let (other, ticket) = self.duplicate(peer, now_ms)?;
+            self.copies += 1;
             (ticket, Some(other))
         };
         let old = self.peers.get_mut(&peer)?.flights.insert(
@@ -438,6 +464,7 @@ impl Picker {
                 sent: now_ms,
                 deadline,
                 other,
+                backup: other.is_some(),
             },
         );
         debug_assert!(old.is_none());
@@ -466,14 +493,69 @@ impl Picker {
         true
     }
 
+    pub(crate) fn disk_busy(&mut self, busy: bool) {
+        self.disk_busy = busy;
+    }
+
+    // A silent peer can occupy the entire learned window, e.g. 128
+    // requests with reqq=128. Allow the coordinator to lend a single
+    // unused slot below the hard ceiling. Never expand a draining window.
+    pub(crate) fn needs_probe_slot(&mut self, now: u64) -> bool {
+        self.outstanding >= BASE_REQUESTS
+            && self.copies == 0
+            && !self.disk_busy
+            && !self.has_buffer_wait()
+            && self
+                .peers
+                .values()
+                .any(|p| p.can_request() && p.flights.is_empty())
+            && self.peers.values().any(|p| {
+                p.silent(now)
+                    && p.flights
+                        .values()
+                        .any(|f| f.ready_to_duplicate(now, p.pipeline.backup_delay(true)))
+            })
+            && !self.has_sendable_work()
+    }
+
+    // Choked-only pieces still matter to group rotation, but don't
+    // prevent an idle connection from backing up another request.
+    fn has_sendable_work(&mut self) -> bool {
+        self.refresh();
+        !self.ready.is_empty()
+            && self
+                .peers
+                .values_mut()
+                .any(|p| p.flights.len() < p.window() && p.next_rank(&self.ready).is_some())
+    }
+
     fn duplicate(&mut self, peer: usize, now: u64) -> Option<(usize, Request)> {
+        let large = self.outstanding > ENDGAME_BLOCKS;
+        if large && (self.disk_busy || self.has_buffer_wait() || !self.peers[&peer].timely(now)) {
+            return None;
+        }
+        // Avoid walking large flight tables while another peer still has
+        // useful fresh work. Choked-only pieces do not block recovery.
+        if self.has_sendable_work() {
+            return None;
+        }
         let have = &self.peers[&peer].have;
         let (other, i, original) = self
             .peers
             .iter()
             .filter(|&(&id, p)| id != peer && p.buffer_wait.is_none())
-            .flat_map(|(&id, p)| p.flights.iter().map(move |(&i, f)| (id, i, f)))
-            .filter(|(_, _, f)| have[f.ticket.block.index as usize] && f.ready_to_duplicate(now))
+            .filter(|(_, p)| {
+                !large
+                    || (p.silent(now)
+                        && (p.lost_probe || !p.flights.values().any(|f| f.other.is_some())))
+            })
+            .flat_map(|(&id, p)| {
+                let delay = p.pipeline.backup_delay(large);
+                p.flights.iter().filter_map(move |(&i, f)| {
+                    (have[i.index as usize] && f.ready_to_duplicate(now, delay))
+                        .then_some((id, i, f))
+                })
+            })
             .min_by_key(|(_, _, f)| f.sent)?;
         // A cancellation opens a slot on a stalled sender. Don't let it
         // monopolize the only backup of another stalled range while a
@@ -484,18 +566,6 @@ impl Picker {
                 .peers
                 .values()
                 .any(|p| p.can_request() && p.have[index] && p.timely(now))
-        {
-            return None;
-        }
-        // A CHOKE does not change rarity. It does mean that a piece
-        // available only from choked peers cannot use a fresh request.
-        // Probe only after locating an old enough backup candidate, and
-        // reuse the same per-peer cursors as normal scheduling.
-        if !self.ready.is_empty()
-            && self
-                .peers
-                .values_mut()
-                .any(|p| p.next_rank(&self.ready).is_some())
         {
             return None;
         }
@@ -552,9 +622,14 @@ impl Picker {
         }
         let f = p.remove(block)?;
         p.backup_after = 0;
+        p.lost_probe = false;
         if let Some(other) = f.other {
+            self.copies -= 1;
             let loser = self.peers.get_mut(&other)?;
             let copy = loser.remove(block).expect("endgame flight");
+            if f.backup {
+                loser.lost_probe = true;
+            }
             if let Some(now) = now_ms {
                 loser.backup_after = now.saturating_add(ENDGAME_DELAY_MS);
             }
@@ -568,11 +643,11 @@ impl Picker {
         if let Some(now) = now_ms {
             let p = self.peers.get_mut(&peer)?;
             p.last_reply_ms = Some(now);
+            let elapsed = now.saturating_sub(f.sent);
+            p.delivered(now, elapsed, block.len);
             if block.len == BLOCK_SIZE {
-                let elapsed = now.saturating_sub(f.sent);
                 self.replies = self.replies.saturating_add(1);
                 self.reply_time_ms = self.reply_time_ms.saturating_add(elapsed);
-                p.delivered(now, elapsed);
             }
         }
         Some((winner, f.other))
@@ -650,6 +725,7 @@ impl Picker {
         self.partial.clear();
         self.dirty.clear();
         self.outstanding = 0;
+        self.copies = 0;
         for piece in self.pieces.iter_mut().flatten() {
             piece.stop();
         }

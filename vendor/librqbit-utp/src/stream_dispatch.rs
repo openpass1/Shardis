@@ -1629,7 +1629,7 @@ pub struct StreamArgs {
 impl StreamArgs {
     pub fn new_outgoing(
         remote_ack: &UtpHeader,
-        syn_sent_ts: Instant,
+        syn_sent_ts: Option<Instant>,
         ack_received_ts: Instant,
     ) -> Self {
         let conn_id = remote_ack.connection_id;
@@ -1648,7 +1648,7 @@ impl StreamArgs {
             last_sent_ack_nr: remote_ack.seq_nr - 1,
             last_consumed_remote_seq_nr: remote_ack.seq_nr - 1,
 
-            rtt: Some(ack_received_ts - syn_sent_ts),
+            rtt: syn_sent_ts.map(|sent| ack_received_ts - sent),
 
             state: VirtualSocketState::Established,
 
@@ -1765,7 +1765,7 @@ impl<T: Transport, E: UtpEnvironment> UtpStreamStarter<T, E> {
                 syn_ack_resend: Timer::default(),
                 remote_inactivity_timer: {
                     let mut timer = Timer::default();
-                    if rtt.is_none() {
+                    if state == VirtualSocketState::SynReceived {
                         timer.arm(
                             now,
                             socket.opts().remote_inactivity_timeout,

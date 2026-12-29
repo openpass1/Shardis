@@ -251,6 +251,9 @@ pub(crate) struct Run {
 pub struct Entry {
     pub(crate) job: Job,
     pub(crate) run: Option<Run>,
+    // A temporary exception to this session's queue limit. The durable
+    // intent stays Enabled so a restart resumes under the normal limit.
+    pub(crate) forced: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +293,11 @@ impl Entry {
 
     pub fn complete(&self) -> bool {
         self.job.complete
+    }
+
+    /// This download is outside the regular queue until stopped or finished.
+    pub fn forced(&self) -> bool {
+        self.forced
     }
 
     pub fn run_id(&self) -> Option<RunId> {
@@ -357,6 +365,12 @@ pub enum Input {
     },
     Stop(String),
     Resume(String),
+    /// Run this job outside the download count and idle rotation. All
+    /// other checks and limits still apply. Clearing restores queue order.
+    SetForced {
+        key: String,
+        enabled: bool,
+    },
     Move(String, Direction),
     /// Remove only the local queue entry, never any files.
     Forget(String),

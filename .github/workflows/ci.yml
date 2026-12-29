@@ -98,9 +98,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo +stable build --locked --release -p shardis-engine --example window_lab
           $lab = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/window-lab"
-          Copy-Item -LiteralPath "target/release/examples/window_lab.exe", "docs/engine-2b/lab/window.py", "docs/engine-2b/lab/process_usage.py" -Destination $lab.FullName
+          Copy-Item -LiteralPath "target/release/examples/window_lab.exe", "docs/engine-2b/lab/window.py", "docs/engine-2b/lab/tail.py", "docs/engine-2b/lab/process_usage.py" -Destination $lab.FullName
           Copy-Item -LiteralPath "docs/engine-2b/lab/window-windows.txt" -Destination "$env:RUNNER_TEMP/window-lab/README.txt"
           Set-Location -LiteralPath $lab.FullName
+          python -B tail.py window_lab.exe 16 17
           python -B window.py --binary window_lab.exe --mib 256 --delay-ms 0 100 200 200 100 100 200 --seed-mbps 1000
           python -B window.py --binary window_lab.exe --mib 256 --delay-ms 200 --seed-mbps 1000 --reqq 64
       - uses: actions/upload-artifact@v6

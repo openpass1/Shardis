@@ -67,7 +67,7 @@ pub(super) enum Event {
 }
 
 type Events = mpsc::Sender<(usize, Event)>;
-type Exchange = (pex::Receiver, pex::Publisher);
+type Exchange = (pex::Receiver, Option<pex::Publisher>);
 
 // Keep the old control/proof flood limit. The additional capacity is
 // exclusively for requests on connections granted an upload slot.
@@ -276,8 +276,8 @@ async fn connect(
     policy: &Policy,
 ) -> io::Result<(Connection, Option<Exchange>)> {
     let mut hello = geometry.handshake(policy.network.peer_id)?;
-    if policy.network.pex && policy.private.is_none() {
-        hello[25] = 0x10;
+    if policy.private.is_none() {
+        hello[25] |= pex::EXTENDED;
     }
     let (mut connection, local, first) = peer::start(policy, &hello).await?;
     let exchange = match &mut connection {
@@ -302,11 +302,17 @@ async fn handshake(
     if let Some(frame) = policy.duplex.as_ref().and_then(Duplex::bitfield) {
         policy.write(socket, &frame).await?;
     }
-    let exchange = if hello[25] & remote[25] & 0x10 != 0 {
-        let extended = policy.duplex.as_ref().map(|_| pex::duplex_handshake());
-        let hello = extended.as_ref().map_or(pex::HANDSHAKE, |s| s.as_bytes());
-        policy.write(socket, &codec::extension(0, hello)).await?;
-        Some(pex::channel(policy.network.scope, local, policy.addr))
+    let exchange = if hello[25] & remote[25] & pex::EXTENDED != 0 {
+        let hello = pex::handshake(policy.network.pex, policy.duplex.is_some());
+        policy
+            .write(socket, &codec::extension(0, hello.as_bytes()))
+            .await?;
+        Some(if policy.network.pex {
+            let (rx, tx) = pex::channel(policy.network.scope, local, policy.addr);
+            (rx, Some(tx))
+        } else {
+            (pex::Receiver::default(), None)
+        })
     } else {
         None
     };
@@ -324,6 +330,7 @@ async fn session(
     policy: Policy,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
+    let publisher = publisher.flatten();
     let inbox = duplex::Inbox::new(geometry.is_v2());
     let (ready, replies) = mpsc::channel(1);
     let upload = duplex::serve(&policy, &inbox, ready);
@@ -614,6 +621,10 @@ mod tests {
         }
 
         async fn torrent(network: &Network, spec: V1<'_>) -> io::Result<Self> {
+            Self::connect(network, spec, false).await
+        }
+
+        async fn connect(network: &Network, spec: V1<'_>, extended: bool) -> io::Result<Self> {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let (sender, mut events) = mpsc::channel(1);
             let (commands, task) = spawn(7, listener.local_addr()?, &spec, sender, network);
@@ -621,10 +632,20 @@ mod tests {
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
             assert_eq!(hello[28..48], spec.info_hash);
-            assert_eq!(hello[20..28], [0; 8]);
+            assert_eq!(hello[20..28], [0, 0, 0, 0, 0, 0x10, 0, 0]);
+            if !extended {
+                hello[25] = 0;
+            }
             hello[48..].fill(4);
             peer.write_all(&hello[..7]).await?;
             peer.write_all(&hello[7..]).await?;
+            if extended {
+                // This socket does not upload and PEX is off.
+                let expected = codec::extension(0, b"d1:mdee");
+                let mut reply = vec![0; expected.len()];
+                peer.read_exact(&mut reply).await?;
+                assert_eq!(reply, expected);
+            }
             let mut interested = [0; 5];
             peer.read_exact(&mut interested).await?;
             assert_eq!(interested, [0, 0, 0, 1, 2]);
@@ -645,6 +666,39 @@ mod tests {
             assert_eq!(id, 7);
             value
         }
+    }
+
+    #[tokio::test]
+    async fn outgoing_revises_reqq_without_negotiating_pex() -> io::Result<()> {
+        timeout(Duration::from_secs(5), async {
+            let spec = V1::new([3; 20], 1, 16384, &[[1; 20]])?;
+            let mut pair = Pair::connect(&Network::default(), spec, true).await?;
+            pair.peer
+                .write_all(&codec::extension(0, b"d1:md6:ut_pexi7ee4:reqqi128ee"))
+                .await?;
+            assert!(matches!(pair.event().await, Event::RequestLimit(128)));
+            // An unnegotiated PEX payload cannot supply addresses or
+            // consume the optional initial bitfield.
+            pair.peer
+                .write_all(&codec::extension(3, b"d5:added6:\x7f\0\0\x01\x1a\xe1e"))
+                .await?;
+            pair.peer.write_all(&codec::bitfield(&[0x80])).await?;
+            assert!(matches!(pair.event().await, Event::Bitfield(map) if map == [true]));
+            pair.peer
+                .write_all(&codec::extension(0, b"d4:reqqi4ee"))
+                .await?;
+            assert!(matches!(pair.event().await, Event::RequestLimit(4)));
+            pair.peer.write_all(&codec::extension(0, b"de")).await?;
+            pair.peer
+                .write_all(&codec::extension(0, b"d4:reqqi128ee"))
+                .await?;
+            assert!(matches!(pair.event().await, Event::RequestLimit(128)));
+            pair.peer.shutdown().await?;
+            assert!(matches!(pair.event().await, Event::Closed(_)));
+            pair.task.await?;
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]

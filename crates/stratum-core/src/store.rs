@@ -91,7 +91,11 @@ impl Store {
                         "completed task cannot wait for download retry",
                     ));
                 }
-                entries.push(Entry { job, run: None });
+                entries.push(Entry {
+                    job,
+                    run: None,
+                    forced: false,
+                });
             }
         }
         let state = State {

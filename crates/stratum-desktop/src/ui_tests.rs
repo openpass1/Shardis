@@ -175,6 +175,7 @@ fn desktop_views() -> Result<()> {
             can_choose: true,
             magnet: "magnet:?xt=urn:btih:example".into(),
             stop: true,
+            can_force: state != 3,
             raise: i > 0 && state == 2,
             lower: i < 4,
             ..Default::default()
@@ -265,7 +266,23 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_current().key.as_str(), "1");
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
     capture(&app, "menu")?;
-    click(&app, 460., 611.);
+    click(&app, 460., 290.);
+    assert_eq!(app.get_menu(), 0);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Queue(Input::SetForced{key,enabled:true})) if key=="1")
+    );
+    right(&app, 353., 198.);
+    assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
+    let mut row = app.get_menu_row();
+    row.forced = true;
+    app.set_menu_row(row);
+    click(&app, 460., 290.);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Queue(Input::SetForced{key,enabled:false})) if key=="1")
+    );
+    right(&app, 353., 198.);
+    assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
+    click(&app, 460., 646.);
     assert_eq!(app.get_modal(), 6);
     assert_eq!(app.get_remove_row().key.as_str(), "1");
     assert!(!app.get_with_files());
