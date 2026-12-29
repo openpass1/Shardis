@@ -34,7 +34,7 @@ export component Context inherits Panel {
     callback choose(string);
     callback column(int);
     width: kind == 1 ? 318px : kind == 2 ? 262px : 216px;
-    height: (kind == 1 ? 440px : kind == 2 ? 231px : 367px) + (kind != 3 && item.can-choose ? 35px : 0px);
+    height: (kind == 1 ? 475px : kind == 2 ? 231px : 367px) + (kind != 3 && item.can-choose ? 35px : 0px);
     drop-shadow-color: #13254628;
     drop-shadow-blur: 16px;
     drop-shadow-offset-y: 5px;
@@ -46,6 +46,12 @@ export component Context inherits Panel {
         if root.kind == 1: VerticalLayout {
             spacing: 2px; alignment: start;
             Item { label: "Продолжить"; glyph: @image-url("icons/play.svg"); enabled: root.item.resume; clicked => { root.choose("resume"); } }
+            Item {
+                label: root.item.forced ? "Вернуть в очередь" : "Принудительная загрузка";
+                glyph: root.item.forced ? @image-url("icons/queue.svg") : @image-url("icons/download.svg");
+                enabled: root.item.can-force;
+                clicked => { root.choose(root.item.forced ? "unforce" : "force"); }
+            }
             Item { label: "Стоп"; glyph: @image-url("icons/stop.svg"); enabled: root.item.stop; clicked => { root.choose("stop"); } }
             Item { label: "Выше в очереди"; glyph: @image-url("icons/up.svg"); enabled: root.item.raise; clicked => { root.choose("up"); } }
             Item { label: "Ниже в очереди"; glyph: @image-url("icons/down.svg"); enabled: root.item.lower; clicked => { root.choose("down"); } }

@@ -32,27 +32,42 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
         .queue
         .apply(0, Input::Add(Torrent::new(key, "magnet:?tr=SECRET-token")))?;
     let run = engine.queue.entries()[0].run_id().unwrap();
+    engine.queue.apply(
+        0,
+        Input::SetForced {
+            key: key.into(),
+            enabled: true,
+        },
+    )?;
     engine
         .queue
         .apply(1, Input::Report(run, Report::Progress { downloaded: 1024 }))?;
     assert!(!folder.exists());
 
     let (mut recorder, path) = Recorder::start(folder.clone(), engine.running_engine()).await?;
-    recorder.record(&engine, "initial", Duration::ZERO, false);
-    recorder.record(&engine, "tick", Duration::ZERO, false);
+    recorder.record(&engine, "initial", Duration::ZERO, false, None);
+    recorder.record(&engine, "tick", Duration::ZERO, false, None);
     engine.queue.apply(
         2,
         Input::Report(run, Report::Failed("SECRET-failure".into())),
     )?;
-    recorder.record(&engine, "tick", Duration::from_secs(2), false);
-    recorder.record(&engine, "resume", Duration::from_millis(42), true);
+    let (result, timing) = engine.timed_tick().await;
+    result?;
+    recorder.record(&engine, "tick", Duration::from_secs(2), false, Some(timing));
+    recorder.record(&engine, "resume", Duration::from_millis(42), true, None);
     assert_eq!(recorder.finish().await?, End::Saved);
     let lines = read(&path);
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[0]["engine"], "Shardis");
     assert_eq!(lines[1]["counts"]["downloading"], 1);
+    assert_eq!(lines[1]["tasks"][0]["forced"], true);
     assert_eq!(lines[1]["tasks"][0]["progress_bytes"], 1024);
     assert_eq!(lines[2]["tasks"][0]["state"], "failed");
+    assert_eq!(lines[2]["tasks"][0]["forced"], false);
+    assert_eq!(lines[2]["tick_us"]["start_transfer"], 0);
+    assert_eq!(lines[2]["tick_us"]["finish_files"], 0);
+    assert!(lines[2]["tick_us"]["queue_apply"].is_number());
+    assert!(lines[3].get("tick_us").is_none());
     assert_eq!(lines[2]["tasks"][0]["id"], lines[1]["tasks"][0]["id"]);
     assert_eq!(lines[3]["operation_ms"], 42);
     assert_eq!(lines[3]["error"], true);
@@ -72,7 +87,7 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
         writer: task::spawn(async { Ok(End::Saved) }),
     };
     for event in ["initial", "settings", "stop", "final"] {
-        paused.record(&engine, event, Duration::ZERO, false);
+        paused.record(&engine, event, Duration::ZERO, false, None);
     }
     paused.finish().await?;
     assert_eq!(rx.recv().await.unwrap().event, "initial");
@@ -129,6 +144,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         event: "tick",
         elapsed_ms: 5000,
         operation_ms: 50,
+        tick_us: None,
         error: false,
         missed: 1,
         process: process::read(),
@@ -143,6 +159,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         tasks: vec![Transfer {
             id: 1,
             state: "seeding",
+            forced: false,
             progress_bytes: 4096,
             complete: true,
             repair: false,

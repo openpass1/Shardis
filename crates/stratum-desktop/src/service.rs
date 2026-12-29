@@ -67,6 +67,8 @@ impl Command {
     fn event(&self) -> Option<&'static str> {
         Some(match self {
             Self::Queue(Input::Resume(_)) => "resume",
+            Self::Queue(Input::SetForced { enabled: true, .. }) => "force",
+            Self::Queue(Input::SetForced { enabled: false, .. }) => "unforce",
             Self::Queue(Input::Stop(_)) => "stop",
             Self::Confirm(..) | Self::Overwrite => "add",
             Self::Remove(..) => "remove",
@@ -114,7 +116,7 @@ impl Worker {
 
     fn stop_recording(&mut self) {
         if let Some(mut recorder) = self.recorder.take() {
-            recorder.record(&self.engine, "final", Duration::ZERO, false);
+            recorder.record(&self.engine, "final", Duration::ZERO, false, None);
             self.closing_logs.spawn(recorder.finish());
         }
     }
@@ -225,7 +227,7 @@ impl Worker {
                     match Recorder::start(self.log_dir.clone(), self.engine.running_engine()).await
                     {
                         Ok((mut recorder, path)) => {
-                            recorder.record(&self.engine, "initial", Duration::ZERO, false);
+                            recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
                             self.log_file = Some(path);
                             self.recorder = Some(recorder);
                             self.monitor_status(
@@ -469,6 +471,7 @@ impl Worker {
             let mut sample = false;
             let mut event = None;
             let mut started = None;
+            let mut tick_us = None;
             let result = tokio::select! {
                 cmd=rx.recv()=>{
                     let cmd = cmd.unwrap_or(Command::Quit);
@@ -480,7 +483,13 @@ impl Worker {
                     sample = true;
                     event = Some("tick");
                     started = Some(Instant::now());
-                    self.engine.tick().await.map(|()| None)
+                    if self.recorder.is_some() {
+                        let (result, timings) = self.engine.timed_tick().await;
+                        tick_us = Some(timings);
+                        result.map(|()| None)
+                    } else {
+                        self.engine.tick().await.map(|()| None)
+                    }
                 },
                 Some(p)=self.previews.join_next(), if !self.previews.is_empty()=>{let (request, result) = p?;self.preview(request, result);continue},
                 Some(c)=self.checks.join_next(), if !self.checks.is_empty()=>{self.checked(c?);continue},
@@ -514,6 +523,7 @@ impl Worker {
                         name,
                         started.map_or(Duration::ZERO, |t| t.elapsed()),
                         result.is_err(),
+                        tick_us,
                     );
                 }
                 if recorder.finished() {

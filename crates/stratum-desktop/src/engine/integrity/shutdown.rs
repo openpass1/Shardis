@@ -56,6 +56,15 @@ async fn interrupted_stop_keeps_the_reader_registered_and_ignores_late_results()
         interrupt(engine.apply(Input::Stop("a".into()))).await;
         assert!(engine.checking("a"));
         assert!(engine.apply(Input::Resume("a".into())).await.is_err());
+        assert!(
+            engine
+                .apply(Input::SetForced {
+                    key: "a".into(),
+                    enabled: true
+                })
+                .await
+                .is_err()
+        );
         release.send(result).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while engine.checking("a") {

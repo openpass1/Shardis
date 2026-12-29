@@ -59,6 +59,10 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
     let key = row.key.to_string();
     let input = match name {
         "resume" => Input::Resume(key),
+        "force" | "unforce" => Input::SetForced {
+            key,
+            enabled: name == "force",
+        },
         "stop" => Input::Stop(key),
         "up" => Input::Move(key, Direction::Up),
         "down" => Input::Move(key, Direction::Down),

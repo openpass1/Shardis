@@ -11,7 +11,7 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -79,6 +79,15 @@ fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
     }
 }
 
+/// Disjoint spans on the queue worker, summed over all jobs in one tick.
+/// Background hashing and peer traffic are not timed here.
+#[derive(Default, serde::Serialize)]
+pub struct TickMicros {
+    finish_files: u128,
+    queue_apply: u128,
+    start_transfer: u128,
+}
+
 pub struct Engine {
     pub queue: Queue,
     backend: Backend,
@@ -94,6 +103,7 @@ pub struct Engine {
     peers: HashMap<String, Vec<SocketAddr>>,
     cache: PathBuf,
     pending: VecDeque<Input>,
+    measuring: Option<TickMicros>,
 }
 
 impl Engine {
@@ -137,6 +147,7 @@ impl Engine {
             swarms: crate::swarm::Swarms::new(),
             peers: HashMap::new(),
             pending: VecDeque::new(),
+            measuring: None,
             log: VecDeque::new(),
         };
         engine.sync_limits()?;
@@ -658,7 +669,7 @@ impl Engine {
             }
             _ => {}
         }
-        let mut effects = self.queue.apply(at, input)?;
+        let mut effects = self.queue_effects(at, input)?;
         if previous != self.queue.settings().engine {
             self.checkpoints.disable();
         }
@@ -686,9 +697,18 @@ impl Engine {
         self.drain().await
     }
 
+    fn queue_effects(&mut self, at: u64, input: Input) -> Result<Vec<Effect>> {
+        let start = self.measuring.as_ref().map(|_| Instant::now());
+        let effects = self.queue.apply(at, input);
+        if let (Some(t), Some(start)) = (&mut self.measuring, start) {
+            t.queue_apply += start.elapsed().as_micros();
+        }
+        Ok(effects?)
+    }
+
     async fn drain(&mut self) -> Result<()> {
         while let Some(input) = self.pending.front() {
-            let effects = self.queue.apply(now(), input.clone())?;
+            let effects = self.queue_effects(now(), input.clone())?;
             self.pending.pop_front();
             self.effects(effects).await?;
         }
@@ -714,7 +734,12 @@ impl Engine {
                         .iter()
                         .find(|e| e.run_id() == Some(run))
                         .and_then(|e| e.repair_file());
-                    match self.start(&torrent, repair).await {
+                    let start = self.measuring.as_ref().map(|_| Instant::now());
+                    let result = self.start(&torrent, repair).await;
+                    if let (Some(t), Some(start)) = (&mut self.measuring, start) {
+                        t.start_transfer += start.elapsed().as_micros();
+                    }
+                    match result {
                         Ok(handle) => {
                             self.active.insert(run, handle);
                             let action = if transfer == Transfer::Seed {
@@ -747,6 +772,13 @@ impl Engine {
 
     pub fn totals(&self, key: &str) -> crate::swarm::Totals {
         self.swarms.totals(key)
+    }
+
+    /// Called only while a diagnostic recording is active.
+    pub async fn timed_tick(&mut self) -> (Result<()>, TickMicros) {
+        self.measuring = Some(TickMicros::default());
+        let result = self.tick().await;
+        (result, self.measuring.take().unwrap_or_default())
     }
 
     pub async fn tick(&mut self) -> Result<()> {
@@ -791,11 +823,16 @@ impl Engine {
                     .latest
                     .as_ref()
                     .is_some_and(|old| old.phase != Phase::Checking && old.finished);
-                if (!s.finished || !already_finished)
-                    && let Err(error) = active.handles.finish_verified(s.finished, &s.file_progress)
-                {
-                    active.invalidated = Some(format!("{error:#}"));
-                    return Err(error);
+                if !s.finished || !already_finished {
+                    let start = self.measuring.as_ref().map(|_| Instant::now());
+                    let result = active.handles.finish_verified(s.finished, &s.file_progress);
+                    if let (Some(t), Some(start)) = (&mut self.measuring, start) {
+                        t.finish_files += start.elapsed().as_micros();
+                    }
+                    if let Err(error) = result {
+                        active.invalidated = Some(format!("{error:#}"));
+                        return Err(error);
+                    }
                 }
                 Ok((s, downloaded))
             });
@@ -853,6 +890,7 @@ impl Engine {
 mod tests {
     #[cfg(feature = "engine-lab")]
     mod comparison;
+    mod force;
     mod hash_pause;
     mod hybrid;
     mod private;
@@ -1591,6 +1629,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(restored.apply(Input::Resume(key.clone())).await.is_err());
+        assert!(
+            restored
+                .apply(Input::SetForced {
+                    key: key.clone(),
+                    enabled: true
+                })
+                .await
+                .is_err()
+        );
         assert!(!dest.exists() && !restored.queue.entries()[0].complete());
         assert!(restored.repair(key.clone(), Some(1 - id)).await.is_err());
         drop(restored);
