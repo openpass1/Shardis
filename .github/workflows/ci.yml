@@ -91,6 +91,13 @@ jobs:
           python-version: '3.12'
       - name: Check engine versions for the release label
         run: python -B .github/scripts/engines.py
+      - name: Measure the Shardis request window and client working set on loopback
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo +stable build --locked --release -p shardis-engine --example window_lab
+          python -B docs/engine-2b/lab/window.py --binary target/release/examples/window_lab.exe --mib 256 --delay-ms 100 200 --seed-mbps 1000
       - name: Compare plain and joined writes in release on loopback
         timeout-minutes: 8
         shell: pwsh

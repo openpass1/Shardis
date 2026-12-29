@@ -495,6 +495,9 @@ impl<'a> Session<'a> {
         }
         let result = self.transfer(clock, disk, &mut events, meta, &sender).await;
         drop(sender);
+        if let Some(monitor) = &self.network.monitor {
+            monitor.request_window(0, 0);
+        }
         if matches!(result, Ok(Outcome::Complete)) {
             self.finish_returns(clock, &mut events).await;
         }
@@ -816,17 +819,30 @@ impl<'a> Session<'a> {
         let n = self.peers.len();
         let in_flight = (0..n).map(|id| self.picker.in_flight(id)).sum::<usize>();
         let mut ceiling = self.picker.request_budget();
-        if let Some(memory) = self
+        // Responses in transit do not own receive buffers. Keep at least a
+        // quarter of the shared pool free for bursts before growing past
+        // the base window. When congested, drain existing requests without
+        // cancelling them; every payload must still acquire a real permit.
+        if self
             .network
             .monitor
             .as_ref()
             .and_then(|m| m.memory_budget())
+            .is_some_and(|memory| memory.blocks.available_permits() < BASE_REQUESTS)
         {
-            // A hint, not a reservation. The receiver still acquires a
-            // permit per payload and holds it through the disk write.
-            ceiling = ceiling.min(memory.blocks.available_permits().max(BASE_REQUESTS));
+            ceiling = BASE_REQUESTS;
         }
-        let mut budget = ceiling.saturating_sub(in_flight);
+        let budget = ceiling.saturating_sub(in_flight);
+        let active = in_flight + self.issue(now, timeout, turn, budget);
+        self.stats.peak_requests = self.stats.peak_requests.max(active);
+        if let Some(monitor) = &self.network.monitor {
+            monitor.request_window(ceiling, active);
+        }
+    }
+
+    fn issue(&mut self, now: u64, timeout: u64, turn: &mut network::Turn, slots: usize) -> usize {
+        let n = self.peers.len();
+        let mut budget = slots;
         // Give useful alternatives the next grant before retrying a peer
         // that repeatedly revoked requests. A handshake or UNCHOKE alone
         // does not qualify. The picker must actually find a usable block.
@@ -837,7 +853,7 @@ impl<'a> Session<'a> {
             for _ in 0..n {
                 if budget == 0 {
                     *turn = network::Turn::default();
-                    return;
+                    return slots - budget;
                 }
                 let id = self.cursor;
                 self.cursor = (id + 1) % n;
@@ -866,7 +882,7 @@ impl<'a> Session<'a> {
                     // Keep our turn, but never leave an unsent flight to expire.
                     self.picker.withdraw(id, block);
                     self.cursor = id; // no request was issued for this peer
-                    return;
+                    return slots - budget;
                 }
                 slot.send(Command::Request(block));
                 budget -= 1;
@@ -882,6 +898,7 @@ impl<'a> Session<'a> {
         }
         // Choked, no useful pieces, or every window full.
         *turn = network::Turn::default();
+        slots - budget
     }
 
     fn disconnect(&mut self, id: usize, reason: io::Error) {

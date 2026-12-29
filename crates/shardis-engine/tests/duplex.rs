@@ -299,6 +299,43 @@ async fn v2_proofs_cancel_reject_and_stop_release_the_worker() -> io::Result<()>
 }
 
 #[tokio::test]
+async fn v2_full_return_window_keeps_receiving_and_settles_every_request() -> io::Result<()> {
+    timeout(WAIT * 2, async {
+        const WINDOW: usize = 2048;
+        let listener = TcpListener::bind(LOCAL).await?;
+        let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, true);
+        let (mut peer, _) = listener.accept().await?;
+        peer.set_nodelay(true)?;
+        open(&mut peer).await?;
+        send(&mut peer, &[2]).await?;
+        assert_eq!(frame(&mut peer).await?, [1]);
+        // Fill a whole window while the first reply is being paced. Each
+        // repeated request for the same coordinates needs its own receipt.
+        let request = [13u32.to_be_bytes().to_vec(), block(6, 0)].concat();
+        peer.write_all(&request.repeat(WINDOW)).await?;
+        host.waiting.notified().await;
+        send(&mut peer, &[1]).await?;
+        let request = frame(&mut peer).await?;
+        assert_eq!(request[0], 6);
+        assert_eq!(frame(&mut peer).await?[0], 6);
+        send(&mut peer, &block(7, request[4])).await?;
+        assert_eq!(frame(&mut peer).await?, [4, 0, 0, 0, request[4]]);
+        send(&mut peer, &block(8, 0)).await?;
+        send(&mut peer, &[3]).await?;
+        for _ in 0..WINDOW {
+            assert_eq!(frame(&mut peer).await?, block(16, 0));
+        }
+        assert_eq!(frame(&mut peer).await?, [0]);
+        assert!(host.cancelled.load(Ordering::Acquire));
+        assert_eq!(host.sent.load(Ordering::Acquire), 0);
+        host.stop.store(true, Ordering::Release);
+        assert_eq!(task.await?.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        Ok::<_, io::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn changed_source_stops_both_directions_before_any_payload() -> io::Result<()> {
     timeout(WAIT, async {
         let listener = TcpListener::bind(LOCAL).await?;

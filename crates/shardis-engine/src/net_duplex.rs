@@ -3,15 +3,16 @@
 use super::{Block, Policy, codec, invalid};
 use crate::wire::{PieceLog, hashes, memory::PieceCache};
 use std::{
+    collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 #[derive(Clone)]
 pub(in crate::wire) struct Duplex {
@@ -76,81 +77,181 @@ pub(in crate::wire) struct Work {
     pub(in crate::wire) reply: oneshot::Sender<Response>,
 }
 
-pub(super) enum Input {
+// A full return queue contains only block coordinates. Keep the 48-byte
+// proof requests out of line and allocate a cancellation flag only for
+// the single query actually being served. No per-request payload or task.
+enum Queued {
+    Interest(bool),
+    Piece(Block),
+    Cancelled(Block),
+    Hashes(Box<hashes::Request>),
+}
+
+enum Input {
     Interest(bool),
     Query(Query, Arc<AtomicBool>),
 }
 
+#[derive(Default)]
+struct Waiting {
+    queue: VecDeque<Queued>,
+    cancels: super::CancelBudget,
+    controls: usize,
+    unchoked: bool,
+    active: Option<(Block, Weak<AtomicBool>)>,
+}
+
+impl Waiting {
+    fn cancel(&mut self, b: Block, v2: bool) {
+        if let Some((active, flag)) = &self.active
+            && *active == b
+            && let Some(flag) = flag.upgrade()
+            && !flag.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Some(i) = self
+            .queue
+            .iter()
+            .position(|q| matches!(q, Queued::Piece(p) if *p == b))
+        {
+            if v2 {
+                // BEP 52 still requires exactly one terminal response.
+                self.queue[i] = Queued::Cancelled(b);
+            } else {
+                // BEP 3 allows the sender to reuse the slot immediately.
+                self.queue.remove(i);
+            }
+        }
+    }
+
+    fn disinterest(&mut self, v2: bool) {
+        if let Some((_, flag)) = &self.active
+            && let Some(flag) = flag.upgrade()
+        {
+            flag.store(true, Ordering::Release);
+        }
+        self.queue.retain_mut(|queued| {
+            if let Queued::Piece(b) = *queued {
+                if !v2 {
+                    return false;
+                }
+                *queued = Queued::Cancelled(b);
+            }
+            true
+        });
+    }
+
+    fn pop(&mut self, v2: bool) -> Option<Input> {
+        self.active = None;
+        Some(match self.queue.pop_front()? {
+            Queued::Interest(mut yes) => {
+                self.controls -= 1;
+                // If v1 interest returned before the paced operation ended,
+                // avoid briefly choking a peer with a new window in flight.
+                // Each frame still consumed a control slot on admission.
+                while !v2 && let Some(&Queued::Interest(current)) = self.queue.front() {
+                    yes = current;
+                    self.queue.pop_front();
+                    self.controls -= 1;
+                }
+                Input::Interest(yes)
+            }
+            Queued::Hashes(request) => {
+                self.controls -= 1;
+                Input::Query(Query::Hashes(*request), Arc::new(AtomicBool::new(false)))
+            }
+            Queued::Piece(b) => {
+                let flag = Arc::new(AtomicBool::new(false));
+                self.active = Some((b, Arc::downgrade(&flag)));
+                Input::Query(Query::Piece(b), flag)
+            }
+            Queued::Cancelled(b) => Input::Query(Query::Piece(b), Arc::new(AtomicBool::new(true))),
+        })
+    }
+}
+
+// Single producer and single consumer on the same socket task. No lock
+// spans an await, a socket write, a policy callback or a disk operation.
 pub(super) struct Inbox {
-    tx: mpsc::Sender<Input>,
-    pending: Vec<(Block, Weak<AtomicBool>)>,
+    v2: bool,
+    waiting: Mutex<Waiting>,
+    ready: Notify,
 }
 
 impl Inbox {
-    pub(super) fn channel() -> (Self, mpsc::Receiver<Input>) {
-        // An entire advertised request window may arrive while the
-        // first response is paced. Leave room for proof and control frames.
-        let (tx, rx) = mpsc::channel(crate::picker::MAX_REQUESTS + 64);
-        (
-            Self {
-                tx,
-                pending: Vec::new(),
-            },
-            rx,
-        )
+    pub(super) fn new(v2: bool) -> Self {
+        Self {
+            v2,
+            waiting: Mutex::default(),
+            ready: Notify::new(),
+        }
     }
 
-    pub(super) fn accept(&mut self, event: &codec::Event<'_>) -> io::Result<bool> {
-        let input = match event {
-            codec::Event::Interested => Input::Interest(true),
-            codec::Event::NotInterested => {
-                for (_, pending) in self.pending.drain(..) {
-                    if let Some(flag) = pending.upgrade() {
-                        flag.store(true, Ordering::Release);
-                    }
-                }
-                Input::Interest(false)
-            }
+    pub(super) fn accept(&self, event: &codec::Event<'_>) -> io::Result<bool> {
+        let item = match event {
+            codec::Event::Interested => Queued::Interest(true),
+            codec::Event::NotInterested => Queued::Interest(false),
             codec::Event::Cancel(block) => {
-                if let Some((i, flag)) =
-                    self.pending.iter().enumerate().find_map(|(i, (b, weak))| {
-                        (b == block)
-                            .then(|| weak.upgrade().map(|flag| (i, flag)))
-                            .flatten()
-                    })
-                {
-                    self.pending.remove(i);
-                    flag.store(true, Ordering::Release);
-                }
+                let mut waiting = self.waiting.lock().unwrap();
+                waiting.cancels.cancel()?;
+                waiting.cancel(*block, self.v2);
                 return Ok(true);
             }
-            codec::Event::Request(block) => {
-                self.pending.retain(|(_, flag)| flag.strong_count() > 0);
-                let flag = Arc::new(AtomicBool::new(false));
-                self.pending.push((*block, Arc::downgrade(&flag)));
-                Input::Query(Query::Piece(*block), flag)
-            }
-            codec::Event::HashRequest(request) => {
-                Input::Query(Query::Hashes(**request), Arc::new(AtomicBool::new(false)))
-            }
+            codec::Event::Request(block) => Queued::Piece(*block),
+            codec::Event::HashRequest(request) => Queued::Hashes(Box::new(**request)),
             _ => return Ok(false),
         };
-        self.tx
-            .try_send(input)
-            .map_err(|_| invalid("upload queue full"))?;
+        let mut waiting = self.waiting.lock().unwrap();
+        if matches!(item, Queued::Interest(false)) {
+            waiting.disinterest(self.v2);
+        }
+        let limit = if waiting.unchoked {
+            super::RETURN_QUEUE
+        } else {
+            super::CONTROL_QUEUE
+        };
+        if waiting.queue.len() >= limit {
+            return Err(invalid("upload queue full"));
+        }
+        if matches!(item, Queued::Interest(_) | Queued::Hashes(_)) {
+            if waiting.controls >= super::CONTROL_QUEUE {
+                return Err(invalid("upload control queue full"));
+            }
+            waiting.controls += 1;
+        } else {
+            waiting.cancels.request();
+        }
+        super::reserve_control(&mut waiting.queue);
+        waiting.queue.push_back(item);
+        drop(waiting);
+        self.ready.notify_one();
         Ok(true)
+    }
+
+    fn unchoked(&self, yes: bool) {
+        self.waiting.lock().unwrap().unchoked = yes;
+    }
+
+    async fn recv(&self) -> Input {
+        loop {
+            if let Some(input) = self.waiting.lock().unwrap().pop(self.v2) {
+                return input;
+            }
+            self.ready.notified().await;
+        }
     }
 }
 
 pub(super) async fn serve(
     policy: &Policy,
-    v2: bool,
-    mut requests: mpsc::Receiver<Input>,
+    requests: &Inbox,
     ready: mpsc::Sender<Packet>,
 ) -> io::Result<()> {
     let Some(source) = &policy.duplex else {
         return std::future::pending().await;
     };
+    let v2 = requests.v2;
     let monitor = policy
         .network
         .monitor
@@ -166,6 +267,7 @@ pub(super) async fn serve(
         if interested && slot.is_none() && tokio::time::Instant::now() >= retry {
             slot = monitor.try_upload();
             if slot.is_some() {
+                requests.unchoked(true);
                 idle = tokio::time::Instant::now() + Duration::from_secs(15);
                 send(&ready, Packet::control(vec![0, 0, 0, 1, 1])).await?;
             }
@@ -176,6 +278,7 @@ pub(super) async fn serve(
                 // Yield an unused slot to a waiting peer even if the
                 // current peer keeps repeating INTERESTED.
                 drop(slot.take());
+                requests.unchoked(false);
                 retry = tokio::time::Instant::now() + Duration::from_secs(2);
                 send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
                 continue;
@@ -183,14 +286,14 @@ pub(super) async fn serve(
             _ = tokio::time::sleep(Duration::from_millis(250)), if interested && slot.is_none() => continue,
         };
         match input {
-            None => return Ok(()),
-            Some(Input::Interest(yes)) => {
+            Input::Interest(yes) => {
                 interested = yes;
                 if !yes && slot.take().is_some() {
+                    requests.unchoked(false);
                     send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
                 }
             }
-            Some(Input::Query(query, cancelled)) => {
+            Input::Query(query, cancelled) => {
                 // Proof pacing must never suspend the socket reader.
                 if matches!(query, Query::Hashes(_)) {
                     while !hash_budget.allow() {
@@ -259,39 +362,131 @@ async fn send(tx: &mpsc::Sender<Packet>, packet: Packet) -> io::Result<()> {
         .map_err(|_| io::ErrorKind::BrokenPipe.into())
 }
 
-#[test]
-fn cancel_finds_a_live_duplicate_after_the_first_reply() {
-    let (mut inbox, mut rx) = Inbox::channel();
-    let b = Block {
-        index: 0,
-        begin: 0,
-        len: 16384,
-    };
-    for _ in 0..2 {
-        assert!(inbox.accept(&codec::Event::Request(b)).unwrap());
-    }
-    drop(rx.try_recv().unwrap());
-    assert!(inbox.accept(&codec::Event::Cancel(b)).unwrap());
-    let Input::Query(_, flag) = rx.try_recv().unwrap() else {
-        panic!()
-    };
-    assert!(flag.load(Ordering::Acquire));
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pex::UPLOAD_REQUESTS;
 
-#[test]
-fn full_request_window_and_control_frames_fit_during_pacing() -> io::Result<()> {
-    let (mut inbox, _rx) = Inbox::channel();
-    inbox.accept(&codec::Event::Interested)?;
-    for index in 0..crate::picker::MAX_REQUESTS as u32 {
-        inbox.accept(&codec::Event::Request(Block {
+    fn block(index: u32) -> Block {
+        Block {
             index,
             begin: 0,
             len: 16384,
-        }))?;
+        }
     }
-    for _ in 0..8 {
-        inbox.accept(&codec::Event::HashRequest(&[0; 48]))?;
+
+    #[tokio::test]
+    async fn cancellation_matches_one_duplicate_and_keeps_v2_receipts() -> io::Result<()> {
+        let inbox = Inbox::new(true);
+        for _ in 0..4 {
+            inbox.accept(&codec::Event::Request(block(0)))?;
+        }
+        // A completed copy no longer owns a flag.
+        drop(inbox.recv().await);
+        let Input::Query(_, active) = inbox.recv().await else {
+            panic!()
+        };
+        for _ in 0..2 {
+            inbox.accept(&codec::Event::Cancel(block(0)))?;
+        }
+        assert!(active.load(Ordering::Acquire));
+        for cancelled in [true, false] {
+            let Input::Query(Query::Piece(b), flag) = inbox.recv().await else {
+                panic!()
+            };
+            assert_eq!(b, block(0));
+            assert_eq!(flag.load(Ordering::Acquire), cancelled);
+        }
+        assert!(inbox.waiting.lock().unwrap().queue.is_empty());
+        Ok(())
     }
-    inbox.accept(&codec::Event::NotInterested)?;
-    Ok(())
+
+    #[test]
+    fn v1_freed_slots_can_be_reused_during_a_paced_upload() -> io::Result<()> {
+        let inbox = Inbox::new(false);
+        inbox.unchoked(true);
+        let full = UPLOAD_REQUESTS as u32;
+        for i in 0..full {
+            inbox.accept(&codec::Event::Request(block(i)))?;
+        }
+        // Keep the first response blocked while cancelling and replacing
+        // every other range. The active slot must survive.
+        let Some(Input::Query(_, active)) = inbox.waiting.lock().unwrap().pop(false) else {
+            panic!()
+        };
+        for i in 1..full {
+            inbox.accept(&codec::Event::Cancel(block(i)))?;
+            inbox.accept(&codec::Event::Request(block(i + full)))?;
+        }
+        assert!(!active.load(Ordering::Acquire));
+        inbox.accept(&codec::Event::NotInterested)?;
+        assert!(active.load(Ordering::Acquire));
+        inbox.accept(&codec::Event::Interested)?;
+        for i in 0..full {
+            inbox.accept(&codec::Event::Request(block(i)))?;
+        }
+        let mut waiting = inbox.waiting.lock().unwrap();
+        assert!(matches!(waiting.pop(false), Some(Input::Interest(true))));
+        assert_eq!(waiting.controls, 0);
+        for i in 0..full {
+            let Some(Input::Query(Query::Piece(b), flag)) = waiting.pop(false) else {
+                panic!()
+            };
+            assert_eq!(b, block(i));
+            assert!(!flag.load(Ordering::Acquire));
+        }
+        assert!(waiting.queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn full_window_is_lazy_and_cannot_be_filled_with_proofs_or_choked_requests() -> io::Result<()> {
+        // A coordinate and a discriminant, no 16 KiB block or 48-byte proof.
+        assert_eq!(size_of::<Queued>(), 16);
+        let inbox = Inbox::new(true);
+        assert_eq!(inbox.waiting.lock().unwrap().queue.capacity(), 0);
+        inbox.unchoked(true);
+        for index in 0..UPLOAD_REQUESTS {
+            inbox.accept(&codec::Event::Request(block(index as u32)))?;
+        }
+        let proof = codec::Event::HashRequest(&[0; 48]);
+        for _ in 0..64 {
+            inbox.accept(&proof)?;
+        }
+        assert!(inbox.accept(&proof).is_err());
+        let inbox = Inbox::new(true);
+        inbox.unchoked(true);
+        for _ in 0..super::super::CONTROL_QUEUE {
+            inbox.accept(&proof)?;
+        }
+        assert!(inbox.accept(&codec::Event::Interested).is_err());
+        inbox.accept(&codec::Event::Request(block(0)))?;
+        inbox.unchoked(false);
+        assert!(inbox.accept(&codec::Event::Request(block(1))).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disinterest_cancels_the_active_and_all_earlier_queued_requests() -> io::Result<()> {
+        let inbox = Inbox::new(true);
+        for index in 0..2 {
+            inbox.accept(&codec::Event::Request(block(index)))?;
+        }
+        let Input::Query(_, flag) = inbox.recv().await else {
+            panic!()
+        };
+        inbox.accept(&codec::Event::NotInterested)?;
+        assert!(flag.load(Ordering::Acquire));
+        inbox.accept(&codec::Event::Request(block(2)))?;
+        let Input::Query(_, flag) = inbox.recv().await else {
+            panic!()
+        };
+        assert!(flag.load(Ordering::Acquire));
+        assert!(matches!(inbox.recv().await, Input::Interest(false)));
+        let Input::Query(_, flag) = inbox.recv().await else {
+            panic!()
+        };
+        assert!(!flag.load(Ordering::Acquire));
+        Ok(())
+    }
 }

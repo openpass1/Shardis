@@ -147,6 +147,8 @@ pub struct SwarmStats {
     pub by_peer: Vec<u64>,
     pub hash_failures: u32,
     pub peak_disk_jobs: usize,
+    /// Highest count of concurrent block requests, including endgame copies.
+    pub peak_requests: usize,
 }
 
 #[derive(Debug)]

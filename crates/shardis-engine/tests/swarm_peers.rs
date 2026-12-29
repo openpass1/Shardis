@@ -263,7 +263,7 @@ fn delayed_download(rtt: Duration) -> io::Result<usize> {
                 socket: peer.socket.try_clone()?,
                 hello: peer.hello,
             };
-            let (send, receive) = mpsc::sync_channel(256);
+            let (send, receive) = mpsc::sync_channel(data.len() / SIZE);
             thread::scope(|scope| {
                 let reader = scope.spawn(move || -> io::Result<()> {
                     reader.socket.write_all(UNCHOKE)?;
@@ -295,7 +295,8 @@ fn delayed_download(rtt: Duration) -> io::Result<usize> {
     assert!(stats.peak_disk_jobs <= 16);
     assert_eq!(active.load(Ordering::Relaxed), 0);
     let peak = peak.load(Ordering::Relaxed);
-    assert!((1..=192).contains(&peak));
+    assert!((1..=stats.peak_requests).contains(&peak));
+    assert!(stats.peak_requests <= 2048);
     Ok(peak)
 }
 

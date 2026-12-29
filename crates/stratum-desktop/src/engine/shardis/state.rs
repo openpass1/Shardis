@@ -252,6 +252,13 @@ impl Pool {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Requests {
+    target: u32,
+    active: u32,
+    peak: u32,
+}
+
 pub(super) struct State {
     pub stop: Arc<AtomicBool>,
     pub started: AtomicBool,
@@ -261,6 +268,7 @@ pub(super) struct State {
     #[cfg(all(test, feature = "engine-lab"))]
     pub(super) seed_wait_observed: AtomicBool,
     pub downloaded: AtomicU64,
+    requests: Mutex<Requests>,
     pub uploaded: AtomicU64,
     pub left: AtomicU64,
     activity: Mutex<Activity>,
@@ -311,6 +319,7 @@ impl State {
             #[cfg(all(test, feature = "engine-lab"))]
             seed_wait_observed: false.into(),
             downloaded: 0.into(),
+            requests: Mutex::default(),
             uploaded: 0.into(),
             left: length.into(),
             activity: Mutex::default(),
@@ -410,11 +419,15 @@ impl State {
         stats.peer_rows = Some(rows);
         let pool = self.pool.lock().unwrap();
         stats.discovered = pool.addresses.len() as u32;
+        let requests = *self.requests.lock().unwrap();
         stats.sources = Some(Sources {
             private: self.private,
             group_slots: last.outgoing.len() as u32,
             incoming: last.uploads.len() as u32,
             accepted_bytes: self.downloaded.load(Ordering::Relaxed),
+            request_window: requests.target,
+            requests_in_flight: requests.active,
+            peak_requests: requests.peak,
             hash_failures: last.hash_failures,
             unrecovered_pieces: last.unrecovered.len() as u32,
             connecting: last
@@ -764,6 +777,12 @@ impl Monitor for State {
         budget.charge(bytes);
         true
     }
+    fn request_window(&self, limit: usize, active: usize) {
+        let mut requests = self.requests.lock().unwrap();
+        requests.target = limit as u32;
+        requests.active = active as u32;
+        requests.peak = requests.peak.max(requests.active);
+    }
     fn request_waited(&self, elapsed: Duration) {
         let mut activity = self.activity.lock().unwrap();
         activity.rate_wait = activity.rate_wait.saturating_add(elapsed);
@@ -1023,6 +1042,23 @@ fn source_reports_preserve_the_last_success_and_deduplicate_the_pool() {
     assert_eq!(sources().pex, 5);
     state.pex_added(usize::MAX);
     assert_eq!(sources().pex, u32::MAX);
+}
+
+#[test]
+fn window_snapshot_preserves_run_peak_after_shrink_and_group_rotation() {
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    let sample = || {
+        let s = state.snapshot().unwrap().sources.unwrap();
+        (s.request_window, s.requests_in_flight, s.peak_requests)
+    };
+    assert_eq!(sample(), (0, 0, 0));
+    state.request_window(2048, 2000);
+    assert_eq!(sample(), (2048, 2000, 2000));
+    state.request_window(64, 1900);
+    assert_eq!(sample(), (64, 1900, 2000));
+    state.request_window(0, 0);
+    state.group_started();
+    assert_eq!(sample(), (0, 0, 2000));
 }
 
 #[test]

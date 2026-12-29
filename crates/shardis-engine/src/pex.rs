@@ -21,11 +21,12 @@ use crate::{
 pub(crate) const HANDSHAKE: &[u8] = b"d1:md6:ut_pexi3eee";
 const LOCAL_ID: u8 = 3;
 
+// Requests we can serve from a single peer. This is independent of the
+// download picker and is also enforced when BEP 10 was not negotiated.
+pub(crate) const UPLOAD_REQUESTS: usize = 2048;
+
 pub(crate) fn duplex_handshake() -> String {
-    format!(
-        "d1:md6:ut_pexi{LOCAL_ID}ee4:reqqi{}ee",
-        crate::picker::MAX_REQUESTS
-    )
+    format!("d1:md6:ut_pexi{LOCAL_ID}ee4:reqqi{UPLOAD_REQUESTS}ee")
 }
 
 const PERIOD: Duration = Duration::from_secs(60);

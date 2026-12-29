@@ -157,14 +157,70 @@ struct InFlight {
     response: oneshot::Receiver<super::duplex::Response>,
 }
 
+// A peer may have one window in flight while upload credit is pending.
+// Store coordinates inline and only allocate proof bytes for actual proofs.
+enum Queued {
+    Piece(Block),
+    Hashes(Box<crate::wire::hashes::Request>),
+}
+
 #[derive(Default)]
 struct Returns {
-    queue: VecDeque<Query>,
+    queue: VecDeque<Queued>,
+    proofs: usize,
+    cancels: super::CancelBudget,
     active: Option<InFlight>,
     cache: Option<PieceCache>,
 }
 
 impl Returns {
+    fn disinterest_v1(&mut self) {
+        // BEP 3 has no proofs or mandatory rejects. Free the slots before
+        // the next INTERESTED, including while the active reply is paced.
+        if let Some(active) = &self.active {
+            active.cancelled.store(true, Ordering::Release);
+        }
+        self.queue.clear();
+    }
+
+    fn enqueue(&mut self, q: Query, retry: bool) -> io::Result<()> {
+        // A detached worker can return its active query to the front even
+        // if the queue filled in the meantime. It already occupied a slot.
+        if !retry && self.queue.len() >= super::RETURN_QUEUE {
+            return Err(invalid("upload queue full"));
+        }
+        let item = match q {
+            Query::Piece(b) => Queued::Piece(b),
+            Query::Hashes(req) => {
+                if !retry && self.proofs >= super::CONTROL_QUEUE {
+                    return Err(invalid("upload proof queue full"));
+                }
+                self.proofs += 1;
+                Queued::Hashes(Box::new(req))
+            }
+        };
+        super::reserve_control(&mut self.queue);
+        if retry {
+            self.queue.push_front(item);
+        } else {
+            self.queue.push_back(item);
+        }
+        Ok(())
+    }
+
+    fn front(&self) -> Option<Query> {
+        Some(match self.queue.front()? {
+            Queued::Piece(b) => Query::Piece(*b),
+            Queued::Hashes(req) => Query::Hashes(**req),
+        })
+    }
+
+    fn pop(&mut self) {
+        if let Some(Queued::Hashes(_)) = self.queue.pop_front() {
+            self.proofs -= 1;
+        }
+    }
+
     fn cancel(&mut self, peer: &mut Connection, b: Block) -> io::Result<()> {
         if let Some(active) = &self.active
             && matches!(active.query, Query::Piece(p) if p == b)
@@ -175,7 +231,7 @@ impl Returns {
         if let Some(i) = self
             .queue
             .iter()
-            .position(|q| matches!(q, Query::Piece(p) if *p == b))
+            .position(|q| matches!(q, Queued::Piece(p) if *p == b))
         {
             self.queue.remove(i);
             if peer.is_v2() {
@@ -210,7 +266,7 @@ impl Returns {
             return Ok(Some(Output::Packet(packet)));
         }
         // Detachment interrupted a budget wait before the request was served.
-        self.queue.push_front(done.query);
+        self.enqueue(done.query, true)?;
         Ok(None)
     }
 }
@@ -226,8 +282,8 @@ pub(in crate::wire) struct Incoming<'a> {
     join: Option<oneshot::Receiver<Feed>>,
     retry: Option<std::time::Instant>,
     feed: Option<Feed>,
-    pending: Vec<Block>,
-    retired: std::collections::VecDeque<Block>,
+    pending: super::Receipts,
+    retired: VecDeque<Block>,
 }
 
 impl<'a> Incoming<'a> {
@@ -247,7 +303,7 @@ impl<'a> Incoming<'a> {
             join: None,
             retry: None,
             feed: None,
-            pending: Vec::new(),
+            pending: Default::default(),
             retired: Default::default(),
         }
     }
@@ -260,11 +316,7 @@ impl<'a> Incoming<'a> {
     }
 
     pub(in crate::wire) fn enqueue(&mut self, query: Query) -> io::Result<()> {
-        if self.returns.queue.len() >= crate::picker::MAX_REQUESTS + 64 {
-            return Err(invalid("upload queue full"));
-        }
-        self.returns.queue.push_back(query);
-        Ok(())
+        self.returns.enqueue(query, false)
     }
 
     pub(in crate::wire) fn next(
@@ -274,7 +326,7 @@ impl<'a> Incoming<'a> {
     ) -> io::Result<Option<Output>> {
         let ready = self.returns.result(peer)?;
         if self.returns.active.is_none()
-            && let Some(&query) = self.returns.queue.front()
+            && let Some(query) = self.returns.front()
         {
             if matches!(query, Query::Hashes(_)) && !budget.allow() {
                 peer.upload_poll = Some(Duration::from_millis(20));
@@ -314,7 +366,7 @@ impl<'a> Incoming<'a> {
                         return Err(io::ErrorKind::BrokenPipe.into());
                     }
                 }
-                self.returns.queue.pop_front();
+                self.returns.pop();
                 self.returns.active = Some(InFlight {
                     submitted: std::time::Instant::now(),
                     query,
@@ -322,7 +374,7 @@ impl<'a> Incoming<'a> {
                     response,
                 });
             } else if ready.is_none() && self.join.is_none() {
-                self.returns.queue.pop_front();
+                self.returns.pop();
                 peer.upload_poll =
                     (!self.returns.queue.is_empty()).then_some(Duration::from_millis(1));
                 return Ok(Some(Output::Local(query)));
@@ -431,18 +483,13 @@ impl<'a> Incoming<'a> {
                 }
                 Command::Request(b) => {
                     peer.geometry.validate_block(b)?;
-                    if self.pending.len() >= 2 * crate::picker::MAX_REQUESTS {
-                        return Err(invalid("too many unanswered requests"));
-                    }
-                    self.pending.push(b);
+                    self.pending.sent(b)?;
                     codec::request(protocol.on_wire(b))
                 }
                 Command::Cancel(b) => {
                     // v1 permits silence after CANCEL. v2 still owes a reply.
-                    if !peer.is_v2()
-                        && let Some(i) = self.pending.iter().position(|p| *p == b)
-                    {
-                        self.retired.push_back(self.pending.swap_remove(i));
+                    if !peer.is_v2() && self.pending.remove(b) {
+                        self.retired.push_back(b);
                         Self::trim(&mut self.retired);
                     }
                     codec::cancel(protocol.on_wire(b))
@@ -455,7 +502,7 @@ impl<'a> Incoming<'a> {
         Ok(())
     }
 
-    fn trim(retired: &mut std::collections::VecDeque<Block>) {
+    fn trim(retired: &mut VecDeque<Block>) {
         while retired.len() > crate::picker::MAX_REQUESTS {
             retired.pop_front();
         }
@@ -469,7 +516,14 @@ impl<'a> Incoming<'a> {
         live: bool,
     ) -> io::Result<bool> {
         use codec::Event as Wire;
+        if matches!(frame, Wire::NotInterested) && !peer.is_v2() {
+            self.returns.disinterest_v1();
+        }
+        if let Wire::Request(_) = frame {
+            self.returns.cancels.request();
+        }
         if let Wire::Cancel(b) = frame {
+            self.returns.cancels.cancel()?;
             self.returns.cancel(peer, *b)?;
             return Ok(true);
         }
@@ -489,7 +543,7 @@ impl<'a> Incoming<'a> {
             self.offer(peer);
         }
         if matches!(frame, Wire::Choke) && !peer.is_v2() {
-            self.retired.extend(self.pending.drain(..));
+            self.retired.extend(self.pending.drain());
             Self::trim(&mut self.retired);
         }
         let Some(feed) = &self.feed else {
@@ -500,12 +554,11 @@ impl<'a> Incoming<'a> {
             Wire::Unchoke => Event::Unchoke,
             Wire::Have(i) => Event::Have(*i),
             Wire::Block(b, _) | Wire::Reject(b) => {
-                if let Some(i) = self.pending.iter().position(|p| p == b) {
-                    self.pending.swap_remove(i);
-                } else if let Some(i) = self.retired.iter().position(|p| p == b) {
+                if !self.pending.remove(*b) {
+                    let Some(i) = self.retired.iter().position(|p| p == b) else {
+                        return Err(invalid("unsolicited reply on incoming socket"));
+                    };
                     self.retired.remove(i);
-                } else {
-                    return Err(invalid("unsolicited reply on incoming socket"));
                 }
                 if let Wire::Block(_, data) = frame {
                     feed.block(peer, *b, data, self.blocks.as_ref())?;
@@ -542,4 +595,62 @@ fn idle_handler_yields_under_pressure_but_recent_payload_survives() {
     );
     incoming.progress();
     assert!(incoming.under_pressure().unwrap());
+}
+
+#[test]
+fn renewed_v1_interest_gets_a_full_window_on_the_accepted_socket() -> io::Result<()> {
+    let mut replies = Returns::default();
+    let b = Query::Piece(Block {
+        index: 0,
+        begin: 0,
+        len: 16384,
+    });
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (_, response) = oneshot::channel();
+    replies.active = Some(InFlight {
+        submitted: std::time::Instant::now(),
+        query: b,
+        cancelled: cancelled.clone(),
+        response,
+    });
+    for _ in 1..crate::pex::UPLOAD_REQUESTS {
+        replies.enqueue(b, false)?;
+    }
+    replies.disinterest_v1();
+    assert!(cancelled.load(Ordering::Acquire));
+    for _ in 0..crate::pex::UPLOAD_REQUESTS {
+        replies.enqueue(b, false)?;
+    }
+    assert_eq!(replies.queue.len(), crate::pex::UPLOAD_REQUESTS);
+    Ok(())
+}
+
+#[test]
+fn metadata_only_return_queue_bounds_pieces_and_proofs_during_pacing() -> io::Result<()> {
+    assert_eq!(size_of::<Queued>(), 16);
+    let mut replies = Returns::default();
+    let b = Block {
+        index: 0,
+        begin: 0,
+        len: 16384,
+    };
+    assert_eq!(replies.queue.capacity(), 0);
+    for _ in 0..super::CONTROL_QUEUE {
+        replies.enqueue(Query::Hashes([0; 48]), false)?;
+    }
+    assert!(replies.enqueue(Query::Hashes([0; 48]), false).is_err());
+    for _ in 0..super::CONTROL_QUEUE {
+        assert!(matches!(replies.front(), Some(Query::Hashes(_))));
+        replies.pop();
+    }
+    assert_eq!(replies.proofs, 0);
+    for _ in 0..super::RETURN_QUEUE {
+        replies.enqueue(Query::Piece(b), false)?;
+    }
+    assert!(replies.enqueue(Query::Piece(b), false).is_err());
+    replies.enqueue(Query::Hashes([1; 48]), true)?;
+    assert!(matches!(replies.front(), Some(Query::Hashes(_))));
+    replies.pop();
+    assert!(matches!(replies.front(),Some(Query::Piece(p)) if p==b));
+    Ok(())
 }

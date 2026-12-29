@@ -1,0 +1,188 @@
+"""Run one release window_lab client per sample on Linux or Windows, Python 3.11+.
+
+The parent supplies deterministic blocks over loopback. A fixed per-request
+delay models propagation. An optional output rate models a finite-speed link
+per seed. RSS and CPU cover the Rust downloader only. Rates are decimal Mbit/s.
+
+The client rejects runs with duplicate requests: their peak cannot be compared
+exactly with alpha.31. On multiple peers, 250 ms or more of turnaround may
+legitimately trigger such endgame requests. The transfer deadline is 180 s.
+"""
+import argparse
+import asyncio
+import json
+import socket
+import struct
+from pathlib import Path
+from time import monotonic
+
+from process_usage import sample
+
+BLOCK = 16 * 1024
+MIB = 1024 * 1024
+FILL = bytes([0x5A]) * (BLOCK - 8)
+
+
+def frame(message):
+    return struct.pack("!I", len(message)) + message
+
+
+def reply(tag):
+    return frame(b"\x07" + tag + tag + FILL)
+
+
+class Seed:
+    def __init__(self, number, delay_ms, mib, reqq, seed_mbps):
+        self.number = number
+        self.delay = delay_ms / 1000
+        self.mib = mib
+        self.reqq = reqq
+        self.serialize = 8 * BLOCK / (1e6 * seed_mbps) if seed_mbps else 0
+        self.free_at = 0
+        self.pending = asyncio.Queue()
+        self.active = self.peak = self.sent = 0
+
+    async def read_requests(self, reader):
+        while True:
+            prefix = await reader.readexactly(4)
+            size, = struct.unpack("!I", prefix)
+            if size > 8192:
+                raise ValueError("unexpected frame size")
+            msg = await reader.readexactly(size)
+            if not msg or msg[0] in (2, 3, 4, 20):
+                continue
+            if len(msg) != 13 or msg[0] not in (6, 8):
+                raise ValueError("expected REQUEST or CANCEL")
+            index, start, length = struct.unpack("!III", msg[1:])
+            if index >= self.mib or start % BLOCK or start >= MIB or length != BLOCK:
+                raise ValueError("invalid block range")
+            if msg[0] == 6:
+                # Model a v1 sender whose replies are already in transit
+                # by the time a possible endgame cancel reaches it.
+                self.active += 1
+                if self.active > (self.reqq or 4096):
+                    raise ValueError("client exceeded the peer queue limit")
+                self.peak = max(self.peak, self.active)
+                # Keep the serialization clock independent of sleep jitter.
+                # No unused bandwidth accumulates before the next request.
+                due = monotonic() + self.delay
+                self.free_at = max(due, self.free_at) + self.serialize
+                self.pending.put_nowait((self.free_at, msg[1:9]))
+
+    async def replies(self, writer):
+        while True:
+            due, tag = await self.pending.get()
+            while (remaining := due - monotonic()) > 0:
+                await asyncio.sleep(remaining)
+            writer.write(reply(tag))
+            self.active -= 1
+            self.sent += 1
+            await writer.drain()
+
+    async def serve(self, listener):
+        sock, _ = await asyncio.wait_for(asyncio.get_running_loop().sock_accept(listener), 20)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        reader, writer = await asyncio.open_connection(sock=sock)
+        try:
+            hello = await reader.readexactly(68)
+            if (hello[:20] != b"\x13BitTorrent protocol" or hello[28:48] != b"1" * 20
+                    or not hello[25] & 0x10):
+                raise ValueError("invalid extended handshake")
+            writer.write(hello[:48] + bytes([self.number + 1]) * 20)
+            if self.reqq:
+                writer.write(frame(b"\x14\x00d4:reqqi" + str(self.reqq).encode() + b"ee"))
+            writer.write(frame(b"\x05" + b"\xff" * (self.mib // 8)) + frame(b"\x01"))
+            async with asyncio.TaskGroup() as group:
+                sender = group.create_task(self.replies(writer))
+                try:
+                    await self.read_requests(reader)
+                except (asyncio.IncompleteReadError, ConnectionResetError):
+                    pass
+                finally:
+                    sender.cancel()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+async def run_client(binary, ports, mib):
+    pipe = asyncio.subprocess.PIPE
+    client = await asyncio.create_subprocess_exec(
+        binary, str(mib), *map(str, ports), stdin=pipe, stdout=pipe
+    )
+    try:
+        if (await client.stdout.readline()).strip() != b"ready":
+            raise ValueError("client is not ready")
+        before = sample(client.pid)
+        client.stdin.write(b"go\n")
+        fields = (await client.stdout.readline()).split()
+        if len(fields) != 6:
+            raise ValueError("client returned no result")
+        after = sample(client.pid)
+        client.stdin.write(b"ack\n")
+        client.stdin.close()
+        if await client.wait():
+            raise ValueError("client failed")
+    finally:
+        if client.returncode is None:
+            client.kill()
+            await client.wait()
+    total_ns, steady_ns, peak, extra, repeated, disk = map(int, fields)
+    # The 50% to 87.5% interval excludes ramp-up and the tail. It measures
+    # accepted bytes. The entire result must also pass disk verification.
+    return dict(total_ns=total_ns, steady_ns=steady_ns,
+                total_mbps=round(8000 * mib * MIB / total_ns, 2),
+                steady_mbps=round(3000 * mib * MIB / steady_ns, 2),
+                client_peak=peak, extra_requests=extra, repeat_bytes=repeated,
+                peak_disk_jobs=disk, initial_rss_bytes=before.rss_bytes,
+                peak_rss_bytes=max(after.peak_rss_bytes, before.peak_rss_bytes),
+                cpu_ms=round((after.cpu_seconds - before.cpu_seconds) * 1000, 2))
+
+
+async def measure(binary, mib, peers, delay_ms, reqq, seed_mbps):
+    seeds = [Seed(i, delay_ms, mib, reqq, seed_mbps) for i in range(peers)]
+    sockets = []
+    try:
+        async with asyncio.timeout(220), asyncio.TaskGroup() as group:
+            for seed in seeds:
+                listener = socket.socket()
+                sockets.append(listener)
+                listener.setblocking(False)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                group.create_task(seed.serve(listener))
+            ports = [s.getsockname()[1] for s in sockets]
+            stats = await run_client(binary, ports, mib)
+    finally:
+        for listener in sockets:
+            listener.close()
+    if sum(s.sent for s in seeds) * BLOCK != mib * MIB or stats["repeat_bytes"]:
+        raise ValueError("incomplete or repeated payload")
+    if not 0 < stats["client_peak"] <= min(2048, peers * (reqq or 2048)):
+        raise ValueError("request window exceeded the group or per-peer limit")
+    return dict(mib=mib, peers=peers, delay_ms=delay_ms, reqq=reqq, seed_mbps=seed_mbps,
+                seed_peaks=[s.peak for s in seeds], seed_blocks=[s.sent for s in seeds],
+                **stats)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--mib", type=int, choices=[8, 128, 256], default=128)
+    parser.add_argument("--peers", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--delay-ms", type=int, nargs="+", default=[0, 50, 100, 200])
+    parser.add_argument("--reqq", type=int)
+    parser.add_argument("--seed-mbps", type=int, choices=[50, 100, 500, 1000])
+    args = parser.parse_args()
+    if any(not 0 <= delay <= 300 for delay in args.delay_ms):
+        parser.error("delay must be between 0 and 300 ms")
+    if args.reqq is not None and not 1 <= args.reqq <= 2048:
+        parser.error("reqq must be between 1 and 2048")
+    for ms in args.delay_ms:
+        row = asyncio.run(measure(args.binary.resolve(strict=True), args.mib,
+                                  args.peers, ms, args.reqq, args.seed_mbps))
+        print(json.dumps(row), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -42,6 +42,10 @@ pub struct Sources {
     pub incoming: u32,
     /// Accepted payload handed to the disk queue, before hash verification.
     pub accepted_bytes: u64,
+    /// Last scheduling target, outstanding requests, and peak for this run.
+    pub request_window: u32,
+    pub requests_in_flight: u32,
+    pub peak_requests: u32,
     pub connecting: u32,
     pub quarantined: u32,
     /// Network checks rejected during this run, including repeated failures.
