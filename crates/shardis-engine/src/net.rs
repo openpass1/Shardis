@@ -4,6 +4,14 @@
 #[path = "net_peer.rs"]
 mod peer;
 
+#[path = "net_incoming.rs"]
+mod incoming;
+pub(super) use incoming::{Incoming, Offers, Output};
+
+#[path = "net_duplex.rs"]
+mod duplex;
+pub(super) use duplex::{Duplex, Packet, Query, Work};
+
 use peer::Connection;
 use std::{io, net::SocketAddr, sync::Arc};
 
@@ -26,6 +34,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub(super) enum Command {
+    Interest(bool),
     Reject(Block),
     HashReject(super::hashes::Request),
     Request(Block),
@@ -56,6 +65,7 @@ type Events = mpsc::Sender<(usize, Event)>;
 type Exchange = (pex::Receiver, pex::Publisher);
 
 struct Policy {
+    duplex: Option<Duplex>,
     // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
     // CHOKE. Keep these receipts independent of picker reservations.
     pending: std::sync::Mutex<Vec<Block>>,
@@ -87,6 +97,7 @@ impl Policy {
 
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
         Self {
+            duplex: None,
             pending: Default::default(),
             network: network.clone(),
             addr,
@@ -136,6 +147,7 @@ impl Payload {
     }
 }
 
+#[cfg(test)]
 pub(super) fn spawn(
     id: usize,
     addr: SocketAddr,
@@ -143,8 +155,20 @@ pub(super) fn spawn(
     events: Events,
     network: &Network,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
+    spawn_with(id, addr, meta, events, network, None)
+}
+
+pub(super) fn spawn_with(
+    id: usize,
+    addr: SocketAddr,
+    meta: &V1<'_>,
+    events: Events,
+    network: &Network,
+    duplex: Option<Duplex>,
+) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let mut geometry = Geometry::from(meta);
-    let policy = Policy::new(network, addr, meta.private_scope);
+    let mut policy = Policy::new(network, addr, meta.private_scope);
+    policy.duplex = duplex;
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         let result = tokio::select! {
@@ -199,10 +223,13 @@ async fn handshake(
     remote[0] = first;
     socket.read_exact(&mut remote[1..]).await?;
     geometry.negotiate(hello, &remote, true)?;
+    if let Some(frame) = policy.duplex.as_ref().and_then(Duplex::bitfield) {
+        policy.write(socket, &frame).await?;
+    }
     let exchange = if hello[25] & remote[25] & 0x10 != 0 {
-        socket
-            .write_all(&codec::extension(0, pex::HANDSHAKE))
-            .await?;
+        let extended = policy.duplex.as_ref().map(|_| pex::duplex_handshake());
+        let hello = extended.as_ref().map_or(pex::HANDSHAKE, |s| s.as_bytes());
+        policy.write(socket, &codec::extension(0, hello)).await?;
         Some(pex::channel(policy.network.scope, local, policy.addr))
     } else {
         None
@@ -221,13 +248,25 @@ async fn session(
     policy: Policy,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
+    let (inbox, requests) = duplex::Inbox::channel();
+    let (ready, replies) = mpsc::channel(1);
+    let upload = duplex::serve(&policy, geometry.is_v2(), requests, ready);
     // Keep a single continuous reader. Selecting on each read_exact separately
     // would lose a partial prefix or payload when a command becomes ready.
-    let incoming = receive(reader, geometry.clone(), id, events, receiver, &policy);
+    let incoming = receive(
+        reader,
+        geometry.clone(),
+        id,
+        events,
+        receiver,
+        &policy,
+        inbox,
+    );
     tokio::pin!(incoming);
     tokio::select! {
         result = &mut incoming => result,
-        result = transmit(writer, geometry, commands, publisher, &policy) => {
+        result = upload => result,
+        result = transmit(writer, geometry, commands, publisher, &policy, replies) => {
             // A seed may close right after its last block. A subsequent HAVE
             // can fail before that block gets through the bounded event queue.
             // Preserve read order up to EOF before reporting the write error.
@@ -249,6 +288,7 @@ async fn receive(
     events: &Events,
     mut pex: Option<pex::Receiver>,
     policy: &Policy,
+    mut inbox: duplex::Inbox,
 ) -> io::Result<()> {
     let mut buffer = vec![0; FRAME_CAPACITY];
     let mut first = true;
@@ -288,13 +328,17 @@ async fn receive(
             }
             continue;
         }
-        let event = match geometry.decode(&mut first, &buffer[..len])? {
-            codec::Event::HashRequest(request) => {
-                while !hash_budget.allow() {
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-                Event::HashRequest(*request)
+        let frame = geometry.decode(&mut first, &buffer[..len])?;
+        if policy.duplex.is_some() && inbox.accept(&frame)? {
+            continue;
+        }
+        if matches!(frame, codec::Event::HashRequest(_)) {
+            while !hash_budget.allow() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
+        }
+        let event = match frame {
+            codec::Event::HashRequest(request) => Event::HashRequest(*request),
             codec::Event::Bitfield(bits) => Event::Bitfield(bits),
             codec::Event::Have(index) => Event::Have(index),
             codec::Event::Choke => Event::Choke,
@@ -338,7 +382,7 @@ async fn receive(
                     },
                 )
             }
-            // This outbound connection has never unchoked the remote peer.
+            // Download-only APIs have never unchoked the remote peer.
             codec::Event::Request(b) if geometry.is_v2() => Event::Decline(b),
             codec::Event::Request(_) => return Err(invalid("request from a choked peer")),
             _ => continue,
@@ -355,23 +399,36 @@ async fn transmit(
     mut commands: mpsc::Receiver<Command>,
     mut pex: Option<pex::Publisher>,
     policy: &Policy,
+    mut replies: mpsc::Receiver<Packet>,
 ) -> io::Result<()> {
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(90));
+    keepalive.reset();
     loop {
-        let command = if let Some(publisher) = &mut pex {
-            tokio::select! {
-                command = commands.recv() => command,
-                (id, body) = publisher.next() => {
-                    timeout(IDLE, writer.write_all(&codec::extension(id, &body))).await??;
-                    continue;
+        let command = tokio::select! {
+            command = commands.recv() => command,
+            Some(packet) = replies.recv(), if policy.duplex.is_some() => {
+                timeout(IDLE, policy.write(&mut writer, &packet.bytes)).await??;
+                if packet.credit > 0 && let Some(monitor) = &policy.network.monitor {
+                    monitor.uploaded(policy.addr, packet.credit);
                 }
+                keepalive.reset();
+                continue;
             }
-        } else {
-            commands.recv().await
+            (id, body) = async { pex.as_mut().unwrap().next().await }, if pex.is_some() => {
+                timeout(IDLE, policy.write(&mut writer, &codec::extension(id, &body))).await??;
+                keepalive.reset();
+                continue;
+            }
+            _ = keepalive.tick(), if policy.network.scope == Scope::Public => {
+                timeout(IDLE, policy.write(&mut writer, &[0;4])).await??;
+                continue;
+            }
         };
         let Some(command) = command else {
             return Ok(());
         };
         let data = match command {
+            Command::Interest(yes) => vec![0, 0, 0, 1, if yes { 2 } else { 3 }],
             Command::HashReject(request) => super::hashes::reject(&request),
             Command::Reject(b) => codec::reject(b),
             Command::Request(b) => {
@@ -387,9 +444,7 @@ async fn transmit(
             }
             Command::Have(index) => {
                 geometry.validate_piece(index)?;
-                // Only the upload side can service blocks and hash proofs.
-                // Do not announce pieces on download-only v2 connections.
-                if geometry.is_v2() {
+                if geometry.is_v2() && policy.duplex.is_none() {
                     continue;
                 }
                 codec::have(index)
@@ -402,6 +457,7 @@ async fn transmit(
             }
         };
         timeout(IDLE, policy.write(&mut writer, &data)).await??;
+        keepalive.reset();
     }
 }
 

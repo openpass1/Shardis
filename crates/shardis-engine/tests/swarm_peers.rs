@@ -1,13 +1,20 @@
 //! Scripted BEP 3 peers on loopback. Gate on wire traffic, never on a guess
 //! about which connection will finish its handshake first.
+#[path = "swarm_peers/endgame.rs"]
+mod endgame;
 #[path = "swarm_peers/isolation.rs"]
 mod isolation;
+#[path = "swarm_peers/rotation.rs"]
+mod rotation;
 
 use std::{
     fs,
     io::{self, ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    sync::{atomic::Ordering, mpsc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -145,9 +152,12 @@ impl Peer {
     fn expect_range(&mut self, id: u8, index: u32, begin: usize, len: usize) -> io::Result<()> {
         // A HAVE for a different piece may already be queued. Never accept
         // an announcement for the very piece that still needs a download.
-        for _ in 0..4 {
+        for _ in 0..8 {
             let mut prefix = [0; 5];
             self.socket.read_exact(&mut prefix)?;
+            if matches!(prefix, [0, 0, 0, 1, 2 | 3]) {
+                continue;
+            }
             if prefix == [0, 0, 0, 5, 4] {
                 let mut piece = [0; 4];
                 self.socket.read_exact(&mut piece)?;
@@ -180,8 +190,8 @@ impl Peer {
 
     fn wait_closed(&mut self) -> io::Result<()> {
         // A stray request could time out and make a broken retry strategy
-        // look successful. Only HAVE frames are allowed before EOF.
-        for _ in 0..4 {
+        // look successful. Only HAVE and NOT_INTERESTED can precede EOF.
+        for _ in 0..8 {
             let mut prefix = [0; 5];
             match self.socket.read_exact(&mut prefix) {
                 Err(e) if disconnected(e.kind()) || e.kind() == ErrorKind::UnexpectedEof => {
@@ -189,6 +199,9 @@ impl Peer {
                 }
                 Err(e) => return Err(e),
                 Ok(()) => (),
+            }
+            if prefix == [0, 0, 0, 1, 3] {
+                continue;
             }
             assert_eq!(prefix, [0, 0, 0, 5, 4]);
             self.socket.read_exact(&mut [0; 4])?;
@@ -234,10 +247,15 @@ fn run<T>(
 // is diagnostic only; the picker tests use a deterministic clock.
 #[test]
 fn pipelined_download_over_a_delayed_connection() -> io::Result<()> {
+    delayed_download(Duration::from_millis(100)).map(|_| ())
+}
+
+fn delayed_download(rtt: Duration) -> io::Result<usize> {
     const PIECE: usize = 4 * 1024 * 1024;
-    const RTT: Duration = Duration::from_millis(60);
     let data: Vec<_> = (0..2 * PIECE).map(|i| (i % 251) as u8).collect();
     let output = NamedTempFile::new()?;
+    let active = &AtomicUsize::new(0);
+    let peak = &AtomicUsize::new(0);
     let stats = run(
         vec![Box::new(|mut peer| {
             peer.advertise(0xc0)?;
@@ -245,31 +263,28 @@ fn pipelined_download_over_a_delayed_connection() -> io::Result<()> {
                 socket: peer.socket.try_clone()?,
                 hello: peer.hello,
             };
-            let (send, receive) = mpsc::sync_channel(64);
+            let (send, receive) = mpsc::sync_channel(256);
             thread::scope(|scope| {
                 let reader = scope.spawn(move || -> io::Result<()> {
                     reader.socket.write_all(UNCHOKE)?;
                     for index in 0..2 {
                         for begin in (0..PIECE).step_by(SIZE) {
                             reader.expect_range(6, index, begin, SIZE)?;
-                            send.send(Instant::now() + RTT)
+                            let pending = active.fetch_add(1, Ordering::Relaxed) + 1;
+                            peak.fetch_max(pending, Ordering::Relaxed);
+                            send.send(Instant::now() + rtt)
                                 .map_err(|_| io::Error::other("seed stopped"))?;
                         }
                     }
                     Ok(())
                 });
-                let start = Instant::now();
                 for (offset, block) in data.as_chunks::<SIZE>().0.iter().enumerate() {
                     let due = receive.recv_timeout(LIMIT).map_err(io::Error::other)?;
                     thread::sleep(due.saturating_duration_since(Instant::now()));
+                    active.fetch_sub(1, Ordering::Relaxed);
                     let byte = offset * SIZE;
                     peer.block_at((byte / PIECE) as u32, byte % PIECE, block)?;
                 }
-                eprintln!(
-                    "one seed, {RTT:?} delay, {} bytes: {:.1} Mbit/s",
-                    data.len(),
-                    data.len() as f64 * 8e-6 / start.elapsed().as_secs_f64()
-                );
                 reader.join().unwrap()
             })
         })],
@@ -278,6 +293,31 @@ fn pipelined_download_over_a_delayed_connection() -> io::Result<()> {
     assert_eq!(stats.network_bytes, data.len() as u64);
     assert_eq!(stats.hash_failures, 0);
     assert!(stats.peak_disk_jobs <= 16);
+    assert_eq!(active.load(Ordering::Relaxed), 0);
+    let peak = peak.load(Ordering::Relaxed);
+    assert!((1..=192).contains(&peak));
+    Ok(peak)
+}
+
+#[test]
+#[ignore = "diagnostic loopback sweep, timing depends on the host"]
+fn request_window_by_latency() -> io::Result<()> {
+    for jobs in [1, 5] {
+        for ms in [0, 60, 100, 200] {
+            let start = Instant::now();
+            let peaks = thread::scope(|scope| {
+                let runs: Vec<_> = (0..jobs)
+                    .map(|_| scope.spawn(|| delayed_download(Duration::from_millis(ms))))
+                    .collect();
+                runs.into_iter()
+                    .map(|run| run.join().unwrap())
+                    .collect::<io::Result<Vec<_>>>()
+            })?;
+            let mbps =
+                f64::from(jobs) * 8.0 * 1024.0 * 1024.0 * 8e-6 / start.elapsed().as_secs_f64();
+            eprintln!("{jobs} × 8 MiB, {ms} ms, peak {peaks:?}, total {mbps:.1} Mbit/s");
+        }
+    }
     Ok(())
 }
 

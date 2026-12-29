@@ -51,12 +51,17 @@ impl<'a> Pair<'a> {
         let gate = Arc::new(Gate::default());
         session.network.monitor = Some(gate.clone());
         let wires = std::array::from_fn(|id| {
-            let (commands, rx) = mpsc::channel(super::MAX_REQUESTS);
+            let (commands, rx) = mpsc::channel(super::BASE_REQUESTS);
             session.peers.push(Peer {
+                incoming: false,
+                token: id,
                 protocol: Default::default(),
                 commands,
                 task: tokio::spawn(async {}),
                 have: vec![true],
+                wanted: 1,
+                interested: true,
+                missed_have: None,
                 unchoked: true,
                 refusals: 0,
                 retry_after: 0,
@@ -182,13 +187,113 @@ async fn decline_sends_the_exact_range_or_closes_only_the_overloaded_peer() {
     };
     pair.session.decline(0, Command::Reject(block));
     assert!(matches!(pair.wires[0].try_recv(), Ok(Command::Reject(b)) if b == block));
-    for _ in 0..super::MAX_REQUESTS {
+    for _ in 0..super::BASE_REQUESTS {
         pair.session.decline(0, Command::Reject(block));
     }
     assert!(!pair.session.peers[0].closed);
     pair.session.decline(0, Command::Reject(block));
     assert!(pair.session.peers[0].closed);
     assert!(!pair.session.peers[1].closed);
+}
+
+#[tokio::test]
+async fn full_command_queue_retries_interest_and_only_confirmed_log_entries() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::new(&mut have, &mut stats);
+    let mut peer = pair.session.peers.remove(0);
+    let (tx, mut rx) = mpsc::channel(1);
+    peer.commands = tx;
+    let pieces = crate::wire::PieceLog::default();
+    for index in [2, 0, 1] {
+        pieces.push(index);
+    }
+    let (log, _requests) = super::net::Duplex::channel(pieces, 3, Default::default());
+    peer.commands.try_send(Command::Have(2)).unwrap();
+    peer.missed_have = Some(1);
+    peer.wanted = 0;
+    peer.unchoked = false;
+    peer.sync_interest();
+    peer.catch_up(&log, 2);
+    assert!(peer.interested);
+    assert_eq!(peer.missed_have, Some(1));
+    assert!(matches!(rx.try_recv(), Ok(Command::Have(2))));
+    peer.sync_interest();
+    assert!(matches!(rx.try_recv(), Ok(Command::Interest(false))));
+    peer.sync_interest();
+    peer.catch_up(&log, 2);
+    assert!(matches!(rx.try_recv(), Ok(Command::Have(0))));
+    peer.catch_up(&log, 2);
+    assert!(rx.is_empty(), "the disk log may be ahead of the scheduler");
+    peer.wanted = 1;
+    peer.sync_interest();
+    assert!(matches!(rx.try_recv(), Ok(Command::Interest(true))));
+}
+
+#[tokio::test]
+async fn a_retired_connection_cannot_close_a_reused_slot_or_answer_its_requests() {
+    struct Fault(std::net::SocketAddr);
+    impl Monitor for Fault {
+        fn corrupt(&self, addr: std::net::SocketAddr) {
+            assert_eq!(addr, self.0);
+        }
+    }
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::new(&mut have, &mut stats);
+    let old = "127.0.0.1:2000".parse().unwrap();
+    let new = "127.0.0.1:3000".parse().unwrap();
+    let s = &mut pair.session;
+    s.network.monitor = Some(Arc::new(Fault(old)));
+    s.stats.addresses = vec![old, "127.0.0.1:2001".parse().unwrap()];
+    s.contributed(0, 0);
+    s.peers[0].token += super::super::MAX_PEERS;
+    s.stats.addresses[0] = new;
+    let next = s.picker.next(0, 0, 1000).unwrap();
+    assert_eq!(
+        s.live_slot(0),
+        None,
+        "ignore even a queued PIECE for the same range"
+    );
+    let Some(super::Origin::Single(token, source)) = s.contributors.remove(&0) else {
+        panic!("sole contributor lost");
+    };
+    s.corrupt(token, source);
+    assert_eq!(s.live_slot(super::super::MAX_PEERS), Some(0));
+    assert!(s.picker.accept(0, next).is_some());
+}
+
+#[tokio::test]
+async fn late_pex_spares_cannot_reopen_retired_deferred_or_denied_addresses() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::new(&mut have, &mut stats);
+    let meta = super::V1::new([1; 20], 1, BLOCK_SIZE, &[[1; 20]]).unwrap();
+    let s = &mut pair.session;
+    s.network.pex = true;
+    let local = |port| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    s.stats.addresses = vec![local(101)];
+    s.deferred = Some(super::Deferred {
+        started: Instant::now(),
+        delay: std::time::Duration::from_secs(30),
+        addresses: vec![local(102)],
+    });
+    s.recent.push_back((Instant::now(), local(103)));
+    s.spare_pex = vec![
+        local(101),
+        local(102),
+        local(103),
+        local(0),
+        local(104),
+        local(104),
+        local(105),
+        local(106),
+    ];
+    assert_eq!(
+        s.replacement_batch(&meta, 2),
+        (vec![local(104), local(105)], 2)
+    );
+    assert!(s.spare_pex.is_empty());
 }
 
 #[tokio::test]
@@ -274,7 +379,7 @@ async fn late_peer_gets_a_turn_as_individual_slots_reopen() {
         }
     }
     pair.session.assign(180, 1_000, &mut pair.turn);
-    assert_eq!(pair.wires[0].len(), super::MAX_REQUESTS);
+    assert_eq!(pair.wires[0].len(), super::BASE_REQUESTS);
     pair.session.peers[1].unchoked = true;
     pair.session.picker.unchoke(1);
     for now in [240, 241] {
@@ -286,7 +391,7 @@ async fn late_peer_gets_a_turn_as_individual_slots_reopen() {
         pair.session.assign(now, 1_000, &mut pair.turn);
         assert_eq!(
             pair.wires.iter().map(mpsc::Receiver::len).sum::<usize>(),
-            super::MAX_REQUESTS
+            super::BASE_REQUESTS
         );
     }
     assert_eq!(pair.wires[1].len(), 1);
@@ -395,10 +500,15 @@ async fn a_full_group_waits_for_maps_flights_and_choked_isolated_sources() {
     for _ in s.peers.len()..super::super::MAX_PEERS {
         let (commands, _) = mpsc::channel(1);
         s.peers.push(Peer {
+            incoming: false,
+            token: s.peers.len(),
             protocol: Default::default(),
             commands,
             task: tokio::spawn(async {}),
             have: Vec::new(),
+            wanted: 0,
+            interested: true,
+            missed_have: None,
             unchoked: false,
             refusals: 0,
             retry_after: 0,

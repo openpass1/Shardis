@@ -201,6 +201,40 @@ impl Scope {
 /// Called by the coordinator. Private admission checks also run on network
 /// and upload workers. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
+    /// Opt in to serving rechecked storage on a downloading connection.
+    fn duplex(&self) -> bool {
+        false
+    }
+    /// All selected bytes are verified and the host disk queue is drained.
+    /// A duplex host may authorize seeding while a partial peer finishes
+    /// its last requests. Never block the network on that decision.
+    fn ready_to_seed(&self) {}
+    /// True if an idle incoming connection is taking the last handler.
+    fn uploads_full(&self) -> bool {
+        false
+    }
+    /// Short, nonblocking admission. Drop the lease when interest ends.
+    fn try_upload(&self) -> Option<Box<dyn Send>> {
+        Some(Box::new(()))
+    }
+    /// Called only on a blocking worker, before a cold read. No file lock
+    /// or piece lease may be held while the host waits for a permit.
+    fn before_upload_read(
+        &self,
+        _bytes: u32,
+        _check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+    /// Blocking worker only. A peer can disappear while waiting for credit.
+    fn reserve_upload(&self, _bytes: u32, _cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+        Ok(())
+    }
+    /// Called only after a successful frame write. Does not include padding.
+    fn uploaded(&self, _address: SocketAddr, _bytes: u32) {}
+    /// Failure of a local read or piece check, independent of peer I/O.
+    fn upload_source_failed(&self, _error: io::Error) {}
+
     /// Opt in only for a session using one private tracker and no public discovery.
     fn allows_private_session(&self) -> bool {
         false
@@ -313,7 +347,7 @@ pub struct Peer {
 pub enum PeerTransport {
     #[default]
     Tcp,
-    /// Fall back on TCP connect timeout, refusal or close before the first reply byte.
+    /// Fall back on timeout, refusal or close before the first TCP reply byte.
     TcpThenUtp,
     Utp,
 }

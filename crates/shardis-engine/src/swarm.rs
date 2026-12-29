@@ -29,7 +29,7 @@ use crate::{
 
 use super::{V1, Verified, codec, invalid, memory::PieceCache};
 
-// One contributor bit per connection in Session.
+// One picker slot per concurrent connection. Tokens distinguish reuse.
 const MAX_PEERS: usize = u32::BITS as usize;
 
 // Bound the scan as well as the socket count. A stale, denied or duplicate
@@ -92,10 +92,14 @@ struct Clock<'a> {
 
 impl Clock<'_> {
     fn check(&self) -> io::Result<()> {
+        self.check_elapsed(self.start.elapsed())
+    }
+
+    fn check_elapsed(&self, elapsed: Duration) -> io::Result<()> {
         if self.options.stop.load(Ordering::Acquire) {
             return Err(io::Error::new(ErrorKind::Interrupted, "transfer stopped"));
         }
-        if self.start.elapsed() >= self.options.timeout {
+        if elapsed >= self.options.timeout {
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
                 "transfer deadline expired",
@@ -159,7 +163,8 @@ pub struct DiskResult<'a> {
 }
 
 // Only the snapshot API retains the contents of every checked piece. Disk
-// transfers share one scratch slice between resume checks and the disk queue.
+// transfers reuse the main scratch buffer. A hash helper can borrow a
+// second buffer only if the same budget has space and no queued waiters.
 enum Buffer<'a> {
     Snapshot(&'a mut [u8]),
     Disk(PieceCache),
@@ -219,6 +224,7 @@ impl<'a> V1<'a> {
             disk::Target::Files(Storage::new(self.length, files)?),
             options,
             &mut Buffer::Snapshot(&mut bytes),
+            None,
         )?;
         Ok(SwarmResult {
             verified: Verified {
@@ -230,8 +236,8 @@ impl<'a> V1<'a> {
         })
     }
 
-    /// Check existing data and fetch missing pieces using a single piece
-    /// buffer, plus bounded network and disk queues. Same selection, ownership
+    /// Check existing data and fetch missing pieces using budgeted piece
+    /// buffers and bounded network and disk queues. Same selection, ownership
     /// and cancellation rules as [`Self::download_swarm`]. Passing no peers
     /// allows a read-only check, which fails if any selected piece is missing.
     /// Reopen the authorized files and repeat this call to resume after a stop.
@@ -248,6 +254,7 @@ impl<'a> V1<'a> {
             disk::Target::Files(Storage::new(self.length, files)?),
             options,
             &mut Buffer::disk(options),
+            None,
         )?;
         Ok(DiskResult {
             verified: DiskVerified {
@@ -292,12 +299,12 @@ impl<'a> V1<'a> {
         layout: &Layout,
         io: &dyn FileIo,
         options: &SwarmOptions,
-        live: Option<&super::PieceLog>,
+        live: Option<&LiveStorage<'_, '_>>,
         mut report: impl FnMut(&Progress),
     ) -> io::Result<DiskResult<'a>> {
         layout.validate(self.full_hash(), self.length, io)?;
         let target = disk::Target::Host {
-            live,
+            live: live.map(|source| &source.pieces),
             layout,
             io,
             progress: Progress {
@@ -309,7 +316,8 @@ impl<'a> V1<'a> {
             },
             report: &mut report,
         };
-        let (have, stats) = self.transfer(peers, target, options, &mut Buffer::disk(options))?;
+        let (have, stats) =
+            self.transfer(peers, target, options, &mut Buffer::disk(options), live)?;
         Ok(DiskResult {
             verified: DiskVerified {
                 upload: seed::Uploader::new(*self, options),
@@ -326,6 +334,7 @@ impl<'a> V1<'a> {
         mut storage: disk::Target<'_>,
         options: &SwarmOptions,
         buffer: &mut Buffer<'_>,
+        live: Option<&LiveStorage<'_, '_>>,
     ) -> io::Result<(Vec<bool>, SwarmStats)> {
         let clock = Clock {
             options,
@@ -377,48 +386,7 @@ impl<'a> V1<'a> {
             addresses: peers.to_vec(),
             ..Default::default()
         };
-        let resume = storage
-            .resume(*self)
-            .filter(|map| map.len() == self.hashes.len());
-        let mut pieces = Vec::with_capacity(self.hashes.len());
-        let mut have = vec![false; self.hashes.len()];
-        for (i, present) in have.iter_mut().enumerate() {
-            clock.check()?;
-            let offset = self.piece_offset(i as u32);
-            let len = self.piece_len(i as u32)?;
-            let selected = storage.selected(offset, len)?;
-            if selected == 0 {
-                pieces.push(None);
-                continue;
-            }
-            stats.selected_bytes += u64::from(selected);
-            let mut piece =
-                Piece::new(1, i as u32, len, selected).map_err(|_| invalid("invalid selection"))?;
-            let check = piece.recheck().expect("new piece has no pending work");
-            // A certified piece takes the same path through the picker,
-            // progress counters and HAVE journal as a freshly checked one.
-            let valid = resume.is_some_and(|map| map[i])
-                || match buffer.read_check(*self, i as u32, &mut storage, &clock) {
-                    Ok(valid) => valid,
-                    Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
-                    Err(e) => return Err(e),
-                };
-            piece.checked(check, valid);
-            *present = piece.verified();
-            clock.check()?;
-            storage.checked(*self, i as u32, *present)?;
-            stats.reused_bytes += u64::from(piece.progress());
-            pieces.push(Some(piece));
-        }
-        if stats.selected_bytes == 0 {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "select at least one data file",
-            ));
-        }
-        clock.check()?;
-        storage.checked_all();
-        clock.check()?;
+        let (pieces, mut have) = disk::scan(*self, &clock, &mut storage, buffer, &mut stats)?;
         if !check_only && stats.reused_bytes < stats.selected_bytes {
             let initial;
             // Only download_storage has a discovery phase. Empty address
@@ -443,14 +411,26 @@ impl<'a> V1<'a> {
             } else {
                 peers
             };
-            if peers.is_empty() {
+            // The only inbound candidate may have disconnected after
+            // discovery. A duplex host can retry via the normal backoff.
+            if peers.is_empty() && !live.is_some_and(LiveStorage::duplex_enabled) {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "missing data and no peers",
                 ));
             }
-            let mut session = session::Session::new(Picker::new(pieces), &mut have, &mut stats);
-            disk::run(*self, &clock, peers, &mut session, &mut storage, buffer)?;
+            let run = |duplex| {
+                let mut session = session::Session::new(Picker::new(pieces), &mut have, &mut stats);
+                session.duplex = duplex;
+                disk::run(*self, &clock, peers, &mut session, &mut storage, buffer)
+            };
+            if let Some(source) = live
+                && source.duplex_enabled()
+            {
+                source.with_duplex(run)?;
+            } else {
+                run(None)?;
+            }
         }
         clock.check()?;
         // Windows cannot flush read-only handles. No writes were possible
@@ -459,4 +439,32 @@ impl<'a> V1<'a> {
         clock.check()?;
         Ok((have, stats))
     }
+}
+
+#[test]
+fn continuous_transfer_survives_eight_days_and_still_obeys_stop() {
+    let elapsed = Duration::from_secs(8 * 86400);
+    let mut options = SwarmOptions::default();
+    let start = Instant::now();
+    assert_eq!(
+        Clock {
+            options: &options,
+            start
+        }
+        .check_elapsed(elapsed)
+        .unwrap_err()
+        .kind(),
+        ErrorKind::TimedOut
+    );
+    options.timeout = Duration::MAX;
+    let clock = Clock {
+        options: &options,
+        start,
+    };
+    clock.check_elapsed(elapsed).unwrap();
+    options.stop.store(true, Ordering::Release);
+    assert_eq!(
+        clock.check_elapsed(elapsed).unwrap_err().kind(),
+        ErrorKind::Interrupted
+    );
 }

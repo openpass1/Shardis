@@ -27,7 +27,7 @@ use tokio::{
     time::{interval, timeout},
 };
 
-use super::live_upload::{BLOCK, frame, handshake, request, send_piece};
+use super::live_upload::{BLOCK, expect_interest, frame, handshake, request, send_piece};
 use crate::{
     engine::{Backend, Engine},
     metainfo,
@@ -104,14 +104,50 @@ async fn offer(job: &Job) -> Result<TcpStream> {
 }
 
 async fn offer_map(job: &Job, map: &[u8; PIECES / 8]) -> Result<TcpStream> {
+    offer_verified(job, map, 0).await
+}
+
+async fn offer_after_prefix(job: &Job, prefix: usize) -> Result<TcpStream> {
+    offer_verified(job, &[0xff; PIECES / 8], prefix).await
+}
+
+async fn offer_verified(job: &Job, map: &[u8; PIECES / 8], prefix: usize) -> Result<TcpStream> {
     let (mut peer, _) = job.listener.accept().await?;
     peer.set_nodelay(true)?;
     handshake(&mut peer, job.hash, 11 + job.id as u8).await?;
-    assert_eq!(frame(&mut peer).await?, [2]);
+    expect_interest(&mut peer, PIECES, prefix).await?;
     peer.write_u32(1 + PIECES as u32 / 8).await?;
     peer.write_u8(5).await?;
     peer.write_all(map).await?;
     Ok(peer)
+}
+
+// Exhaust the advertised range first. No additional request is legal until
+// the peer has announced a new piece and the client has renewed interest.
+async fn extend_prefix(
+    peer: &mut TcpStream,
+    prefix: usize,
+    requests: &mut Vec<Instant>,
+) -> Result<()> {
+    loop {
+        let message = frame(peer).await?;
+        if message == [3] {
+            break;
+        }
+        ensure!(
+            message.len() == 5 && message[0] == 4,
+            "expected HAVE or NOT_INTERESTED, got {message:?}"
+        );
+        ensure!(
+            (u32::from_be_bytes(message[1..].try_into()?) as usize) < prefix,
+            "unverified HAVE"
+        );
+    }
+    peer.write_all(&[0, 0, 0, 5, 4]).await?;
+    peer.write_u32(prefix as u32).await?;
+    assert_eq!(frame(peer).await?, [2]);
+    assert_eq!(next_request(peer, requests).await?, prefix);
+    Ok(())
 }
 
 async fn next_request(peer: &mut TcpStream, requests: &mut Vec<Instant>) -> Result<usize> {

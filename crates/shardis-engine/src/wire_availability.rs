@@ -5,7 +5,7 @@
 use std::{
     borrow::Cow,
     io::{self, Write},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use super::{Connection, MAX_PIECES, codec, invalid};
@@ -15,18 +15,47 @@ const BATCH: usize = 1024;
 #[derive(Debug, Default)]
 struct Published {
     indices: Vec<u32>,
+    bits: Vec<u8>,
     finished: bool,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct PieceLog(Mutex<Published>);
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PieceLog(Arc<Mutex<Published>>);
 
 impl PieceLog {
     // Called only by the verifier, once per successful false -> true change.
     pub(crate) fn push(&self, index: u32) {
         let mut published = self.0.lock().unwrap();
         assert!(!published.finished && published.indices.len() < MAX_PIECES);
+        assert!((index as usize) < MAX_PIECES);
+        let byte = index as usize / 8;
+        if byte >= published.bits.len() {
+            published.bits.resize(byte + 1, 0);
+        }
+        published.bits[byte] |= 0x80 >> (index % 8);
         published.indices.push(index);
+    }
+
+    pub(super) fn verified_at(&self, pos: usize) -> Option<u32> {
+        self.0.lock().unwrap().indices.get(pos).copied()
+    }
+
+    pub(super) fn contains(&self, index: u32) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .bits
+            .get(index as usize / 8)
+            .is_some_and(|byte| byte & (0x80 >> (index % 8)) != 0)
+    }
+
+    pub(super) fn bitfield(&self, count: usize) -> Option<Vec<u8>> {
+        let mut bits = self.0.lock().unwrap().bits.clone();
+        if bits.is_empty() {
+            return None;
+        }
+        bits.resize(count.div_ceil(8), 0);
+        Some(codec::bitfield(&bits))
     }
 
     pub(crate) fn finish(&self) {

@@ -105,6 +105,57 @@ pub(super) struct PieceCache {
 }
 
 impl PieceCache {
+    // A hint only: another owner may evict the idle copy before acquire.
+    pub(super) fn is_cached(&self, index: u32) -> bool {
+        self.pool
+            .lock()
+            .unwrap()
+            .idle
+            .iter()
+            .any(|copy| Arc::ptr_eq(&copy.owner, &self.owner) && copy.verified == Some(index))
+    }
+
+    // A separate owner lets a scoped hash worker borrow a second buffer
+    // without borrowing the disk worker's primary cache.
+    pub(super) fn scratch(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            owner: Arc::default(),
+        }
+    }
+
+    // Speculative hashing may only consume spare capacity. Never queue,
+    // evict someone else's checked copy or pass a waiting reader.
+    pub(super) fn try_spare(&self, size: usize) -> Option<Lease<'_>> {
+        let mut pool = self.pool.try_lock().ok()?;
+        if !pool.waiting.is_empty() || size > pool.limit / 2 {
+            return None;
+        }
+        let copy = match pool.take(&self.owner) {
+            Some(copy) if copy.bytes.len() == size => copy,
+            previous => {
+                if let Some(old) = previous {
+                    pool.bytes -= old.bytes.len();
+                    drop(old);
+                }
+                // This shared borrow can cross a channel. Do not issue
+                // another lease while the first one still owns a buffer.
+                if Arc::strong_count(&self.owner) != 1 || pool.bytes > pool.limit - size {
+                    return None;
+                }
+                let owner = self.owner.clone();
+                pool.bytes += size;
+                drop(pool);
+                CopyBuffer {
+                    owner,
+                    verified: None,
+                    bytes: vec![0; size].into_boxed_slice(),
+                }
+            }
+        };
+        Some(Lease { cache: self, copy })
+    }
+
     // Optional scratch space for joining queued writes. Only borrow our
     // own idle scan buffer. Never evict another owner or get ahead of a
     // queued reader. A busy pool simply means writing individual blocks.
@@ -193,7 +244,7 @@ impl Drop for PieceCache {
 }
 
 pub(super) struct Lease<'a> {
-    cache: &'a mut PieceCache,
+    cache: &'a PieceCache,
     copy: CopyBuffer,
 }
 

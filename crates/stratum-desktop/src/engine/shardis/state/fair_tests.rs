@@ -37,12 +37,19 @@ fn wait_for_queue(limits: &Limits, count: usize) {
 }
 
 fn enqueue(limits: &Arc<Limits>, bytes: u32) -> Pending {
-    let count = limits.up.lock().unwrap().waiters.len();
     let state = Arc::new(State::new(Scope::Loopback, limits.clone(), 16384));
+    enqueue_job(&state, bytes)
+}
+
+fn enqueue_job(state: &Arc<State>, bytes: u32) -> Pending {
+    let count = state.limits.up.lock().unwrap().waiters.len();
     let request = state.clone();
     let worker = thread::spawn(move || request.reserve(bytes));
-    wait_for_queue(limits, count + 1);
-    Pending { state, worker }
+    wait_for_queue(&state.limits, count + 1);
+    Pending {
+        state: state.clone(),
+        worker,
+    }
 }
 
 impl Pending {
@@ -61,7 +68,7 @@ impl Pending {
             // Wake all in reverse order to exercise the FIFO predicate.
             up.budget.debt = None;
             for waiter in up.waiters.iter().rev() {
-                waiter.notify_one();
+                waiter.wake.notify_one();
             }
         }
         self.worker.join().unwrap().unwrap();
@@ -86,6 +93,59 @@ fn fifo_preserves_registration_order_when_another_upload_arrives() {
         c.grant();
         d.grant();
         assert_eq!(charged(&limits), [101, 102, 103, 104]);
+    });
+}
+
+#[test]
+fn eight_to_one_backlog_shares_bytes_per_job_and_keeps_fifo_within_the_job() {
+    check(|limits| {
+        let many = Arc::new(State::new(Scope::Loopback, limits.clone(), 1 << 20));
+        let one = Arc::new(State::new(Scope::Loopback, limits.clone(), 1 << 20));
+        let large: Vec<_> = (0..8).map(|_| enqueue_job(&many, BLOCK_SIZE)).collect();
+        let tail = BLOCK_SIZE / 4;
+        let mut small = enqueue_job(&one, tail);
+        let mut next = Vec::new();
+        // Reverse wake order at each grant. Even with eight full blocks
+        // ahead, the single worker gets an equal share in four small writes.
+        for request in large {
+            request.grant();
+            next.push(enqueue_job(&many, BLOCK_SIZE));
+            for _ in 0..4 {
+                small.grant();
+                small = enqueue_job(&one, tail);
+            }
+        }
+        small.cancel();
+        for request in next {
+            request.grant();
+        }
+        let trace = charged(&limits);
+        assert_eq!(trace[..40], [BLOCK_SIZE, tail, tail, tail, tail].repeat(8));
+        assert_eq!(trace[40..], [BLOCK_SIZE; 8]);
+    })
+}
+
+#[test]
+fn cancelling_reverse_upload_withdraws_only_that_request() {
+    check(|limits| {
+        let state = Arc::new(State::new(Scope::Loopback, limits.clone(), 16384));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let state = state.clone();
+            let cancel = cancel.clone();
+            thread::spawn(move || state.reserve_upload(101, &|| cancel.load(Ordering::Acquire)))
+        };
+        wait_for_queue(&limits, 1);
+        let incoming = enqueue_job(&state, 102);
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        wait_for_queue(&limits, 1);
+        assert!(!state.stopped());
+        incoming.grant();
+        assert_eq!(charged(&limits), [102]);
     });
 }
 

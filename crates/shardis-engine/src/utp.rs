@@ -202,6 +202,16 @@ impl UtpListener {
     /// complete BitTorrent hello asynchronously before admitting a peer.
     /// The shared codec still validates the hash and peer ID before replying.
     pub async fn accept(&mut self) -> io::Result<UtpPeer> {
+        self.accept_limited(|| Some(Box::new(()))).await
+    }
+
+    /// Also apply a shared limit across listeners. Acquire only after a
+    /// stream exists. A refused stream is closed without spawning a task.
+    /// The guard stays with the read even if the caller polls with a timeout.
+    pub async fn accept_limited(
+        &mut self,
+        try_hello: impl Fn() -> Option<Box<dyn Send>>,
+    ) -> io::Result<UtpPeer> {
         loop {
             let pending = self.pending.get_or_insert_with(|| {
                 let socket = self.socket.clone();
@@ -212,7 +222,11 @@ impl UtpListener {
                     self.pending = None;
                     let mut stream = result.map_err(io::Error::other)?;
                     self.scope.check(stream.remote_addr())?;
+                    let Some(permit) = try_hello() else {
+                        continue;
+                    };
                     self.handshakes.spawn(async move {
+                        let _permit = permit;
                         let mut hello = [0; 68];
                         timeout(codec::IDLE, stream.read_exact(&mut hello)).await??;
                         Ok((stream, hello))

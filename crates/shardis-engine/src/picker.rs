@@ -9,9 +9,12 @@ use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 /// Initial per-peer window. The swarm can lend spare session slots to
 /// responsive peers, without allocating any additional payload buffers.
 pub const WINDOW: usize = 8;
-pub(crate) const MAX_REQUESTS: usize = 64;
+pub(crate) const BASE_REQUESTS: usize = 64;
+pub(crate) const MAX_REQUESTS: usize = 192;
 pub const ENDGAME_DELAY_MS: u64 = 250;
-const ENDGAME_BLOCKS: usize = 8;
+// At most one extra copy per block, even with many spare peers. Two
+// stalled initial windows must not hold up the last 256 KiB for 25 s.
+const ENDGAME_BLOCKS: usize = 2 * WINDOW;
 
 type Rank = (usize, u32); // number of sources, piece index
 
@@ -34,8 +37,12 @@ impl Flight {
     }
 
     fn ready_to_duplicate(&self, now: u64) -> bool {
+        self.other.is_none() && now < self.deadline && self.late(now)
+    }
+
+    fn late(&self, now: u64) -> bool {
         let delay = ENDGAME_DELAY_MS.min((self.deadline - self.sent).div_ceil(2));
-        self.other.is_none() && now < self.deadline && now.saturating_sub(self.sent) >= delay
+        now.saturating_sub(self.sent) >= delay
     }
 }
 
@@ -51,6 +58,10 @@ struct Peer {
     // One sequential reader per connection, blocked on a complete reply.
     buffer_wait: Option<(Block, u64)>,
     extra: usize,
+    // Lowest full-block turnaround on this unchoke. The additional time
+    // spent behind other blocks is not propagation delay.
+    baseline_ms: Option<u64>,
+    backup_after: u64,
     // BEP 10 reqq can also limit peers to less than the initial window.
     request_limit: Option<usize>,
     // No earlier rank is useful to this peer until a rank is inserted.
@@ -58,18 +69,37 @@ struct Peer {
 }
 
 impl Peer {
+    fn ceiling(&self) -> usize {
+        // One 16 KiB block per ms covers 100 Mbit/s plus headroom. Keep
+        // the original 1 MiB cap on short paths. No payload is allocated
+        // here: the receive and disk queues retain their separate limits.
+        self.baseline_ms
+            .unwrap_or_default()
+            .clamp(BASE_REQUESTS as u64, MAX_REQUESTS as u64) as usize
+    }
+
     fn window(&self) -> usize {
-        (WINDOW + self.extra).min(self.request_limit.unwrap_or(MAX_REQUESTS))
+        (WINDOW + self.extra)
+            .min(self.ceiling())
+            .min(self.request_limit.unwrap_or(MAX_REQUESTS))
     }
 
     fn delivered(&mut self, elapsed_ms: u64) {
         // Grow by at most one slot per useful reply (doubling per RTT).
         // Long queues on slow peers hand slots back as their replies arrive.
         // Leave hysteresis for variable network and disk latency.
-        if elapsed_ms <= 200 {
-            let limit = self.request_limit.unwrap_or(MAX_REQUESTS);
+        let baseline = self
+            .baseline_ms
+            .map_or(elapsed_ms, |ms| ms.min(elapsed_ms))
+            .min(250);
+        self.baseline_ms = Some(baseline);
+        if elapsed_ms <= 200.max(baseline + 100) {
+            let limit = self
+                .request_limit
+                .unwrap_or(MAX_REQUESTS)
+                .min(self.ceiling());
             self.extra = (self.extra + 1).min(limit.saturating_sub(WINDOW));
-        } else if elapsed_ms >= 350 {
+        } else if elapsed_ms >= 350.max(baseline + 180) {
             self.extra = self.extra.saturating_sub(1);
         }
     }
@@ -79,6 +109,10 @@ impl Peer {
             && !self.have.is_empty()
             && self.buffer_wait.is_none()
             && self.retired.is_empty()
+    }
+
+    fn timely(&self, now: u64) -> bool {
+        now >= self.backup_after && !self.flights.iter().any(|f| f.late(now))
     }
 
     fn next_rank(&mut self, ready: &BTreeSet<Rank>) -> Option<Rank> {
@@ -145,6 +179,27 @@ impl Picker {
         self.pieces[index as usize]
             .as_ref()
             .expect("selected piece")
+    }
+
+    pub(crate) fn wanted(&self, index: usize) -> bool {
+        self.pieces[index].as_ref().is_some_and(|p| !p.verified())
+    }
+
+    /// The group earns additional slots from useful replies. New or
+    /// choked peers cannot inflate it by completing handshakes alone.
+    pub(crate) fn request_budget(&self) -> usize {
+        let mut ceiling = BASE_REQUESTS;
+        let mut earned = BASE_REQUESTS;
+        for peer in self.peers.values() {
+            if peer.buffer_wait.is_some() {
+                return BASE_REQUESTS;
+            }
+            if peer.extra > 0 {
+                ceiling = ceiling.max(peer.ceiling());
+                earned += peer.extra;
+            }
+        }
+        ceiling.min(earned)
     }
 
     /// For disk completions only. Use Picker for all network events. The
@@ -235,6 +290,7 @@ impl Picker {
         };
         p.unchoked = false;
         p.extra = 0;
+        p.baseline_ms = None;
         if p.require_replies {
             p.retired.extend(p.flights.iter().map(Flight::receipt));
         }
@@ -349,13 +405,25 @@ impl Picker {
 
     fn duplicate(&mut self, peer: usize, now: u64) -> Option<(usize, Request)> {
         let have = &self.peers[&peer].have;
-        let (other, i, _) = self
+        let (other, i, original) = self
             .peers
             .iter()
             .filter(|&(&id, p)| id != peer && p.buffer_wait.is_none())
             .flat_map(|(&id, p)| p.flights.iter().enumerate().map(move |(i, f)| (id, i, f)))
             .filter(|(_, _, f)| have[f.ticket.block.index as usize] && f.ready_to_duplicate(now))
             .min_by_key(|(_, _, f)| f.sent)?;
+        // A cancellation opens a slot on a stalled sender. Don't let it
+        // monopolize the only backup of another stalled range while a
+        // responsive source is available. Preserve the two-peer fallback.
+        let index = original.ticket.block.index as usize;
+        if !self.peers[&peer].timely(now)
+            && self
+                .peers
+                .values()
+                .any(|p| p.can_request() && p.have[index] && p.timely(now))
+        {
+            return None;
+        }
         // A CHOKE does not change rarity. It does mean that a piece
         // available only from choked peers cannot use a fresh request.
         // Probe only after locating an old enough backup candidate, and
@@ -420,9 +488,13 @@ impl Picker {
             }
         }
         let f = p.remove(block)?;
+        p.backup_after = 0;
         if let Some(other) = f.other {
             let loser = self.peers.get_mut(&other)?;
             let copy = loser.remove(block).expect("endgame flight");
+            if let Some(now) = now_ms {
+                loser.backup_after = now.saturating_add(ENDGAME_DELAY_MS);
+            }
             if loser.require_replies {
                 loser.retired.push(copy.receipt());
             }
@@ -643,6 +715,60 @@ mod tests {
         picker.choke(0);
         picker.unchoke(0);
         assert_eq!(picker.peers[&0].window(), WINDOW);
+    }
+
+    #[test]
+    fn synthetic_round_trips_grow_the_budget_only_with_full_block_deliveries() {
+        for (rtt, limit, peak) in [
+            (0, None, 64),
+            (60, None, 64),
+            (100, None, 100),
+            (200, None, 192),
+            (200, Some(41), 41),
+            (500, None, WINDOW),
+        ] {
+            let len = 256 * BLOCK_SIZE;
+            let mut picker = Picker::new(
+                (0..4)
+                    .map(|i| Some(Piece::new(1, i, len, len).unwrap()))
+                    .collect(),
+            );
+            picker.update(0, &[true; 4]);
+            picker.unchoke(0);
+            if let Some(reqq) = limit {
+                picker.request_limit(0, reqq);
+            }
+            assert_eq!(picker.request_budget(), BASE_REQUESTS);
+            let mut now = 0;
+            for round in 0..6 {
+                let issued: Vec<_> = std::iter::from_fn(|| picker.next(0, now, 25_000)).collect();
+                assert_eq!(issued.len(), (WINDOW << round).min(peak));
+                assert!(issued.len() <= picker.request_budget());
+                now += rtt;
+                for block in issued {
+                    let (ticket, _) = picker.accept_at(0, block, Some(now)).unwrap();
+                    let piece = picker.piece_mut(block.index);
+                    if let Some(check) = piece.written(ticket) {
+                        assert!(piece.checked(check, true));
+                    }
+                }
+            }
+            picker.choke(0);
+            assert_eq!(picker.request_budget(), BASE_REQUESTS);
+        }
+    }
+
+    #[test]
+    fn a_local_buffer_wait_cannot_inflate_turnaround_and_a_short_reply_cannot_grow_the_window() {
+        let mut picker = connected(BLOCK_SIZE + 1);
+        let full = picker.next(0, 0, 1_000).unwrap();
+        let tail = picker.next(0, 0, 1_000).unwrap();
+        picker.begin_buffer_wait(0, full, 50);
+        picker.accept_at(0, full, Some(450)).unwrap();
+        picker.accept_at(0, tail, Some(451)).unwrap();
+        assert_eq!(picker.peers[&0].baseline_ms, Some(50));
+        assert_eq!(picker.peers[&0].window(), WINDOW + 1);
+        assert_eq!(picker.request_budget(), BASE_REQUESTS);
     }
 
     #[test]

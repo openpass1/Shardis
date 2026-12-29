@@ -69,8 +69,7 @@ async fn interrupt(engine: &mut Engine, job: &Job, key: &str, end: End) -> Resul
         }
         End::Exit => {}
         End::Failure => {
-            peer.write_all(&[0, 0, 0, 5, 4, 0, 0, 0, 2]).await?;
-            assert_eq!(next_request(&mut peer, &mut requests).await?, 2);
+            extend_prefix(&mut peer, 2, &mut requests).await?;
             engine.active[&entry.run_id().unwrap()].handles.close();
             send_piece(&mut peer, 2, &job.data[2 * BLOCK..3 * BLOCK]).await?;
             while !state.stopped() {
@@ -175,7 +174,7 @@ async fn repair(home: &Path, end: End) -> Result<()> {
         engine.apply(Input::Resume(key.clone())).await?;
     }
     let state = started(&mut engine).await?;
-    let mut peer = offer(&job).await?;
+    let mut peer = offer_after_prefix(&job, 2).await?;
     peer.write_all(&[0, 0, 0, 1, 1]).await?;
     // All 128 pieces are advertised. Only two belong to the missing range.
     let mut requests = Vec::new();

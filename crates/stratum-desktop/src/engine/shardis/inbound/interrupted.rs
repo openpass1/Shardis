@@ -64,9 +64,7 @@ async fn interrupt(engine: &mut Engine, job: &Job, end: End) -> Result<()> {
     if matches!(end, End::Fail | End::FailAndExit | End::PendingAndExit) {
         // Close only this temporary transfer's storage after the third
         // request. The real disk adapter will reject its pending write.
-        peer.write_all(&[0, 0, 0, 5, 4]).await?;
-        peer.write_u32(PREFIX as u32).await?;
-        assert_eq!(next_request(&mut peer, &mut requests).await?, PREFIX);
+        extend_prefix(&mut peer, PREFIX, &mut requests).await?;
         engine.active[&id].handles.close();
         send_piece(
             &mut peer,
@@ -325,7 +323,7 @@ async fn recover(home: &Path) -> Result<()> {
         .insert(key.clone(), vec![first.listener.local_addr()?]);
     restored.apply(Input::Resume(key.clone())).await?;
     let remaining = async {
-        let mut peer = offer(&first).await?;
+        let mut peer = offer_after_prefix(&first, PREFIX).await?;
         peer.write_all(&[0, 0, 0, 1, 1]).await?;
         let mut requests = Vec::new();
         answer(

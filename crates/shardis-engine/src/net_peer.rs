@@ -45,7 +45,17 @@ pub(super) async fn start(
     if network.transport != PeerTransport::Utp {
         network.check_peer(private, remote)?;
         let fallback = network.transport == PeerTransport::TcpThenUtp;
-        match tcp(policy, fallback, hello).await {
+        // An open TCP port that never replies to the BitTorrent hello
+        // must not consume the entire deadline reserved for both transports.
+        let attempt = tcp(policy, hello);
+        let result = if fallback {
+            timeout(TCP_HEAD_START, attempt)
+                .await
+                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+        } else {
+            attempt.await
+        };
+        match result {
             Ok(connected) => return Ok(connected),
             Err(e) if fallback && unavailable(e.kind()) => {}
             Err(e) => return Err(e),
@@ -86,17 +96,9 @@ fn unavailable(kind: ErrorKind) -> bool {
     )
 }
 
-async fn tcp(
-    policy: &Policy,
-    fallback: bool,
-    hello: &[u8; 68],
-) -> io::Result<(Connection, SocketAddr, u8)> {
+async fn tcp(policy: &Policy, hello: &[u8; 68]) -> io::Result<(Connection, SocketAddr, u8)> {
     let remote = policy.addr;
-    let mut tcp = if fallback {
-        timeout(TCP_HEAD_START, TcpStream::connect(remote)).await??
-    } else {
-        TcpStream::connect(remote).await?
-    };
+    let mut tcp = TcpStream::connect(remote).await?;
     let local = tcp.local_addr()?;
     let actual = tcp.peer_addr()?;
     codec::endpoints(policy.network.scope, local, actual)?;

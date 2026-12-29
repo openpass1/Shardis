@@ -48,7 +48,7 @@ async fn interrupt(engine: &mut Engine, job: &Job) -> Result<()> {
 
     // Keep ticking throughout backoff. The next connection stays choked,
     // so no later block or completion can flush a stale snapshot for us.
-    let reconnect = offer(job);
+    let reconnect = offer_after_prefix(job, 2);
     tokio::pin!(reconnect);
     let _silent_peer = loop {
         tokio::select! {
