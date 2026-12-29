@@ -11,7 +11,7 @@ unsafe_code = "deny"
 
 [features]
 # Includes the opt-in loopback measurement entry point in the lib test harness.
-engine-lab = []
+engine-lab = ["shardis-libtorrent/engine-lab"]
 
 [dependencies]
 shardis-engine = { path = "../shardis-engine" }

@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/engine-comparison.yml'
+      - 'native/**'
+      - 'crates/shardis-libtorrent/**'
       - 'crates/stratum-desktop/src/engine/tests/comparison.rs'
       - 'crates/stratum-desktop/src/engine/shardis/concurrent.rs'
       - 'crates/stratum-desktop/src/engine/shardis/concurrent/*.rs'
@@ -16,7 +18,7 @@ permissions:
 jobs:
   compare:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,12 +28,49 @@ jobs:
           python-version: '3.12'
       - run: python -B -W error -m unittest discover -v -s docs/engine-2b/lab
         timeout-minutes: 3
-      - uses: ./.github/actions/libtorrent
       - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
           key: engine-lab
+      # Only the native dependency comes from the immutable baseline. Build
+      # both clients from this checkout, on this runner, with the same Rust.
+      - uses: actions/checkout@v6
+        with:
+          ref: da7733b8c41155243c2d27a4e9e747a8ffac9f60
+          sparse-checkout: native
+          path: target/lt20-source
+          persist-credentials: false
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/shardis-20/vcpkg/installed/x64-shardis
+          key: shardis-static-x64-${{ hashFiles('target/lt20-source/native/**') }}
+      - name: Build the release test executable with libtorrent 2.0.16
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./target/lt20-source/native/prepare.ps1 -Root "$env:RUNNER_TEMP/shardis-20"
+          python -B docs/engine-2b/lab/compare.py --build-only "$env:RUNNER_TEMP/lt20.exe"
+      - uses: ./.github/actions/libtorrent
       - run: cargo +stable clippy --locked -p shardis --lib --tests --features engine-lab -- -D warnings
+      - name: Alternate libtorrent versions with the same data and release profile
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $driver = 'docs/engine-2b/lab/compare.py'
+          python -B $driver --build-only "$env:RUNNER_TEMP/lt21.exe"
+          python -B $driver --lt-baseline "$env:RUNNER_TEMP/lt20.exe" --lt-candidate "$env:RUNNER_TEMP/lt21.exe" `
+            --output "$env:RUNNER_TEMP/lt-results" --mib 32 --repeats 4 --storage github-hosted-windows
+          Get-Content "$env:RUNNER_TEMP/lt-results/medians.csv"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-libtorrent-comparison-Windows-x64
+          path: ${{ runner.temp }}/lt-results/
+          if-no-files-found: error
+          retention-days: 30
       - name: Compare three adapters on identical local torrents
         env:
           RUSTUP_TOOLCHAIN: stable
