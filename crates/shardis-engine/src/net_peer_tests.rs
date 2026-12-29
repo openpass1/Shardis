@@ -132,6 +132,8 @@ async fn private_revocation_during_handshake_or_before_a_command_stops_writes() 
             let (mut peer, _) = listener.accept().await?;
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
+            assert_eq!(hello[20..28], [0; 8]);
+            hello[25] = 0x10; // peer support must not enable private extensions
             hello[48..].fill(42);
             peer.write_all(&hello[..1]).await?;
             if command.is_none() {

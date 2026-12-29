@@ -216,7 +216,9 @@ fn private_live_tcp_replies_only_to_the_authorized_address() -> io::Result<()> {
             ) => {}
         other => panic!("unexpected handshake response: {other:?}"),
     }
-    client.write_all(&hello(torrent.hash))?;
+    let mut extended = hello(torrent.hash);
+    extended[25] = 0x10; // even an authorized peer cannot opt into extensions
+    client.write_all(&extended)?;
     client.shutdown(Shutdown::Write)?;
     let mut events = Vec::new();
     assert_eq!(

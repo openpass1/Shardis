@@ -1,5 +1,6 @@
-//! BEP 11 on a single negotiated connection. Only the session can assert that
-//! a contact is connected. Incoming hints never enter the outgoing set here.
+//! BEP 10 on a single negotiated connection, with optional BEP 11.
+//! Only the session can assert that a contact is connected. Incoming hints
+//! never enter the outgoing set here.
 
 use std::{
     collections::BTreeSet,
@@ -18,15 +19,24 @@ use crate::{
     network::Scope,
 };
 
-pub(crate) const HANDSHAKE: &[u8] = b"d1:md6:ut_pexi3eee";
+pub(crate) const EXTENDED: u8 = 0x10; // reserved[5]
 const LOCAL_ID: u8 = 3;
 
 // Requests we can serve from a single peer. This is independent of the
 // download picker and is also enforced when BEP 10 was not negotiated.
 pub(crate) const UPLOAD_REQUESTS: usize = 2048;
 
-pub(crate) fn duplex_handshake() -> String {
-    format!("d1:md6:ut_pexi{LOCAL_ID}ee4:reqqi{UPLOAD_REQUESTS}ee")
+pub(crate) fn handshake(pex: bool, duplex: bool) -> String {
+    let mut hello = String::from("d1:md");
+    if pex {
+        hello.push_str(&format!("6:ut_pexi{LOCAL_ID}e"));
+    }
+    hello.push('e');
+    if duplex {
+        hello.push_str(&format!("4:reqqi{UPLOAD_REQUESTS}e"));
+    }
+    hello.push('e');
+    hello
 }
 
 const PERIOD: Duration = Duration::from_secs(60);
@@ -160,10 +170,17 @@ impl Filter {
     }
 }
 
+// A plain BEP 10 connection cannot accept contacts or enable a publisher,
+// even if the remote peer advertises its own ut_pex mapping.
+#[derive(Default)]
 pub(crate) struct Receiver {
+    request_limit: Option<usize>,
+    peers: Option<PeerExchange>,
+}
+
+struct PeerExchange {
     filter: Filter,
     remote_id: watch::Sender<Option<u8>>,
-    request_limit: Option<usize>,
     known: Contacts,
     received: Option<Instant>,
     excess: u8,
@@ -192,12 +209,14 @@ pub(crate) fn channel(
     let (tx, rx) = watch::channel(None);
     (
         Receiver {
-            filter,
-            remote_id: tx,
             request_limit: None,
-            known: Contacts::new(),
-            received: None,
-            excess: 0,
+            peers: Some(PeerExchange {
+                filter,
+                remote_id: tx,
+                known: Contacts::new(),
+                received: None,
+                excess: 0,
+            }),
         },
         Publisher {
             filter,
@@ -215,7 +234,7 @@ impl Receiver {
     }
 
     pub(crate) fn receive(&mut self, data: &[u8], now: Instant) -> io::Result<Vec<SocketAddr>> {
-        let body = match data {
+        match data {
             [] => return Err(invalid("missing extension id")),
             [0, hello @ ..] => {
                 let dict = parse(hello)?;
@@ -224,29 +243,45 @@ impl Receiver {
                 }
                 // Optional BEP 10 queue hint. An absent field in a later
                 // handshake does not revoke a previously advertised limit.
-                self.request_limit = dict
+                if let Some(limit) = dict
                     .get(b"reqq")
                     .and_then(|v| usize::try_from(v.int()?).ok())
-                    .filter(|&n| n > 0);
+                    .filter(|&n| n > 0)
+                {
+                    self.request_limit = Some(limit);
+                }
                 // Subsequent extension handshakes are additive. ID zero
                 // explicitly disables PEX until it is negotiated again.
                 if let Some(map) = dict.get(b"m") {
                     if !matches!(map, Value::Dict(_)) {
                         return Err(invalid("invalid BEP 10 message map"));
                     }
-                    if let Some(value) = map.get(b"ut_pex") {
+                    if let Some(peers) = &mut self.peers
+                        && let Some(value) = map.get(b"ut_pex")
+                    {
                         let id = value
                             .int()
                             .and_then(|n| u8::try_from(n).ok())
                             .ok_or_else(|| invalid("invalid ut_pex id"))?;
-                        self.remote_id.send_replace((id != 0).then_some(id));
+                        peers.remote_id.send_replace((id != 0).then_some(id));
                     }
                 }
-                return Ok(Vec::new());
             }
-            [LOCAL_ID, body @ ..] if self.remote_id.borrow().is_some() => body,
-            _ => return Ok(Vec::new()),
-        };
+            [LOCAL_ID, body @ ..] => {
+                if let Some(peers) = &mut self.peers
+                    && peers.remote_id.borrow().is_some()
+                {
+                    return peers.receive(body, now);
+                }
+            }
+            _ => {}
+        }
+        Ok(Vec::new())
+    }
+}
+
+impl PeerExchange {
+    fn receive(&mut self, body: &[u8], now: Instant) -> io::Result<Vec<SocketAddr>> {
         if self.received.is_some_and(|last| now < last + PERIOD) {
             // Tolerate a small timing skew but never schedule the early hints.
             self.excess += 1;

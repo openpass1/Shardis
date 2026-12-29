@@ -462,7 +462,7 @@ impl WireTorrent<'_> {
         // as our last HAVE is leaving the socket. Keep accepting renewed
         // interest even once the publication log is exhausted.
         let joined_while_downloading = advertised.live();
-        peer.advertise(&advertised.have)?;
+        peer.advertise(&advertised.have, incoming.is_some())?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
         let mut interested = false;
