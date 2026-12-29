@@ -70,6 +70,7 @@ impl<'a> Pair<'a> {
                 unchoked: true,
                 refusals: 0,
                 retry_after: 0,
+                redial: None,
                 closed: false,
                 connected: true,
             });
@@ -296,7 +297,7 @@ async fn late_pex_spares_cannot_reopen_retired_deferred_or_denied_addresses() {
     ];
     assert_eq!(
         s.replacement_batch(&meta, 2),
-        (vec![local(104), local(105)], 2)
+        (vec![local(104), local(105)], 2, None)
     );
     assert!(s.spare_pex.is_empty());
 }
@@ -518,6 +519,7 @@ async fn a_full_group_waits_for_maps_flights_and_choked_isolated_sources() {
             unchoked: false,
             refusals: 0,
             retry_after: 0,
+            redial: None,
             closed: true,
             connected: false,
         });
