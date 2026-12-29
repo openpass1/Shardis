@@ -3,7 +3,7 @@ use crate::{
     metainfo::TorrentFile,
     network::{Monitor, Network},
     storage::{FileIo, Layout},
-    wire::{LiveStorage, MAX_PIECE, SwarmOptions},
+    wire::{LiveStorage, MAX_V1_PIECE_SIZE, SwarmOptions},
 };
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::{
@@ -55,9 +55,50 @@ fn write_scratch_never_steals_a_copy_or_skips_a_waiter() -> io::Result<()> {
 }
 
 #[test]
+fn a_full_piece_cannot_pin_the_pool_or_borrow_speculative_scratch() -> io::Result<()> {
+    let memory = MemoryBudget::default();
+    let size = MAX_V1_PIECE_SIZE as usize;
+    let mut upload = memory.cache();
+    let mut scan = memory.cache();
+    let scratch = scan.scratch();
+    assert!(scratch.try_spare(size).is_none());
+    // The full-size check must make progress even with all block permits
+    // held by queued writes. A later scan can evict the idle upload copy.
+    let _blocks = memory
+        .blocks
+        .try_acquire_many(memory.blocks.available_permits() as u32)
+        .unwrap();
+    thread::scope(|scope| -> io::Result<()> {
+        let mut held = upload.acquire(size, || Ok(()))?;
+        held.mark_verified(1);
+        assert_eq!(memory.pieces.lock().unwrap().bytes, 16 * MIB);
+        let next = scope.spawn(|| -> io::Result<()> {
+            let start = Instant::now();
+            let bytes = scan.acquire(size, || {
+                if start.elapsed() < LIMIT {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::TimedOut.into())
+                }
+            })?;
+            assert!(bytes.verified().is_none());
+            Ok(())
+        });
+        wait_for_queue(&memory, 1);
+        assert!(scratch.try_spare(1).is_none());
+        drop(held);
+        next.join().unwrap()
+    })?;
+    assert!(!upload.is_cached(1));
+    drop(scan);
+    assert_eq!(memory.pieces.lock().unwrap().bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn full_budget_releases_cancelled_head_and_evicts_idle_copies() -> io::Result<()> {
     let memory = MemoryBudget::default();
-    let max = MAX_PIECE as usize;
+    let max = 4 * MIB;
     assert_eq!(
         memory.blocks.available_permits() * BLOCK_SIZE as usize,
         4 * MIB
@@ -74,7 +115,7 @@ fn full_budget_releases_cancelled_head_and_evicts_idle_copies() -> io::Result<()
         let mut head = memory.cache();
         let first = scope.spawn(move || {
             let start = Instant::now();
-            head.acquire(max, || {
+            head.acquire(MAX_V1_PIECE_SIZE as usize, || {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(ErrorKind::Interrupted.into());
                 }

@@ -11,7 +11,7 @@ use super::{
     Digests, FileSpec, Info, Scope, V1, Value, attributes, bencode, component, field, file_length,
     hybrid, invalid, padding_attribute, piece_size, private_scope,
 };
-use crate::pieces::BLOCK_SIZE;
+use crate::{pieces::BLOCK_SIZE, wire::MAX_V2_PIECE_SIZE};
 
 const BLOCK: usize = BLOCK_SIZE as usize;
 const MAX_SLOTS: usize = 65_536;
@@ -143,7 +143,7 @@ pub(super) fn parse(
     let private_scope = private_scope(info, Some(scope))?;
     let name = component(field(info, b"name", b"name.utf-8")?)?;
     let piece_size = piece_size(info)?;
-    if !(BLOCK_SIZE..=4 * 1024 * 1024).contains(&piece_size) || !piece_size.is_power_of_two() {
+    if !(BLOCK_SIZE..=MAX_V2_PIECE_SIZE).contains(&piece_size) || !piece_size.is_power_of_two() {
         return Err(invalid("invalid v2 piece length"));
     }
     let layers = dict(layers.ok_or_else(|| invalid("missing v2 piece layers"))?)?;

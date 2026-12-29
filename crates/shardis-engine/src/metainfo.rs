@@ -14,7 +14,7 @@ use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use crate::{
     bencode::{self, Value},
     network::Scope,
-    wire::V1,
+    wire::{V1, validate_v1_geometry},
 };
 
 /// An entry in piece address order. For multi-file torrents, `path` is
@@ -81,10 +81,25 @@ impl Info {
         let (files, length) = v1_layout(info, &name)?;
         let piece_size = piece_size(info)?;
         let hashes = v1_hashes(info)?;
+        // librqbit 9.1 may append SHA1("") at an exact piece boundary.
+        // Keep the original info hash, but expose only real pieces. Never
+        // apply this compatibility rule to the v1 proof of a hybrid.
+        let size = u64::from(piece_size);
+        let hashes = match hashes.split_last() {
+            Some((last, real))
+                if size != 0
+                    && length.is_multiple_of(size)
+                    && length / size == real.len() as u64
+                    && last == digest(&SHA1_FOR_LEGACY_USE_ONLY, b"").as_ref() =>
+            {
+                real
+            }
+            _ => hashes,
+        };
         // Check the same piece size, count and total as the wire engine
         // before copying any hashes or returning paths to the caller.
-        V1::new(expected, length, piece_size, hashes)
-            .map_err(|_| invalid("invalid v1 piece geometry"))?;
+        validate_v1_geometry(length, piece_size, hashes.len())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         Ok(Self {
             digests: Digests::V1 {
                 hash: expected,
