@@ -97,9 +97,18 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo +stable build --locked --release -p shardis-engine --example window_lab
-          $client = "target/release/examples/window_lab.exe"
-          python -B docs/engine-2b/lab/window.py --binary $client --mib 256 --delay-ms 0 100 200 200 100 100 200 --seed-mbps 1000
-          python -B docs/engine-2b/lab/window.py --binary $client --mib 256 --delay-ms 200 --seed-mbps 1000 --reqq 64
+          $lab = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/window-lab"
+          Copy-Item -LiteralPath "target/release/examples/window_lab.exe", "docs/engine-2b/lab/window.py", "docs/engine-2b/lab/process_usage.py" -Destination $lab.FullName
+          Copy-Item -LiteralPath "docs/engine-2b/lab/window-windows.txt" -Destination "$env:RUNNER_TEMP/window-lab/README.txt"
+          Set-Location -LiteralPath $lab.FullName
+          python -B window.py --binary window_lab.exe --mib 256 --delay-ms 0 100 200 200 100 100 200 --seed-mbps 1000
+          python -B window.py --binary window_lab.exe --mib 256 --delay-ms 200 --seed-mbps 1000 --reqq 64
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-Window-Lab-Windows-x64
+          path: ${{ runner.temp }}/window-lab/
+          if-no-files-found: error
+          retention-days: 14
       - name: Compare plain and joined writes in release on loopback
         timeout-minutes: 8
         shell: pwsh

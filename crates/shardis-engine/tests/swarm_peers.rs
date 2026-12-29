@@ -285,7 +285,11 @@ fn delayed_download(rtt: Duration) -> io::Result<usize> {
                     let byte = offset * SIZE;
                     peer.block_at((byte / PIECE) as u32, byte % PIECE, block)?;
                 }
-                reader.join().unwrap()
+                reader.join().unwrap()?;
+                // write_all only queued the final blocks. Drain any late
+                // HAVE / NOT_INTERESTED frames until the client is done
+                // so that closing the fixture cannot reset a pending tail.
+                peer.wait_closed()
             })
         })],
         |peers| download_with_piece_size(peers, &data, &output, &options(), PIECE),
