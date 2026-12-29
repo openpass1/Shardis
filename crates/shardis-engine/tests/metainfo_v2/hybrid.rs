@@ -77,10 +77,14 @@ fn both_identities_use_original_info_and_only_session_parsing_opts_in() -> io::R
     assert!(!info.check_piece(0, b"ab"));
     info.torrent()?;
     assert!(Info::parse(torrent.hash, &raw).is_err());
-    reject(TorrentFile::parse(&dict(&[
-        (b"info", raw),
-        (b"piece layers", dict(&[])),
-    ])));
+    let bytes = dict(&[(b"info", raw), (b"piece layers", dict(&[]))]);
+    reject(TorrentFile::parse(&bytes));
+    TorrentFile::parse_queued(&bytes, Scope::Loopback, info.full_hash())?;
+    reject(TorrentFile::parse_queued(
+        &bytes,
+        Scope::Loopback,
+        &torrent.hash,
+    ));
     Ok(())
 }
 

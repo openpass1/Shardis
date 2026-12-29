@@ -11,7 +11,13 @@ use shardis_libtorrent as lt;
 use stratum_core::{EngineKind, Torrent};
 
 use super::shardis;
-use crate::{files, handles::Handles, metainfo::Meta, swarm::Totals, update};
+use crate::{
+    files,
+    handles::Handles,
+    metainfo::{Admission, Meta},
+    swarm::Totals,
+    update,
+};
 
 pub(super) enum Backend {
     Rqbit(Arc<Session>),
@@ -117,10 +123,15 @@ impl Backend {
         Ok(())
     }
 
-    pub(super) fn validate(&self, meta: &Meta, bytes: &[u8]) -> Result<Option<[u8; 20]>> {
+    pub(super) fn validate(
+        &self,
+        meta: &Meta,
+        bytes: &[u8],
+        admission: Admission<'_>,
+    ) -> Result<Option<[u8; 20]>> {
         self.check_format(meta)?;
         if let Self::Shardis(session) = self {
-            let torrent = shardis::validated(meta, bytes, session.scope)?;
+            let torrent = shardis::validated(meta, bytes, session.scope, admission)?;
             if torrent.info.is_hybrid() {
                 return Ok(Some(torrent.hash));
             }

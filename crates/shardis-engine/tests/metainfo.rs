@@ -49,6 +49,17 @@ fn multi(files: &[String]) -> Vec<u8> {
 }
 
 #[test]
+fn flat_v1_paths_count_components_including_the_filename() {
+    let path = vec!["x"; 100];
+    let parsed = parse(&multi(&[file(&path, 1, "")])).unwrap();
+    assert_eq!(parsed.files()[0].path.len(), 100);
+    for attr in ["", "4:attr1:p"] {
+        let raw = multi(&[file(&["ok"], 1, ""), file(&["x"; 101], 1, attr)]);
+        reject(&raw);
+    }
+}
+
+#[test]
 fn verifies_exact_unsorted_info_before_publishing_a_wire_layout() {
     let raw = info("4:name6:фай6:lengthi16385e7:privatei0e", BLOCK, 2);
     let parsed = parse(&raw).unwrap();

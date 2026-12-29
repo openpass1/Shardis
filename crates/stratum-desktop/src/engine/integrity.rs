@@ -220,7 +220,8 @@ impl Engine {
         let t = self.transfer(&key)?;
         files::check_source(&t, &self.cache)?;
         let (meta, bytes) = Meta::load(&t)?;
-        self.backend.validate(&meta, &bytes)?;
+        self.backend
+            .validate(&meta, &bytes, crate::metainfo::Admission::Queued(&t.key))?;
         let file = if let Some(id) = file {
             ensure!(
                 files::selected(&t.files, id) && meta.files.iter().any(|f| f.id == id),

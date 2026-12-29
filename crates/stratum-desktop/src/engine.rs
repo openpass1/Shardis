@@ -385,7 +385,11 @@ impl Engine {
             "Список изменился, повторите добавление"
         );
         ensure!(
-            self.backend.validate(&preview.meta, &preview.bytes)? == preview.hybrid_btih,
+            self.backend.validate(
+                &preview.meta,
+                &preview.bytes,
+                crate::metainfo::Admission::New
+            )? == preview.hybrid_btih,
             "Изменился хеш v1 гибридной раздачи"
         );
         self.checkpoints.take(key);
