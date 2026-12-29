@@ -435,6 +435,44 @@ async fn repeated_refusals_only_cancel_wait_credit_for_the_refusing_peer() {
 }
 
 #[tokio::test]
+async fn full_silent_window_can_borrow_one_probe_only_with_a_rate_grant() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 256);
+    let s = &mut pair.session;
+    s.picker.request_limit(0, 128);
+    // Warm up in trains separated by a 20 ms round trip.
+    for (i, count) in [8, 16, 32, 64, 8].into_iter().enumerate() {
+        let now = i as u64 * 20;
+        let batch: Vec<_> = (0..count)
+            .map(|_| s.picker.next(0, now, 25_000).unwrap())
+            .collect();
+        for b in batch {
+            let (ticket, _) = s.picker.accept_at(0, b, Some(now + 20)).unwrap();
+            assert!(s.picker.piece_mut(0).written(ticket).is_none());
+        }
+    }
+    let window = s.picker.request_budget();
+    assert_eq!(window, 128);
+    let pending = (0..window)
+        .map(|i| s.picker.next(0, 128 + i as u64, 25_000).unwrap())
+        .collect::<Vec<_>>();
+    s.picker.update(1, &[true]);
+    s.assign(1_100, 25_000, &mut pair.turn);
+    assert!(pair.turn.waiting());
+    assert_eq!(s.picker.in_flight(1), 0);
+    assert!(pair.wires.iter().all(|rx| rx.is_empty()));
+    pair.gate.available.store(true, Ordering::Relaxed);
+    s.assign(1_101, 25_000, &mut pair.turn);
+    let Ok(Command::Request(probe)) = pair.wires[1].try_recv() else {
+        panic!("no probe on the idle backup connection");
+    };
+    assert_eq!(probe, pending[0]);
+    assert_eq!(s.stats.peak_requests, window + 1);
+    assert_eq!(s.picker.expired(25_128), [0]);
+}
+
+#[tokio::test]
 async fn denied_endgame_request_never_reaches_the_wire_or_extends_the_original() {
     let mut have = [false];
     let mut stats = SwarmStats::default();

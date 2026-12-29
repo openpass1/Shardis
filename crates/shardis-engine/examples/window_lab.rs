@@ -80,8 +80,16 @@ fn signal(line: &str) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
     let invalid = || io::Error::other("run via docs/engine-2b/lab/window.py");
+    let stalled = if args.next_if(|s| s == "--stalled").is_some() {
+        args.next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=128).contains(n))
+            .ok_or_else(invalid)?
+    } else {
+        0
+    };
     let mib: u32 = args
         .next()
         .and_then(|s| s.parse().ok())
@@ -97,7 +105,10 @@ fn main() -> io::Result<()> {
             Ok::<_, io::Error>(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         })
         .collect::<Result<_, _>>()?;
-    if !matches!(mib, 8 | 128 | 256) || !(1..=8).contains(&peers.len()) {
+    if !matches!(mib, 8 | 128 | 256)
+        || !(1..=8).contains(&peers.len())
+        || (stalled != 0 && (mib != 8 || peers.len() != 2))
+    {
         return Err(invalid());
     }
     let hashes: Vec<_> = (0..mib).map(hash).collect();
@@ -114,7 +125,7 @@ fn main() -> io::Result<()> {
     });
     let options = SwarmOptions {
         timeout: Duration::from_secs(180),
-        request_timeout: Duration::from_secs(15),
+        request_timeout: Duration::from_secs(if stalled == 0 { 15 } else { 25 }),
         network: Network {
             // Negotiate BEP 10 for the optional reqq limit. The fixture
             // never advertises ut_pex or supplies further contacts.
@@ -141,9 +152,13 @@ fn main() -> io::Result<()> {
     let steady = *sample.end.get().unwrap() - *sample.begin.get().unwrap();
     // The alpha.31 build of this fixture substitutes the monitor counter
     // since SwarmStats did not yet report the number of active requests.
-    // Require one accepted reply per issued request for exact comparison.
+    // The stall fixture withholds exactly N replies. Only that mode
+    // expects retries, which the Python seeds check block for block.
     let peak = stats.peak_requests;
-    if sample.sent.load(Relaxed) != sample.blocks || peak != sample.peak.load(Relaxed) {
+    if sample.sent.load(Relaxed) != sample.blocks + stalled
+        || (stalled == 0 && peak != sample.peak.load(Relaxed))
+        || !(1..=2048).contains(&peak)
+    {
         return Err(io::Error::other("request count mismatch or duplicate"));
     }
     signal(&format!(

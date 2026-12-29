@@ -116,10 +116,11 @@ class Seed:
             await writer.wait_closed()
 
 
-async def run_client(binary, ports, mib):
+async def run_client(binary, ports, mib, *, stalled=0):
     pipe = asyncio.subprocess.PIPE
+    options = ["--stalled", str(stalled)] if stalled else []
     client = await asyncio.create_subprocess_exec(
-        binary, str(mib), *map(str, ports), stdin=pipe, stdout=pipe
+        binary, *options, str(mib), *map(str, ports), stdin=pipe, stdout=pipe
     )
     try:
         if (await client.stdout.readline()).strip() != b"ready":

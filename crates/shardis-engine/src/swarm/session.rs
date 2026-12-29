@@ -706,6 +706,7 @@ impl<'a> Session<'a> {
                     .as_ref()
                     .is_none_or(|m| turn.retry_on_tick(m.as_ref()))
             {
+                self.picker.disk_busy(pending > 0);
                 self.assign(elapsed, request_ms, &mut turn);
             }
             if periodic && let Some(monitor) = &self.network.monitor {
@@ -826,6 +827,11 @@ impl<'a> Session<'a> {
             .is_some_and(|memory| memory.blocks.available_permits() < BASE_REQUESTS)
         {
             ceiling = BASE_REQUESTS;
+        } else if in_flight == ceiling
+            && ceiling < crate::picker::MAX_REQUESTS
+            && self.picker.needs_probe_slot(now)
+        {
+            ceiling += 1;
         }
         let budget = ceiling.saturating_sub(in_flight);
         let active = in_flight + self.issue(now, timeout, turn, budget);
