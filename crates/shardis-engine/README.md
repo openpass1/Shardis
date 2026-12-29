@@ -262,7 +262,7 @@ cargo test --locked -p shardis-engine --test utp_upload_libtorrent -- --ignored
 
 ## Проверка magnet и больших файлов
 
-В [сборке Windows](https://github.com/openpass1/StratumBT/actions/workflows/ci.yml) выберите архив **Shardis-Discovery-Lab-Windows-x64**, распакуйте его и запустите `discovery_demo.exe`. При двойном щелчке используется короткая проверка. Для расширенной проверки запустите `.\discovery_demo.exe --large` в PowerShell.
+В [сборке Windows](https://github.com/openpass1/Shardis/actions/workflows/ci.yml) выберите архив **Shardis-Discovery-Lab-Windows-x64**, распакуйте его и запустите `discovery_demo.exe`. При двойном щелчке используется короткая проверка. Для расширенной проверки запустите `.\discovery_demo.exe --large` в PowerShell.
 
 | Режим | Размер тестового файла | Размер части | Свободное место во временной папке |
 | --- | --- | --- | --- |
@@ -280,7 +280,7 @@ cargo run --locked --release -p shardis-engine --example discovery_demo -- --lar
 
 ## Проверка одной и пяти загрузок
 
-В [сборке Windows](https://github.com/openpass1/StratumBT/actions/workflows/ci.yml) выберите архив **Shardis-Engine-Lab-Windows-x64**. Распакуйте и запустите `swarm_demo.exe`. Из исходников [этот пример](examples/swarm_demo.rs) запускается следующей командой.
+В [сборке Windows](https://github.com/openpass1/Shardis/actions/workflows/ci.yml) выберите архив **Shardis-Engine-Lab-Windows-x64**. Распакуйте и запустите `swarm_demo.exe`. Из исходников [этот пример](examples/swarm_demo.rs) запускается следующей командой.
 
 ```powershell
 cargo run --locked --release -p shardis-engine --example swarm_demo
@@ -356,7 +356,7 @@ cargo run --locked --release -p shardis-engine --example swarm_demo
 cargo run --locked -p shardis-engine --example public_probe -- .\debian-netinst.iso.torrent
 ```
 
-[Контрольный запуск](https://github.com/openpass1/StratumBT/actions/runs/50673959722) на Debian 13.8.0 получил 32 адреса через DHT и 0 через трекер. Проверена часть № 0 длиной 262 144 байта, к этому моменту принято 933 888 байт блоков. Результат подтверждает получение одной части. Скорость и доступность пиров меняются от запуска к запуску.
+[Контрольный запуск](https://github.com/openpass1/Shardis/actions/runs/50673959722) на Debian 13.8.0 получил 32 адреса через DHT и 0 через трекер. Проверена часть № 0 длиной 262 144 байта, к этому моменту принято 933 888 байт блоков. Результат подтверждает получение одной части. Скорость и доступность пиров меняются от запуска к запуску.
 
 ### 2Б.10. Интеграция в клиент
 
@@ -583,7 +583,7 @@ cargo test --locked -p shardis --lib repair_after_unclean_exit -- --ignored --no
 
 ### 2Б.27. Проверка диска
 
-Распакуйте **Shardis-Storage-Lab-Windows-x64** из [сборки Windows](https://github.com/openpass1/StratumBT/actions/workflows/ci.yml). По умолчанию [утилита](examples/storage_lab/main.rs) работает с одной задачей во временной папке. Для сравнения накопителей укажите через `--dir` существующую локальную папку, доступную только вам. С теми же параметрами повторите на другом диске.
+Распакуйте **Shardis-Storage-Lab-Windows-x64** из [сборки Windows](https://github.com/openpass1/Shardis/actions/workflows/ci.yml). По умолчанию [утилита](examples/storage_lab/main.rs) работает с одной задачей во временной папке. Для сравнения накопителей укажите через `--dir` существующую локальную папку, доступную только вам. С теми же параметрами повторите на другом диске.
 
 ```powershell
 .\storage_lab.exe --dir "D:\Lab" --jobs 1 --mib 32

@@ -78,7 +78,7 @@ python -B docs/engine-2b/lab/window.py --binary target/release/examples/window_l
 python -B docs/engine-2b/lab/window.py --binary target/release/examples/window_lab --mib 128 --peers 8 --reqq 192 --delay-ms 100 200
 ```
 
-Для [полного сравнения](window_compare.py) нужна история Git с коммитом [82a4163](https://github.com/openpass1/StratumBT/commit/82a416315b603ea39be5105a9bfc4ee24169bd72). Сценарий собирает прежний движок во временной копии и текущий движок из рабочей папки. В прежнюю копию помещается тот же пример с подсчётом активных запросов через монитор. В новой версии результат дополнительно сверяется со счётчиком планировщика. Выберите новое имя выходного файла.
+Для [полного сравнения](window_compare.py) нужна история Git с коммитом [82a4163](https://github.com/openpass1/Shardis/commit/82a416315b603ea39be5105a9bfc4ee24169bd72). Сценарий собирает прежний движок во временной копии и текущий движок из рабочей папки. В прежнюю копию помещается тот же пример с подсчётом активных запросов через монитор. В новой версии результат дополнительно сверяется со счётчиком планировщика. Выберите новое имя выходного файла.
 
 ```sh
 python -B docs/engine-2b/lab/window_compare.py --repeats 3 --out window.jsonl

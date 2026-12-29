@@ -6,7 +6,8 @@ AppVersion={#ShardisVersion}
 VersionInfoVersion={#FileVersion}
 VersionInfoTextVersion={#ShardisVersion}
 AppPublisher=Shardis
-AppSupportURL=https://github.com/openpass1/StratumBT/issues
+AppSupportURL=https://github.com/openpass1/Shardis/issues
+InfoBeforeFile=..\LICENSE
 MinVersion=10.0
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -28,12 +29,17 @@ SolidCompression=yes
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
+[Messages]
+WizardInfoBefore=Лицензия Shardis
+InfoBeforeLabel=GNU General Public License, только версия 3 (GPL-3.0-only).
+
 [Tasks]
 Name: "torrent"; Description: "Добавить Shardis в список программ для открытия файлов .torrent"
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\shardis.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#VCRedist}\*.dll"; DestDir: "{app}"
 

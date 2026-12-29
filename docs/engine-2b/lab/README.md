@@ -12,7 +12,7 @@
 
 ## Ранние опыты с librqbit
 
-Здесь лежат программы и [сырые результаты](results) к [разбору движка](../README.md). Зафиксированы Shardis [eb09367](https://github.com/openpass1/StratumBT/commit/eb0936758be6513c791cc70be804eb9098071c03), librqbit 9.1.0 из Cargo.lock с патчем Shardis для трекеров, Linux x86-64, Rust 1.100.1, Python 3.12.14. Сборка отладочная. Для проверки взаимодействия использованы Python bindings libtorrent 2.1.3, библиотека сообщает версию 2.1.3.0.
+Здесь лежат программы и [сырые результаты](results) к [разбору движка](../README.md). Зафиксированы Shardis [eb09367](https://github.com/openpass1/Shardis/commit/eb0936758be6513c791cc70be804eb9098071c03), librqbit 9.1.0 из Cargo.lock с патчем Shardis для трекеров, Linux x86-64, Rust 1.100.1, Python 3.12.14. Сборка отладочная. Для проверки взаимодействия использованы Python bindings libtorrent 2.1.3, библиотека сообщает версию 2.1.3.0.
 
 ## Как повторить
 

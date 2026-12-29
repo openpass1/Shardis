@@ -10,8 +10,7 @@ use sha2::{Digest, Sha256};
 use stratum_core::UpdateChannel;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "https://api.github.com/repos/openpass1/StratumBT/releases?per_page=100";
-const DOWNLOADS: &str = "https://github.com/openpass1/StratumBT/releases/download";
+const REPOSITORY: &str = "openpass1/Shardis";
 const MAX_SIZE: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -149,6 +148,18 @@ fn filename(version: &Version) -> String {
     format!("Shardis-{version}-windows-x64.exe")
 }
 
+fn releases_url() -> String {
+    format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=100")
+}
+
+// Never use a download URL supplied by release notes or asset metadata.
+fn download_url(version: &Version) -> String {
+    format!(
+        "https://github.com/{REPOSITORY}/releases/download/v{version}/{}",
+        filename(version)
+    )
+}
+
 fn client() -> Result<Client> {
     Ok(Client::builder()
         .user_agent(concat!("Shardis/", env!("CARGO_PKG_VERSION")))
@@ -159,7 +170,7 @@ fn client() -> Result<Client> {
 
 pub async fn check(channel: UpdateChannel) -> Result<Option<Update>> {
     let releases = client()?
-        .get(API)
+        .get(releases_url())
         .timeout(Duration::from_secs(25))
         .send()
         .await?
@@ -190,10 +201,8 @@ impl Update {
             cfg!(all(windows, target_arch = "x86_64")),
             "Требуется Windows x64"
         );
-        // Construct this URL locally instead of trusting links in release notes.
-        let url = format!("{DOWNLOADS}/v{}/{}", self.version, filename(&self.version));
         let mut response = client()?
-            .get(url)
+            .get(download_url(&self.version))
             .timeout(Duration::from_secs(300))
             .send()
             .await?
@@ -289,6 +298,18 @@ mod tests {
                 label: serde_json::Value::Null,
             }],
         }
+    }
+
+    #[test]
+    fn updates_use_the_current_repository_without_a_rename_redirect() {
+        assert_eq!(
+            releases_url(),
+            "https://api.github.com/repos/openpass1/Shardis/releases?per_page=100"
+        );
+        assert_eq!(
+            download_url(&Version::parse("1.2.3-alpha.4").unwrap()),
+            "https://github.com/openpass1/Shardis/releases/download/v1.2.3-alpha.4/Shardis-1.2.3-alpha.4-windows-x64.exe"
+        );
     }
 
     #[test]

@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - 'LICENSE'
+      - 'THIRD_PARTY.txt'
       - 'installer/**'
       - '.github/actions/installer/**'
       - '.github/scripts/test-installer.ps1'
