@@ -110,6 +110,8 @@ jobs:
           path: ${{ runner.temp }}/window-lab/
           if-no-files-found: error
           retention-days: 14
+      - name: Verify the read counts for recent and pre-existing pieces on loopback
+        run: cargo +stable test --locked --release -p shardis-engine --test duplex fresh_upload_reads -- --nocapture
       - name: Compare plain and joined writes in release on loopback
         timeout-minutes: 8
         shell: pwsh

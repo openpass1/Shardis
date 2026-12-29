@@ -197,20 +197,28 @@ pub(crate) fn cache_binding(t: &Torrent) -> Option<CacheBinding<'_>> {
     Some(CacheBinding { btih, digest })
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = vec![];
     fs::File::open(path)?
-        .take(MAX_META + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_META, "Метаданные больше 32 МиБ");
+    check_metadata_size(&bytes, limit)?;
     Ok(bytes)
 }
 
-fn parse_magnet(url: &str) -> Result<Magnet> {
+pub(crate) fn check_metadata_size(bytes: &[u8], limit: u64) -> Result<()> {
     ensure!(
-        url.starts_with("magnet:?") && url.len() <= 65536,
-        "Нужна ссылка magnet:?xt=urn:btih:…"
+        bytes.len() as u64 <= limit,
+        "Размер файла .torrent превышает лимит выбранного движка ({} МиБ)",
+        limit / (1024 * 1024)
     );
+    Ok(())
+}
+
+fn check_magnet_query(
+    url: &str,
+    mut select: impl FnMut(std::ops::RangeInclusive<usize>),
+) -> Result<()> {
     // librqbit expands each BEP 53 range into a Vec before looking up
     // metadata. Bound the aggregate allocation, including duplicate ranges.
     let parsed =
@@ -225,7 +233,7 @@ fn parse_magnet(url: &str) -> Result<Magnet> {
         {
             bail!("Для v2 откройте файл .torrent в Shardis");
         }
-        if key != "so" {
+        if !key.eq_ignore_ascii_case("so") {
             continue;
         }
         for selection in value.split(',').filter(|v| !v.is_empty()) {
@@ -239,8 +247,26 @@ fn parse_magnet(url: &str) -> Result<Magnet> {
             remaining = remaining
                 .checked_sub(count)
                 .context("В magnet можно выбрать до 65 536 файлов")?;
+            select(first..=last);
         }
     }
+    Ok(())
+}
+
+// The Shardis resolver returns the original info dictionary and peers.
+// BEP 53 only controls the initial selection in the local preview.
+pub(crate) fn shardis_magnet_files(url: &str) -> Result<Option<Vec<usize>>> {
+    let mut ids = Vec::new();
+    check_magnet_query(url, |range| ids.extend(range))?;
+    Ok((!ids.is_empty()).then_some(ids))
+}
+
+fn parse_magnet(url: &str) -> Result<Magnet> {
+    ensure!(
+        url.starts_with("magnet:?") && url.len() <= 65536,
+        "Нужна ссылка magnet:?xt=urn:btih:…"
+    );
+    check_magnet_query(url, |_| {})?;
     // librqbit includes the supplied base32 text in some parsing errors.
     let magnet =
         Magnet::parse(url).map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
@@ -273,7 +299,7 @@ pub async fn inspect(
     peers: Vec<SocketAddr>,
 ) -> Result<Preview> {
     match source {
-        Source::File(path) => preview(read(&path)?, peers, None),
+        Source::File(path) => preview(read(&path, MAX_META)?, peers, None),
         Source::Magnet(url) => {
             let hash = parse_magnet(&url)?
                 .as_id20()
@@ -307,11 +333,11 @@ pub async fn inspect(
 }
 
 pub(crate) fn inspect_file(path: &Path) -> Result<Preview> {
-    preview(read(path)?, vec![], None)
+    preview(read(path, MAX_META)?, vec![], None)
 }
 
 pub(crate) fn inspect_shardis_file(path: &Path) -> Result<Preview> {
-    let bytes = read(path)?;
+    let bytes = read(path, TorrentFile::MAX_BYTES as u64)?;
     let torrent = parse_offline(&bytes, Admission::New)?;
     let meta = if torrent.info.is_v2() {
         Meta::from_v2(&torrent)?
@@ -739,7 +765,7 @@ impl Meta {
     // Keep the authenticated v2 piece layers available to the disk auditor
     // without re-reading the path or re-parsing the file tree.
     pub(crate) fn load_checked(t: &Torrent) -> Result<(Self, Vec<u8>, Option<Info>)> {
-        let bytes = read(Path::new(&t.source))?;
+        let bytes = read(Path::new(&t.source), MAX_META)?;
         let binding = cache_binding(t);
         let digest = binding.and_then(|b| b.digest);
         if let Some(expected) = digest {
@@ -902,6 +928,45 @@ fn magnet_file_selection_is_bounded_before_expansion() {
         assert!(parse_magnet(&format!("{base}&{suffix}")).is_err());
     }
     assert!(parse_magnet(&format!("{base}&so=0-{}", usize::MAX)).is_err());
+}
+
+#[test]
+fn shardis_magnet_selection_uses_original_ids_including_padding_gaps() -> Result<()> {
+    let base = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    let bytes = concat!(
+        "d4:infod5:filesl",
+        "d6:lengthi1e4:pathl1:aee",
+        "d4:attr1:p6:lengthi1e4:pathl3:padee",
+        "d6:lengthi1e4:pathl1:bee",
+        "e4:name4:demo12:piece lengthi16384e6:pieces20:12345678901234567890ee",
+    );
+    let selected = |suffix: &str| -> Result<_> {
+        let ids = shardis_magnet_files(&format!("{base}{suffix}"))?;
+        Ok(preview(bytes.as_bytes().to_vec(), vec![], ids)?.selected)
+    };
+    assert_eq!(selected("")?, [0, 2]);
+    assert_eq!(selected("&%73o=1%2D2&SO=2,4")?, [2]);
+    assert_eq!(selected("&so=0,0&so=2")?, [0, 2]);
+    assert!(selected("&so=1,7").unwrap().is_empty());
+    assert!(selected("&so=0-32767&%73o=0-32768").is_err());
+    assert!(selected("&so=2-1").is_err());
+    assert!(selected(&format!("&so=0-{}", usize::MAX)).is_err());
+    Ok(())
+}
+
+#[test]
+fn shardis_file_limit_is_reported_before_decoding() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("large.torrent");
+    let file = fs::File::create(&path)?;
+    file.set_len(TorrentFile::MAX_BYTES as u64 + 1)?;
+    drop(file);
+    let error = inspect_shardis_file(&path)
+        .err()
+        .expect("oversized file accepted");
+    assert!(error.to_string().contains("2 МиБ"));
+    assert_eq!(read(&path, MAX_META)?.len(), TorrentFile::MAX_BYTES + 1);
+    Ok(())
 }
 
 #[test]

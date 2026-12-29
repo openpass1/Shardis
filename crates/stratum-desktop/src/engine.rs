@@ -1509,11 +1509,12 @@ mod tests {
             let from_file = engine.preview(Source::File(path.clone())).await?;
             let from_magnet = engine
                 .preview(Source::Magnet(format!(
-                    "{}&x.pe={peer}",
+                    "{}&x.pe={peer}&%73o={id}",
                     torrent.as_magnet()
                 )))
                 .await?;
             assert_eq!(from_file.meta.key, from_magnet.meta.key);
+            assert_eq!(from_magnet.selected, [id]);
             assert!(from_magnet.peers.contains(&peer));
         }
         let folder = target.join("seed");
