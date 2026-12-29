@@ -23,6 +23,10 @@ struct Published {
 pub(crate) struct PieceLog(Arc<Mutex<Published>>);
 
 impl PieceLog {
+    pub(super) fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     // Called only by the verifier, once per successful false -> true change.
     pub(crate) fn push(&self, index: u32) {
         let mut published = self.0.lock().unwrap();

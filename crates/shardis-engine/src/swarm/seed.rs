@@ -45,6 +45,11 @@ pub struct DiskVerified<'a> {
     pub(super) layout: Source,
 }
 
+enum Serving<'a> {
+    Fixed(&'a [bool]),
+    Live(&'a LiveStorage<'a, 'a>),
+}
+
 #[derive(Debug)]
 pub(super) struct Uploader<'a> {
     meta: V1<'a>,
@@ -119,7 +124,7 @@ impl DiskVerified<'_> {
         };
         self.upload.serve_checked(
             stream,
-            Availability::Fixed(&self.have),
+            Serving::Fixed(&self.have),
             false,
             |offset, piece| {
                 let parts = open()?;
@@ -171,7 +176,7 @@ impl DiskVerified<'_> {
             .map_err(source_error)?;
         self.upload.serve_checked(
             stream,
-            Availability::Fixed(&self.have),
+            Serving::Fixed(&self.have),
             false,
             |offset, piece| layout.read(io, offset, piece),
             reserve,
@@ -205,6 +210,7 @@ impl<'a> Uploader<'a> {
     fn verified_piece<T>(
         &self,
         cache: &mut memory::PieceCache,
+        live: Option<&LiveStorage<'_, '_>>,
         check: &dyn Fn() -> io::Result<()>,
         index: u32,
         load: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
@@ -222,7 +228,17 @@ impl<'a> Uploader<'a> {
             }
             Ok::<_, io::Error>(())
         };
-        let hit = cache.is_cached(index);
+        let hit = cache.is_cached(index)
+            || live.is_some_and(|source| {
+                cache.take_download(&source.pieces, index, size, || {
+                    !source.options.stop.load(Ordering::Acquire)
+                        && source.layout.protects_upload(
+                            source.io,
+                            self.meta.piece_offset(index),
+                            size,
+                        )
+                })
+            });
         if !hit {
             charge()?;
         }
@@ -247,6 +263,7 @@ impl<'a> Uploader<'a> {
     fn response(
         &self,
         cache: &mut memory::PieceCache,
+        live: Option<&LiveStorage<'_, '_>>,
         request: Upload<'_>,
         check: &dyn Fn() -> io::Result<()>,
         load: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
@@ -259,7 +276,7 @@ impl<'a> Uploader<'a> {
                 let frame = if block.begin >= self.meta.piece_len(block.index)? {
                     codec::padded_piece(block, &[])
                 } else {
-                    self.verified_piece(cache, check, block.index, load, |piece| {
+                    self.verified_piece(cache, live, check, block.index, load, |piece| {
                         let begin = block.begin as usize;
                         let end = (begin + block.len as usize).min(piece.len());
                         codec::padded_piece(block, &piece[begin..end])
@@ -273,7 +290,7 @@ impl<'a> Uploader<'a> {
                 };
                 let reply = hashes::answer(request, pieces, self.meta.piece_size, have, |index| {
                     check()?;
-                    self.verified_piece(cache, check, index, load, hashes::leaves)
+                    self.verified_piece(cache, live, check, index, load, hashes::leaves)
                 })?;
                 let charge = reply.len() as u32;
                 (reply, charge)
@@ -284,7 +301,7 @@ impl<'a> Uploader<'a> {
     fn serve_checked(
         &self,
         stream: impl Into<codec::PeerSocket>,
-        availability: Availability<'_>,
+        source: Serving<'_>,
         duplex: bool,
         mut load: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
         mut reserve: impl FnMut(u32) -> io::Result<()>,
@@ -302,8 +319,12 @@ impl<'a> Uploader<'a> {
             &self.network,
             self.stop.clone(),
         )?;
-        // A new connection must recheck the source, even if another peer
-        // just requested the same range from this torrent.
+        // A new connection may receive the disk verifier's protected
+        // read-back, but never a copy from another connection.
+        let (availability, live) = match source {
+            Serving::Fixed(have) => (Availability::Fixed(have), None),
+            Serving::Live(live) => (Availability::Live(&live.pieces), Some(live)),
+        };
         let mut cache = self.memory.clone().unwrap_or_default().cache();
         self.meta.serve(
             peer,
@@ -315,7 +336,7 @@ impl<'a> Uploader<'a> {
             observe,
             |peer, request| {
                 let (frame, charge) =
-                    self.response(&mut cache, request, &|| peer.check(), &mut load)?;
+                    self.response(&mut cache, live, request, &|| peer.check(), &mut load)?;
                 // Release the piece before pacing. A proof frame can be a
                 // little larger than the maximum single-block reservation.
                 let mut left = charge;
@@ -337,7 +358,9 @@ impl<'a> Uploader<'a> {
 /// each connection generates its own id. The host must serialize file access
 /// with finalization and close.
 /// A new run needs a new session. Only a host-certified resume map
-/// can skip reads in the initial check. Each new upload copy is hashed.
+/// can skip reads in the initial check. One uploader can take an idle
+/// verified read-back in the same budget while [`FileIo::can_reuse_upload`]
+/// confirms continuous protection of every backing file.
 pub struct LiveStorage<'a, 's> {
     upload: Uploader<'a>,
     layout: &'s Layout,
@@ -506,11 +529,13 @@ impl<'a, 's> LiveStorage<'a, 's> {
                 (Upload::Hashes(req, &snapshot.have), 0)
             }
         };
-        let (bytes, mut charge) =
-            self.upload
-                .response(&mut work.cache, upload, &check, &mut |offset, piece| {
-                    self.layout.read(self.io, offset, piece)
-                })?;
+        let (bytes, mut charge) = self.upload.response(
+            &mut work.cache,
+            Some(self),
+            upload,
+            &check,
+            &mut |offset, piece| self.layout.read(self.io, offset, piece),
+        )?;
         while charge > 0 {
             check()?;
             network.check_peer(meta.private_scope, work.addr)?;
@@ -522,8 +547,9 @@ impl<'a, 's> LiveStorage<'a, 's> {
         Ok(net::Packet { bytes, credit })
     }
 
-    /// Report verified pieces as they become available. Every new piece
-    /// copy is checked again before reserving any upload bandwidth.
+    /// Report verified pieces as they become available. Outside the protected
+    /// read-back handoff, the first uncached request reads and verifies the
+    /// whole piece before reserving any upload bandwidth.
     /// Use [`DiskVerified::is_source_error`] to distinguish damaged or
     /// inaccessible data from an individual peer's disconnection.
     pub fn serve(
@@ -594,7 +620,7 @@ impl<'a, 's> LiveStorage<'a, 's> {
             .map_err(source_error)?;
         self.upload.serve_checked(
             stream,
-            Availability::Live(&self.pieces),
+            Serving::Live(self),
             duplex,
             |offset, piece| self.layout.read(self.io, offset, piece),
             reserve,
@@ -776,6 +802,106 @@ mod tests {
             let mut frame = [0; 14];
             peer.read_exact(&mut frame)?;
             assert_eq!(frame, [0, 0, 0, 10, 7, 0, 0, 0, 0, 0, 0, 0, 0, byte]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_upload_requires_continuous_protection_including_skipped_bytes() -> io::Result<()> {
+        use super::super::{Buffer, Clock, disk::Target};
+        use std::{sync::atomic::AtomicU32, time::Instant};
+
+        struct Host {
+            protected: AtomicBool,
+            changed: AtomicBool,
+            reads: AtomicU32,
+        }
+        impl FileIo for Host {
+            fn can_reuse_upload(&self, id: u32) -> bool {
+                match id {
+                    0 => true,
+                    2 => self.protected.load(Ordering::Acquire),
+                    _ => panic!("padding has no backing file"),
+                }
+            }
+
+            fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(offset, 0);
+                buf.copy_from_slice(match id {
+                    0 => b"ok",
+                    2 if self.changed.load(Ordering::Acquire) => b"!!",
+                    2 => b"xy",
+                    _ => panic!("padding must not be read"),
+                });
+                Ok(())
+            }
+
+            fn write(&self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let mut bytes = concat!(
+            "d4:infod5:filesl",
+            "d6:lengthi2e4:pathl4:keepee",
+            "d4:attr1:p6:lengthi1e4:pathl3:padee",
+            "d6:lengthi2e4:pathl4:skipee",
+            "e4:name4:test12:piece lengthi16384e6:pieces20:",
+        )
+        .as_bytes()
+        .to_vec();
+        bytes.extend(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"ok\0xy").as_ref());
+        bytes.extend(b"ee");
+        let torrent = TorrentFile::parse(&bytes)?;
+        let meta = torrent.info.torrent()?;
+        let layout = Layout::new(&torrent.info, &[(0, 2), (2, 2)], &[0])?;
+        let mut options = SwarmOptions::default();
+        options.network.monitor = Some(Arc::new(Shared(MemoryBudget::for_test(5, 1))));
+        let clock = Clock {
+            options: &options,
+            start: Instant::now(),
+        };
+        for (during_check, during_upload) in [(true, true), (true, false), (false, true)] {
+            let io = Host {
+                protected: AtomicBool::new(during_check),
+                changed: AtomicBool::new(false),
+                reads: AtomicU32::new(0),
+            };
+            let live = LiveStorage::new(meta, &layout, &io, &options, Duration::from_secs(3))?;
+            let mut storage = Target::Host {
+                live: Some(&live.pieces),
+                layout: &layout,
+                io: &io,
+                progress: Progress {
+                    have: vec![false],
+                    file_progress: vec![0; 3],
+                    ..Default::default()
+                },
+                report: &mut |_| {},
+            };
+            let mut buffer = Buffer::disk(&options);
+            assert!(buffer.read_check(meta, 0, &mut storage, &clock)?);
+            storage.checked(meta, 0, true)?;
+            assert_eq!(io.reads.load(Ordering::Relaxed), 2);
+            io.protected.store(during_upload, Ordering::Release);
+            if during_check && during_upload {
+                let (_peer, socket) = requests(&meta, 1)?;
+                assert_eq!(live.serve(socket, |_| Ok(()), |_| {})?, 1);
+                assert_eq!(io.reads.load(Ordering::Relaxed), 2);
+                // The original peer consumed the sole handoff.
+                io.protected.store(false, Ordering::Release);
+            }
+            // Only the unrequested scratch tail changed. The new connection
+            // must read both files and reject the entire piece before pacing.
+            io.changed.store(true, Ordering::Release);
+            let (_peer, socket) = requests(&meta, 1)?;
+            let err = live
+                .serve(socket, |_| panic!("unexpected credit"), |_| {})
+                .unwrap_err();
+            assert!(DiskVerified::is_source_error(&err));
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(io.reads.load(Ordering::Relaxed), 4);
         }
         Ok(())
     }

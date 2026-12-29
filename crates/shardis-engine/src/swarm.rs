@@ -27,7 +27,10 @@ use crate::{
     storage::{FileIo, Layout, Part, Storage},
 };
 
-use super::{V1, Verified, codec, invalid, memory::PieceCache};
+use super::{
+    PieceLog, V1, Verified, codec, invalid,
+    memory::{Lease, PieceCache},
+};
 
 // One picker slot per concurrent connection. Tokens distinguish reuse.
 const MAX_PEERS: usize = u32::BITS as usize;
@@ -172,6 +175,19 @@ enum Buffer<'a> {
     Disk(PieceCache),
 }
 
+fn verify_disk(
+    meta: V1<'_>,
+    index: u32,
+    mut bytes: Lease<'_>,
+    live: Option<PieceLog>,
+) -> io::Result<bool> {
+    let valid = meta.check(index, &bytes)?;
+    if valid && let Some(live) = live {
+        bytes.mark_download(live, index);
+    }
+    Ok(valid)
+}
+
 impl Buffer<'_> {
     fn disk(options: &SwarmOptions) -> Self {
         let memory = options
@@ -191,19 +207,19 @@ impl Buffer<'_> {
     ) -> io::Result<bool> {
         let offset = meta.piece_offset(index);
         let len = meta.piece_len(index)? as usize;
-        let mut lease;
-        let slice = match self {
+        match self {
             Self::Snapshot(bytes) => {
                 let at = offset as usize;
-                &mut bytes[at..at + len]
+                let slice = &mut bytes[at..at + len];
+                storage.read(offset, slice)?;
+                meta.check(index, slice)
             }
             Self::Disk(cache) => {
-                lease = cache.acquire(len, || clock.check())?;
-                &mut *lease
+                let mut lease = cache.acquire(len, || clock.check())?;
+                let live = storage.read(offset, &mut lease)?;
+                verify_disk(meta, index, lease, live)
             }
-        };
-        storage.read(offset, slice)?;
-        meta.check(index, slice)
+        }
     }
 }
 

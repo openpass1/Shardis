@@ -13,6 +13,7 @@ use std::{
 
 use tokio::sync::Semaphore;
 
+use super::super::{PieceLog, verify_disk};
 use super::{Buffer, Clock, Target, V1};
 use crate::wire::memory::{Lease, PieceCache};
 
@@ -30,8 +31,10 @@ static POLICY: LazyLock<Policy> = LazyLock::new(|| {
     }
 });
 
+type Check<'a> = (u32, Lease<'a>, Option<PieceLog>);
+
 struct Worker<'a> {
-    jobs: SyncSender<(u32, Lease<'a>)>,
+    jobs: SyncSender<Check<'a>>,
     results: Receiver<io::Result<bool>>,
 }
 
@@ -69,7 +72,7 @@ impl<'a, 'env> Pipeline<'a, 'env> {
         let permit = self.policy.slots.try_acquire().ok()?;
         // A rendezvous makes retirement atomic with handoff: the sender
         // either gets the bytes back or knows the worker accepted them.
-        let (jobs, input) = mpsc::sync_channel::<(u32, Lease<'a>)>(0);
+        let (jobs, input) = mpsc::sync_channel::<Check<'a>>(0);
         let (output, results) = mpsc::sync_channel(1);
         let meta = self.meta;
         thread::Builder::new()
@@ -77,9 +80,9 @@ impl<'a, 'env> Pipeline<'a, 'env> {
             .spawn_scoped(self.scope, move || {
                 let _permit = permit;
                 // Do not monopolize a worker while a swarm waits for peers.
-                while let Ok((index, bytes)) = input.recv_timeout(Duration::from_millis(100)) {
-                    let result = meta.check(index, &bytes);
-                    drop(bytes);
+                while let Ok((index, bytes, live)) = input.recv_timeout(Duration::from_millis(100))
+                {
+                    let result = verify_disk(meta, index, bytes, live);
                     if output.send(result).is_err() {
                         break;
                     }
@@ -112,25 +115,25 @@ impl<'a, 'env> Pipeline<'a, 'env> {
         };
         clock.check()?;
         let start = Instant::now();
-        storage.read(self.meta.piece_offset(index), &mut bytes)?;
+        let live = storage.read(self.meta.piece_offset(index), &mut bytes)?;
         clock.check()?;
         // A slow read dominates the checksum. Avoid extra threads for
         // cold disks, absent data and small pieces.
         if start.elapsed()
             >= Duration::from_micros(u64::from(len / self.policy.bytes_per_microsecond))
         {
-            return self.meta.check(index, &bytes);
+            return verify_disk(self.meta, index, bytes, live);
         }
         if self.worker.is_none() {
             self.worker = self.spawn();
         }
         let Some(worker) = &self.worker else {
-            return self.meta.check(index, &bytes);
+            return verify_disk(self.meta, index, bytes, live);
         };
-        if let Err(mpsc::SendError((_, bytes))) = worker.jobs.send((index, bytes)) {
+        if let Err(mpsc::SendError((_, bytes, live))) = worker.jobs.send((index, bytes, live)) {
             // The helper may have retired while the disk owner was idle.
             self.worker = None;
-            return self.meta.check(index, &bytes);
+            return verify_disk(self.meta, index, bytes, live);
         }
         independent(storage, buffer);
         // The owner checks Stop before publishing, after retaining any

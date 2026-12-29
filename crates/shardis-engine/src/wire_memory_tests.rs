@@ -55,6 +55,80 @@ fn write_scratch_never_steals_a_copy_or_skips_a_waiter() -> io::Result<()> {
 }
 
 #[test]
+fn fresh_piece_moves_once_in_the_same_session_without_growing_the_pool() -> io::Result<()> {
+    let budget = MemoryBudget::for_test(6, 1);
+    let mut disk = budget.cache();
+    let mut peer = budget.cache();
+    let mut other = budget.cache();
+    let live = PieceLog::default();
+    let unrelated = PieceLog::default();
+    live.push(2);
+    unrelated.push(2);
+    peer.acquire(2, || Ok(()))?.mark_verified(0);
+    let original = {
+        let mut bytes = disk.acquire(4, || Ok(()))?;
+        bytes.copy_from_slice(b"data");
+        bytes.mark_download(live.clone(), 2);
+        bytes.as_ptr()
+    };
+    assert!(!peer.take_download(&unrelated, 2, 4, || unreachable!()));
+    assert!(!peer.take_download(&live, 2, 3, || unreachable!()));
+    assert!(!peer.take_download(&live, 1, 4, || unreachable!()));
+    assert!(!peer.take_download(&live, 2, 4, || false));
+    assert!(peer.is_cached(0));
+    // A waiter arriving during source authorization wins.
+    assert!(!peer.take_download(&live, 2, 4, || {
+        let mut pool = budget.pieces.try_lock().expect("lock held during callback");
+        pool.waiting.push_back(other.owner.clone());
+        true
+    }));
+    assert!(!peer.take_download(&live, 2, 4, || unreachable!()));
+    budget.pieces.lock().unwrap().waiting.pop_front();
+    assert!(peer.take_download(&live, 2, 4, || true));
+    assert!(!other.take_download(&live, 2, 4, || unreachable!()));
+    assert!(!peer.is_cached(0));
+    assert!(peer.is_cached(2));
+    {
+        let bytes = peer.acquire(4, || Ok(()))?;
+        assert_eq!(bytes.as_ptr(), original);
+        assert_eq!(&*bytes, b"data");
+        let spare = disk.try_reuse().unwrap();
+        assert_eq!(spare.len(), 2);
+        assert!(spare.verified().is_none());
+    }
+    assert_eq!(budget.pieces.lock().unwrap().bytes, 6);
+    drop((disk, peer));
+    assert_eq!(budget.pieces.lock().unwrap().bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn reused_or_revoked_read_back_cannot_be_taken_during_a_host_check() -> io::Result<()> {
+    let budget = MemoryBudget::for_test(4, 1);
+    let mut disk = budget.cache();
+    let mut other = budget.cache();
+    let mut peer = budget.cache();
+    let live = PieceLog::default();
+    live.push(0);
+    for action in 0..3 {
+        disk.acquire(4, || Ok(()))?.mark_download(live.clone(), 0);
+        assert!(!peer.take_download(&live, 0, 4, || {
+            match action {
+                0 => disk.try_reuse().unwrap()[0] = 5, // joined write
+                1 => disk.revoke_downloads(&live),     // reconnect
+                _ => drop(other.acquire(4, || Ok(())).unwrap()), // eviction
+            }
+            true
+        }));
+        assert!(!peer.is_cached(0));
+        assert_eq!(budget.pieces.lock().unwrap().bytes, 4);
+    }
+    drop((disk, other));
+    assert_eq!(budget.pieces.lock().unwrap().bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn a_full_piece_cannot_pin_the_pool_or_borrow_speculative_scratch() -> io::Result<()> {
     let memory = MemoryBudget::default();
     let size = MAX_V1_PIECE_SIZE as usize;
