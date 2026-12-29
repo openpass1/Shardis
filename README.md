@@ -249,3 +249,9 @@ cargo test --locked -p shardis-libtorrent shared_upload_budget_on_loopback -- --
 ```
 
 Демонстрацию очереди без сети можно запустить командой `cargo run --locked --example queue_demo`.
+
+## Лицензия
+
+Код проекта Shardis распространяется на условиях [GNU General Public License, только версия 3](LICENSE) (`GPL-3.0-only`).
+
+Для сторонних компонентов действуют их собственные лицензии. Уведомления и условия приведены в [THIRD_PARTY.txt](THIRD_PARTY.txt) и в каталогах [librqbit-tracker-comms](vendor/librqbit-tracker-comms/) и [librqbit-utp](vendor/librqbit-utp/).
