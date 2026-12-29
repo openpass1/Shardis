@@ -13,8 +13,9 @@ import asyncio
 import json
 import socket
 import struct
+import sys
 from pathlib import Path
-from time import monotonic
+from time import perf_counter, sleep
 
 from process_usage import sample
 
@@ -29,6 +30,17 @@ def frame(message):
 
 def reply(tag):
     return frame(b"\x07" + tag + tag + FILL)
+
+
+async def wait_until(due):
+    # On Windows Python 3.12 the default asyncio clock can advance in
+    # ~16 ms ticks. Use a high-resolution deadline and a waitable timer
+    # on a worker, keeping the event loop free to read further requests.
+    while (remaining := due - perf_counter()) > 0:
+        if sys.platform == "win32":
+            await asyncio.to_thread(sleep, remaining)
+        else:
+            await asyncio.sleep(remaining)
 
 
 class Seed:
@@ -65,15 +77,14 @@ class Seed:
                 self.peak = max(self.peak, self.active)
                 # Keep the serialization clock independent of sleep jitter.
                 # No unused bandwidth accumulates before the next request.
-                due = monotonic() + self.delay
+                due = perf_counter() + self.delay
                 self.free_at = max(due, self.free_at) + self.serialize
                 self.pending.put_nowait((self.free_at, msg[1:9]))
 
     async def replies(self, writer):
         while True:
             due, tag = await self.pending.get()
-            while (remaining := due - monotonic()) > 0:
-                await asyncio.sleep(remaining)
+            await wait_until(due)
             writer.write(reply(tag))
             self.active -= 1
             self.sent += 1

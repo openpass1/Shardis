@@ -32,7 +32,11 @@ impl Window {
         }
         let base = self.baseline_ms.map_or(elapsed, |old| old.min(elapsed));
         self.baseline_ms = Some(base);
-        let margin = (base / 8).max(8);
+        // A single ~16 ms scheduler tick can batch many full blocks.
+        // Allow one minimum sampling interval before treating it as
+        // growing queue delay, including on short links.
+        const MIN_SAMPLE_MS: u64 = 20;
+        let margin = (base / 8).max(MIN_SAMPLE_MS);
         let horizon = base.saturating_add(margin);
         // A route change can make the old minimum unreachable even on a
         // busy connection. Only raise it after five continuous seconds
@@ -50,7 +54,7 @@ impl Window {
         // Count complete intervals between responses. Counting several
         // responses in one millisecond as a rate sample would amplify bursts.
         let span = now.saturating_sub(self.sample_start);
-        if span >= base.clamp(20, 100) {
+        if span >= base.clamp(MIN_SAMPLE_MS, 100) {
             // Rate × turnaround, in blocks. Keep the better of two recent
             // samples to tolerate the idle gap between short request trains.
             self.previous = self.target;
@@ -125,34 +129,62 @@ mod tests {
         assert_eq!(w.baseline_ms, Some(10));
     }
 
-    #[test]
-    fn new_route_restores_gigabit_throughput_after_the_old_minimum_expires() {
-        // Exact 16 KiB serialization at 1 Gbit/s, one sender. A route
-        // change after warm-up increases base turnaround by 15 ms.
+    const MS: u64 = 1_000_000;
+
+    fn busy_ns(delay_ms: impl Fn(u64) -> u64, delivery: impl Fn(u64) -> u64) -> u64 {
+        // Exact 16 KiB serialization at 1 Gbit/s, one sender. Delayed
+        // delivery can bunch up a train of replies but cannot reorder it.
         const BLOCK_NS: u64 = 131_072;
-        const MS: u64 = 1_000_000;
         let mut w = Window::default();
         let mut pending = std::collections::VecDeque::new();
         let mut now = 0;
         let mut free = 0;
+        let mut arrival = 0;
         let mut delivered = 0;
         while now < 18_000 * MS {
-            let delay = if now < 3_000 * MS { 100 } else { 115 };
+            let delay = delay_ms(now);
             while pending.len() < w.slots() {
                 free = free.max(now + delay * MS) + BLOCK_NS;
-                pending.push_back((now / MS, free));
+                arrival = arrival.max(delivery(free));
+                pending.push_back((now / MS, arrival));
             }
             let (sent, due) = pending.pop_front().unwrap();
             now = due;
             w.delivered(now / MS, now / MS - sent);
-            if now >= 15_000 * MS {
+            if (15_000 * MS..18_000 * MS).contains(&now) {
                 delivered += BLOCK_NS;
             }
         }
-        assert!(
-            delivered > 2_900 * MS,
-            "link busy {} ms of 3000",
-            delivered / MS
-        );
+        delivered
+    }
+
+    #[test]
+    fn new_route_restores_gigabit_throughput_after_the_old_minimum_expires() {
+        for slower_by in [15, 30] {
+            let delay = |now| {
+                if now < 3_000 * MS {
+                    100
+                } else {
+                    100 + slower_by
+                }
+            };
+            let busy = busy_ns(delay, |t| t);
+            assert!(busy > 2_900 * MS, "link busy {} ms of 3000", busy / MS);
+        }
+    }
+
+    #[test]
+    fn coalesced_replies_do_not_starve_a_fast_peer() {
+        // Alternate 16 ms of regular delivery with 16 ms of replies
+        // delayed by one timer tick. Keep link capacity unchanged.
+        let batch = |t| t + (t / (16 * MS) % 2) * 15_625_000;
+        for delay in [10, 50, 100, 200] {
+            let busy = busy_ns(|_| delay, batch);
+            assert!(
+                busy > 2_900 * MS,
+                "{delay} ms: busy {} ms of 3000",
+                busy / MS
+            );
+        }
     }
 }

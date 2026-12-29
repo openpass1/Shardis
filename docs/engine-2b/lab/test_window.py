@@ -6,7 +6,7 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from window import BLOCK, MIB, Seed, frame, reply
+from window import BLOCK, MIB, Seed, frame, reply, wait_until
 from window_compare import CLIENT, ROOT, baseline_client, schedule
 
 
@@ -43,13 +43,31 @@ class WindowPeerTests(unittest.IsolatedAsyncioTestCase):
         for cap in (None, 100):
             source = Seed(0, 100, 8, None, cap)
             # Two arrivals together and another after a long idle period.
-            with patch("window.monotonic", side_effect=[1.0, 1.0, 5.0]):
+            with patch("window.perf_counter", side_effect=[1.0, 1.0, 5.0]):
                 with self.assertRaises(asyncio.IncompleteReadError):
                     await source.read_requests(self.requests())
             self.assertEqual(source.peak, 3)
             tick = 0.00131072 if cap else 0
             for expected in [1.1 + tick, 1.1 + 2 * tick, 5.1 + tick]:
                 self.assertAlmostEqual(source.pending.get_nowait()[0], expected)
+
+    async def test_precise_deadline_is_rechecked_after_early_wake(self):
+        for system in ("win32", "linux"):
+            with (patch("window.sys") as platform, patch("window.sleep") as timer,
+                  patch("window.perf_counter", side_effect=[1, 1.125, 1.25, 2]),
+                  patch("window.asyncio.to_thread") as worker,
+                  patch("window.asyncio.sleep") as pause):
+                platform.platform = system
+                await wait_until(1.25)
+                await wait_until(1.5)  # Already due.
+                if system == "win32":
+                    pause.assert_not_awaited()
+                    waits = [duration for (function, duration), _ in worker.await_args_list
+                             if function is timer]
+                else:
+                    worker.assert_not_awaited()
+                    waits = [duration for (duration,), _ in pause.await_args_list]
+                self.assertEqual(waits, [0.25, 0.125])
 
     async def test_reqq_counts_pending_requests(self):
         source = Seed(0, 100, 8, 2, None)
