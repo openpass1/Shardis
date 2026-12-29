@@ -86,6 +86,7 @@ public static class ShardisShell {
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out int code);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, int message, IntPtr key, IntPtr data);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     public static int Open(string path, string handler, bool forwarded) {
         // CLASSNAME | NOCLOSEPROCESS | NOASYNC | FLAG_NO_UI
         var info = new ExecuteInfo { size = Marshal.SizeOf<ExecuteInfo>(), mask = 0x541,
@@ -166,6 +167,10 @@ Wait-ShardisTitle $app 'Добавить торрент — Shardis'
 Wait-ShardisTitle $app 'Shardis'
 Write-Output 'Shell previews passed for cold launch and forwarding to the same window'
 
+# Track the specific document window. Process.MainWindowHandle can select
+# another top-level window after a close and is not a visibility test.
+$window = $app.MainWindowHandle
+if (![ShardisShell]::IsWindowVisible($window)) { throw 'Expected a visible document window' }
 if (!$app.CloseMainWindow()) { throw 'Cannot close the primary window' }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 do {
@@ -173,7 +178,8 @@ do {
     $app.Refresh()
     if ($app.HasExited) { throw 'Closing the window should have kept Shardis in the tray' }
     if ($clock.Elapsed.TotalSeconds -gt 15) { throw 'Window did not hide in the tray' }
-} while ($app.MainWindowHandle -ne [IntPtr]::Zero)
+} while ([ShardisShell]::IsWindowVisible($window))
+Write-Output 'The document window is hidden and the tray process is still running'
 
 # Inno exit 7 means PrepareToInstall refused before modifying the installation.
 # A different installation with a locked image must never close this process.
@@ -191,16 +197,28 @@ if ($app.HasExited) { throw 'Setup closed a different installation' }
 # process keeps the executable mapped. Restore the disposable session afterwards.
 $endpoint = Join-Path $homeDir 'open.session'
 $session = [IO.File]::ReadAllBytes($endpoint)
+if ($session.Length -ne 48) { throw 'Unexpected size of the test session' }
+$exeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($exe)))
+$sessionHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($session))
+$eventName = 'Local\Shardis.Setup.' + $exeHash.ToLowerInvariant() + '.' + $sessionHash.ToLowerInvariant()
+$eventHandle = $null
+if (![Threading.EventWaitHandle]::TryOpenExisting($eventName, [ref]$eventHandle)) {
+    throw 'The installed tray client has no setup event for this executable and profile'
+}
+$eventHandle.Dispose()
+Write-Output 'Verified the setup event for the installed Unicode path and the current session'
 try {
     [IO.File]::WriteAllBytes($endpoint, [byte[]]::new(48))
     Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"') 7
 } finally {
     [IO.File]::WriteAllBytes($endpoint, $session)
 }
+Write-Output 'Legacy session refused replacement. Testing /NOCLOSEAPPLICATIONS'
 Invoke-Installer $setup[0].FullName ($destination + '/NOCLOSEAPPLICATIONS /MERGETASKS="!torrent"') 7
 Assert-Registration $true
 if ($app.HasExited) { throw 'Setup closed a client without a matching session or permission' }
 
+Write-Output 'Requesting normal exit and upgrade of the hidden client'
 Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"')
 if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Tray client did not exit cleanly for setup' }
 Assert-Registration $false
