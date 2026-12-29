@@ -955,6 +955,18 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn fresh_profile_opens_shardis_without_a_preference_edit() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        for _ in 0..2 {
+            let queue = Queue::open(home.path().join("queue.sqlite"))?;
+            let mut engine = Engine::open(queue, home.path()).await?;
+            assert_eq!(engine.running_engine(), EngineKind::Shardis);
+            engine.shutdown().await?;
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn preference_waits_for_restart_but_upload_limit_is_live() -> Result<()> {
         use stratum_core::UploadLimit;
@@ -963,7 +975,7 @@ mod tests {
         let cache = home.path().join("torrents");
         let rq = local(home.path()).await?;
         let mut queue = Queue::open(&db)?;
-        assert_eq!(queue.settings().engine, EngineKind::Rqbit);
+        assert_eq!(queue.settings().engine, EngineKind::Shardis);
         let mut pref = queue.settings().clone();
         pref.engine = EngineKind::Libtorrent;
         queue.apply(now(), Input::Configure(pref))?;
