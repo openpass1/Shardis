@@ -1,4 +1,4 @@
-// Added by Shardis. Exercise the dispatcher directly without timers or real UDP.
+// Added by Shardis. Exercise the dispatcher without real UDP.
 use super::*;
 use crate::test_util::{ADDR_1, ADDR_2, transport::MockInterface};
 use futures::FutureExt;
@@ -151,7 +151,171 @@ async fn only_the_expected_syn_ack_address_ack_and_connection_id_finish_connect(
             .streams
             .contains_key(&(ADDR_2, syn.connection_id))
     );
-    assert_eq!(response.try_recv().unwrap().unwrap().remote_addr(), ADDR_2);
+    let stream = response.try_recv().unwrap().unwrap();
+    assert_eq!(stream.remote_addr(), ADDR_2);
+    // The timer could have fired just before the SYN-ACK was processed.
+    dispatcher
+        .on_control(ControlRequest::RetrySyn(ADDR_2, 1))
+        .await;
+    assert!(
+        peer.transport
+            .recv_from(&mut buffer)
+            .now_or_never()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn lost_outgoing_syn_is_retried_with_the_original_identifiers() {
+    let interface = MockInterface::new();
+    let client = interface.create_socket(ADDR_1);
+    let (peer, _keep_open) = interface.create_socket_with_dispatcher(ADDR_2);
+    let respond = async {
+        let mut buffer = [0; 128];
+        let (n, _) = peer.transport.recv_from(&mut buffer).await.unwrap();
+        let (lost, _) = UtpHeader::deserialize(&buffer[..n]).unwrap();
+        assert_eq!(lost.htype, Type::ST_SYN);
+        interface.env.increment_now(Duration::from_secs(1));
+        let (n, from) = peer.transport.recv_from(&mut buffer).await.unwrap();
+        let (retry, _) = UtpHeader::deserialize(&buffer[..n]).unwrap();
+        assert_eq!(from, ADDR_1);
+        assert_eq!(
+            retry,
+            UtpHeader {
+                timestamp_microseconds: 1_000_000,
+                ..lost
+            }
+        );
+        interface.env.increment_now(Duration::from_millis(40));
+        let n = UtpHeader {
+            htype: Type::ST_STATE,
+            connection_id: retry.connection_id,
+            ack_nr: retry.seq_nr,
+            wnd_size: 65536,
+            ..Default::default()
+        }
+        .serialize(&mut buffer)
+        .unwrap();
+        peer.transport.send(&buffer[..n], ADDR_1).unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(client.connect(ADDR_2), respond)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().remote_addr(), ADDR_2);
+}
+
+async fn start_dial(
+    dispatcher: &mut crate::test_util::MockDispatcher,
+    token: ConnectToken,
+) -> oneshot::Receiver<crate::Result<UtpStream>> {
+    let (tx, rx) = oneshot::channel();
+    dispatcher
+        .on_control(ControlRequest::ConnectRequest(
+            ADDR_2,
+            token,
+            ConnectRequest::new(tx),
+        ))
+        .await;
+    rx
+}
+
+#[tokio::test]
+async fn per_address_limit_is_checked_before_sending_a_syn() {
+    let interface = MockInterface::new();
+    let (_, mut dispatcher) = interface.create_socket_with_dispatcher(ADDR_1);
+    let (peer, _keep_open) = interface.create_socket_with_dispatcher(ADDR_2);
+    let mut pending = Vec::new();
+    for token in 0..MAX_CONNECTING_PER_ADDR {
+        pending.push(start_dial(&mut dispatcher, token as u64).await);
+        peer.transport
+            .recv_from(&mut [0; 128])
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+    }
+    let mut denied = start_dial(&mut dispatcher, 100).await;
+    assert!(matches!(
+        denied.try_recv(),
+        Ok(Err(Error::TooManyActiveConnections))
+    ));
+    assert!(
+        peer.transport
+            .recv_from(&mut [0; 128])
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(dispatcher.connecting[&ADDR_2].len, pending.len());
+}
+
+#[tokio::test]
+async fn queued_retries_respect_cancellation_policy_and_the_one_retry_limit() {
+    use std::sync::atomic::AtomicBool;
+    let interface = MockInterface::new();
+    let mut dispatcher = listener(&interface, 1);
+    let (peer, _keep_open) = interface.create_socket_with_dispatcher(ADDR_2);
+    let sent = || {
+        peer.transport
+            .recv_from(&mut [0; 128])
+            .now_or_never()
+            .is_some()
+    };
+    let allowed = Arc::new(AtomicBool::new(true));
+    let policy = allowed.clone();
+    Arc::get_mut(&mut dispatcher.socket)
+        .unwrap()
+        .opts
+        .accept_from = Some(AddressFilter::new(move |_| policy.load(Ordering::Acquire)));
+
+    let _active = start_dial(&mut dispatcher, 1).await;
+    assert!(sent());
+    dispatcher
+        .on_control(ControlRequest::RetrySyn(ADDR_2, 1))
+        .await;
+    assert!(sent());
+    let pending = &dispatcher.connecting[&ADDR_2];
+    assert_eq!(pending.len, 1);
+    assert!(
+        pending
+            .slots
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .first_syn
+            .is_none()
+    );
+    dispatcher
+        .on_control(ControlRequest::RetrySyn(ADDR_2, 1))
+        .await;
+    assert!(!sent());
+    dispatcher
+        .on_control(ControlRequest::ConnectDropped(ADDR_2, 1))
+        .await;
+    dispatcher
+        .on_control(ControlRequest::RetrySyn(ADDR_2, 1))
+        .await;
+    assert!(!sent());
+
+    let cancelled = start_dial(&mut dispatcher, 2).await;
+    assert!(sent());
+    drop(cancelled); // Drop notification still queued.
+    dispatcher
+        .on_control(ControlRequest::RetrySyn(ADDR_2, 2))
+        .await;
+    assert!(!sent() && dispatcher.connecting.is_empty());
+
+    let mut revoked = start_dial(&mut dispatcher, 3).await;
+    assert!(sent());
+    allowed.store(false, Ordering::Release);
+    dispatcher
+        .on_control(ControlRequest::RetrySyn(ADDR_2, 3))
+        .await;
+    assert!(!sent() && dispatcher.connecting.is_empty());
+    assert!(
+        matches!(revoked.try_recv(), Ok(Err(Error::ErrorSendingSyn(e))) if e.kind() == std::io::ErrorKind::PermissionDenied)
+    );
 }
 
 fn listener(interface: &Arc<MockInterface>, max: usize) -> crate::test_util::MockDispatcher {

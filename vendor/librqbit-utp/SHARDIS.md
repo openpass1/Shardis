@@ -22,6 +22,11 @@ Shardis comment. Only `shardis-engine` selects this copy by path.
   `WSAEMSGSIZE`. This permits the default link MTU of 1500 bytes.
 - An outgoing connection accepts a SYN-ACK only when the remote address,
   acknowledgment number and connection ID match the pending SYN.
+- Check the per-address limit before sending an outgoing SYN. Retry it once
+  after one second within the caller's deadline, with the original identifiers
+  and a fresh timestamp in microseconds. The dispatcher checks policy and
+  pending ownership again. Skip the ambiguous RTT sample after a retry
+  (Karn's algorithm). Only inbound handshakes arm the initial idle timer.
 - A private socket reserves separate incoming and outgoing slots via
   `SocketOpts::outgoing_slots`. Pending dials count against the outbound
   quota. Both directions still share the total stream limit.
@@ -61,6 +66,7 @@ cargo test --locked --manifest-path vendor/librqbit-utp/Cargo.toml --target-dir 
 ```
 
 The tests in `src/socket/shardis_tests.rs` cover overflow, closed receivers,
-datagram boundaries, invalid SYN-ACKs, source filtering and isolated socket
+datagram boundaries, lost outbound SYNs, cancellation, per-address limits,
+invalid SYN-ACKs, source filtering and isolated socket
 errors. The tests in `src/stream_dispatch/tests/listener.rs` use a virtual
 clock to check pre-confirmation behavior and normal data retransmissions.

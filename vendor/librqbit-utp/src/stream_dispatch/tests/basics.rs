@@ -17,6 +17,22 @@ use crate::{
 };
 
 #[tokio::test]
+async fn retransmitted_syn_keeps_default_rtt_and_established_timers() {
+    let env = MockUtpEnvironment::new();
+    let ack = UtpHeader {
+        htype: ST_STATE,
+        ..Default::default()
+    };
+    let args = StreamArgs::new_outgoing(&ack, None, env.now());
+    let t = make_test_vsock_args(Default::default(), args, env);
+    assert_eq!(t.vsock.rtte, crate::rtte::RttEstimator::default());
+    assert_eq!(
+        t.vsock.timers.remote_inactivity_timer,
+        crate::stream_dispatch::Timer::Idle
+    );
+}
+
+#[tokio::test]
 async fn test_doesnt_send_until_window_updated() {
     setup_test_logging();
     let mut t = make_test_vsock(Default::default(), true);
@@ -285,7 +301,7 @@ async fn test_sequence_numbers_outgoing() {
                 wnd_size: 1024 * 1024,
                 ..Default::default()
             },
-            env.now(),
+            Some(env.now()),
             env.now(),
         ),
         Default::default(),

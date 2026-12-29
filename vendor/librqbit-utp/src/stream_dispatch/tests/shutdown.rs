@@ -768,7 +768,7 @@ async fn test_read_gets_eof_on_fin_real_world_packets() {
                 wnd_size: 1024,
                 ..Default::default()
             },
-            env.now(),
+            Some(env.now()),
             env.now(),
         ),
         env,

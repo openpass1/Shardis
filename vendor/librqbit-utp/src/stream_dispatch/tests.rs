@@ -166,7 +166,7 @@ fn make_test_vsock(opts: SocketOpts, is_incoming: bool) -> TestVsock {
         };
         let now = env.now();
         env.increment_now(Duration::from_secs(1));
-        StreamArgs::new_outgoing(&remote_ack, now, env.now())
+        StreamArgs::new_outgoing(&remote_ack, Some(now), env.now())
     };
     make_test_vsock_args(opts, args, env)
 }
