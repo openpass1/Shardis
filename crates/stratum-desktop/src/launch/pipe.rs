@@ -106,6 +106,7 @@ pub fn serve(profile: &Path, ui: slint::Weak<crate::App>) -> Result<tokio::task:
     let (mut pipe, mut session) = publish(profile)?;
     let profile = profile.to_owned();
     Ok(tokio::spawn(async move {
+        let mut _upgrade = super::upgrade::listen(&session);
         loop {
             if pipe.connect().await.is_ok() {
                 let _ = timeout(Duration::from_secs(7), receive(&mut pipe, &session, &ui)).await;
@@ -119,6 +120,7 @@ pub fn serve(profile: &Path, ui: slint::Weak<crate::App>) -> Result<tokio::task:
                 sleep(Duration::from_millis(100)).await;
                 if let Ok(next) = publish(&profile) {
                     (pipe, session) = next;
+                    _upgrade = super::upgrade::listen(&session);
                     break;
                 }
                 sleep(Duration::from_secs(1)).await;
