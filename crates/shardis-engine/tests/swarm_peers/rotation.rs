@@ -23,7 +23,7 @@ fn interest_tracks_an_empty_bitfield_and_an_incremental_have() -> io::Result<()>
             assert_eq!(frame, [0, 0, 0, 1, 2]);
             peer.request(0, 1)?;
             peer.block(0, &[1])?;
-            peer.wait_closed()
+            peer.wait_closed_excluding(&[0])
         })],
         |peers| download(peers, &[1], &output, &options()),
     )?;
@@ -88,7 +88,7 @@ fn peer_33_can_join_while_the_only_survivor_has_no_bitfield() -> io::Result<()> 
         peer.socket.write_all(&[0, 0, 0, 5, 4, 0, 0, 0, 1])?;
         peer.request(1, 1)?;
         peer.block(1, &[3])?;
-        peer.wait_closed()
+        peer.wait_closed_excluding(&[1])
     })];
     for _ in 1..32 {
         scripts.push(Box::new(|_| Ok(())));
@@ -99,7 +99,7 @@ fn peer_33_can_join_while_the_only_survivor_has_no_bitfield() -> io::Result<()> 
             new.advertise(0x80)?;
             new.request(0, SIZE)?;
             new.block(0, &[3; SIZE])?;
-            new.wait_closed()
+            new.wait_closed_excluding(&[0])
         });
         let result = run(scripts, |peers| download(peers, &data, &output, &config));
         server.join().unwrap()?;
@@ -127,15 +127,20 @@ fn peer_33_reuses_a_closed_slot_without_losing_a_request_or_its_old_contributor(
         offered: false.into(),
     }));
     let (ready, verified) = mpsc::channel();
+    let (waiting, requested) = mpsc::channel();
     let mut scripts: Vec<Script<'_>> = vec![
         Box::new(move |mut slow| {
             slow.advertise(0x40)?;
             slow.request(1, 1)?;
+            waiting.send(()).map_err(|_| ErrorKind::BrokenPipe)?;
             // Hold the only outstanding request past the next discovery
             // poll. No reconnect, timeout or repeated request is allowed.
             verified.recv_timeout(LIMIT).map_err(io::Error::other)?;
+            let mut have = [0; 9];
+            slow.socket.read_exact(&mut have)?;
+            assert_eq!(have, [0, 0, 0, 5, 4, 0, 0, 0, 0]);
             slow.block(1, &[3])?;
-            slow.wait_closed()
+            slow.wait_closed_excluding(&[1])
         }),
         Box::new(|mut old| {
             old.advertise(0x80)?;
@@ -160,16 +165,16 @@ fn peer_33_reuses_a_closed_slot_without_losing_a_request_or_its_old_contributor(
             new.block_at(0, SIZE, &[3; SIZE])?;
             new.expect_range(6, 0, 0, SIZE)?;
             new.expect_range(6, 0, SIZE, SIZE)?;
+            // The slow peer must already be waiting before we publish #0.
+            requested.recv_timeout(LIMIT).map_err(io::Error::other)?;
             new.block(0, &[3; SIZE])?;
             new.block_at(0, SIZE, &[3; SIZE])?;
-            let mut have = [0; 9];
-            new.socket.read_exact(&mut have)?;
-            assert_eq!(have, [0, 0, 0, 5, 4, 0, 0, 0, 0]);
+            // Only the slow peer lacks #0. The replacement gets no echo.
             let mut frame = [0; 5];
             new.socket.read_exact(&mut frame)?;
             assert_eq!(frame, [0, 0, 0, 1, 3]);
             ready.send(()).map_err(|_| ErrorKind::BrokenPipe)?;
-            new.wait_closed()
+            new.wait_closed_excluding(&[0])
         });
         let result = run(scripts, |peers| {
             download_with_piece_size(peers, &data, &output, &config, 2 * SIZE)

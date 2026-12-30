@@ -14,7 +14,7 @@ pub(super) use incoming::{Incoming, Offers, Output};
 
 #[path = "net_duplex.rs"]
 mod duplex;
-pub(super) use duplex::{Duplex, Packet, Query, Work};
+pub(super) use duplex::{Duplex, Packet, Query, UploadIdle, Work};
 
 pub(super) use super::memory::Payload;
 use peer::Connection;
@@ -152,6 +152,7 @@ impl Receipts {
 
 struct Policy {
     duplex: Option<Duplex>,
+    upload_idle: Option<UploadIdle>,
     // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
     // CHOKE. Keep these receipts independent of picker reservations.
     pending: std::sync::Mutex<Receipts>,
@@ -174,6 +175,7 @@ impl Policy {
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
         Self {
             duplex: None,
+            upload_idle: None,
             pending: Default::default(),
             network: network.clone(),
             addr,
@@ -251,11 +253,14 @@ pub(super) fn spawn_with(
     meta: &V1<'_>,
     events: Events,
     network: &Network,
-    duplex: Option<Duplex>,
+    duplex: Option<(Duplex, UploadIdle)>,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let mut geometry = Geometry::from(meta);
     let mut policy = Policy::new(network, addr, meta.private_scope);
-    policy.duplex = duplex;
+    if let Some((source, idle)) = duplex {
+        policy.duplex = Some(source);
+        policy.upload_idle = Some(idle);
+    }
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         let connection = async {
@@ -425,6 +430,11 @@ async fn receive(
         }
         let frame = geometry.decode(&mut first, &buffer[..len])?;
         if policy.duplex.is_some() && inbox.accept(&frame)? {
+            if let Some(status) = &policy.upload_idle
+                && status.drained()
+            {
+                status.reset();
+            }
             continue;
         }
         if matches!(frame, codec::Event::HashRequest(_)) {

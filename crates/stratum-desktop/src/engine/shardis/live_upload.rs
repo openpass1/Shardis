@@ -189,24 +189,26 @@ pub(super) async fn offer_repair(
 
 pub(super) async fn prepare(job: &Fixture, client: SocketAddr) -> Result<(TcpStream, TcpStream)> {
     let mut source = offer_both(&job.listener, job.hash, 0).await?;
-    // Requests can be pipelined in either order. Hold the tail and wait for
-    // the client's HAVE, which requires a successful disk hash check.
+    // Join before releasing any bytes. The seed already has both pieces.
+    // Only the waiting receiver needs the first verified announcement.
+    let mut receiver = receiver(client, job.hash, 0).await?;
     let mut sent = false;
-    let mut verified = false;
     let mut pending = false;
-    while !verified || !pending {
+    while !sent || !pending {
         match frame(&mut source).await?.as_slice() {
             msg if !sent && msg == request(0, BLOCK) => {
                 send_piece(&mut source, 0, &job.data[..BLOCK]).await?;
                 sent = true;
             }
             msg if !pending && msg == request(1, TAIL) => pending = true,
-            [4, 0, 0, 0, 0] if sent && !verified => verified = true,
             other => bail!("unexpected message from downloader: {other:?}"),
         }
     }
 
-    let receiver = receiver(client, job.hash, 0x80).await?; // only piece zero
+    assert_eq!(
+        frame(&mut receiver).await.context("waiting for HAVE(0)")?,
+        [4, 0, 0, 0, 0]
+    );
     Ok((source, receiver))
 }
 

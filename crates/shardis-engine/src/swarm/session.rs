@@ -68,6 +68,7 @@ struct Peer {
     wanted: usize,
     interested: bool,
     missed_have: Option<usize>,
+    upload_idle: Option<net::UploadIdle>,
     unchoked: bool,
     // Consecutive refusals that actually revoked outstanding requests.
     refusals: u8,
@@ -96,6 +97,7 @@ impl Peer {
             wanted: 0,
             interested: !incoming,
             missed_have: None,
+            upload_idle: None,
             unchoked: false,
             refusals: 0,
             retry_after: 0,
@@ -116,6 +118,37 @@ impl Peer {
         }
     }
 
+    // Only this connection's BITFIELD or HAVE can establish possession.
+    // A picker view may be filtered for isolation, and a new slot starts empty.
+    fn has_piece(&self, index: u32) -> bool {
+        self.have.get(index as usize) == Some(&true)
+    }
+
+    fn verified(&mut self, index: u32, position: usize, live: bool) {
+        if self.closed {
+            return;
+        }
+        if self.has_piece(index) {
+            // Interest is independent of whether an announcement is needed.
+            self.wanted -= 1;
+            self.sync_interest();
+        } else if !self.incoming {
+            // A new offer may renew interest after a previous NOT_INTERESTED.
+            // Retain the full grace period even if this HAVE must be retried.
+            self.upload_idle = None;
+            if self.missed_have.is_none()
+                && self.commands.try_send(Command::Have(index)).is_err()
+                && live
+            {
+                self.missed_have = Some(position);
+            }
+        }
+    }
+
+    fn awaiting_return(&self) -> bool {
+        self.upload_idle.as_ref().is_none_or(|idle| !idle.drained())
+    }
+
     fn catch_up(&mut self, log: &net::Duplex, verified: usize) {
         let Some(mut pos) = self.missed_have else {
             return;
@@ -123,13 +156,14 @@ impl Peer {
         // Use the existing append-only disk log only on overflow. Limit
         // catch-up bursts so that REQUEST and CANCEL also get a turn.
         for _ in 0..4 {
-            if self.closed || pos == verified || self.commands.capacity() == 0 {
+            if self.closed || pos >= verified {
                 break;
             }
             let Some(index) = log.verified_at(pos) else {
                 break;
             };
-            if self.commands.try_send(Command::Have(index)).is_err() {
+            // The remote may have announced this piece during the stall.
+            if !self.has_piece(index) && self.commands.try_send(Command::Have(index)).is_err() {
                 break;
             }
             pos += 1;
@@ -199,15 +233,12 @@ impl<'a> Session<'a> {
     fn attach(&mut self, token: usize, meta: &V1<'_>, sender: &mpsc::Sender<(usize, Event)>) {
         let id = token % super::MAX_PEERS;
         let addr = self.stats.addresses[id];
-        let (commands, task) = net::spawn_with(
-            token,
-            addr,
-            meta,
-            sender.clone(),
-            &self.network,
-            self.duplex.clone(),
-        );
-        let peer = Peer::new(token, commands, task, false);
+        let idle = self.duplex.as_ref().map(|_| net::UploadIdle::default());
+        let duplex = self.duplex.clone().zip(idle.clone());
+        let (commands, task) =
+            net::spawn_with(token, addr, meta, sender.clone(), &self.network, duplex);
+        let mut peer = Peer::new(token, commands, task, false);
+        peer.upload_idle = idle;
         if id == self.peers.len() {
             self.peers.push(peer);
         } else {
@@ -570,7 +601,10 @@ impl<'a> Session<'a> {
         }
         let start = Instant::now();
         let mut tick = time::interval(Duration::from_millis(20));
-        while !partial.is_empty()
+        // A complementary peer may stop requesting after a successful
+        // exchange without echoing our initial bitfield as HAVE. Keep its
+        // slot while waiting for anyone else, as it can renew interest.
+        while partial.iter().any(|&id| self.peers[id].awaiting_return())
             && clock.check().is_ok()
             && start.elapsed() < Duration::from_secs(2)
         {
@@ -1097,20 +1131,7 @@ impl<'a> Session<'a> {
                     self.have[index as usize] = true;
                     self.isolated.remove(&index);
                     for p in &mut self.peers {
-                        if p.closed {
-                            continue;
-                        }
-                        if !p.incoming
-                            && p.missed_have.is_none()
-                            && p.commands.try_send(Command::Have(index)).is_err()
-                            && self.duplex.is_some()
-                        {
-                            p.missed_have = Some(self.verified);
-                        }
-                        if p.have.get(index as usize) == Some(&true) {
-                            p.wanted -= 1;
-                            p.sync_interest();
-                        }
+                        p.verified(index, self.verified, self.duplex.is_some());
                     }
                     self.verified += 1;
                 }

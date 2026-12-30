@@ -352,3 +352,120 @@ fn duplex_charges_hybrid_padding_but_only_credits_real_bytes() -> io::Result<()>
         Ok(())
     })
 }
+
+#[test]
+fn duplex_announces_a_verified_piece_only_to_the_peer_missing_it() -> io::Result<()> {
+    use shardis_engine::{
+        network::{Monitor, Network},
+        wire::LiveStorage,
+    };
+    use std::{sync::Arc, time::Instant};
+
+    #[derive(Default)]
+    struct Files(Mutex<[[u8; 3]; 2]>);
+
+    impl FileIo for Files {
+        fn read(&self, id: u32, at: u64, buf: &mut [u8]) -> io::Result<()> {
+            assert!(matches!(id, 0 | 2) && at == 0);
+            buf.copy_from_slice(&self.0.lock().unwrap()[id as usize / 2]);
+            Ok(())
+        }
+
+        fn write(&self, id: u32, at: u64, data: &[u8]) -> io::Result<()> {
+            assert!(matches!(id, 0 | 2) && at == 0);
+            self.0.lock().unwrap()[id as usize / 2].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    impl Monitor for Files {
+        fn duplex(&self) -> bool {
+            true
+        }
+    }
+
+    fn source(listener: &TcpListener, hash: &[u8], mask: u8) -> io::Result<TcpStream> {
+        listener.set_nonblocking(true)?;
+        let until = Instant::now() + WAIT;
+        let mut peer = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < until => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        peer.set_nonblocking(false)?;
+        peer.set_read_timeout(Some(WAIT))?;
+        peer.set_write_timeout(Some(WAIT))?;
+        read::<68>(&mut peer)?;
+        let mut reply = hello(hash, false);
+        reply[67] = mask;
+        peer.write_all(&reply)?;
+        assert_eq!(read::<5>(&mut peer)?, [0, 0, 0, 1, 2]);
+        peer.write_all(&[0, 0, 0, 2, 5, mask, 0, 0, 0, 1, 1])?;
+        Ok(peer)
+    }
+
+    let tree = dict(&[(b"x", file(3, sha(b"abc"))), (b"y", file(3, sha(b"def")))]);
+    let v2 = parse(info(tree.clone(), SIZE), dict(&[]))?;
+    let mut pad_x = vec![0; SIZE];
+    pad_x[..3].copy_from_slice(b"abc");
+    let hybrid = parse(
+        multi(
+            tree,
+            &[entry(b"x", 3), pad(SIZE - 3), entry(b"y", 3)],
+            &[sha1(&pad_x), sha1(b"def")],
+        ),
+        dict(&[]),
+    )?;
+    for (torrent, hash, wire) in [
+        (&hybrid, hybrid.hash.as_slice(), BLOCK as u32),
+        (&hybrid, hybrid.info.full_hash(), 3),
+        (&v2, v2.info.full_hash(), 3),
+    ] {
+        let layout = Layout::new(&torrent.info, &[(0, 3), (2, 3)], &[])?;
+        let files = Arc::<Files>::default();
+        let options = SwarmOptions {
+            timeout: WAIT,
+            network: Network {
+                monitor: Some(files.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let spec = torrent.info.torrent()?;
+        let live = LiveStorage::new(spec, &layout, &*files, &options, WAIT)?;
+        let a = TcpListener::bind("127.0.0.1:0")?;
+        let b = TcpListener::bind("127.0.0.1:0")?;
+        let peers = [a.local_addr()?, b.local_addr()?];
+        thread::scope(|scope| -> io::Result<()> {
+            let client = scope.spawn(|| live.download(&peers, |_| {}));
+            let mut first = source(&a, hash, 0x80)?;
+            let mut last = source(&b, hash, 0x40)?;
+            // Both maps are known before verification. Hold the final piece
+            // until each peer has received its own post-verification frame.
+            assert_eq!(read::<17>(&mut first)?, request(0, wire));
+            let mut tail = request(0, 3);
+            tail[8] = 1;
+            assert_eq!(read::<17>(&mut last)?, tail);
+            let mut data = vec![0; wire as usize + 13];
+            data[..4].copy_from_slice(&(wire + 9).to_be_bytes());
+            data[4] = 7;
+            data[13..16].copy_from_slice(b"abc");
+            first.write_all(&data)?;
+            assert_eq!(read::<5>(&mut first)?, [0, 0, 0, 1, 3]);
+            assert_eq!(read::<9>(&mut last)?, [0, 0, 0, 5, 4, 0, 0, 0, 0]);
+            first.shutdown(Shutdown::Write)?;
+            last.write_all(b"\0\0\0\x0c\x07\0\0\0\x01\0\0\0\0def")?;
+            last.shutdown(Shutdown::Write)?;
+            let stats = client.join().unwrap()?;
+            assert_eq!(stats.network_bytes, u64::from(wire) + 3);
+            assert_eq!(stats.hash_failures, 0);
+            assert_eq!(*files.0.lock().unwrap(), [*b"abc", *b"def"]);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

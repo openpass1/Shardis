@@ -122,7 +122,7 @@ impl<'a> Availability<'a> {
         };
         // Take the initial bitfield and cursor under the same lock. Any
         // publication during the bitfield write will be a subsequent HAVE.
-        state.collect(true)?;
+        state.collect(None)?;
         Ok(state)
     }
 }
@@ -132,13 +132,22 @@ impl Advertised<'_> {
         self.log.is_some()
     }
 
-    fn collect(&mut self, initial: bool) -> io::Result<()> {
+    // A peer may request a piece right after NOT_INTERESTED, even if our
+    // last publication scan preceded its verification. Do not advance the
+    // cursor here, as other notices in the same batch may still be needed.
+    pub(super) fn available(&self, index: u32) -> bool {
+        self.have[index as usize] || self.log.is_some_and(|log| log.contains(index))
+    }
+
+    // None builds our initial bitfield. Afterwards the remote's map filters
+    // only notifications, never our own authorization to serve verified data.
+    fn collect(&mut self, remote: Option<&[bool]>) -> io::Result<()> {
         let Some(log) = self.log else { return Ok(()) };
         let published = log.0.lock().unwrap();
         let pending = &published.indices[self.cursor..];
         // One bounded write per read attempt, even under constant publication.
         // Drain the tail on subsequent frames or idle ticks before retiring.
-        let take = if initial {
+        let take = if remote.is_none() {
             pending.len()
         } else {
             pending.len().min(BATCH)
@@ -149,7 +158,10 @@ impl Advertised<'_> {
                 .to_mut()
                 .get_mut(index as usize)
                 .ok_or_else(|| invalid("invalid verified piece index"))?;
-            if !*bit && !initial {
+            if !*bit
+                && let Some(known) = remote
+                && known.get(index as usize) != Some(&true)
+            {
                 codec::append_have(&mut self.messages, index);
             }
             *bit = true;
@@ -162,13 +174,54 @@ impl Advertised<'_> {
     }
 
     pub(super) fn update(&mut self, peer: &mut Connection) -> io::Result<bool> {
-        self.collect(false)?;
+        self.collect(Some(&peer.have))?;
         if !self.messages.is_empty() {
             peer.write_all(&self.messages)?;
             self.messages.clear();
         }
         Ok(self.live())
     }
+}
+
+#[test]
+fn requests_check_publication_without_consuming_notifications() -> io::Result<()> {
+    let log = PieceLog::default();
+    let mut state = Availability::Live(&log).start(2)?;
+    assert!(!state.available(1));
+    log.push(1);
+    assert!(state.available(1));
+    assert!(!state.available(0));
+    assert_eq!(state.cursor, 0);
+    log.push(0);
+    state.collect(Some(&[false, true]))?;
+    assert_eq!(state.messages, codec::have(0));
+    assert!(state.have.iter().all(|&bit| bit));
+    Ok(())
+}
+
+#[test]
+fn a_suppressed_batch_still_updates_local_availability_and_drains_the_tail() -> io::Result<()> {
+    let log = PieceLog::default();
+    let count = BATCH + 1;
+    let mut state = Availability::Live(&log).start(count)?;
+    for index in 0..count as u32 {
+        log.push(index);
+    }
+    log.finish();
+    let mut remote = vec![true; count];
+    remote[BATCH] = false;
+    state.collect(Some(&remote))?;
+    assert!(state.live() && state.messages.is_empty());
+    assert!(state.have[..BATCH].iter().all(|&bit| bit));
+    assert!(!state.have[BATCH]);
+    state.collect(Some(&remote))?;
+    assert!(!state.live());
+    assert_eq!(state.messages, codec::have(BATCH as u32));
+    let reconnected = Availability::Live(&log).start(count)?;
+    assert_eq!(state.have, reconnected.have);
+    assert!(reconnected.have.iter().all(|&bit| bit));
+    assert!(reconnected.messages.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -185,12 +238,12 @@ fn lagging_peer_drains_the_tail_after_the_download_finishes() -> io::Result<()> 
     assert!(late.have.iter().all(|&b| b));
     assert!(!late.live() && late.messages.is_empty());
 
-    early.collect(false)?;
+    early.collect(Some(&[]))?;
     assert!(early.live() && !early.have[count - 1]);
     assert_eq!(early.messages.len(), BATCH * 9);
     assert_eq!(&early.messages[..9], codec::have(1));
     early.messages.clear();
-    early.collect(false)?;
+    early.collect(Some(&[]))?;
     assert_eq!(early.messages, codec::have((count - 1) as u32));
     assert!(!early.live());
     assert_eq!(early.have, late.have);

@@ -170,8 +170,8 @@ async fn exercise(engine: &mut Engine, folder: &std::path::Path, width: usize) -
         }
         check_queue(engine, &runs, finished)?;
 
-        // No peer asks for payload until every download has verified piece
-        // zero and every receiver has seen BITFIELD(0x80) and UNCHOKE.
+        // No peer asks for payload until every receiver has seen an empty
+        // bitfield, UNCHOKE and HAVE(0) after the first piece passed its check.
         let mut peers = Vec::new();
         while !preparing.is_empty() {
             tokio::select! {

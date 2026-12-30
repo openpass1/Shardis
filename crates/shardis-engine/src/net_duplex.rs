@@ -14,6 +14,32 @@ use std::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
+// A hint for the final grace period only. It must never serve as a
+// remote bitfield or a receipt for an individual block.
+#[derive(Clone, Default)]
+pub(in crate::wire) struct UploadIdle(Arc<AtomicBool>);
+
+impl UploadIdle {
+    pub(in crate::wire) fn drained(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn reset(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    async fn after_choke(&self, ready: &mpsc::Sender<Packet>, requests: &Inbox) -> io::Result<()> {
+        // Capacity is one. Once the writer takes CHOKE, every preceding
+        // PIECE or REJECT has finished writing, including v2 cancellations.
+        let slot = ready.reserve().await;
+        let _slot = slot.map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if requests.waiting.lock().unwrap().queue.is_empty() {
+            self.0.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::wire) struct Duplex {
     pub(in crate::wire) offers: super::Offers,
@@ -259,6 +285,7 @@ pub(super) async fn serve(
         .expect("duplex requires a host");
     let mut cache = monitor.memory_budget().cloned().unwrap_or_default().cache();
     let mut interested = false;
+    let mut served = false;
     let mut slot = None;
     let mut hash_budget = hashes::Budget::default();
     let mut idle = tokio::time::Instant::now();
@@ -278,6 +305,7 @@ pub(super) async fn serve(
                 // Yield an unused slot to a waiting peer even if the
                 // current peer keeps repeating INTERESTED.
                 drop(slot.take());
+                served = false;
                 requests.unchoked(false);
                 retry = tokio::time::Instant::now() + Duration::from_secs(2);
                 send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
@@ -291,6 +319,11 @@ pub(super) async fn serve(
                 if !yes && slot.take().is_some() {
                     requests.unchoked(false);
                     send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
+                    if std::mem::take(&mut served)
+                        && let Some(status) = &policy.upload_idle
+                    {
+                        status.after_choke(&ready, requests).await?;
+                    }
                 }
             }
             Input::Query(query, cancelled) => {
@@ -347,6 +380,7 @@ pub(super) async fn serve(
                     }
                 } else if let Some(packet) = response {
                     if packet.credit > 0 {
+                        served = true;
                         idle = tokio::time::Instant::now() + Duration::from_secs(15);
                     }
                     send(&ready, packet).await?;
@@ -366,6 +400,26 @@ async fn send(tx: &mpsc::Sender<Packet>, packet: Packet) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::pex::UPLOAD_REQUESTS;
+
+    #[tokio::test]
+    async fn final_upload_waits_for_prior_writes_and_respects_renewed_interest() -> io::Result<()> {
+        let idle = UploadIdle::default();
+        let inbox = Inbox::new(true);
+        let (ready, mut replies) = mpsc::channel(1);
+        send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
+        let settle = idle.after_choke(&ready, &inbox);
+        let (done, ()) = tokio::join!(settle, async {
+            assert!(!idle.drained());
+            assert!(replies.recv().await.is_some());
+        });
+        done?;
+        assert!(idle.drained());
+        idle.reset();
+        inbox.accept(&codec::Event::Interested)?;
+        idle.after_choke(&ready, &inbox).await?;
+        assert!(!idle.drained());
+        Ok(())
+    }
 
     fn block(index: u32) -> Block {
         Block {
