@@ -129,6 +129,72 @@ fn reused_or_revoked_read_back_cannot_be_taken_during_a_host_check() -> io::Resu
 }
 
 #[test]
+fn a_cancelled_waiter_never_delays_another_piece_or_revives_old_data() -> io::Result<()> {
+    let budget = MemoryBudget::for_test(8, 1);
+    let shared = SharedReads::new(budget.clone());
+    let live = PieceLog::default();
+    live.push(0);
+    live.push(1);
+    let start = Instant::now();
+    let check = || {
+        if start.elapsed() < LIMIT {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    };
+    let wait = |n| {
+        while budget.pieces.lock().unwrap().readers.len() != n {
+            assert!(start.elapsed() < LIMIT);
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let mut first = shared.begin(&live, 0, &check)?;
+        let mut in_progress = first.cache.acquire(4, check)?;
+        let cancelled = scope.spawn(|| {
+            let poll = || {
+                if stop.load(Ordering::Acquire) {
+                    Err(ErrorKind::Interrupted.into())
+                } else {
+                    check()
+                }
+            };
+            shared.begin(&live, 0, &poll).err().unwrap().kind()
+        });
+        wait(2);
+        let next = scope.spawn(|| -> io::Result<()> {
+            let mut reader = shared.begin(&live, 0, &check)?;
+            assert!(!reader.cache.take_download(&live, 0, 4, || true));
+            reader.cache.acquire(4, check)?.mark_verified(0);
+            reader.publish()
+        });
+        wait(3);
+        // A different piece must be able to finish before the first read.
+        {
+            let mut independent = shared.begin(&live, 1, &check)?;
+            independent.cache.acquire(4, check)?.mark_verified(1);
+            independent.publish()?;
+        }
+        stop.store(true, Ordering::Release);
+        assert_eq!(cancelled.join().unwrap(), ErrorKind::Interrupted);
+        wait(2);
+        budget.cache().revoke_downloads(&live);
+        in_progress.mark_verified(0);
+        drop(in_progress);
+        assert_eq!(first.publish().unwrap_err().kind(), ErrorKind::Interrupted);
+        drop(first);
+        next.join().unwrap()
+    })?;
+    wait(0);
+    assert!(budget.cache().take_download(&live, 0, 4, || true));
+    drop(shared);
+    assert_eq!(budget.pieces.lock().unwrap().bytes, 0);
+    Ok(())
+}
+
+#[test]
 fn a_full_piece_cannot_pin_the_pool_or_borrow_speculative_scratch() -> io::Result<()> {
     let memory = MemoryBudget::default();
     let size = MAX_V1_PIECE_SIZE as usize;
