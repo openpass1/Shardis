@@ -554,7 +554,9 @@ fn measure_block_reuse() -> io::Result<()> {
     let mut sources = Vec::new();
     for id in 1..=5 {
         let mut data = vec![id; len];
-        for (index, block) in data.chunks_exact_mut(BLOCK_SIZE as usize).enumerate() {
+        let (blocks, tail) = data.as_chunks_mut::<{ BLOCK_SIZE as usize }>();
+        assert!(tail.is_empty());
+        for (index, block) in blocks.iter_mut().enumerate() {
             block[..4].copy_from_slice(&(index as u32).to_be_bytes());
         }
         let mut bytes = format!(
@@ -562,7 +564,9 @@ fn measure_block_reuse() -> io::Result<()> {
             len / PIECE * 20
         )
         .into_bytes();
-        for piece in data.chunks_exact(PIECE) {
+        let (pieces, tail) = data.as_chunks::<PIECE>();
+        assert!(tail.is_empty());
+        for piece in pieces {
             bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, piece).as_ref());
         }
         bytes.extend_from_slice(b"ee");
