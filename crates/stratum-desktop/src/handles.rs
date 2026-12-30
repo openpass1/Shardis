@@ -152,7 +152,7 @@ impl HandleControl for RqbitHandles {
     }
 
     fn validate_released(&self) -> Result<()> {
-        let slots = self.0.read().unwrap();
+        let slots = self.0.read().map_err(|_| anyhow::anyhow!("Сбой записи"))?;
         for slot in slots.iter().flatten() {
             if let Some(_writer) = &slot.writer {
                 #[cfg(unix)]
@@ -202,7 +202,7 @@ impl HandleControl for RqbitHandles {
     }
 
     fn close(&self) {
-        self.0.write().unwrap().clear();
+        self.0.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -260,7 +260,7 @@ impl Storage {
             .context("Передача остановлена")?
             .0
             .read()
-            .unwrap();
+            .map_err(|_| anyhow::anyhow!("Сбой записи"))?;
         f(slots
             .get(id)
             .and_then(Option::as_ref)

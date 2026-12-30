@@ -26,7 +26,7 @@ TEST = "engine::tests::comparison::measure_engine"
 MIB = 1024 * 1024
 PHASES = (
     "initial_start_ms", "initial_polls", "initial_tick_ms", "initial_queue_us", "initial_finish_us",
-    "initial_peak_requests", "hello_ms", "first_request_ms", "all_request_ms", "send_span_ms",
+    "initial_finish_worker_us", "initial_peak_requests", "hello_ms", "first_request_ms", "all_request_ms", "send_span_ms",
     "tail_ms", "have_frames", "wall_ms",
     "initial_usn_attempts", "initial_usn_valid", "initial_usn_us", "initial_usn_max_us",
     "initial_sync_us", "usn_share_pct", "other_finish_us",
@@ -157,7 +157,9 @@ def finish_breakdown(usage):
     """Split each sample before aggregating. Calls with no valid USN are not timed."""
     if usage.get("initial_usn_attempts") is None:
         return dict(usn_share_pct=None, other_finish_us=None)
-    total = usage["initial_finish_us"]
+    # Old captures ran the whole operation on the queue thread. With
+    # asynchronous completion the counters belong to the sum of worker spans.
+    total = usage.get("initial_finish_worker_us", usage["initial_finish_us"])
     usn = usage["initial_usn_us"]
     if not (0 <= usage["initial_usn_valid"] <= usage["initial_usn_attempts"]
             and 0 <= usage["initial_usn_max_us"] <= usn <= total

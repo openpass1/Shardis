@@ -460,7 +460,9 @@ impl Slot {
             record(guard, id)?;
         }
         let wrote = matches!(self.access, Access::Writing { .. });
-        self.tracking = self.before_release();
+        self.tracking = self.before_release().with_context(|| {
+            format!("Не удалось записать файл — {}", display_path(&self.path))
+        })?;
         self.access = Access::Verified; // Windows finalizes last-write time on close.
         let current = inspect_file(&self.path)?.context("Файл исчез во время загрузки")?;
         let expected = self.expected.as_ref().context("Нет сведений о файле")?;

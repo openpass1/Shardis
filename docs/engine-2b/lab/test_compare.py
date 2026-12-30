@@ -55,6 +55,10 @@ class ComparisonTests(unittest.TestCase):
         sample = dict(initial_finish_us=1000, initial_usn_attempts=5, initial_usn_valid=4,
                       initial_usn_us=875, initial_usn_max_us=310, initial_sync_us=90)
         self.assertEqual(finish_breakdown(sample), {"usn_share_pct": 87.5, "other_finish_us": 35})
+        parallel = dict(sample, initial_finish_us=5, initial_finish_worker_us=1000)
+        self.assertEqual(finish_breakdown(parallel), finish_breakdown(sample))
+        with self.assertRaisesRegex(ValueError, "inconsistent Windows"):
+            finish_breakdown(dict(parallel, initial_finish_worker_us=900))
         for key, n in (("initial_usn_valid", 6), ("initial_usn_max_us", 900), ("initial_sync_us", 126)):
             with self.assertRaisesRegex(ValueError, "inconsistent Windows"):
                 finish_breakdown({**sample, key: n})

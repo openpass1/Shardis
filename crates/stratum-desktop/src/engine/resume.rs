@@ -82,6 +82,11 @@ impl Engine {
         let Some(active) = self.active.get(&run) else {
             return false;
         };
+        // A pending file operation must drain in release() before Stop
+        // can checkpoint, close or publish the run for reuse.
+        if active.finishing.is_some() || active.invalidated.is_some() {
+            return false;
+        }
         let Running::Rqbit(session, handle) = &active.handle else {
             return false;
         };
@@ -100,9 +105,6 @@ impl Engine {
         };
         // The warm path skips release(). Apply the same invalidation
         // barrier before accepting a checkpoint for a partial download.
-        if active.invalidated.is_some() {
-            return false;
-        }
         if let Err(error) = active.handles.validate_released() {
             let active = self.active.get_mut(&run).expect("just paused this run");
             active.invalidated = Some(format!("{error:#}"));
