@@ -240,8 +240,8 @@ impl Selection<'_> {
             .map_err(temporary_error)?;
         let pin = File::open(temp.path()).map_err(temporary_error)?;
         let temp = temp.into_temp_path();
-        let stamp = super::read_stamp(&temp, &pin.metadata()?, Some(&pin))
-            .map_err(temporary_error)?;
+        let stamp =
+            super::read_stamp(&temp, &pin.metadata()?, Some(&pin)).map_err(temporary_error)?;
         ensure!(
             written.same_file(&stamp) && stamp.size == encoded.len() as u64,
             "Временный файл изменился"
@@ -278,7 +278,10 @@ impl Selection<'_> {
         }
         self.source.check_output(output)?;
         ensure!(
-            super::inspect_file(&temp).map_err(temporary_error)?.as_ref() == Some(&stamp),
+            super::inspect_file(&temp)
+                .map_err(temporary_error)?
+                .as_ref()
+                == Some(&stamp),
             "Временный файл изменился"
         );
         running(stop)?;

@@ -183,7 +183,10 @@ fn unreadable_files_are_not_silently_skipped() -> Result<()> {
     let home = tempfile::tempdir()?;
     let path = home.path().join("locked-marker");
     fs::write(&path, b"data")?;
-    let _locked = fs::OpenOptions::new().read(true).share_mode(0).open(&path)?;
+    let _locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)?;
     let error = scan(home.path()).err().unwrap();
     assert!(!format!("{error:#}").contains("locked-marker"));
     Ok(())

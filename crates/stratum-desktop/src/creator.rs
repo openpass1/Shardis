@@ -175,14 +175,18 @@ impl Dialog {
         options: Options,
         output: PathBuf,
     ) -> Result<()> {
-        self.start(app, "Проверяем выбранные файлы…", move |progress| {
-            let plan = source.prepare(&ids, &options)?;
-            progress.total.store(plan.total(), Ordering::Release);
-            plan.save(&output, &progress.stop, |n| {
-                progress.done.store(n, Ordering::Release);
-            })?;
-            Ok(Finished::Saved(output, plan.piece_size()))
-        })
+        self.start(
+            app,
+            "Проверяем выбранные файлы…",
+            move |progress| {
+                let plan = source.prepare(&ids, &options)?;
+                progress.total.store(plan.total(), Ordering::Release);
+                plan.save(&output, &progress.stop, |n| {
+                    progress.done.store(n, Ordering::Release);
+                })?;
+                Ok(Finished::Saved(output, plan.piece_size()))
+            },
+        )
     }
 
     fn reset(&mut self, app: &App) {
@@ -249,9 +253,11 @@ impl Dialog {
                     app.set_choices(Default::default());
                     app.set_create_name("".into());
                     app.set_has_data(false);
-                    self.start(app, "Проверяем имена и размеры…", move |progress| {
-                        scan(path, progress)
-                    })?;
+                    self.start(
+                        app,
+                        "Проверяем имена и размеры…",
+                        move |progress| scan(path, progress),
+                    )?;
                 }
             }
             "save" => self.save(app)?,

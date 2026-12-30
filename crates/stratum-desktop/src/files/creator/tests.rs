@@ -19,7 +19,11 @@ fn verify(preview: &Preview, payload: &[u8]) -> Result<()> {
     for (i, chunk) in payload.chunks(size).enumerate() {
         assert!(file.info.check_piece(i as u32, chunk));
     }
-    assert!(!file.info.check_piece(payload.len().div_ceil(size) as u32, &[]));
+    assert!(
+        !file
+            .info
+            .check_piece(payload.len().div_ceil(size) as u32, &[])
+    );
     assert_eq!(preview.meta.key, data_encoding::HEXLOWER.encode(&file.hash));
     // The ordinary desktop parser is based on librqbit. Require the native
     // libtorrent adapter to accept exactly the same file IDs and sizes too.
