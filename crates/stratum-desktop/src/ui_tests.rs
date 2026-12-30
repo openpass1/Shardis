@@ -689,6 +689,10 @@ fn network_controls(
     capture(app, "network-shardis")?;
     app.window().set_size(LogicalSize::new(930., 600.));
     capture(app, "network-shardis-compact")?;
+    assert!(app.get_draft().shardis_dht);
+    click(app, 210., 312.);
+    assert!(!app.get_draft().shardis_dht);
+    assert!(app.get_prefs().shardis_dht);
     click(app, 440., 193.);
     assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
     capture(app, "network-compact")?;
@@ -713,7 +717,7 @@ fn network_controls(
     app.invoke_save(app.get_draft());
     assert!(
         matches!(rx.try_recv(), Ok(Command::Save(p)) if p.engine == EngineChoice::Rqbit
-        && p.upload_mode == UploadMode::Unlimited && p.download == 0)
+        && !p.shardis_dht && p.upload_mode == UploadMode::Unlimited && p.download == 0)
     );
     assert!(rx.try_recv().is_err());
     app.set_pending_action(false);
@@ -740,6 +744,7 @@ fn network_controls(
         panic!("engine selection was not saved");
     };
     assert_eq!(saved.engine, EngineChoice::Shardis);
+    assert!(saved.shardis_dht);
     assert_eq!(saved.upload_mode, UploadMode::Legacy);
     assert_eq!(saved.legacy_kib.as_str(), "17");
     app.set_pending_action(false);
@@ -755,11 +760,16 @@ fn network_controls(
     click(app, 390., 415.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Manual);
     capture(app, "network-shardis-manual")?;
+    click(app, 210., 312.);
+    assert!(!app.get_draft().shardis_dht);
     click(app, 440., 193.);
     assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
     assert_eq!(app.get_running_engine(), EngineChoice::Shardis);
     app.invoke_cancel();
     assert_eq!(app.get_prefs().engine, EngineChoice::Shardis);
+    app.invoke_show_settings();
+    assert!(app.get_draft().shardis_dht);
+    app.invoke_cancel();
     app.set_modal(1);
     capture(app, "add-shardis")?;
     magnet_without_sources(app, rx)?;
@@ -863,6 +873,7 @@ async fn restart_only_after_saving_a_different_engine() -> Result<()> {
         Queue::open(&database)?.apply(0, Input::Configure(settings.clone()))?;
         let mut draft = view::prefs(&settings);
         draft.engine = choice.into();
+        draft.shardis_dht = false;
         draft.theme = 2;
         if invalid {
             draft.folder = "".into();
@@ -881,6 +892,7 @@ async fn restart_only_after_saving_a_different_engine() -> Result<()> {
             assert_eq!(reopened.settings(), &settings);
         } else {
             assert_eq!(reopened.settings().engine, choice);
+            assert!(!reopened.settings().shardis_dht);
             assert_eq!(reopened.settings().theme, Theme::Dark);
         }
     }
@@ -909,14 +921,19 @@ fn network_preferences_roundtrip() -> Result<()> {
             UploadLimit::LegacyKib(nonzero(u32::MAX)),
         ] {
             for download_kib_per_sec in [None, NonZeroU32::new(16), NonZeroU32::new(1000)] {
-                let settings = Settings {
+                let mut settings = Settings {
                     default_directory: folder.clone(),
                     engine,
                     upload,
                     download_kib_per_sec,
                     ..Default::default()
                 };
-                assert_eq!(view::settings(view::prefs(&settings))?, settings);
+                for enabled in [true, false] {
+                    settings.shardis_dht = enabled;
+                    let draft = view::prefs(&settings);
+                    assert_eq!(draft.shardis_dht, enabled);
+                    assert_eq!(view::settings(draft)?, settings);
+                }
             }
         }
     }

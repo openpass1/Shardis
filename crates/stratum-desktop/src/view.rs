@@ -59,6 +59,7 @@ pub fn prefs(s: &Settings) -> Options {
         seed: s.seed_after_completion,
         download: num(s.download_kib_per_sec),
         engine: s.engine.into(),
+        shardis_dht: s.shardis_dht,
         upload_mode,
         upload_mbps,
         legacy_kib: legacy_kib.into(),
@@ -111,6 +112,7 @@ pub fn settings(p: Options) -> Result<Settings> {
         seed_after_completion: p.seed,
         download_kib_per_sec: NonZeroU32::new(p.download as u32),
         engine: p.engine.into(),
+        shardis_dht: p.shardis_dht,
         upload,
         default_directory: Some(p.folder.to_string()),
         theme: match p.theme {

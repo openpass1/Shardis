@@ -8,27 +8,34 @@ use crate::bencode::{Value, parse};
 
 pub(super) const MAX_PACKET: usize = 4096;
 
-pub(super) fn query(
-    id: &Id,
-    target: &Id,
-    transaction: &Transaction,
-    announce: Option<(u16, &[u8])>,
-) -> Vec<u8> {
+pub(super) enum Query<'a> {
+    GetPeers { ipv4_only: bool },
+    Announce { port: u16, token: &'a [u8] },
+}
+
+pub(super) fn query(id: &Id, target: &Id, tx: &Transaction, method: Query<'_>) -> Vec<u8> {
     let mut packet = Vec::with_capacity(256);
     packet.extend_from_slice(b"d1:ad2:id20:");
     packet.extend_from_slice(id);
     packet.extend_from_slice(b"9:info_hash20:");
     packet.extend_from_slice(target);
-    if let Some((port, token)) = announce {
-        // Explicit TCP listener port. Never infer it from our UDP source.
-        packet.extend_from_slice(format!("4:porti{port}e5:token{}:", token.len()).as_bytes());
-        packet.extend_from_slice(token);
-        packet.extend_from_slice(b"e1:q13:announce_peer");
-    } else {
-        packet.extend_from_slice(b"4:wantl2:n42:n6ee1:q9:get_peers");
+    match method {
+        Query::Announce { port, token } => {
+            // Explicit TCP listener port. Never infer it from our UDP source.
+            packet.extend_from_slice(format!("4:porti{port}e5:token{}:", token.len()).as_bytes());
+            packet.extend_from_slice(token);
+            packet.extend_from_slice(b"e1:q13:announce_peer");
+        }
+        Query::GetPeers { ipv4_only } => {
+            if ipv4_only {
+                packet.extend_from_slice(b"4:wantl2:n4ee1:q9:get_peers");
+            } else {
+                packet.extend_from_slice(b"4:wantl2:n42:n6ee1:q9:get_peers");
+            }
+        }
     }
     packet.extend_from_slice(b"2:roi1e1:t4:");
-    packet.extend_from_slice(transaction);
+    packet.extend_from_slice(tx);
     packet.extend_from_slice(b"1:y1:qe");
     packet
 }

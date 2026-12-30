@@ -155,6 +155,7 @@ impl Engine {
             measuring: None,
             log: VecDeque::new(),
         };
+        engine.sync_dht();
         engine.sync_limits()?;
         Ok(engine)
     }
@@ -177,6 +178,12 @@ impl Engine {
 
     pub fn upload_limit_bps(&self) -> Option<NonZeroU32> {
         self.limits.and_then(|l| l.upload)
+    }
+
+    fn sync_dht(&self) {
+        if let Backend::Shardis(session) = &self.backend {
+            session.set_dht(self.queue.settings().shardis_dht);
+        }
     }
 
     fn sync_limits(&mut self) -> Result<()> {
@@ -690,7 +697,12 @@ impl Engine {
             }
             _ => {}
         }
+        let configure = matches!(input, Input::Configure(_));
         let mut effects = self.queue_effects(at, input)?;
+        if configure {
+            // Apply the saved choice before any newly admitted tasks start.
+            self.sync_dht();
+        }
         if previous != self.queue.settings().engine {
             self.checkpoints.disable();
         }
@@ -991,6 +1003,30 @@ mod tests {
             Backend::Rqbit(s) => s.listen_addr().unwrap(),
             Backend::Libtorrent(s) => ([127, 0, 0, 1], s.listen_port()).into(),
         }
+    }
+
+    #[tokio::test]
+    async fn dht_setting_reaches_the_session_before_start_and_after_saving() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let db = home.path().join("queue.sqlite");
+        let mut queue = Queue::open(&db)?;
+        let mut settings = queue.settings().clone();
+        settings.shardis_dht = false;
+        queue.apply(now(), Input::Configure(settings.clone()))?;
+        drop(queue);
+
+        let mut engine = Engine::open(Queue::open(&db)?, home.path()).await?;
+        let enabled = |engine: &Engine| match &engine.backend {
+            Backend::Shardis(session) => session.dht_enabled(),
+            _ => panic!("unexpected backend"),
+        };
+        assert!(!enabled(&engine));
+        for value in [true, false] {
+            settings.shardis_dht = value;
+            engine.apply(Input::Configure(settings.clone())).await?;
+            assert_eq!(enabled(&engine), value);
+        }
+        engine.shutdown().await
     }
 
     #[tokio::test]

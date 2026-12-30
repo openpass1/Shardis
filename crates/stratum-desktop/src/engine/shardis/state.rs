@@ -105,8 +105,17 @@ impl Budget {
     }
 }
 
+struct DhtPermission(Mutex<Arc<AtomicBool>>);
+
+impl Default for DhtPermission {
+    fn default() -> Self {
+        Self(Mutex::new(Arc::new(AtomicBool::new(true))))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Limits {
+    dht: DhtPermission,
     memory: MemoryBudget,
     down: Mutex<Budget>,
     down_limited: AtomicBool,
@@ -119,6 +128,21 @@ pub(super) struct Limits {
     handshakes: Slots<16>,
 }
 impl Limits {
+    pub(super) fn set_dht(&self, enabled: bool) {
+        let mut current = self.dht.0.lock().unwrap();
+        if !enabled {
+            current.store(false, Ordering::Release);
+        } else if !current.load(Ordering::Acquire) {
+            // Never revive an in-flight query, including a traversal that
+            // already has a token but hasn't sent announce_peer yet.
+            *current = Arc::new(AtomicBool::new(true));
+        }
+    }
+
+    pub(super) fn dht_permission(&self) -> Arc<AtomicBool> {
+        self.dht.0.lock().unwrap().clone()
+    }
+
     pub fn set(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
         {
             let mut budget = self.down.lock().unwrap();
@@ -295,6 +319,7 @@ struct Requests {
 pub(super) struct State {
     pub stop: Arc<AtomicBool>,
     pub started: AtomicBool,
+    pub seed_ready: AtomicBool,
     // At completion the scheduler must authorize seeding again, after
     // closing writers and applying the user's seed-after-completion option.
     awaiting_seed: AtomicBool,
@@ -348,6 +373,7 @@ impl State {
             connector: OnceLock::new(),
             stop: Arc::default(),
             started: false.into(),
+            seed_ready: false.into(),
             awaiting_seed: false.into(),
             #[cfg(all(test, feature = "engine-lab"))]
             seed_wait_observed: false.into(),
@@ -392,6 +418,9 @@ impl State {
                 last_up: 0,
             }),
         }
+    }
+    pub(super) fn dht_permission(&self) -> Arc<AtomicBool> {
+        self.limits.dht_permission()
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)

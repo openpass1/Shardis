@@ -118,6 +118,7 @@ fn new_profiles_use_shardis_tray_and_auto_with_decimal_megabits() {
     let q = Queue::open(&path).unwrap();
     assert_eq!(q.settings().engine, EngineKind::Shardis);
     assert!(q.settings().minimize_to_tray);
+    assert!(q.settings().shardis_dht);
     let auto = q.settings().upload;
     assert_eq!(auto, UploadLimit::Auto);
     assert_eq!(auto.bytes_per_second(false), NonZeroU32::new(1_250_000));
@@ -148,12 +149,15 @@ fn upgrade_preserves_the_saved_engine_and_legacy_implicit_choice() {
             .unwrap();
         let mut queue = Queue::open(&path).unwrap();
         assert_eq!(queue.settings().engine, expected);
+        assert!(queue.settings().shardis_dht);
         let mut settings = queue.settings().clone();
         settings.minimize_to_tray = false;
+        settings.shardis_dht = false;
         queue.apply(1, Configure(settings)).unwrap();
         drop(queue);
         let saved = Queue::open(&path).unwrap();
         assert_eq!(saved.settings().engine, expected);
+        assert!(!saved.settings().shardis_dht);
         assert_eq!(order(&saved), ["keep"]);
     }
 }

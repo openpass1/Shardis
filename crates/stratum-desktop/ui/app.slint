@@ -10,7 +10,7 @@ export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
 export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
-    engine: EngineChoice, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
+    engine: EngineChoice, shardis-dht: bool, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
     folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
     card: bool, preview: bool, automatic: bool,
 }
@@ -399,7 +399,7 @@ export component App inherits Window {
                         Toggle { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled(v) => { root.draft.seed = v; } }
                     }
                     if root.settings-tab == 2: VerticalLayout {
-                        spacing: root.show-shardis-info ? 7px : 11px;
+                        spacing: root.show-shardis-info ? 4px : 11px;
                         alignment: start; vertical-stretch: 1;
                         HorizontalLayout {
                             spacing: 4px; height: 35px;
@@ -433,6 +433,17 @@ export component App inherits Window {
                                     Hint { text: "Для v2, гибридов и приватных раздач нужен .torrent. В приватных нет DHT и PEX."; }
                                     Hint { text: root.magnet-hint; }
                                 }
+                            }
+                        }
+                        if root.show-shardis-info: HorizontalLayout {
+                            spacing: 12px; cross-axis-alignment: center;
+                            Toggle {
+                                text: "DHT Shardis"; checked: root.draft.shardis-dht;
+                                toggled(v) => { root.draft.shardis-dht = v; }
+                            }
+                            Hint {
+                                text: "Поиск пиров и объявление порта готового публичного сида.";
+                                horizontal-stretch: 1; wrap: word-wrap;
                             }
                         }
                         if !root.show-shardis-info: Rule {}

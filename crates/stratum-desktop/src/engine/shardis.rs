@@ -206,6 +206,13 @@ impl Session {
     pub(super) fn forget(&mut self, key: &str) {
         self.quarantines.remove(key);
     }
+    #[cfg(test)]
+    pub(super) fn dht_enabled(&self) -> bool {
+        self.limits.dht_permission().load(Ordering::Acquire)
+    }
+    pub(super) fn set_dht(&self, enabled: bool) {
+        self.limits.set_dht(enabled);
+    }
     pub fn limits(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
         self.limits.set(down, up);
     }
@@ -502,6 +509,9 @@ fn run(
         if !wait_for_resume(&rx, state) {
             return Ok(());
         }
+        // Publication requires a successful final flush and a seed slot.
+        // Zero bytes left alone can also mean we're still finishing.
+        state.seed_ready.store(true, Ordering::Release);
         // Keep the same listener, verified map and upload budget when
         // the queue switches from downloading to seeding.
         uploads
