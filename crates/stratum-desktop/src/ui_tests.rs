@@ -696,9 +696,14 @@ fn network_controls(
     click(app, 440., 193.);
     assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
     capture(app, "network-compact")?;
+    // The same switch controls opening bare magnets with either backend.
+    click(app, 210., 253.);
+    assert!(app.get_draft().shardis_dht);
     click(app, 560., 193.);
     assert_eq!(app.get_draft().engine, EngineChoice::Rqbit);
     assert_eq!(app.get_running_engine(), EngineChoice::Libtorrent);
+    click(app, 210., 253.);
+    assert!(!app.get_draft().shardis_dht);
     click(app, 460., 367.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Manual);
     // A worker update must leave the unsaved choices alone.
@@ -773,7 +778,6 @@ fn network_controls(
     app.set_modal(1);
     capture(app, "add-shardis")?;
     magnet_without_sources(app, rx)?;
-    app.invoke_cancel();
     assert!(app.get_magnet().is_empty());
     app.set_running_engine(EngineChoice::Libtorrent);
     Ok(())
@@ -786,38 +790,90 @@ fn magnet_without_sources(
     use shardis::engine::Engine;
     use stratum_core::{EngineKind, Queue};
 
-    // Reopen the preference saved by the dialog. A BTIH alone must fail
-    // before contacting any tracker or starting a DHT lookup.
+    const HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+    let uri = format!("MAGNET:?xt=urn:btih:{HASH}");
+    let clipboard = format!(" {uri} ");
+    assert_eq!(super::pasted_magnet(&clipboard), Some(uri.as_str()));
+    assert!(super::pasted_magnet("https://example.org/").is_none());
     let profile = tempfile::tempdir()?;
     let database = profile.path().join("queue.sqlite");
     let mut prefs = app.get_prefs();
     prefs.folder = profile.path().to_string_lossy().as_ref().into();
-    let mut queue = Queue::open(&database)?;
-    queue.apply(0, Input::Configure(view::settings(prefs)?))?;
-    drop(queue);
-    let queue = Queue::open(&database)?;
-    assert_eq!(queue.settings().engine, EngineKind::Shardis);
-
-    app.set_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into());
-    click(app, 665., 390.);
-    assert_eq!(app.get_modal(), 2);
-    let Ok(Command::Inspect(source, _)) = rx.try_recv() else {
-        panic!("magnet was not submitted");
-    };
+    Queue::open(&database)?.apply(0, Input::Configure(view::settings(prefs)?))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let engine = runtime.block_on(Engine::open(queue, profile.path()))?;
+    let engine = runtime.block_on(Engine::open(Queue::open(&database)?, profile.path()))?;
     assert_eq!(engine.running_engine(), EngineKind::Shardis);
-    let error = runtime
-        .block_on(engine.preview(source))
-        .err()
-        .context("accepted a magnet without sources")?;
-    let message = format!("{error:#}");
-    assert!(message.contains("трекер (tr)") && message.contains("x.pe"));
-    app.set_modal(1);
-    app.set_error_message(message.into());
-    capture(app, "add-shardis-no-source")
+
+    // Drive the dialog and the real preflight, but never start a network future.
+    let submit = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+        app.set_modal(1);
+        app.set_magnet(format!(" {uri} ").into());
+        click(app, 665., 390.);
+        assert_eq!(app.get_modal(), 2);
+        let Ok(Command::Inspect(source, request)) = rx.try_recv() else {
+            panic!("magnet was not submitted");
+        };
+        let lookup = engine.public_lookup(&source).unwrap().unwrap();
+        assert_eq!(lookup.hash(), HASH);
+        assert!(lookup.matches(&uri));
+        (request, lookup)
+    };
+    let offer = |request| app.invoke_offer_lookup(request, uri.as_str().into(), HASH.into());
+    let (first, _) = submit(rx);
+    offer(first);
+    assert_eq!(app.get_modal(), 12);
+    assert_eq!(app.get_lookup_hash().as_str(), HASH);
+    capture(app, "add-shardis-public-lookup")?;
+    assert!(rx.try_recv().is_err());
+    click(app, 495., 441.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+    assert_eq!(app.get_modal(), 0);
+    assert!(app.get_magnet().is_empty());
+    assert!(app.get_lookup_hash().is_empty());
+
+    let (second, lookup) = submit(rx);
+    offer(first);
+    assert_eq!(app.get_modal(), 2);
+    offer(second);
+    assert_eq!(app.get_modal(), 12);
+    let changed = format!("{uri}&dn=other");
+    app.set_magnet(changed.as_str().into());
+    slint::platform::update_timers_and_animations();
+    assert_eq!(app.get_modal(), 1);
+    assert!(app.get_lookup_hash().is_empty());
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+    let mut pending = Some((second, lookup));
+    assert!(service::take_lookup(&mut pending, second, &changed).is_err());
+    assert!(service::take_lookup(&mut pending, second, &uri)?.is_none());
+
+    // A changed URI also invalidates a delayed prompt, before it is shown.
+    let (delayed, _) = submit(rx);
+    app.set_magnet(changed.as_str().into());
+    offer(delayed);
+    assert_eq!(app.get_modal(), 1);
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+
+    let (current, lookup) = submit(rx);
+    offer(current);
+    click(app, 650., 441.);
+    assert_eq!(app.get_modal(), 2);
+    assert!(app.get_lookup_hash().is_empty());
+    let Ok(Command::AllowLookup(request, link)) = rx.try_recv() else {
+        panic!("missing explicit lookup approval");
+    };
+    assert_eq!(request, current);
+    assert_eq!(link, uri);
+    let mut pending = Some((current, lookup));
+    assert!(service::take_lookup(&mut pending, first, &link)?.is_none());
+    assert!(service::take_lookup(&mut pending, request, &link)?.is_some());
+    assert!(service::take_lookup(&mut pending, request, &link)?.is_none());
+    app.invoke_action("allow-lookup".into());
+    assert!(rx.try_recv().is_err());
+    app.invoke_cancel();
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+    Ok(())
 }
 
 #[test]

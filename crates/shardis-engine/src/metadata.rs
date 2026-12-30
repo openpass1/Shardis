@@ -9,7 +9,7 @@ pub use seed::serve_one;
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -41,7 +41,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 struct Peer<'a> {
     socket: TcpStream,
     deadline: Instant,
-    stop: Option<&'a AtomicBool>,
+    guard: Option<cancel::Guard<'a>>,
 }
 
 impl Read for Peer<'_> {
@@ -68,15 +68,15 @@ impl Write for Peer<'_> {
 
 impl<'a> Peer<'a> {
     // read_exact and write_all retry Interrupted. Return ConnectionAborted
-    // inside these adapters and map the stop flag at the fetch boundary.
+    // inside these adapters and map cancellation at the fetch boundary.
     fn poll<T>(
         &mut self,
         mut io: impl FnMut(&mut TcpStream, Duration) -> io::Result<T>,
     ) -> io::Result<T> {
         loop {
             let mut left = remaining(self.deadline)?;
-            if let Some(stop) = self.stop {
-                if stop.load(Ordering::Acquire) {
+            if let Some(guard) = self.guard {
+                if guard.check().is_err() {
                     return Err(ErrorKind::ConnectionAborted.into());
                 }
                 left = left.min(cancel::POLL);
@@ -92,7 +92,7 @@ impl<'a> Peer<'a> {
         scope: Scope,
         socket: TcpStream,
         deadline: Instant,
-        stop: Option<&'a AtomicBool>,
+        guard: Option<cancel::Guard<'a>>,
     ) -> io::Result<Self> {
         if scope == Scope::Loopback {
             scope.check(socket.local_addr()?)?;
@@ -103,7 +103,7 @@ impl<'a> Peer<'a> {
         Ok(Self {
             socket,
             deadline,
-            stop,
+            guard,
         })
     }
 
@@ -295,24 +295,37 @@ pub(crate) fn fetch_in_with_stop(
     timeout: Duration,
     stop: &AtomicBool,
 ) -> io::Result<Vec<u8>> {
-    cancel::check(stop)?;
+    let guard = cancel::Guard::new(stop);
+    fetch_guarded(scope, peer, hash, peer_id, timeout, guard)
+}
+
+pub(crate) fn fetch_guarded(
+    scope: Scope,
+    peer: SocketAddr,
+    hash: [u8; 20],
+    peer_id: [u8; 20],
+    timeout: Duration,
+    guard: cancel::Guard<'_>,
+) -> io::Result<Vec<u8>> {
+    guard.check()?;
     scope.check(peer)?;
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ErrorKind::InvalidInput)?;
-    let socket = cancel::run(stop, async {
+    let socket = guard.run(async {
         let connection = tokio::net::TcpStream::connect(peer);
         tokio::time::timeout(remaining(deadline)?, connection)
             .await
             .map_err(|_| ErrorKind::TimedOut)??
             .into_std()
     })?;
+    guard.check()?;
     if socket.peer_addr()? != peer {
         return Err(invalid("unexpected metadata endpoint"));
     }
-    let peer = Peer::new(scope, socket, deadline, Some(stop))?;
+    let peer = Peer::new(scope, socket, deadline, Some(guard))?;
     let result = receive(peer, hash, peer_id);
-    cancel::check(stop)?;
+    guard.check()?;
     result
 }
 

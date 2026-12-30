@@ -68,8 +68,9 @@ fn v2_single_file_uses_the_leaf_path_and_refuses_an_incomplete_hybrid() -> Resul
             "a".repeat(40),
             file.meta.key
         );
-        for scope in [None, Some(shardis_engine::network::Scope::Loopback)] {
-            assert!(metainfo::magnet_key(&magnet, scope).is_err());
+        use shardis_engine::{magnet::Magnet, network::Scope};
+        for scope in [Scope::Loopback, Scope::Public] {
+            assert!(Magnet::parse_in(scope, &magnet).is_err());
         }
     }
     Ok(())
@@ -234,8 +235,7 @@ async fn cache_checks_full_hash_piece_layers_and_private_announce() -> Result<()
         assert!(Meta::load(&t)?.0.is_v2());
         assert!(!t.source.contains(TOKEN));
         let uri = format!("magnet:?xt=urn:btih:{}", &key[..40]);
-        let err = engine.preview(Source::Magnet(uri)).await.err().unwrap();
-        assert_eq!(err.to_string(), "Торрент уже в списке");
+        private::assert_known_magnet_blocked(&engine, uri).await;
         let mut wrong = t.clone();
         wrong.files = vec![1];
         assert!(Meta::load(&wrong).is_err());
@@ -301,8 +301,26 @@ async fn other_backends_refuse_v2_previews_and_saved_jobs() -> Result<()> {
     }
     let mut engine = open(home)?;
     engine.add(&preview, home, vec![0]).await?;
+    let saved = engine.queue.entries()[0].torrent().source.clone();
     engine.shutdown().await?;
     drop(engine);
+
+    // Pure v2 has no independent v1 alias. Its 20-byte wire prefix alone
+    // must block a fresh BTIH lookup after the metadata cache is lost.
+    fs::remove_file(&saved)?;
+    for kind in [
+        EngineKind::Shardis,
+        EngineKind::Libtorrent,
+        EngineKind::Rqbit,
+    ] {
+        let mut engine = client(&db, &rq, cache.clone(), kind)?;
+        assert!(engine.meta.is_empty());
+        let uri = format!("magnet:?xt=urn:btih:{}", &key[..40]);
+        private::assert_known_magnet_blocked(&engine, uri).await;
+        engine.shutdown().await?;
+    }
+    fs::copy(&input, &saved)?;
+    let rq = local(home).await?;
     for kind in [EngineKind::Libtorrent, EngineKind::Rqbit] {
         let mut engine = client(&db, &rq, cache.clone(), kind)?;
         assert!(engine.repair(key.clone(), None).await.is_err());

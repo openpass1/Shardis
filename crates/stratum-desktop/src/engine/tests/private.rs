@@ -191,6 +191,53 @@ async fn private_cache_collisions_require_a_new_plan_for_all_three_paths() -> Re
     engine.shutdown().await
 }
 
+#[tokio::test]
+async fn adding_a_private_hash_revokes_an_unpolled_future() -> Result<()> {
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    for at in [false, true] {
+        let home = tempfile::tempdir()?;
+        let dir = home.path();
+        let input = dir.join("private.torrent");
+        fs::write(&input, torrent("test-only"))?;
+        let mut engine = shardis(dir)?;
+        let router = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        router.set_nonblocking(true)?;
+        engine.lookups.nodes.push(router.local_addr()?);
+        let preview = engine.preview(Source::File(input)).await?;
+        let uri = format!("magnet:?xt=urn:btih:{}", preview.meta.key);
+        let token = engine.public_lookup(&Source::Magnet(uri))?.unwrap();
+        let future = engine.preview_public(token);
+        let plan = engine.plan(&preview, dir, vec![0], false)?;
+        let command = if at {
+            Input::AddAt {
+                torrent: plan.torrent,
+                parent: plan.parent,
+                subfolder: plan.subfolder,
+            }
+        } else {
+            Input::Add(plan.torrent)
+        };
+        engine.apply(command).await?;
+        assert!(future.await.is_err());
+        assert_eq!(
+            router.recv_from(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        engine.shutdown().await?;
+    }
+    Ok(())
+}
+
+// Both admission paths check the durable queue on every backend.
+pub(super) async fn assert_known_magnet_blocked(engine: &Engine, uri: String) {
+    let source = Source::Magnet(uri);
+    let error = engine.public_lookup(&source).err().unwrap();
+    assert_eq!(error.to_string(), "Торрент уже в списке");
+    let error = engine.preview(source).await.err().unwrap();
+    assert_eq!(error.to_string(), "Торрент уже в списке");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_never_transfers_to_another_backend_or_resolves_a_known_magnet() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -212,7 +259,14 @@ async fn private_never_transfers_to_another_backend_or_resolves_a_known_magnet()
     }
 
     let mut engine = shardis(dir)?;
+    // The file can arrive while a one-time consent dialog is open.
+    let bare = Source::Magnet(format!("magnet:?xt=urn:btih:{key}"));
+    let token = engine
+        .public_lookup(&bare)?
+        .context("fresh bare BTIH should offer DHT discovery")?;
     engine.add(&preview, dir, vec![0]).await?;
+    let error = engine.preview_public(token).await.err().unwrap();
+    assert_eq!(error.to_string(), "Торрент уже в списке");
     let source = engine.queue.entries()[0].torrent().source.clone();
     engine.shutdown().await?;
     drop(engine);
@@ -226,8 +280,10 @@ async fn private_never_transfers_to_another_backend_or_resolves_a_known_magnet()
         let mut engine = client(&db, &local_session, cache.clone(), kind)?;
         assert!(engine.meta.is_empty());
         for encoded in [key.clone(), key.to_uppercase(), base32.clone()] {
-            let uri = format!("magnet:?%78t=urn%3Abtih%3A{encoded}&x.pe=127.0.0.1:8124");
-            let err = engine.preview(Source::Magnet(uri)).await.err().unwrap();
+            let uri = format!("magnet:?%78t=urn%3Abtih%3A{encoded}");
+            let explicit = Source::Magnet(format!("{uri}&x.pe=127.0.0.1:8124"));
+            assert_known_magnet_blocked(&engine, uri).await;
+            let err = engine.preview(explicit).await.err().unwrap();
             assert_eq!(err.to_string(), "Торрент уже в списке");
         }
         fs::copy(&input, &source)?;

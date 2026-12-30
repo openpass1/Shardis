@@ -98,7 +98,7 @@ export component App inherits Window {
         return choice == EngineChoice.shardis ? "Shardis" : choice == EngineChoice.rqbit ? "librqbit" : "libtorrent";
     }
     private property <bool> show-shardis-info: draft.engine == EngineChoice.shardis || running-engine == EngineChoice.shardis;
-    private property <string> magnet-hint: "Для публичной magnet-ссылки v1 нужен трекер (tr) или адрес пира (x.pe).";
+    private property <string> magnet-hint: "При любом движке для magnet без tr и x.pe спросим разрешение на поиск в DHT.";
     in-out property <int> modal;
     in-out property <string> error-message;
     in-out property <string> magnet;
@@ -112,6 +112,29 @@ export component App inherits Window {
         triggered => { root.next-document(); }
     }
     in-out property <int> preview-request;
+    out property <int> lookup-request;
+    out property <string> lookup-hash;
+    private property <string> lookup-uri;
+    public function clear-lookup() {
+        lookup-request = 0;
+        lookup-uri = "";
+        lookup-hash = "";
+    }
+    public function offer-lookup(request: int, uri: string, hash: string) {
+        if modal != 2 || preview-request != request { return; }
+        if magnet != uri { modal = 1; action("cancel"); return; }
+        lookup-request = request;
+        lookup-uri = uri;
+        lookup-hash = hash;
+        modal = 12;
+    }
+    changed magnet => {
+        if modal == 12 && magnet != lookup-uri {
+            modal = 1;
+            clear-lookup();
+            action("cancel");
+        }
+    }
     in property <string> incoming;
     in-out property <[Choice]> choices;
     in property <string> edit-key;
@@ -165,9 +188,10 @@ export component App inherits Window {
             if modal == 8 {
                 action("decline"); modal = 3; return;
             }
-            if modal == 1 || modal == 2 || modal == 3 { magnet = ""; }
+            if modal == 12 { clear-lookup(); }
+            if modal == 1 || modal == 2 || modal == 3 || modal == 12 { magnet = ""; }
             if modal == 3 { choices = []; }
-            if modal == 2 || modal == 3 { action("cancel"); }
+            if modal == 2 || modal == 3 || modal == 12 { action("cancel"); }
             modal = (modal == 5 || modal == 7) && return-to-settings ? 4 : 0;
             return-to-settings = false;
             error-message = "";
@@ -286,14 +310,14 @@ export component App inherits Window {
         TouchArea { clicked => { root.cancel(); } }
         Panel {
             width: root.modal == 3 ? min(900px, root.width - 130px) : root.modal == 10 ? 726px : 596px;
-            height: root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
+            height: root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 || root.modal == 12 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
                 padding: 23px; spacing: 15px;
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 11 ? "Мониторинг" : root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
+                        text: root.modal == 12 ? "Разрешить публичный поиск в DHT?" : root.modal == 11 ? "Мониторинг" : root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
                     Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating && !root.pending-action; clicked => { root.cancel(); } }
@@ -308,18 +332,44 @@ export component App inherits Window {
                         }
                     }
                     Hint {
-                        text: root.running-engine == EngineChoice.shardis
-                            ? root.magnet-hint : "Или вставьте magnet-ссылку с идентификатором BTIH";
+                        text: root.prefs.shardis-dht ? root.magnet-hint
+                            : "Поиск DHT выключен. Для magnet нужен трекер (tr) или адрес пира (x.pe).";
                     }
                     LineEdit { text <=> root.magnet; placeholder-text: "magnet:?xt=urn:btih:…"; accepted => { root.action("magnet"); } }
                     HorizontalLayout { alignment: end;
                         Action { primary: true; width: 140px; label: "Продолжить"; glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
                     }
                 }
+                if root.modal == 12: VerticalLayout {
+                    spacing: 14px;
+                    Label {
+                        text: "В ссылке нет трекера или адреса пира. По хешу нельзя определить, приватная ли раздача.";
+                        wrap: word-wrap;
+                    }
+                    Label { text: "BTIH    " + root.lookup-hash; font-weight: 600; }
+                    Label {
+                        text: "При поиске узлы DHT и пиры увидят ваш IP-адрес и хеш раздачи.";
+                        wrap: word-wrap; font-weight: 600;
+                    }
+                    Label {
+                        text: "Если раздача приватная или вы сомневаетесь, нажмите «Отмена» и откройте файл .torrent.";
+                        wrap: word-wrap;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        height: 37px; alignment: end; spacing: 8px;
+                        Action { label: "Отмена"; has-icon: false; selected: true; width: 120px; clicked => { root.cancel(); } }
+                        Action {
+                            label: "Искать один раз"; has-icon: false; width: 176px;
+                            enabled: root.magnet == root.lookup-uri && root.lookup-request == root.preview-request;
+                            clicked => { root.action("allow-lookup"); }
+                        }
+                    }
+                }
                 if root.modal == 2: VerticalLayout {
                     spacing: 14px; alignment: center;
                     Label { text: "Получаем метаданные…"; horizontal-alignment: center; }
-                    Hint { text: "При поиске пиров это может занять до 90 секунд."; horizontal-alignment: center; }
+                    Hint { text: "При поиске пиров это может занять до 60 секунд."; horizontal-alignment: center; }
                     HorizontalLayout { alignment: center;
                         Action { label: "Отмена"; has-icon: false; selected: true; clicked => { root.cancel(); } }
                     }
@@ -399,7 +449,7 @@ export component App inherits Window {
                         Toggle { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled(v) => { root.draft.seed = v; } }
                     }
                     if root.settings-tab == 2: VerticalLayout {
-                        spacing: root.show-shardis-info ? 4px : 11px;
+                        spacing: root.show-shardis-info ? 4px : 8px;
                         alignment: start; vertical-stretch: 1;
                         HorizontalLayout {
                             spacing: 4px; height: 35px;
@@ -435,18 +485,21 @@ export component App inherits Window {
                                 }
                             }
                         }
-                        if root.show-shardis-info: HorizontalLayout {
+                        HorizontalLayout {
                             spacing: 12px; cross-axis-alignment: center;
+                            height: root.show-shardis-info ? 20px : 22px;
                             Toggle {
-                                text: "DHT Shardis"; checked: root.draft.shardis-dht;
+                                text: root.draft.engine == EngineChoice.shardis ? "DHT Shardis" : "DHT для magnet";
+                                checked: root.draft.shardis-dht;
                                 toggled(v) => { root.draft.shardis-dht = v; }
                             }
                             Hint {
-                                text: "Поиск пиров и объявление порта готового публичного сида.";
+                                text: root.draft.engine == EngineChoice.shardis
+                                    ? "Поиск пиров и объявление порта готового публичного сида."
+                                    : "Для magnet без tr и x.pe. Фоновая DHT движка не меняется.";
                                 horizontal-stretch: 1; wrap: word-wrap;
                             }
                         }
-                        if !root.show-shardis-info: Rule {}
                         HorizontalLayout {
                             VerticalLayout {
                                 spacing: 3px; horizontal-stretch: 1;

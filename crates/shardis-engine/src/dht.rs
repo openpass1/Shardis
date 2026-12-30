@@ -8,14 +8,17 @@ use std::{
     collections::HashSet,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::{metainfo::TorrentFile, network::Scope};
+use crate::{
+    metainfo::TorrentFile,
+    network::{Scope, cancel::Guard},
+};
 use identity::Identity;
 use protocol::{Query, Reply, Response};
 
@@ -45,18 +48,13 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 
 struct Policy<'a> {
     scope: Scope,
-    stop: &'a AtomicBool,
-    enabled: Option<&'a AtomicBool>,
+    guard: Guard<'a>,
     ipv4_only: bool,
 }
 
 impl Policy<'_> {
     fn check(&self) -> io::Result<()> {
-        let revoked = self.enabled.is_some_and(|e| !e.load(Ordering::Acquire));
-        if self.stop.load(Ordering::Acquire) || revoked {
-            return Err(ErrorKind::Interrupted.into());
-        }
-        Ok(())
+        self.guard.check()
     }
 
     fn allows(&self, addr: SocketAddr) -> bool {
@@ -322,7 +320,7 @@ fn routers(policy: &Policy<'_>, deadline: Instant) -> io::Result<Vec<SocketAddr>
         // next resolution even if the current OS lookup is still running.
         let timeout = budget.min(Duration::from_millis(500));
         policy.check()?;
-        if let Ok(addresses) = scope.resolve_with_stop(host, 6881, timeout, policy.stop) {
+        if let Ok(addresses) = scope.resolve_with_stop(host, 6881, timeout, policy.guard.stop) {
             nodes.extend(addresses.into_iter().filter(|&a| policy.allows(a)).take(4));
         }
     }
@@ -353,11 +351,27 @@ pub fn lookup(
 ) -> io::Result<Vec<SocketAddr>> {
     let policy = Policy {
         scope,
-        stop,
-        enabled: None,
+        guard: Guard::new(stop),
         ipv4_only: false,
     };
     traverse(policy, hash, bootstrap, announce_port, timeout)
+}
+
+// Only for the explicitly authorized bare-BTIH import path. The hash may
+// still be private, so never publish a listener even if a node sends a token.
+pub(crate) fn lookup_magnet(
+    scope: Scope,
+    hash: Id,
+    bootstrap: &[SocketAddr],
+    timeout: Duration,
+    guard: Guard<'_>,
+) -> io::Result<Vec<SocketAddr>> {
+    let policy = Policy {
+        scope,
+        guard,
+        ipv4_only: false,
+    };
+    traverse(policy, hash, bootstrap, None, timeout)
 }
 
 /// Discover peers for an authenticated public torrent. Never pass an unknown
@@ -378,8 +392,7 @@ pub fn discover(
 ) -> io::Result<Vec<SocketAddr>> {
     let policy = Policy {
         scope,
-        stop,
-        enabled: Some(enabled),
+        guard: Guard::permitted(stop, enabled),
         ipv4_only: announce_v4.is_some(),
     };
     policy.check()?;

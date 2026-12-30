@@ -122,9 +122,11 @@ fn rejects_malformed_ambiguous_or_unapproved_sources_before_io() {
     }
     assert!(Magnet::parse(&many).is_err());
     let mut many = uri;
-    for port in 1..=17 {
+    for port in 1..=32 {
         many.push_str(&format!("&tr=http://127.0.0.1:{port}/"));
     }
+    assert!(Magnet::parse(&many).is_ok());
+    many.push_str("&tr=http://127.0.0.1:33/");
     assert!(Magnet::parse(&many).is_err());
 }
 

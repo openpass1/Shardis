@@ -98,7 +98,11 @@ impl Drop for Cancel {
     }
 }
 
-pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
+pub(super) async fn preview(
+    scope: Scope,
+    source: Source,
+    search: Option<super::magnet::Search>,
+) -> Result<Preview> {
     // Dropping a Tokio blocking task only detaches the thread. Signal the
     // resolver explicitly when the add dialog or the application closes.
     let stop = Arc::new(AtomicBool::new(false));
@@ -108,17 +112,21 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
             Source::File(path) => metainfo::inspect_shardis_file(&path)?,
             Source::Magnet(uri) => {
                 let magnet = Magnet::parse_in(scope, &uri)
-                    .context("Shardis поддерживает magnet v1 с трекером или адресом пира")?;
-                ensure!(magnet.has_sources(), "Для magnet в Shardis нужен трекер (tr) или адрес пира (x.pe). Можно открыть файл .torrent");
+                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
-                let listener = listen(scope)?;
-                let resolved = magnet
-                    .resolve_with_stop(
-                        listener.local_addr()?.port(),
-                        Duration::from_secs(60),
-                        &stop,
-                    )
-                    .context("Не удалось получить метаданные от пиров")?;
+                let timeout = Duration::from_secs(60);
+                let resolved = if let Some(search) = search {
+                    magnet
+                        .resolve_public(&search.nodes, timeout, &stop, &search.enabled)
+                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?
+                } else {
+                    ensure!(magnet.has_sources(), "Нужен трекер (tr) или пир (x.pe)");
+                    let listener = listen(scope)?;
+                    let port = listener.local_addr()?.port();
+                    magnet
+                        .resolve_with_stop(port, timeout, &stop)
+                        .context("Не удалось получить метаданные от указанных источников")?
+                };
                 let bytes = TorrentFile::from_magnet(&resolved)?;
                 metainfo::preview(bytes, resolved.peers, only)?
             }

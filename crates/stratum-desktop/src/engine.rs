@@ -4,6 +4,8 @@ use backend::{Backend, Running};
 pub use backend::{Peer, Phase, Snapshot, Sources};
 mod finish;
 mod integrity;
+mod magnet;
+pub use magnet::PublicLookup;
 mod resume;
 mod shardis;
 use std::{
@@ -94,6 +96,7 @@ pub struct TickMicros {
 pub struct Engine {
     pub queue: Queue,
     backend: Backend,
+    lookups: magnet::Lookups,
     limits: Option<Limits>,
     default_ssd: bool,
     pub meta: HashMap<String, Arc<Meta>>,
@@ -115,7 +118,9 @@ impl Engine {
     /// after closing the previous session and rechecking the files on disk.
     pub async fn open(queue: Queue, profile: &Path) -> Result<Self> {
         let backend = Backend::open(queue.settings().engine, profile, false).await?;
-        Self::with_backend(queue, backend, profile.join("torrents"))
+        let mut engine = Self::with_backend(queue, backend, profile.join("torrents"))?;
+        engine.lookups.scope = shardis_engine::network::Scope::Public;
+        Ok(engine)
     }
 
     /// Inject an existing librqbit session for local test swarms.
@@ -142,6 +147,7 @@ impl Engine {
             default_ssd: Self::default_ssd(&queue),
             queue,
             backend,
+            lookups: magnet::Lookups::local(),
             limits: None,
             cache,
             meta,
@@ -180,7 +186,15 @@ impl Engine {
         self.limits.and_then(|l| l.upload)
     }
 
-    fn sync_dht(&self) {
+    fn invalidate_lookups(&mut self) {
+        // An old future may not have started yet. Never let it use a
+        // decision made before the queue learned a new identity.
+        self.lookups.set_enabled(false);
+        self.lookups.set_enabled(self.queue.settings().shardis_dht);
+    }
+
+    fn sync_dht(&mut self) {
+        self.lookups.set_enabled(self.queue.settings().shardis_dht);
         if let Backend::Shardis(session) = &self.backend {
             session.set_dht(self.queue.settings().shardis_dht);
         }
@@ -202,58 +216,6 @@ impl Engine {
         Ok(())
     }
 
-    pub fn preview(
-        &self,
-        source: crate::metainfo::Source,
-    ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
-        let (session, own) = match &self.backend {
-            Backend::Rqbit(s) => (Some(s.clone()), None),
-            Backend::Libtorrent(_) => (None, None),
-            Backend::Shardis(s) => (None, Some(s.scope)),
-        };
-        // Check the durable queue, not the metadata cache. Even a missing
-        // .torrent must not expose a known hash in a fresh magnet lookup.
-        let preflight = match &source {
-            crate::metainfo::Source::Magnet(url) => crate::metainfo::magnet_key(url, own)
-                .and_then(|key| self.check_identity(&key, None, false)),
-            crate::metainfo::Source::File(_) => Ok(()),
-        };
-        let cache = self.cache.clone();
-        async move {
-            use crate::metainfo::{Source, inspect, inspect_file};
-            preflight?;
-            if let Some(scope) = own {
-                return shardis::preview(scope, source).await;
-            }
-            let native = session.is_none();
-            let preview = match source {
-                Source::File(path) => inspect_file(&path)?,
-                Source::Magnet(_) => {
-                    if let Some(session) = session {
-                        return inspect(session, source, vec![]).await;
-                    }
-                    // Only metadata discovery for BTIH magnets uses list_only.
-                    // No rqbit transfer is started in libtorrent mode.
-                    let resolver = backend::rqbit_session(&cache, true).await?;
-                    let result = inspect(resolver.clone(), source, vec![]).await;
-                    resolver.stop().await;
-                    result?
-                }
-            };
-            if native {
-                // Require agreement before any path can be reserved. The
-                // backend repeats the check on every start from saved data.
-                shardis_libtorrent::validate(
-                    &preview.bytes,
-                    &preview.meta.key,
-                    preview.meta.files.iter().map(|f| (f.id, f.size)).collect(),
-                )
-                .context("Для libtorrent нужен публичный торрент v1 без гибридной разметки")?;
-            }
-            Ok(preview)
-        }
-    }
-
     /// An abnormal service exit still has to drain the workers and queue.
     /// Only a clean exit can publish a new set of resume maps.
     pub async fn shutdown_after_error(&mut self) -> Result<()> {
@@ -262,6 +224,7 @@ impl Engine {
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
+        self.lookups.set_enabled(false);
         // Notify every worker before waiting for any joins. Distinguish
         // pre-existing failures from interruption caused by shutdown.
         let mut runs = Vec::with_capacity(self.active.len());
@@ -415,6 +378,7 @@ impl Engine {
             },
         )?;
         reserved.committed = true;
+        self.invalidate_lookups();
         self.default_ssd = Self::default_ssd(&self.queue);
         self.meta.insert(key.clone(), preview.meta.clone());
         if !preview.meta.private {
@@ -698,7 +662,11 @@ impl Engine {
             _ => {}
         }
         let configure = matches!(input, Input::Configure(_));
+        let adding = matches!(input, Input::Add(_) | Input::AddAt { .. });
         let mut effects = self.queue_effects(at, input)?;
+        if adding {
+            self.invalidate_lookups();
+        }
         if configure {
             // Apply the saved choice before any newly admitted tasks start.
             self.sync_dht();
@@ -947,6 +915,7 @@ mod tests {
     mod force;
     mod hash_pause;
     mod hybrid;
+    mod magnet;
     mod private;
     mod resume;
     mod selection;
@@ -1579,7 +1548,9 @@ mod tests {
             .id;
         let key = preview.meta.key.clone();
         let mut engine = client(&db, &receiver, cache.clone(), choice)?;
-        if choice == EngineKind::Shardis {
+        // Explicit x.pe goes through the same bounded metadata resolver,
+        // regardless of which engine will receive the verified file.
+        {
             let from_file = engine.preview(Source::File(path.clone())).await?;
             let from_magnet = engine
                 .preview(Source::Magnet(format!(
