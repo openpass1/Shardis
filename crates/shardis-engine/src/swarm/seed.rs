@@ -214,7 +214,7 @@ impl<'a> Uploader<'a> {
         check: &dyn Fn() -> io::Result<()>,
         index: u32,
         load: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-        consume: impl FnOnce(&[u8]) -> T,
+        consume: impl Fn(&[u8]) -> T,
     ) -> io::Result<T> {
         let size = self.meta.piece_len(index)? as usize;
         let charge = || {
@@ -264,22 +264,40 @@ impl<'a> Uploader<'a> {
             charge()?;
             piece = cache.acquire(size, check)?;
         }
-        if !reuse {
-            load(offset, &mut piece).map_err(source_error)?;
-            if !self.meta.check(index, &piece).map_err(source_error)? {
+        let mut verify = |piece: &mut memory::Lease<'_>| -> io::Result<()> {
+            load(offset, piece).map_err(source_error)?;
+            if !self.meta.check(index, piece).map_err(source_error)? {
                 return Err(source_error(invalid("seed piece checksum mismatch")));
             }
             piece.mark_verified(index);
+            Ok(())
+        };
+        if !reuse {
+            verify(&mut piece)?;
         }
-        let value = consume(&piece);
+        let mut value = consume(&piece);
         drop(piece);
-        if let Some(read) = turn {
+        if let Some(mut read) = turn {
             check()?;
             if protected() {
                 read.publish()?;
-            } else if reuse {
-                // Protection ended while building a frame from shared bytes.
-                return Err(io::ErrorKind::Interrupted.into());
+            } else {
+                check()?;
+                read.ensure_current()?;
+                if reuse {
+                    // Finalization can release the writer while we build a
+                    // frame. Discard that frame and verify one fresh read
+                    // without publishing it. Keep the revalidation barrier.
+                    drop(value);
+                    read.cache.clear();
+                    charge()?;
+                    let mut fresh = read.cache.acquire(size, check)?;
+                    verify(&mut fresh)?;
+                    value = consume(&fresh);
+                    drop(fresh);
+                    check()?;
+                    read.ensure_current()?;
+                }
             }
         }
         Ok(value)

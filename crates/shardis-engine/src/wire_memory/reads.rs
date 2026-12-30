@@ -100,10 +100,7 @@ impl Drop for SharedReads {
 }
 
 impl ReadTurn<'_> {
-    // The lease was returned before publication. Eviction in between is a
-    // normal miss for the next reader. Revalidation also cancels this result.
-    pub(in crate::wire) fn publish(&self) -> io::Result<()> {
-        let mut pool = self.cache.pool.lock().unwrap();
+    fn active<'a>(&self, pool: &'a Pool) -> io::Result<&'a Waiter> {
         let reader = pool
             .readers
             .iter()
@@ -112,6 +109,19 @@ impl ReadTurn<'_> {
         if reader.revoked {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        Ok(reader)
+    }
+
+    pub(in crate::wire) fn ensure_current(&self) -> io::Result<()> {
+        let pool = self.cache.pool.lock().unwrap();
+        self.active(&pool).map(|_| ())
+    }
+
+    // The lease was returned before publication. Eviction in between is a
+    // normal miss for the next reader. Revalidation also cancels this result.
+    pub(in crate::wire) fn publish(&self) -> io::Result<()> {
+        let mut pool = self.cache.pool.lock().unwrap();
+        let reader = self.active(&pool)?;
         let index = reader.index;
         let source = reader.source.clone();
         let Some(mut copy) = pool.take(&self.cache.owner) else {

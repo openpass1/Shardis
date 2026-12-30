@@ -196,3 +196,76 @@ fn session_change_revocation_eviction_and_lost_protection_force_reads() -> io::R
     assert_eq!(first.reads.load(Ordering::Relaxed), 4);
     Ok(())
 }
+
+#[test]
+fn finishing_a_file_during_a_cache_hit_rechecks_once_without_disconnect() -> io::Result<()> {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    enum Change {
+        Finish,
+        Damage,
+        Cancel,
+        Stop,
+        Revoke,
+        RevokeDuringRead,
+    }
+    use Change::*;
+    let torrent = torrent()?;
+    let meta = torrent.info.torrent()?;
+    let layout = Layout::new(&torrent.info, &[(0, SIZE as u64)], &[])?;
+    for change in [Finish, Damage, Cancel, Stop, Revoke, RevokeDuringRead] {
+        let meter = Arc::new(Meter {
+            budget: MemoryBudget::for_test(SIZE, 1),
+            charged: AtomicUsize::new(0),
+        });
+        let mut options = SwarmOptions::default();
+        options.network.monitor = Some(meter.clone());
+        let file = File::new(true);
+        let live = start(meta, &layout, &file, &options)?;
+        request(&live, 1)?;
+        let built = Cell::new(0);
+        let check = || {
+            let cancelled = built.get() > 0 && matches!(change, Cancel);
+            if options.stop.load(Ordering::Acquire) || cancelled {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        };
+        let revoke = || meter.budget.cache().revoke_downloads(&live.pieces);
+        let mut load = |offset, buf: &mut [u8]| {
+            file.read(0, offset, buf)?;
+            if matches!(change, RevokeDuringRead) {
+                revoke();
+            }
+            Ok(())
+        };
+        let frame = |bytes: &[u8]| {
+            built.set(built.get() + 1);
+            // Precisely between selecting the shared bytes and publishing
+            // the result. Damage is outside the block requested by the peer.
+            file.protected.store(false, Ordering::Release);
+            match change {
+                Damage => file.damaged.store(true, Ordering::Release),
+                Stop => options.stop.store(true, Ordering::Release),
+                Revoke => revoke(),
+                _ => {}
+            }
+            (built.get(), bytes[0])
+        };
+        let mut cache = meter.budget.cache();
+        let upload = &live.upload;
+        let result = upload.verified_piece(&mut cache, Some(&live), &check, 0, &mut load, frame);
+        match change {
+            Finish => assert_eq!(result?, (2, 42)),
+            Damage => assert!(DiskVerified::is_source_error(&result.unwrap_err())),
+            _ => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted),
+        }
+        let reads = 1 + usize::from(matches!(change, Finish | Damage | RevokeDuringRead));
+        assert_eq!(file.reads.load(Ordering::Relaxed), reads);
+        assert_eq!(meter.charged.load(Ordering::Relaxed), reads * SIZE);
+        assert!(!cache.take_download(&live.pieces, 0, SIZE, || true));
+    }
+    Ok(())
+}
