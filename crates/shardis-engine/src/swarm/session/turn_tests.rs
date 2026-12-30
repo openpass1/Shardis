@@ -378,6 +378,102 @@ fn answer(pair: &mut Pair<'_>, block: Block, now: u64) {
 }
 
 #[tokio::test]
+async fn request_turnaround_includes_local_queues_on_both_sides_of_tcp() -> std::io::Result<()> {
+    use super::{Event, Network, Queue, V1, net};
+    use crate::wire::codec;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    timeout(Duration::from_secs(10), async {
+        for (out_ms, in_ms) in [(0, 0), (100, 0), (0, 150), (100, 150)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let meta = V1::new([3; 20], u64::from(BLOCK_SIZE), BLOCK_SIZE, &[[1; 20]])?;
+            let (events, mut incoming) = mpsc::channel(1);
+            let (send, task) = net::spawn(0, addr, &meta, events, &Network::default());
+            let (mut peer, _) = listener.accept().await?;
+            peer.set_nodelay(true)?;
+            let mut hello = [0; 68];
+            peer.read_exact(&mut hello).await?;
+            hello[25] = 0;
+            hello[48..].fill(7);
+            peer.write_all(&hello).await?;
+            let mut interest = [0; 5];
+            peer.read_exact(&mut interest).await?;
+            assert_eq!(&interest, codec::INTERESTED);
+            let connected = incoming.recv().await;
+            assert!(matches!(connected, Some((0, Event::Connected(_)))));
+            peer.write_all(&[0, 0, 0, 2, 5, 128, 0, 0, 0, 1, 1]).await?;
+            let map = incoming.recv().await;
+            assert!(matches!(map, Some((0, Event::Bitfield(bits))) if bits == [true]));
+            assert!(matches!(incoming.recv().await, Some((0, Event::Unchoke))));
+
+            let mut have = [false];
+            let mut stats = SwarmStats::default();
+            let mut pair = Pair::with_blocks(&mut have, &mut stats, 1);
+            pair.choke(1);
+            pair.session.network.monitor = None;
+            pair.session.stats.addresses = vec![addr];
+            pair.session.stats.by_peer = vec![0];
+            pair.session.picker.request_limit(0, 1);
+
+            // Hold the real scheduler command, then pass it to the writer.
+            // Independently hold the complete block in the network mailbox.
+            let start = Instant::now();
+            let elapsed = || start.elapsed().as_millis() as u64;
+            pair.session.assign(0, 5_000, &mut pair.turn);
+            assert_eq!(pair.wires[0].len(), 1);
+            if out_ms != 0 {
+                sleep(Duration::from_millis(out_ms)).await;
+            }
+            let Ok(Command::Request(block)) = pair.wires[0].try_recv() else {
+                panic!("missing request");
+            };
+            send.try_send(Command::Request(block)).unwrap();
+            let mut request = [0; codec::REQUEST_SIZE];
+            peer.read_exact(&mut request).await?;
+            let on_wire = elapsed();
+            assert_eq!(request, codec::request(block));
+            sleep(Duration::from_millis(20)).await;
+            let data = vec![27; BLOCK_SIZE as usize];
+            peer.write_all(&codec::piece(block, &data)).await?;
+            while incoming.is_empty() {
+                assert!(!incoming.is_closed());
+                tokio::task::yield_now().await;
+            }
+            let arrived = elapsed();
+            if in_ms != 0 {
+                sleep(Duration::from_millis(in_ms)).await;
+            }
+            let (id, event) = incoming.try_recv().unwrap();
+            let now = elapsed();
+            assert!(matches!(&event, Event::Block(b, p) if *b == block && p.as_slice() == data));
+            Queue::with_test_worker(|queue| {
+                pair.session.receive(id, event, queue, now).unwrap();
+                assert_eq!(queue.pending(), 1);
+            });
+            let sample = pair.session.picker.totals();
+            assert_eq!(sample.full_replies, 1);
+            assert_eq!(sample.reply_time_ms, now);
+            assert_eq!(sample.buffer_waits, 0);
+            println!(
+                "turnaround hold_out={out_ms} hold_in={in_ms} before_ms={on_wire} peer_ms={} after_ms={} total_ms={now}",
+                arrived - on_wire,
+                now - arrived
+            );
+            incoming.close();
+            task.await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn request_refills_respect_reqq_without_waiting_for_a_full_batch() {
     use crate::picker::WINDOW;
 

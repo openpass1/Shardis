@@ -420,3 +420,68 @@ async fn slow_tcp_and_utp_readers_allow_choke_cancel_and_stop() -> io::Result<()
     })
     .await?
 }
+
+#[tokio::test]
+async fn four_single_unchokes_survive_a_full_event_queue() -> io::Result<()> {
+    use super::super::{duplex, receive};
+
+    timeout(Duration::from_secs(5), async {
+        let spec = V1::new([3; 20], 4 * 16384, 16384, &[[1; 20]; 4])?;
+        let (sender, mut events) = mpsc::channel(32);
+        let mut peers = Vec::new();
+        let mut readers = tokio::task::JoinSet::new();
+        for id in 0..4 {
+            let (local, mut peer) = tokio::io::duplex(1);
+            let geometry = Geometry::from(&spec);
+            let sender = sender.clone();
+            readers.spawn(async move {
+                let address = SocketAddr::from((Ipv4Addr::LOCALHOST, id as u16 + 1));
+                let policy = Policy::new(&Network::default(), address, None);
+                let inbox = duplex::Inbox::new(false);
+                receive(local, geometry, id, &sender, None, &policy, &inbox).await
+            });
+            peer.write_all(&[0, 0, 0, 2, 5, 0x80 >> id]).await?;
+            let (from, event) = events.recv().await.unwrap();
+            assert_eq!(from, id);
+            let mut expected = [false; 4];
+            expected[id] = true;
+            assert!(matches!(event, Event::Bitfield(bits) if bits == expected));
+            peers.push(peer);
+        }
+
+        // One busy connection fills the shared queue before any UNCHOKE.
+        for _ in 0..events.max_capacity() {
+            peers[0].write_all(&[0, 0, 0, 1, 0]).await?;
+        }
+        while events.len() < events.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+        for peer in &mut peers {
+            // A one-byte pipe accepts the next prefix byte only once the
+            // reader has consumed the only UNCHOKE sent by this peer.
+            peer.write_all(&[0, 0, 0, 1, 1, 0]).await?;
+        }
+        assert_eq!(sender.capacity(), 0);
+        for _ in 0..events.max_capacity() {
+            assert!(matches!(events.recv().await, Some((0, Event::Choke))));
+        }
+        let mut seen = [false; 4];
+        for _ in 0..4 {
+            let (id, event) = events.recv().await.unwrap();
+            assert!(matches!(event, Event::Unchoke));
+            seen[id] = true;
+        }
+        assert_eq!(seen, [true; 4]);
+        // Finish each prefix with CHOKE. A duplicate UNCHOKE would
+        // precede this marker on its connection.
+        for (id, peer) in peers.iter_mut().enumerate() {
+            peer.write_all(&[0, 0, 1, 0]).await?;
+            let (from, event) = events.recv().await.unwrap();
+            assert_eq!(from, id);
+            assert!(matches!(event, Event::Choke));
+        }
+        readers.shutdown().await;
+        Ok(())
+    })
+    .await?
+}
