@@ -108,7 +108,11 @@ async fn released_file_change(case: ReleaseCase) -> Result<()> {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        assert!(engine.snapshot(run).is_none_or(|s| s.phase == Phase::Checking));
+        assert!(
+            engine
+                .snapshot(run)
+                .is_none_or(|s| s.phase == Phase::Checking)
+        );
     } else {
         wait_live(&mut engine).await?;
         assert_eq!(engine.queue.entries()[0].downloaded(), (3 * PIECE) as u64);
