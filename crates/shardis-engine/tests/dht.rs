@@ -376,9 +376,8 @@ fn public_downloads_keep_both_families_without_announcing() {
     ];
     for file in [v1(false), v2(false), v2(true)] {
         thread::scope(|scope| {
-            let task = scope.spawn(|| {
-                discover(Scope::Loopback, &file, &nodes, None, LIMIT, &stop, &enabled)
-            });
+            let task = scope
+                .spawn(|| discover(Scope::Loopback, &file, &nodes, None, LIMIT, &stop, &enabled));
             let req = read_for(&root, file.hash);
             assert_eq!(req.body, b"4:wantl2:n42:n6ee1:q9:get_peers");
             let mut fields = b"5:token1:x".to_vec();

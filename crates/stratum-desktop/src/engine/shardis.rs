@@ -131,7 +131,12 @@ pub(super) async fn preview(
                 metainfo::preview(bytes, resolved.peers, only)?
             }
         };
-        validated(&preview.meta, &preview.bytes, scope, metainfo::Admission::New)?;
+        validated(
+            &preview.meta,
+            &preview.bytes,
+            scope,
+            metainfo::Admission::New,
+        )?;
         Ok(preview)
     })
     .await?

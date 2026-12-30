@@ -79,7 +79,7 @@ impl Responder {
 
     /// Input starts with the extension ID, just after the BEP 10 message
     /// byte. The reply uses the peer's ID and contains no wire framing.
-    pub(crate) fn receive(&mut self, data: &[u8]) -> io::Result<Option<Reply> {
+    pub(crate) fn receive(&mut self, data: &[u8]) -> io::Result<Option<Reply>> {
         let (&id, body) = data
             .split_first()
             .ok_or_else(|| invalid("missing extension id"))?;

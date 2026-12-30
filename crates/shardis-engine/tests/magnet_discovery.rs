@@ -48,7 +48,9 @@ fn explicit_sources_and_missing_permissions_cannot_start_dht() -> io::Result<()>
     let failure = bare.resolve(6881, TIMEOUT).unwrap_err();
     assert_eq!(failure.kind(), ErrorKind::NotFound);
     for (stop, enabled) in [(&yes, &yes), (&no, &no)] {
-        let error = bare.resolve_public(&nodes, TIMEOUT, stop, enabled).unwrap_err();
+        let error = bare
+            .resolve_public(&nodes, TIMEOUT, stop, enabled)
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Interrupted);
     }
     for hint in ["x.pe=127.0.0.1:6881", "tr=http://127.0.0.1/announce"] {
@@ -59,7 +61,9 @@ fn explicit_sources_and_missing_permissions_cannot_start_dht() -> io::Result<()>
     let missing = bare.resolve_public(&[], TIMEOUT, &no, &yes).unwrap_err();
     assert_eq!(missing.kind(), ErrorKind::InvalidInput);
     let outside = ["192.0.2.1:6881".parse().unwrap()];
-    let denied = bare.resolve_public(&outside, TIMEOUT, &no, &yes).unwrap_err();
+    let denied = bare
+        .resolve_public(&outside, TIMEOUT, &no, &yes)
+        .unwrap_err();
     assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
     quiet(&socket)
 }
