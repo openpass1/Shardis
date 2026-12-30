@@ -6,6 +6,7 @@ build, this uses the current target directory for incremental build artifacts.
 """
 import argparse
 import asyncio
+import filecmp
 import json
 import shutil
 import subprocess
@@ -68,6 +69,8 @@ def compare_ramp(control, candidate, repeats, output):
     # Alternate the order on the same host. Include a short transfer,
     # a constrained source, a small negotiated queue and long-RTT transfers.
     variants = [("base", control.resolve(strict=True)), ("new", candidate.resolve(strict=True))]
+    if filecmp.cmp(control, candidate, shallow=False):
+        raise ValueError("identical executables, use separate Cargo target directories")
     for trial in range(1, repeats + 1):
         for mib, delay, reqq, cap in ((8, 50, None, 1000), (256, 100, None, 1000),
                                       (256, 200, None, 1000), (8, 200, 64, 1000),

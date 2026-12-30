@@ -203,6 +203,13 @@ fn remaining_time(entry: &Entry, total: u64, repair_size: Option<u64>, rate: u64
     )
 }
 
+// A saved seed may be checking again. Its previous completion and
+// preliminary per-file counters cannot certify the current files.
+fn awaiting_files(entry: &Entry, phase: Option<Phase>) -> bool {
+    phase == Some(Phase::Checking)
+        || (entry.complete() && entry.run_id().is_some() && phase.is_none())
+}
+
 #[derive(Default)]
 pub struct View {
     pub key: String,
@@ -300,7 +307,8 @@ impl View {
             let audit = engine.audit(&t.key);
             let missing = audit.is_some_and(|a| !a.missing.is_empty());
             let mismatch = audit.is_some_and(|a| !a.mismatched.is_empty());
-            let checking = auditing || stats.is_some_and(|s| s.phase != Phase::Live);
+            let verifying = awaiting_files(entry, stats.map(|s| s.phase));
+            let checking = auditing || verifying || stats.is_some_and(|s| s.phase == Phase::Ready);
             let live = stats.filter(|s| s.phase == Phase::Live);
             let d = live.map_or(0, |s| s.download_bps);
             let u = live.map_or(0, |s| s.upload_bps);
@@ -423,14 +431,14 @@ impl View {
                     name: name.into(),
                     size: bytes(total).into(),
                     downloaded: bytes(stored).into(),
-                    progress: if entry.repair_file().is_some() {
+                    progress: if entry.repair_file().is_some() || verifying {
                         progress.min(0.99) as f32
                     } else {
                         progress as f32
                     },
                     percent: format!(
                         "{}%",
-                        if entry.complete() {
+                        if entry.complete() && !verifying {
                             100
                         } else {
                             (progress * 100.).floor().min(99.) as u32
@@ -513,6 +521,8 @@ impl View {
                 }
                 1 => {
                     if let Some(m) = meta {
+                        let checking =
+                            current.auditing || awaiting_files(entry, stats.map(|s| s.phase));
                         for file in &m.files {
                             let selected =
                                 t.files.is_empty() || t.files.binary_search(&file.id).is_ok();
@@ -528,13 +538,14 @@ impl View {
                             let mismatch = report.is_some_and(|a| a.mismatched.contains(&file.id));
                             let in_scope = entry.repair_file().is_none_or(|id| id == file.id);
                             let done = selected
+                                && !checking
                                 && entry.repair_file().is_none()
                                 && !missing
                                 && !mismatch
                                 && (entry.complete() || count == Some(file.size));
                             let status = if !selected {
                                 "Пропущен"
-                            } else if current.auditing {
+                            } else if checking {
                                 "Проверка"
                             } else if missing {
                                 "Отсутствует"

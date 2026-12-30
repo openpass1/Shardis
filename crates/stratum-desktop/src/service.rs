@@ -480,13 +480,14 @@ impl Worker {
                     started = Some(Instant::now());
                     self.command(cmd).await
                 },
-                _=async {
+                periodic=async {
                     tokio::select! {
-                        _ = timer.tick() => (),
-                        _ = finished.notified() => (),
+                        _ = timer.tick() => true,
+                        _ = finished.notified() => false,
                     }
                 }=>{
-                    sample = true;
+                    // Only the one-second clock advances the speed graph.
+                    sample = periodic;
                     event = Some("tick");
                     started = Some(Instant::now());
                     if self.recorder.is_some() {

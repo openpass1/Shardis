@@ -535,6 +535,12 @@ impl Engine {
         let Some(active) = self.active.get_mut(&run) else {
             return Ok(FinalState::default());
         };
+        if active.finishing.is_some()
+            && let Running::Shardis(task) = &active.handle
+        {
+            // Stop network traffic before waiting on a slow flush.
+            task.cancel();
+        }
         active.drain_finish().await;
         let active = &self.active[&run];
         // The integrated backends remove the torrent on stop. Their last
@@ -830,18 +836,30 @@ impl Engine {
                     .meta
                     .get(&entry.torrent().key)
                     .context("Нет списка файлов")?;
-                let downloaded = if matches!(active.handle, Running::Shardis(_)) {
-                    // The Shardis disk worker counts only selected spans.
-                    s.progress_bytes
-                } else {
-                    checkpoint::selected_bytes(meta, entry, &s)
-                        .context("Движок вернул неполные сведения о файлах")?
+                let bytes = |snapshot: &Snapshot| {
+                    if matches!(active.handle, Running::Shardis(_)) {
+                        // The Shardis disk worker counts only selected spans.
+                        Ok(snapshot.progress_bytes)
+                    } else {
+                        checkpoint::selected_bytes(meta, entry, snapshot)
+                            .context("Движок вернул неполные сведения о файлах")
+                    }
                 };
+                let downloaded = bytes(&s)?;
                 let start = self.measuring.as_ref().map(|_| Instant::now());
                 let prior = previous.as_ref().or(active.latest.as_ref());
                 let result = if finish::needed(meta, prior, &s) {
+                    // Continuous small files can finish during every pass.
+                    // Publish the prior verified subset while the next runs.
+                    let ready = match previous {
+                        Some(old) if finish::covered(&old, &s) => {
+                            let count = bytes(&old)?;
+                            Some((old, count))
+                        }
+                        _ => None,
+                    };
                     active.finishing = Some(self.finishes.submit(active.handles.clone(), s));
-                    None
+                    ready
                 } else {
                     Some((s, downloaded))
                 };

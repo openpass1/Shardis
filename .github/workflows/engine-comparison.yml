@@ -37,10 +37,18 @@ jobs:
           set -euo pipefail
           client=crates/shardis-engine/examples/window_lab.rs
           cp "$client" "target/window-control/$client"
-          cargo +stable build --locked --release -p shardis-engine --example window_lab --manifest-path target/window-control/Cargo.toml --target-dir "$PWD/target"
-          cp target/release/examples/window_lab "$RUNNER_TEMP/control"
-          cargo +stable build --locked --release -p shardis-engine --example window_lab
-          python -B docs/engine-2b/lab/window_compare.py --ramp "$RUNNER_TEMP/control" target/release/examples/window_lab --out "$RUNNER_TEMP/ramp.jsonl"
+          # The crates use the same name and version. Never let Cargo
+          # satisfy the second build from the first revision's artifacts.
+          cargo +stable build --locked --release -p shardis-engine --example window_lab --manifest-path target/window-control/Cargo.toml --target-dir "$RUNNER_TEMP/old"
+          cargo +stable build --locked --release -p shardis-engine --example window_lab --target-dir "$PWD/target"
+          old="$RUNNER_TEMP/old/release/examples/window_lab"
+          new="$PWD/target/release/examples/window_lab"
+          sha256sum "$old" "$new"
+          if cmp -s "$old" "$new"; then
+            echo "Both revisions produced the same executable"
+            exit 1
+          fi
+          python -B docs/engine-2b/lab/window_compare.py --ramp "$old" "$new" --out "$RUNNER_TEMP/ramp.jsonl"
           cat "$RUNNER_TEMP/ramp.jsonl"
       - uses: actions/upload-artifact@v6
         with:

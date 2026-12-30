@@ -3,11 +3,13 @@
 import asyncio
 import hashlib
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from window import BLOCK, MIB, Seed, frame, ramp, reply, wait_until
-from window_compare import CLIENT, ROOT, baseline_client, schedule
+from window_compare import CLIENT, ROOT, baseline_client, compare_ramp, schedule
 
 
 class CompareTests(unittest.TestCase):
@@ -22,6 +24,15 @@ class CompareTests(unittest.TestCase):
         for bad in (marks[1:], marks[::-1], [0, *marks[1:]]):
             with self.assertRaises(ValueError):
                 ramp(bad, 48, marks[-1], 1000)
+
+    def test_ramp_rejects_reused_executables(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a = Path(folder) / "old"
+            b = Path(folder) / "new"
+            a.write_bytes(b"same")
+            b.write_bytes(b"same")
+            with self.assertRaisesRegex(ValueError, "identical executables"):
+                compare_ramp(a, b, 1, None)
 
     def test_baseline_changes_only_the_missing_stats_field(self):
         source = (ROOT / CLIENT).read_text(encoding="utf-8")
