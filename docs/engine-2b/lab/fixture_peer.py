@@ -5,6 +5,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,11 @@ class _Protocol:
     # One per connection, so counting complete BEP 3 frames needs no extra
     # lock on each block. This excludes TCP/IP and the payload of PIECE.
     size: int = 0
+    job: str = ""
+    hello_at: float = 0.0
+    request_at: float | None = None
+    sent_at: float | None = None
+    haves: int = 0
 
 
 @dataclass
@@ -86,6 +92,7 @@ class FixturePeer(ThreadingTCPServer):
         self._lock = threading.Lock()
         self._errors = []
         self._protocol_bytes = 0
+        self._traces = []
         self._sockets = []
         self._closing = threading.Event()
         self._closed = False
@@ -143,6 +150,7 @@ class FixturePeer(ThreadingTCPServer):
         finally:
             with server._lock:
                 server._protocol_bytes += protocol.size
+                server._traces.append(protocol)
 
     def _read(self, stream, size: int) -> bytes:
         try:
@@ -166,6 +174,8 @@ class FixturePeer(ThreadingTCPServer):
         case = self._cases.get(info_hash)
         if not hello.startswith(PROTOCOL) or case is None:
             raise ValueError("unknown torrent or invalid handshake")
+        protocol.job = case.name
+        protocol.hello_at = time.perf_counter()
         pieces = len(case.data) // PIECE
         available = pieces // 2 if partial else pieces
         size = (pieces + 7) // 8
@@ -194,6 +204,8 @@ class FixturePeer(ThreadingTCPServer):
                     unchoked = True
                 continue
             if (frame[0], length) in ignored:
+                if frame[0] == 4:
+                    protocol.haves += 1
                 if repairing and (
                     frame == b"\x04\0\0\0\0" or (frame[0] == 5 and frame[1] & 0x80)
                 ):
@@ -208,6 +220,8 @@ class FixturePeer(ThreadingTCPServer):
                 raise ValueError(
                     f"unavailable range in {case.name} ({index}, {begin}, {count})"
                 )
+            if protocol.request_at is None:
+                protocol.request_at = time.perf_counter()
             start = index * PIECE + begin
             end = start + count
             header = struct.pack(">IBII", 9 + count, 7, index, begin)
@@ -217,9 +231,38 @@ class FixturePeer(ThreadingTCPServer):
                 with self._lock:
                     case.repair_started = True
             sock.sendall(header + case.data[start:end])
+            protocol.sent_at = time.perf_counter()
             protocol.size += len(header)
             with self._lock:
                 case.ranges.append((start, end, partial))
+
+    def phases(self, begin: float, done: float) -> dict:
+        """Observe full transfers on the driver's clock after joining all workers."""
+        if not self._closed:
+            raise RuntimeError("close the seed before reading clocks")
+        # A stopped transfer crosses two connections and an intentional pause.
+        # Never pass off their combined duration as active transfer time.
+        if self._partial:
+            return dict(hello_ms=None, first_request_ms=None, all_request_ms=None,
+                        send_span_ms=None, tail_ms=None, have_frames=None)
+        active = [p for p in self._traces if p.sent_at is not None]
+        first = {}
+        for p in active:
+            first[p.job] = min(first.get(p.job, p.request_at), p.request_at)
+        if set(first) != {case.name for case in self._cases.values()}:
+            raise ValueError("missing full transfer clocks")
+        earliest = min(first.values())
+        last = max(p.sent_at for p in active)
+        # sendall completion means acceptance by the sender's TCP stack.
+        # Keep a signed tail if the sender thread was descheduled on return.
+        return dict(
+            hello_ms=(min(p.hello_at for p in active) - begin) * 1000,
+            first_request_ms=(earliest - begin) * 1000,
+            all_request_ms=(max(first.values()) - begin) * 1000,
+            send_span_ms=(last - earliest) * 1000,
+            tail_ms=(done - last) * 1000,
+            have_frames=sum(p.haves for p in self._traces),
+        )
 
     def verify(self, folder: Path) -> dict:
         if not self._closed:

@@ -88,9 +88,33 @@ class FixtureTests(unittest.TestCase):
                 "fixture_sha256": "09d112c9266c75ca744879e0aaee5be910d83fe0b92c42427713e7adad4af6fb",
             },
         )
+        clocks = peer.phases(0, 0)
+        self.assertGreater(clocks["hello_ms"], 0)
+        self.assertLessEqual(clocks["hello_ms"], clocks["first_request_ms"])
+        self.assertLessEqual(clocks["first_request_ms"], clocks["all_request_ms"])
+        self.assertGreater(clocks["send_span_ms"], 0)
+        self.assertEqual(clocks["have_frames"], 0)
         (self.files / "case-2.bin").write_bytes(bytes(MIB))
         with self.assertRaisesRegex(ValueError, "case-2.bin differs"):
             peer.verify(self.files)
+
+    def test_phase_clocks_include_parallel_jobs_once_and_ignore_idle_sockets(self):
+        with FixturePeer(self.root, 5, 1, "full") as peer:
+            with self.assertRaisesRegex(RuntimeError, "close the seed"):
+                peer.phases(0, 5)
+        names = [c.name for c in peer._cases.values()]
+        # A second connection for job 0 starts after all jobs are receiving.
+        peer._traces = [
+            MagicMock(job=name, hello_at=1, request_at=2 + i / 2, sent_at=5, haves=1)
+            for i, name in enumerate(names)
+        ]
+        peer._traces.append(MagicMock(job=names[0], hello_at=6, request_at=7, sent_at=8, haves=2))
+        peer._traces.append(MagicMock(job="", sent_at=None, haves=0))
+        self.assertEqual(peer.phases(0, 9), dict(hello_ms=1000, first_request_ms=2000,
+                         all_request_ms=4000, send_span_ms=6000, tail_ms=1000, have_frames=7))
+        peer._traces.pop(1)
+        with self.assertRaisesRegex(ValueError, "missing full transfer clocks"):
+            peer.phases(0, 9)
 
     def test_overlapping_requests_across_stop_and_resume(self):
         for mode in ("resume", "changed"):
@@ -121,6 +145,7 @@ class FixtureTests(unittest.TestCase):
                         self.fetch(second, 2, 100, 200)
                         data += self.fetch(second, 2) + self.fetch(second, 3)
                     (self.files / "case-0.bin").write_bytes(data)
+                self.assertTrue(all(v is None for v in peer.phases(0, 0).values()))
                 protocol = 2 * OPEN_BYTES + len(other) + (MIB // BLOCK + 3) * BLOCK_HEADERS
                 if mode == "changed":
                     protocol += OPEN_BYTES + len(HAVE_ZERO) + PIECE // BLOCK * BLOCK_HEADERS

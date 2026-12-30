@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from compare import ENGINES, LT_BASELINE, main, paired_clients, schedule, summarize, wait_signal
+from compare import ENGINES, LT_BASELINE, main, paired_clients, probe_start, schedule, summarize, wait_signal
 
 
 class ComparisonTests(unittest.TestCase):
@@ -32,11 +32,37 @@ class ComparisonTests(unittest.TestCase):
                  resume_first_ms=t, resume_all_ms=t, resume_complete_ms=t)
             for j, m, t in [(1, "full", 7), (1, "resume", 9), (5, "resume", 18), (1, "resume", 1)]
         ]
+        rows[1]["initial_polls"] = 4
+        with self.assertRaisesRegex(ValueError, "incomplete initial_polls"):
+            list(summarize(rows))
+        rows[3]["initial_polls"] = 8
         full, one, five = summarize(rows)
+        self.assertEqual(one["initial_polls"], 6)
+        self.assertIsNone(full["initial_polls"])
         self.assertIsNone(full["stop_ms"])
         self.assertIsNone(one["goodput_mbps"])
         self.assertEqual((one["samples"], one["stop_ms"], one["repeat_bytes"]), (2, 5, 0))
         self.assertEqual(five["stop_ms"], 18)
+
+    def test_delayed_starts_have_their_own_balanced_table(self):
+        def fake_measure(binary, _, jobs, mode, engine, mib, idle_ms):
+            self.assertEqual((binary, jobs, mode, mib), (engine, 1, "full", 32))
+            return dict(engine=engine, fixture_sha256="same", idle_ms=idle_ms,
+                        hello_ms=10, first_request_ms=11, send_span_ms=44,
+                        tail_ms=7, download_ms=59)
+
+        with tempfile.TemporaryDirectory() as tmp, patch("compare.measure", side_effect=fake_measure):
+            output = Path(tmp)
+            with redirect_stdout(io.StringIO()):
+                probe_start(output, dict(zip(ENGINES, ENGINES)), None, 32, "same")
+            with (output / "start-probe.csv").open(newline="", encoding="utf-8") as file:
+                rows = list(csv.DictReader(file))
+            self.assertEqual(len(rows), 27)
+            for engine in ENGINES:
+                subset = [r for r in rows if r["engine"] == engine]
+                self.assertEqual(Counter(r["delay_ms"] for r in subset), {"0": 3, "250": 3, "650": 3})
+                self.assertTrue(all(r["delay_ms"] == r["idle_ms"] for r in subset))
+            self.assertFalse((output / "raw.csv").exists())
 
     def test_missing_test_cannot_look_like_success(self):
         child = Mock()

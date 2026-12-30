@@ -24,6 +24,11 @@ ENGINES = ("Shardis", "Rqbit", "Libtorrent")
 LT_BASELINE = "2.0.16.0"
 TEST = "engine::tests::comparison::measure_engine"
 MIB = 1024 * 1024
+PHASES = (
+    "initial_start_ms", "initial_polls", "initial_tick_ms", "initial_queue_us", "initial_finish_us",
+    "initial_peak_requests", "hello_ms", "first_request_ms", "all_request_ms", "send_span_ms",
+    "tail_ms", "have_frames", "wall_ms",
+)
 
 
 def build():
@@ -111,16 +116,20 @@ def wait_signal(process, marker, seconds):
         time.sleep(0.005)
 
 
-def client(executable, root):
+def client(executable, root, idle_ms):
     cmd = [executable, "--exact", TEST, "--ignored", "--nocapture"]
     with subprocess.Popen(cmd, env={**os.environ, "SHARDIS_LAB_CASE": str(root)}) as proc:
         try:
             wait_signal(proc, root / "ready", 45)
+            ready = time.perf_counter()
+            if idle_ms:
+                time.sleep(idle_ms / 1000)
             before = sample(proc.pid)
             begin = time.perf_counter()
             (root / "go").touch(exist_ok=False)
             wait_signal(proc, root / "done", 135)
-            wall = time.perf_counter() - begin
+            done = time.perf_counter()
+            wall = done - begin
             after = sample(proc.pid)
             (root / "ack").touch(exist_ok=False)
             if proc.wait(timeout=30):
@@ -133,22 +142,24 @@ def client(executable, root):
         raise RuntimeError("invalid process sample")
     return {
         **json.loads((root / "times.json").read_text(encoding="utf-8")),
+        "idle_ms": (begin - ready) * 1000,
         "wall_ms": wall * 1000,
         "cpu_ms": cpu * 1000,
         "cpu_pct": 100 * cpu / wall,
         "initial_rss_bytes": before.rss_bytes,
         "peak_rss_bytes": max(before.peak_rss_bytes, after.peak_rss_bytes),
-    }
+    }, begin, done
 
 
-def measure(executable, work_dir, jobs, mode, engine, mib):
+def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0):
     with tempfile.TemporaryDirectory(dir=work_dir, prefix="shardis-bench-") as temp:
         root = Path(temp).resolve()
         with FixturePeer(root, jobs, mib, mode) as seed:
             case = dict(jobs=jobs, mib=mib, mode=mode, engine=engine, port=seed.port)
             (root / "case.json").write_text(json.dumps(case), encoding="utf-8")
-            usage = client(executable, root)
+            usage, begin, done = client(executable, root, idle_ms)
         traffic = seed.verify(root / "files")
+        clocks = seed.phases(begin, done)
     useful = jobs * mib * MIB
     if traffic["payload_bytes"] != useful + traffic["repeat_bytes"]:
         raise ValueError("inconsistent wire byte counts")
@@ -157,7 +168,7 @@ def measure(executable, work_dir, jobs, mode, engine, mib):
     return {
         "jobs": jobs, "mode": mode, "engine": engine, "useful_bytes": useful,
         "goodput_mbps": useful * 8 / (1000 * usage["download_ms"]) if mode == "full" else None,
-        **traffic, **usage,
+        **traffic, **usage, **clocks,
     }
 
 
@@ -172,7 +183,40 @@ def summarize(rows):
             out[field] = None if trials[0][field] is None else round(
                 statistics.median(t[field] for t in trials), 3
             )
+        for field in PHASES:
+            values = [t.get(field) for t in trials]
+            if any(v is not None for v in values) and None in values:
+                raise ValueError(f"incomplete {field} in measurement group")
+            out[field] = None if values[0] is None else round(statistics.median(values), 3)
         yield out
+
+
+def probe_start(output, clients, work_dir, mib, expected):
+    """Shift the start of a single job relative to session creation, outside the timer."""
+    offsets = (0, 250, 650)
+    trials = []
+    # Rotate engine order and offsets independently of the ordinary measurements.
+    with (output / "start-probe.csv").open("x", newline="", encoding="utf-8") as file:
+        for i in range(3):
+            for delay in offsets[i:] + offsets[:i]:
+                for label in ENGINES[i:] + ENGINES[:i]:
+                    data = measure(clients[label], work_dir, 1, "full", label, mib, idle_ms=delay)
+                    if data["fixture_sha256"] != expected:
+                        raise ValueError("different fixture in start probe")
+                    row = {"trial": i + 1, "delay_ms": delay, **data}
+                    if not trials:
+                        writer = csv.DictWriter(file, fieldnames=list(row), lineterminator="\n")
+                        writer.writeheader()
+                    trials.append(row)
+                    writer.writerow(row)
+                    file.flush()
+    print("engine,delay_ms,idle_ms,hello_ms,first_request_ms,send_span_ms,tail_ms,download_ms")
+    for label in ENGINES:
+        for delay in offsets:
+            group = [r for r in trials if r["engine"] == label and r["delay_ms"] == delay]
+            fields = ("idle_ms", "hello_ms", "first_request_ms", "send_span_ms", "tail_ms", "download_ms")
+            values = [round(statistics.median(r[k] for r in group), 3) for k in fields]
+            print(label, delay, *values, sep=",", flush=True)
 
 
 def main(argv=None):
@@ -186,10 +230,13 @@ def main(argv=None):
     parser.add_argument("--repeats", type=int, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--work-dir", type=Path, help="existing directory on the volume to test")
     parser.add_argument("--storage", default="unknown", help="label only; no device detection")
+    parser.add_argument("--start-probe", action="store_true", help="also measure delayed starts of one job")
     args = parser.parse_args(argv)
     paired = args.lt_baseline is not None
     if paired != (args.lt_candidate is not None) or (paired and args.build_only):
         parser.error("use --lt-baseline and --lt-candidate together with --output")
+    if args.start_probe and (paired or args.build_only):
+        parser.error("--start-probe requires a three-engine comparison")
     if args.build_only:
         executable = Path(build())
         with executable.open("rb") as src, args.build_only.open("xb") as dst:
@@ -200,6 +247,7 @@ def main(argv=None):
     if paired and args.repeats % 2:
         parser.error("use an even --repeats count to balance A/B and B/A")
     info = conditions(args)
+    info["start_probe"] = args.start_probe
     if paired:
         clients, digests = paired_clients(
             args.lt_baseline, args.lt_candidate, ROOT / "native/ports/libtorrent/vcpkg.json"
@@ -242,6 +290,8 @@ def main(argv=None):
         writer.writeheader()
         writer.writerows(medians)
     print((args.output / "medians.csv").read_text(encoding="utf-8"), flush=True)
+    if args.start_probe:
+        probe_start(args.output, clients, args.work_dir, args.mib, fixtures[1])
 
 
 if __name__ == "__main__":
