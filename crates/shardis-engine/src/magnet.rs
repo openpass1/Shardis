@@ -212,7 +212,10 @@ impl Magnet {
                 return Err(invalid("too many magnet endpoints"));
             }
         }
-        if trackers.is_empty() && direct.is_empty() && let Some(error) = blocked_tracker {
+        if trackers.is_empty()
+            && direct.is_empty()
+            && let Some(error) = blocked_tracker
+        {
             return Err(error);
         }
         Ok(Self {
