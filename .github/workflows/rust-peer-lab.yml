@@ -42,8 +42,6 @@ jobs:
             rev: 42cebd7b54200b82643547c2787f5a5a00367812
     env:
       CLIENT: ${{ matrix.client }}
-      LAB: ${{ github.workspace }}/project/docs/engine-2b/lab/rust-peers
-      RESULTS: ${{ runner.temp }}/observations
     steps:
       - uses: actions/checkout@v6
         with:
@@ -60,6 +58,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          RESULTS="$RUNNER_TEMP/observations"
           mkdir -p "$RESULTS" "$RUNNER_TEMP/lab-home"
           rustup toolchain install stable --profile minimal --no-self-update
           if [[ "$CLIENT" == shardis ]]; then cd project; else cd upstream; fi
@@ -78,9 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$CLIENT" == shardis ]]; then cd project; else cd upstream; fi
+          LAB="$GITHUB_WORKSPACE/project/docs/engine-2b/lab/rust-peers"
+          RESULTS="$RUNNER_TEMP/observations"
           tools=$(dirname "$(rustup which --toolchain stable rustc)")
           sudo /usr/bin/unshare --net -- /bin/sh -eu -c '
-            /usr/sbin/ip link set lo up
+            ip link set lo up
             uid=$1
             gid=$2
             shift 2
@@ -89,7 +90,7 @@ jobs:
             PATH="$tools:/usr/local/bin:/usr/bin:/bin" HOME="$RUNNER_TEMP/lab-home" \
             CARGO_HOME="$RUNNER_TEMP/registry" LANG=C.UTF-8 \
             /bin/bash "$LAB/run.sh" "$CLIENT" "$LAB" "$RESULTS"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: rust-peer-${{ matrix.client }}
