@@ -35,6 +35,19 @@ class LaunchTests(unittest.TestCase):
         with patch("compare.client", inspect), self.assertRaises(Captured):
             compare.measure("unused", None, 1, "full", "Libtorrent", 1, 650, resume_first=False, tracker=True)
 
+    def test_failure_identifies_tracker_case_without_retrying_or_masking_it(self):
+        args = SimpleNamespace(binary="unused", work_dir=None, mib=1, repeats=2)
+        ok = dict(libtorrent_version=lt_start.VERSION, fixture_sha256="same")
+        timeout = RuntimeError("transfer timed out")
+        with patch("lt_start.measure", side_effect=[ok] * 11 + [timeout]) as measure:
+            with self.assertRaises(RuntimeError) as result:
+                list(lt_start.capture(args))
+        self.assertEqual(measure.call_count, 12)
+        self.assertIs(result.exception, timeout)
+        self.assertEqual(timeout.__notes__, [
+            "lt_start trial=1 delay_ms=650 source=tracker order=peers-first"
+        ])
+
     def test_invalid_combinations(self):
         for engine, mode, control in (("Shardis", "full", True), ("Libtorrent", "resume", False),
                                       ("Libtorrent", "full", None)):

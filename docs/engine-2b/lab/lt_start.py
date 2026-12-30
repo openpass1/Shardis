@@ -31,8 +31,14 @@ def schedule(repeats):
 def capture(args):
     fingerprint = None
     for trial, delay, tracker, resume_first in schedule(args.repeats):
-        metrics = measure(args.binary, args.work_dir, 1, "full", "Libtorrent", args.mib, idle_ms=delay,
-                          resume_first=resume_first, tracker=tracker)
+        try:
+            metrics = measure(args.binary, args.work_dir, 1, "full", "Libtorrent", args.mib, idle_ms=delay,
+                              resume_first=resume_first, tracker=tracker)
+        except Exception as error:
+            source = "tracker" if tracker else "explicit"
+            order = "resume-first" if resume_first else "peers-first"
+            error.add_note(f"lt_start trial={trial} delay_ms={delay} source={source} order={order}")
+            raise
         if metrics["libtorrent_version"] != VERSION:
             raise ValueError(f"expected libtorrent {VERSION}")
         if fingerprint is None:

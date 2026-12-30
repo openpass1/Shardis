@@ -40,6 +40,8 @@ class _Handler(BaseHTTPRequestHandler):
             digest, event = _parse_announce(self.path)
             peers = self.server.announce(digest, event, received)
         except ValueError:
+            with self.server._lock:
+                self.server._rejected += 1
             status, body = 400, b""
         else:
             status = 200
@@ -52,7 +54,13 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except ConnectionError:
-            pass  # A client may exit during its final announce.
+            # A client may exit during its final announce.
+            with self.server._lock:
+                self.server._disconnects += 1
+        else:
+            if status == 200 and peers:
+                with self.server._lock:
+                    self.server._sent += 1
 
 
 class LoopbackTracker(ThreadingTCPServer):
@@ -68,6 +76,7 @@ class LoopbackTracker(ThreadingTCPServer):
         self._lock = threading.Lock()
         self._hashes = set()
         self._requests = []
+        self._rejected = self._sent = self._disconnects = 0
         self._closed = False
 
     def __enter__(self):
@@ -80,6 +89,11 @@ class LoopbackTracker(ThreadingTCPServer):
         self._listener.join()
         self.server_close()  # joins request threads before reading clocks
         self._closed = True
+        if len(exc) > 1 and exc[1] is not None:
+            exc[1].add_note(
+                f"tracker discoveries={len(self._requests)} peer_replies={self._sent} "
+                f"rejected={self._rejected} disconnects={self._disconnects}"
+            )
 
     def configure(self, seed_port: int, info_hashes):
         hashes = tuple(info_hashes)

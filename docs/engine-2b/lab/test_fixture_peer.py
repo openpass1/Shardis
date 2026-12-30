@@ -60,6 +60,19 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(len(data), size)
         return data
 
+    def test_client_failure_preserves_aggregate_progress_only(self):
+        error = TimeoutError("client stalled")
+        with self.assertRaises(TimeoutError) as result:
+            with FixturePeer(self.root, 1, 1, "full") as peer:
+                with self.connect(peer, 0, 0xF0) as client:
+                    self.fetch(client, 0, size=BLOCK)
+                raise error
+        self.assertIs(result.exception, error)
+        self.assertEqual(error.__notes__, [
+            "fixture connections=1 handshakes=1 requesting=1 sending=1 "
+            "sent_bytes=16384 worker_errors=0 types=none"
+        ])
+
     def test_five_torrents_share_a_listener(self):
         with FixturePeer(self.root, 5, 1, "full") as peer, ExitStack() as stack:
             self.assertEqual(peer.server_address, ("127.0.0.1", peer.port))

@@ -120,14 +120,16 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Compare libtorrent start orders with explicit peers and local tracker discovery
+        id: lt_start
         env:
           RUSTUP_TOOLCHAIN: stable
         run: >-
           python -B docs/engine-2b/lab/lt_start.py --binary "$env:RUNNER_TEMP/lt21.exe"
           --output "$env:RUNNER_TEMP/lt-start" --mib 32 --repeats 4 --storage github-hosted-windows
       - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() && (steps.lt_start.outcome == 'success' || steps.lt_start.outcome == 'failure') }}
         with:
-          name: Shardis-libtorrent-start-Windows-x64
+          name: Shardis-libtorrent-start-Windows-x64${{ steps.lt_start.outcome == 'failure' && '-incomplete' || '' }}
           path: ${{ runner.temp }}/lt-start/
           if-no-files-found: error
           retention-days: 30

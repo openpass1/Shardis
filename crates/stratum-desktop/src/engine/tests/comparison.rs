@@ -314,6 +314,28 @@ async fn measure_engine() -> Result<()> {
         run_case(&mut engine, &root, &case),
     )
     .await;
+    if result.is_err() {
+        // Only read the last observed state. No extra FFI calls, identifiers,
+        // paths, tracker URLs or peer addresses in the timeout report.
+        for (i, entry) in engine.queue.entries().iter().enumerate() {
+            let active = entry.run_id().and_then(|id| engine.active.get(&id));
+            let finishing = active.is_some_and(|a| a.finishing.is_some());
+            let downloaded = entry.downloaded();
+            let Some(s) = active.and_then(|a| a.latest.as_ref()) else {
+                eprintln!("job={i} downloaded={downloaded} finishing={finishing} snapshot=none");
+                continue;
+            };
+            let phase = match s.phase {
+                Phase::Checking => "checking",
+                Phase::Ready => "ready",
+                Phase::Live => "live",
+            };
+            eprintln!(
+                "job={i} downloaded={downloaded} finishing={finishing} phase={phase} progress={} finished={} discovered={} seeds={} peers={}",
+                s.progress_bytes, s.finished, s.discovered, s.seeds, s.peers
+            );
+        }
+    }
     let measured = async {
         let times = result.context("transfer timed out")??;
         fs::write(root.join("times.json"), serde_json::to_vec(&times)?)?;
