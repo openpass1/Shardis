@@ -117,6 +117,11 @@ jobs:
           retention-days: 14
       - name: Verify the read counts for recent and pre-existing pieces on loopback
         run: cargo +stable test --locked --release -p shardis-engine --test duplex fresh_upload_reads -- --nocapture
+      - name: Count received block allocations and copies with one and five jobs
+        timeout-minutes: 8
+        run: >-
+          cargo +stable test --locked --release -p shardis-engine --lib
+          wire::memory::tests::measure_block_reuse -- --exact --ignored --nocapture
       - name: Compare plain and joined writes in release on loopback
         timeout-minutes: 8
         shell: pwsh

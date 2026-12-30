@@ -9,13 +9,13 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, TryAcquireError, mpsc, oneshot},
+    sync::{TryAcquireError, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{Block, Command, Event, Events, Network, Packet, Payload, Query, Work, codec, invalid};
-use crate::wire::memory::PieceCache;
+use crate::wire::{MemoryBudget, memory::PieceCache};
 use codec::{Connection, Protocol};
 use std::{
     collections::VecDeque,
@@ -106,17 +106,17 @@ impl Feed {
         peer: &Connection,
         b: Block,
         data: &[u8],
-        slots: Option<&Arc<Semaphore>>,
+        budget: Option<&MemoryBudget>,
     ) -> io::Result<()> {
         let mut waiting = false;
-        let permit = if let Some(slots) = slots {
+        let slot = if let Some(budget) = budget {
             loop {
                 if !self.active() {
                     return Ok(());
                 }
                 peer.check()?;
-                match slots.clone().try_acquire_owned() {
-                    Ok(permit) => break Some(permit),
+                match budget.blocks.clone().try_acquire_owned() {
+                    Ok(permit) => break Some((budget, permit)),
                     Err(TryAcquireError::Closed) => return Err(io::ErrorKind::BrokenPipe.into()),
                     Err(TryAcquireError::NoPermits) => {
                         if !waiting {
@@ -130,16 +130,7 @@ impl Feed {
         } else {
             None
         };
-        self.post(
-            peer,
-            Event::Block(
-                b,
-                Payload {
-                    bytes: data.to_vec(),
-                    _permit: permit,
-                },
-            ),
-        )
+        self.post(peer, Event::Block(b, Payload::copy(data, slot)))
     }
 }
 
@@ -278,7 +269,7 @@ pub(in crate::wire) struct Incoming<'a> {
     network: &'a Network,
     last_payload: std::time::Instant,
     offers: &'a Offers,
-    blocks: Option<Arc<Semaphore>>,
+    budget: Option<&'a MemoryBudget>,
     join: Option<oneshot::Receiver<Feed>>,
     retry: Option<std::time::Instant>,
     feed: Option<Feed>,
@@ -295,11 +286,7 @@ impl<'a> Incoming<'a> {
             network,
             last_payload: std::time::Instant::now(),
             offers,
-            blocks: network
-                .monitor
-                .as_ref()
-                .and_then(|m| m.memory_budget())
-                .map(|b| b.blocks.clone()),
+            budget: network.monitor.as_ref().and_then(|m| m.memory_budget()),
             join: None,
             retry: None,
             feed: None,
@@ -569,7 +556,7 @@ impl<'a> Incoming<'a> {
                     self.retired.remove(i);
                 }
                 if let Wire::Block(_, data) = frame {
-                    feed.block(peer, *b, data, self.blocks.as_ref())?;
+                    feed.block(peer, *b, data, self.budget)?;
                     self.progress();
                     return Ok(true);
                 }

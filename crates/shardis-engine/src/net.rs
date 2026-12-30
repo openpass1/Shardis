@@ -12,23 +12,23 @@ pub(super) use incoming::{Incoming, Offers, Output};
 mod duplex;
 pub(super) use duplex::{Duplex, Packet, Query, Work};
 
+pub(super) use super::memory::Payload;
 use peer::Connection;
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     io,
     net::SocketAddr,
-    sync::Arc,
 };
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc},
+    sync::{TryAcquireError, mpsc},
     task::JoinHandle,
     time::{Instant, timeout},
 };
 
 use super::{
-    Block, V1,
+    Block, MemoryBudget, V1,
     codec::{self, FRAME_CAPACITY, Geometry, IDLE, Protocol},
     invalid,
 };
@@ -154,7 +154,7 @@ struct Policy {
     network: Network,
     addr: SocketAddr,
     private: Option<Scope>,
-    blocks: Option<Arc<Semaphore>>,
+    budget: Option<MemoryBudget>,
 }
 
 impl Policy {
@@ -178,11 +178,11 @@ impl Policy {
             network: network.clone(),
             addr,
             private,
-            blocks: network
+            budget: network
                 .monitor
                 .as_ref()
                 .and_then(|m| m.memory_budget())
-                .map(|budget| budget.blocks.clone()),
+                .cloned(),
         }
     }
 
@@ -198,28 +198,6 @@ impl Policy {
             write.as_mut().poll(cx)
         })
         .await
-    }
-}
-
-// Move the permit with the bytes through both queues and the disk write.
-// Drop the allocation first, including on late replies and failed sends.
-#[derive(Debug)]
-pub(super) struct Payload {
-    bytes: Vec<u8>,
-    _permit: Option<OwnedSemaphorePermit>,
-}
-
-impl Payload {
-    #[cfg(test)]
-    pub(super) fn for_test(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            bytes,
-            _permit: Some(permit),
-        }
-    }
-
-    pub(super) fn as_slice(&self) -> &[u8] {
-        &self.bytes
     }
 }
 
@@ -436,8 +414,9 @@ async fn receive(
                 }
                 // A slow peer cannot hold a slot with an incomplete frame.
                 // Waiting here leaves the writer and the coordinator runnable.
-                let permit = match &policy.blocks {
-                    Some(slots) => Some(match slots.clone().try_acquire_owned() {
+                let slot = if let Some(budget) = &policy.budget {
+                    let slots = &budget.blocks;
+                    let permit = match slots.clone().try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(TryAcquireError::NoPermits) => {
                             // The frame is complete. Further replies on this
@@ -454,16 +433,12 @@ async fn receive(
                         Err(TryAcquireError::Closed) => {
                             return Err(io::Error::other("block budget closed"));
                         }
-                    }),
-                    None => None,
+                    };
+                    Some((budget, permit))
+                } else {
+                    None
                 };
-                Event::Block(
-                    b,
-                    Payload {
-                        bytes: data.to_vec(),
-                        _permit: permit,
-                    },
-                )
+                Event::Block(b, Payload::copy(data, slot))
             }
             // Download-only APIs have never unchoked the remote peer.
             codec::Event::Request(b) if geometry.is_v2() => Event::Decline(b),
@@ -547,7 +522,7 @@ async fn transmit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::ErrorKind, net::Ipv4Addr, time::Duration};
+    use std::{io::ErrorKind, net::Ipv4Addr, sync::Arc, time::Duration};
     use tokio::net::{TcpListener, TcpStream};
 
     #[test]
@@ -820,9 +795,8 @@ mod tests {
         .await?
     }
 
-    #[tokio::test]
-    async fn shared_block_budget_keeps_control_messages_and_shutdown_live() -> io::Result<()> {
-        use crate::{network::Monitor, wire::MemoryBudget};
+    fn network_with_one_block() -> (MemoryBudget, Network) {
+        use crate::network::Monitor;
         struct Shared(MemoryBudget);
         impl Monitor for Shared {
             fn memory_budget(&self) -> Option<&MemoryBudget> {
@@ -830,12 +804,83 @@ mod tests {
             }
         }
 
+        let budget = MemoryBudget::for_test(16384, 1);
+        let network = Network {
+            monitor: Some(Arc::new(Shared(budget.clone()))),
+            ..Network::default()
+        };
+        (budget, network)
+    }
+
+    #[tokio::test]
+    async fn incomplete_frame_leaves_the_only_buffer_for_another_peer() -> io::Result<()> {
+        use crate::pieces::BLOCK_SIZE;
+
         timeout(Duration::from_secs(5), async {
-            let budget = MemoryBudget::for_test(16384, 1);
-            let network = Network {
-                monitor: Some(Arc::new(Shared(budget.clone()))),
-                ..Network::default()
+            let (budget, network) = network_with_one_block();
+            let mut fast = Pair::with_network(&network).await?;
+            let spec = V1::new([3; 20], 16386, BLOCK_SIZE, &[[1; 20], [2; 20]])?;
+            let geometry = Geometry::from(&spec);
+            let (mut slow, stream) = tokio::io::duplex(1);
+            let (sender, mut events) = mpsc::channel(1);
+            let reader = tokio::spawn(async move {
+                let policy = Policy::new(&network, ([127, 0, 0, 1], 4242).into(), None);
+                let inbox = duplex::Inbox::new(false);
+                receive(stream, geometry, 8, &sender, None, &policy, &inbox).await
+            });
+
+            // The one-byte pipe forces the reader to consume the complete
+            // PIECE header while the last payload byte is still withheld.
+            let tail = [0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, 231, 173];
+            slow.write_all(&tail[..14]).await?;
+            assert_eq!(budget.blocks.available_permits(), 1);
+            assert_eq!(budget.block_stats().allocations, 0);
+
+            let block = Block {
+                index: 0,
+                begin: 0,
+                len: BLOCK_SIZE,
             };
+            let bytes = vec![149; BLOCK_SIZE as usize];
+            fast.peer.write_all(&codec::piece(block, &bytes)).await?;
+            let Event::Block(b, full) = fast.event().await else {
+                panic!("expected a full block from the other peer");
+            };
+            assert_eq!(b, block);
+            assert_eq!(full.as_slice(), bytes.as_slice());
+            assert!(!format!("{full:?}").contains("149, 149"));
+            slow.write_all(&tail[14..]).await?;
+            assert!(matches!(events.recv().await, Some((8, Event::WaitingForBuffer(_)))));
+            drop(full);
+            let Some((8, Event::Block(b, short))) = events.recv().await else {
+                panic!("expected the completed tail");
+            };
+            assert_eq!(b.len, 2);
+            assert_eq!(short.as_slice(), [231, 173]);
+            assert!(!format!("{short:?}").contains("231, 173"));
+            drop(short);
+
+            slow.shutdown().await?;
+            assert_eq!(reader.await?.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            fast.events.close();
+            fast.task.await?;
+            let stats = budget.block_stats();
+            assert_eq!(stats.allocations, 1);
+            assert_eq!(stats.reused, 1);
+            assert_eq!(stats.copied_bytes, bytes.len() + 2);
+            assert_eq!(stats.returned, 2);
+            assert_eq!(stats.idle, 1);
+            assert_eq!(stats.peak, 1);
+            assert_eq!(budget.blocks.available_permits(), 1);
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn shared_block_budget_keeps_control_messages_and_shutdown_live() -> io::Result<()> {
+        timeout(Duration::from_secs(5), async {
+            let (budget, network) = network_with_one_block();
             let mut first = Pair::with_network(&network).await?;
             let mut second = Pair::with_network(&network).await?;
             let block = [0, 0, 0, 11, 7, 0, 0, 0, 1, 0, 0, 0, 0, 42, 24];
@@ -878,6 +923,10 @@ mod tests {
             second.events.close();
             second.task.await.unwrap();
             assert_eq!(budget.blocks.available_permits(), 1);
+            let stats = budget.block_stats();
+            assert_eq!(stats.allocations, 1);
+            assert_eq!(stats.returned, 3);
+            assert_eq!(stats.idle, 1);
             Ok(())
         })
         .await?

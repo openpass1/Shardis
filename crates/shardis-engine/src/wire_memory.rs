@@ -13,6 +13,10 @@ use tokio::sync::Semaphore;
 use super::PieceLog;
 use crate::pieces::BLOCK_SIZE;
 
+#[path = "wire_memory/blocks.rs"]
+mod blocks;
+pub(super) use blocks::Payload;
+
 #[path = "wire_memory/reads.rs"]
 mod reads;
 pub(super) use reads::SharedReads;
@@ -24,12 +28,13 @@ const _: () = assert!(super::MAX_V1_PIECE_SIZE as usize <= PIECE_POOL_BYTES);
 /// Share one budget between the client's disk transfers via
 /// [`Monitor::memory_budget`](crate::network::Monitor::memory_budget).
 /// At most 16 MiB of checked pieces (including idle upload copies) and
-/// 4 MiB of received blocks waiting on the coordinator or disk. This is
+/// 4 MiB of received blocks including up to 512 KiB of idle buffers. This is
 /// not an RSS limit. Socket frames, metadata and snapshots are separate.
 #[derive(Clone, Debug)]
 pub struct MemoryBudget {
     pieces: Arc<Mutex<Pool>>,
     pub(crate) blocks: Arc<Semaphore>,
+    spares: Arc<Mutex<blocks::Spares>>,
 }
 
 impl Default for MemoryBudget {
@@ -46,6 +51,7 @@ impl MemoryBudget {
                 ..Pool::default()
             })),
             blocks: Arc::new(Semaphore::new(block_slots)),
+            spares: Arc::default(),
         }
     }
 
