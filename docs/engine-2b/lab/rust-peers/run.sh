@@ -24,11 +24,19 @@ if [[ -n ${crate:-} ]]; then
   mkdir -p "$crate/examples"
   test ! -e "$crate/examples/shardis_probe.rs"
   cp "$lab/$source.rs" "$crate/examples/shardis_probe.rs"
-  cargo build -q "${args[@]}" -p "$package" --example shardis_probe
+  flags=()
+  if [[ "$client" == bt ]]; then
+    flags+=(--cfg bolt)
+  fi
+  cargo rustc -q "${args[@]}" -p "$package" --example shardis_probe -- \
+    --check-cfg 'cfg(bolt)' "${flags[@]}"
 else
   cargo build -q "${args[@]}" -p "$package" --bin "$package"
 fi
 
+if [[ "$client" == shardis ]]; then
+  python3 -B -W error -m unittest discover -s "$lab" -v
+fi
 status=0
 python3 -B "$lab/probe.py" "$client" "$binary" "$out/results.jsonl" || status=1
 
@@ -54,6 +62,13 @@ case "$client" in
     suite recovery -p "$package" --lib -- --ignored --nocapture stall_reproduction_ synthetic_window_recovery_ ;;
   bt)
     suite creator -p "$package" --lib -- private_flag_trackers_and_exact_piece_boundary \
-      a_file_that_changes_meanwhile_makes_no_torrent v2_and_hybrid_match_libtorrent_byte_for_byte ;;
+      a_file_that_changes_meanwhile_makes_no_torrent v2_and_hybrid_match_libtorrent_byte_for_byte
+    suite cache -p "$package" --lib -- several_peers_asking_for_one_block_cost_one_read \
+      without_a_budget_every_request_reads_the_disk_as_before a_piece_taken_back_is_not_served_from_memory \
+      a_piece_that_changes_while_it_is_read_is_sent_fresh_and_not_kept \
+      pausing_drops_what_the_torrent_kept a_new_file_selection_drops_what_the_torrent_kept \
+      waiting_requests_are_read_together_and_cancelled_ones_are_not \
+      a_damaged_piece_is_neither_sent_nor_kept each_mode_saves_reads_and_never_reads_more_than_a_little_in_vain \
+      a_swarm_with_the_read_cache_gets_every_byte_right ;;
 esac
 exit "$status"

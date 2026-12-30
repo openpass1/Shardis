@@ -9,8 +9,25 @@ async fn main() {
     let args: Vec<_> = env::args().collect();
     if args[1] == "create" {
         let options = CreateTorrentOptions {
-            piece_length: Some(32768),
+            piece_length: Some(args.get(4).map_or(32768, |n| n.parse().unwrap())),
+            #[cfg(bolt)]
+            format: match args.get(5).map(String::as_str) {
+                Some("v2") => librqbit::TorrentFormat::V2,
+                Some("hybrid") => librqbit::TorrentFormat::Hybrid,
+                _ => librqbit::TorrentFormat::V1,
+            },
             ..Default::default()
+        };
+        #[cfg(bolt)]
+        let options = if let (Some(site), Some(label)) = (args.get(6), args.get(7)) {
+            CreateTorrentOptions {
+                private: true,
+                source: Some(site.clone()),
+                trackers: vec![format!("http://127.0.0.1:8081/announce?demo={label}")],
+                ..options
+            }
+        } else {
+            options
         };
         let result = create_torrent(Path::new(&args[2]), options, &BlockingSpawner::new(1))
             .await
@@ -28,6 +45,8 @@ async fn main() {
             disable_local_service_discovery: true,
             ipv4_only: true,
             listen: None,
+            #[cfg(bolt)]
+            encryption: librqbit::EncryptionMode::Off,
             ..Default::default()
         },
     )
