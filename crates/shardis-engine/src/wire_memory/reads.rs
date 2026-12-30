@@ -84,7 +84,11 @@ impl SharedReads {
                 drop(pool);
                 return Ok(turn);
             }
-            drop(signal.wait_timeout(pool, Duration::from_millis(20)).unwrap());
+            drop(
+                signal
+                    .wait_timeout(pool, Duration::from_millis(20))
+                    .unwrap(),
+            );
         }
     }
 }

@@ -106,7 +106,9 @@ impl Active {
         if let Some(job) = &mut self.finishing {
             // Borrow until completion. If Stop is interrupted, the next
             // Stop or shutdown still owns the barrier and its diagnostic.
-            let result = (&mut job.0).await.context("Потерян результат записи файлов");
+            let result = (&mut job.0)
+                .await
+                .context("Потерян результат записи файлов");
             if let Err(error) = result.and_then(|result| result) {
                 self.invalidated = Some(format!("{error:#}"));
             }
