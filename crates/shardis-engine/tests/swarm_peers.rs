@@ -378,7 +378,7 @@ fn four_disjoint_peers_each_get_a_request_after_one_unchoke() -> io::Result<()> 
     let requested = &Mutex::new(0);
     let all = &Condvar::new();
     let mut scripts: Vec<Script<'_>> = Vec::new();
-    for (index, block) in data.chunks_exact(SIZE).enumerate() {
+    for (index, block) in data.as_chunks::<SIZE>().0.iter().enumerate() {
         scripts.push(Box::new(move |mut peer| {
             let index = index as u32;
             peer.advertise(0x80 >> index)?;

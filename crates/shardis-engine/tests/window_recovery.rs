@@ -83,7 +83,9 @@ fn download(
     data: &[u8],
 ) -> io::Result<Transfer> {
     let hashes: Vec<[u8; 20]> = data
-        .chunks_exact(MIB)
+        .as_chunks::<MIB>()
+        .0
+        .iter()
         .map(|piece| {
             digest(&SHA1_FOR_LEGACY_USE_ONLY, piece)
                 .as_ref()
@@ -210,8 +212,8 @@ async fn send(
 async fn job(session: &Arc<Session>, id: u8, slow: bool) -> io::Result<(Transfer, usize)> {
     let pieces = if id == 3 { 8 } else { 1 };
     let mut bytes = vec![id; pieces * MIB];
-    for (i, piece) in bytes.chunks_exact_mut(MIB).enumerate() {
-        for (j, block) in piece.chunks_exact_mut(BLOCK).enumerate() {
+    for (i, piece) in bytes.as_chunks_mut::<MIB>().0.iter_mut().enumerate() {
+        for (j, block) in piece.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
             block[..4].copy_from_slice(&(i as u32).to_be_bytes());
             block[4..8].copy_from_slice(&(j as u32 * BLOCK_SIZE).to_be_bytes());
         }
