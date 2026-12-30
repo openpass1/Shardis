@@ -407,7 +407,7 @@ fn run(
     rx: mpsc::Receiver<()>,
 ) -> io::Result<()> {
     let length = torrent.info.payload_length();
-    let wire = torrent.info.torrent()?;
+    let wire = torrent.info.torrent_with_metadata()?;
     let request = Announce::new(torrent.hash, listener.local_addr()?.port(), length)?;
     let options = SwarmOptions {
         // A slow but productive download may take weeks. Socket, request

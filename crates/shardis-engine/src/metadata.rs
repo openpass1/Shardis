@@ -1,7 +1,9 @@
-//! Standalone BEP 10 / BEP 9 sessions. No file paths or swarm state cross
-//! this boundary. The caller parses the hash-verified info dictionary.
+//! BEP 10 / BEP 9 metadata exchange. The caller authenticates and authorizes
+//! public v1 metadata before attaching it to a seeding connection.
 
+mod responder;
 mod seed;
+pub(crate) use responder::{PublicInfo, Responder};
 pub use seed::serve_one;
 
 use std::{

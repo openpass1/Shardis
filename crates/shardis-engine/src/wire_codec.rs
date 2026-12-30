@@ -15,6 +15,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use super::{BLOCK_SIZE, Block, V1, invalid};
 use crate::{
+    metadata::{PublicInfo, Responder},
     network::{Network, Scope},
     pex,
 };
@@ -29,6 +30,7 @@ const V2_UPGRADE: u8 = 0x10; // BEP 52, fourth most significant bit in reserved[
 
 pub(super) enum Event<'a> {
     Control,
+    Metadata(Vec<u8>, bool),
     Choke,
     Unchoke,
     Interested,
@@ -191,6 +193,7 @@ pub(super) struct Connection {
     pub(super) upload_poll: Option<Duration>,
     first: bool,
     extensions: Option<pex::Receiver>,
+    metadata: Option<Responder>,
     pub(super) choked: bool,
     pub(super) have: Vec<bool>,
 }
@@ -646,6 +649,7 @@ impl Connection {
             },
             first: true,
             extensions: None,
+            metadata: None,
             choked: true,
             have: vec![false; meta.hashes.len()],
         };
@@ -690,6 +694,13 @@ impl Connection {
         Ok(())
     }
 
+    pub(super) fn offer_metadata(&mut self, info: &PublicInfo) {
+        // The private handshake never negotiates BEP 10.
+        if self.extensions.is_some() && !self.is_v2() {
+            self.metadata = Some(Responder::new(info));
+        }
+    }
+
     pub(super) fn advertise(&mut self, have: &[bool], duplex: bool) -> io::Result<()> {
         if have.len() != self.have.len() {
             return Err(invalid("wrong number of pieces in local bitfield"));
@@ -702,7 +713,11 @@ impl Connection {
         }
         self.write_all(&frame(5, &[], &bitfield))?;
         if self.extensions.is_some() {
-            self.write_all(&extension(0, pex::handshake(false, duplex).as_bytes()))?;
+            let hello = match &self.metadata {
+                Some(responder) => responder.handshake(duplex),
+                None => pex::handshake(false, duplex),
+            };
+            self.write_all(&extension(0, hello.as_bytes()))?;
         }
         Ok(())
     }
@@ -713,6 +728,24 @@ impl Connection {
 
     pub(super) fn unchoke(&mut self) -> io::Result<()> {
         self.write_all(&frame(1, &[], &[]))
+    }
+
+    // BEP 9 and BEP 52 frames can exceed one reservation by their header.
+    // Waiting for bandwidth must not keep a piece buffer or outlive Stop.
+    pub(super) fn write_paced(
+        &mut self,
+        frame: &[u8],
+        mut charge: u32,
+        reserve: &mut impl FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while charge > 0 {
+            self.check()?;
+            let n = charge.min(BLOCK_SIZE);
+            reserve(n)?;
+            charge -= n;
+        }
+        self.check()?;
+        self.write_all(frame)
     }
 
     pub(super) fn send_block(&mut self, b: Block, bytes: &[u8]) -> io::Result<()> {
@@ -753,6 +786,11 @@ impl Connection {
             && let Some(receiver) = &mut self.extensions
         {
             receiver.receive(data, tokio::time::Instant::now())?;
+            if let Some(responder) = &mut self.metadata
+                && let Some((id, body, data)) = responder.receive(data)?
+            {
+                return Ok(Event::Metadata(extension(id, &body), data));
+            }
             return Ok(Event::Control);
         }
         let event = self.geometry.decode(&mut self.first, frame)?;

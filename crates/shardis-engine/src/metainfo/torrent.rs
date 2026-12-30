@@ -54,7 +54,7 @@ impl TorrentFile {
         if expected.is_none() {
             super::check_new_paths(dict)?;
         }
-        let info = match dict.get(b"meta version") {
+        let mut info = match dict.get(b"meta version") {
             Some(Value::Int(version)) if *version > 2 => {
                 return Err(invalid("unsupported newer torrent version"));
             }
@@ -89,6 +89,11 @@ impl TorrentFile {
                 hash,
                 trackers: private_trackers(&fields, scope)?,
             });
+        }
+        // Private sessions have already returned above. Keep the exact bytes
+        // used for the digest, without any top-level tracker URLs or hints.
+        if session.is_some() && !info.is_v2() {
+            info.public_v1 = Some(crate::metadata::PublicInfo::new(raw));
         }
         let mut trackers = Vec::new();
         let add = |trackers: &mut Vec<Url>, value: &Value<'_>| {

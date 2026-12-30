@@ -109,6 +109,7 @@ impl Hashes<'_> {
 pub struct WireTorrent<'a> {
     pub(crate) info_hash: [u8; 20],
     pub(crate) private_scope: Option<Scope>,
+    pub(crate) public_v1: Option<&'a crate::metadata::PublicInfo>,
     length: u64,
     pub(crate) piece_size: u32,
     hashes: Hashes<'a>,
@@ -149,6 +150,7 @@ impl<'a> WireTorrent<'a> {
         Ok(Self {
             info_hash,
             private_scope: None,
+            public_v1: None,
             length,
             piece_size,
             hashes: Hashes::V1(hashes),
@@ -176,6 +178,7 @@ impl<'a> WireTorrent<'a> {
         Ok(Self {
             info_hash: pieces.v1_hash().unwrap_or(prefix),
             private_scope: None,
+            public_v1: None,
             length,
             piece_size,
             hashes: Hashes::V2 { full, pieces },
@@ -407,8 +410,9 @@ impl Verified<'_> {
     }
 
     /// Like `serve_one`, but ask for an upload slot before sending each
-    /// validated block. The callback receives the payload length, may share
-    /// a budget across connections, and must return within the peer timeout.
+    /// validated block. The callback receives the payload length or a share
+    /// of a negotiated metadata frame (at most one block per call). It may
+    /// share a budget across connections and must observe the peer timeout.
     pub fn serve_one_paced(
         &self,
         stream: TcpStream,
@@ -426,15 +430,17 @@ impl Verified<'_> {
             Availability::Fixed(&self.have),
             None,
             |_| {},
-            |peer, request| {
-                // Only bounded snapshots can reach this path.
-                let Upload::Piece(b) = request else {
-                    return Err(invalid("v2 requires a checked file layout"));
-                };
-                let start = self.meta.offset(b) as usize;
-                let block = &self.bytes[start..start + b.len as usize];
-                reserve(b.len)?;
-                peer.send_block(b, block)
+            |peer, request| match request {
+                Upload::Piece(b) => {
+                    let start = self.meta.offset(b) as usize;
+                    let block = &self.bytes[start..start + b.len as usize];
+                    reserve(b.len)?;
+                    peer.send_block(b, block)
+                }
+                Upload::Metadata(frame) => {
+                    peer.write_paced(&frame, frame.len() as u32, &mut reserve)
+                }
+                Upload::Hashes(..) => Err(invalid("v2 requires a checked file layout")),
             },
         )
     }
@@ -442,6 +448,7 @@ impl Verified<'_> {
 
 enum Upload<'a> {
     Piece(Block),
+    Metadata(Vec<u8>),
     Hashes(&'a hashes::Request, &'a [bool]),
 }
 
@@ -465,6 +472,15 @@ impl WireTorrent<'_> {
         // as our last HAVE is leaving the socket. Keep accepting renewed
         // interest even once the publication log is exhausted.
         let joined_while_downloading = advertised.live();
+        // Do not activate a new extension mid-connection. In particular a
+        // partial selection is not a source for an entire public torrent.
+        if !joined_while_downloading
+            && self.private_scope.is_none()
+            && let Some(info) = self.public_v1
+            && advertised.have.iter().all(|&bit| bit)
+        {
+            peer.offer_metadata(info);
+        }
         peer.advertise(&advertised.have, incoming.is_some())?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
@@ -506,6 +522,14 @@ impl WireTorrent<'_> {
                 continue;
             }
             match event {
+                // Metadata has no dependency on INTERESTED or UNCHOKE. It
+                // uses the same reservation path but contributes no file bytes.
+                Event::Metadata(frame, data) => {
+                    send(&mut peer, Upload::Metadata(frame))?;
+                    if let Some(link) = &mut incoming {
+                        link.metadata_sent(data);
+                    }
+                }
                 Event::HashRequest(request) => {
                     if let Some(link) = &mut incoming
                         && link.needs_worker()

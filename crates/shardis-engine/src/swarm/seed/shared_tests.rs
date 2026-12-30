@@ -2,7 +2,7 @@ use super::*;
 use crate::{metainfo::TorrentFile, network::Monitor, pieces::Block};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use std::{
-    io::Read,
+    io::{Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener},
     sync::{Barrier, atomic::AtomicUsize},
     thread,

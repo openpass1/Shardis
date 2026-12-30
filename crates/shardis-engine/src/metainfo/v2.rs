@@ -187,6 +187,7 @@ pub(super) fn parse(
             hash,
             pieces: tree.pieces,
         },
+        public_v1: None,
         private_scope,
         multi,
         name,
