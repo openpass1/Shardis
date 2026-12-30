@@ -269,7 +269,7 @@ fn bind(app: &App, tx: Sender) {
         }
     });
     selection::bind(app);
-    creator::bind(app);
+    creator::bind(app, tx.clone());
     let send = tx.clone();
     app.on_edit_files(move |key| {
         let _ = send.send(Command::EditFiles(key.to_string()));

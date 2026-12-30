@@ -3,6 +3,8 @@
 mod audit;
 pub mod creator;
 mod native;
+pub(crate) mod original;
+mod original_plan;
 mod selection;
 pub use audit::Audit;
 pub(crate) use audit::verify;
@@ -10,6 +12,7 @@ pub(crate) use native::{
     FileProof, Native, active_options, before_native_start, before_shardis_start, mark_sparse,
     open_released,
 };
+pub use original_plan::OriginalPlan;
 pub(crate) use selection::Selection;
 
 use std::{
@@ -35,7 +38,9 @@ use crate::metainfo::{Meta, Preview, cache_binding, metadata_digest};
 fn display_path(path: &Path) -> std::path::Display<'_> {
     if path.iter().any(|part| {
         part.to_str().is_some_and(|name| {
-            name.ends_with(".private.torrent")
+            name.ends_with(".original.torrent")
+                || name.ends_with(".original.targets")
+                || name.ends_with(".private.torrent")
                 || name.ends_with(".private.targets")
                 || name.ends_with(".private.parts")
         })
@@ -194,9 +199,9 @@ pub fn check_source(t: &Torrent, cache: &Path) -> Result<()> {
         matches!(t.key.len(), 40 | 64)
             && t.key.bytes().all(|c| c.is_ascii_hexdigit())
             && path.parent() == Some(cache)
-            && (legacy(t)
-                || path == cache.join(format!("{}.v2.torrent", t.key))
-                || cache_binding(t).is_some()),
+            && (cache_binding(t).is_some()
+                || (t.original.is_none()
+                    && (legacy(t) || path == cache.join(format!("{}.v2.torrent", t.key))))),
         "Неверная папка метаданных"
     );
     check_directory(cache)?;
@@ -218,6 +223,55 @@ pub fn names(t: &Torrent, m: &Meta) -> Result<impl Iterator<Item = String>> {
         .iter()
         .filter(|f| selected(&t.files, f.id))
         .map(move |f| normalized(&root.join(&f.name))))
+}
+
+pub(crate) fn writable(t: &Torrent) -> Result<()> {
+    ensure!(
+        t.original.is_none() && !t.source.ends_with(".original.torrent"),
+        "Исходные файлы доступны только для чтения"
+    );
+    Ok(())
+}
+
+pub(crate) fn mark_busy(
+    busy: &mut HashSet<String>,
+    t: &Torrent,
+    meta: Option<&Meta>,
+) -> Result<()> {
+    let root = output(t)?;
+    let mut insert = |name: &str| {
+        let path = root.join(name);
+        busy.insert(normalized(&path));
+        if let Ok(Some(_)) = inspect_file(&path)
+            && let Ok(real) = path.canonicalize()
+        {
+            busy.insert(normalized(&real));
+        }
+    };
+    if let Some(original) = &t.original {
+        // Keep the paths reserved even when the pinned metadata disappeared.
+        for name in &original.files {
+            insert(name);
+        }
+    } else {
+        let meta = meta.context("Не удалось проверить занятые файлы другой раздачи")?;
+        for file in &meta.files {
+            if selected(&t.files, file.id) {
+                insert(&file.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn available(path: &Path, busy: &HashSet<String>) -> Result<bool> {
+    if busy.contains(&normalized(path)) {
+        return Ok(false);
+    }
+    if !busy.is_empty() && inspect_file(path)?.is_some() {
+        return Ok(!busy.contains(&normalized(&path.canonicalize()?)));
+    }
+    Ok(true)
 }
 
 fn validate_files(meta: &Meta, files: &mut Vec<u32>) -> Result<()> {
@@ -326,7 +380,7 @@ impl Plan {
                 "Выберите папку за пределами профиля клиента"
             );
             ensure!(
-                !busy.contains(&name),
+                available(&path, busy)?,
                 "Этот файл уже принадлежит другой раздаче — {}",
                 f.name
             );
@@ -339,6 +393,7 @@ impl Plan {
             key: meta.key.clone(),
             source: path.to_string_lossy().into_owned(),
             directory: Some(root.to_string_lossy().into_owned()),
+            original: None,
             files: if files.len() == meta.files.len() {
                 vec![]
             } else {
@@ -357,6 +412,7 @@ impl Plan {
     // Only reserve new names. Existing data stays in place for the engine to
     // verify before overwriting incomplete or corrupt pieces.
     pub fn reserve(&self, preview: &Preview, cache: &Path) -> Result<Reservations> {
+        writable(&self.torrent)?;
         let root = output(&self.torrent)?;
         let source = Path::new(&self.torrent.source);
         ensure!(
@@ -583,6 +639,7 @@ impl Ownership {
 /// Only an explicit recovery may replace a missing reservation. Validate the
 /// entire scope before creating anything. Existing files are never truncated.
 pub(crate) fn reserve_repair(t: &Torrent, meta: &Meta, file: Option<u32>) -> Result<Reservations> {
+    writable(t)?;
     let root = output(t)?;
     check_directory(root)?;
     let mut ownership = Ownership::load(t)?;
@@ -662,6 +719,7 @@ struct StoragePlan {
 }
 
 fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
+    writable(t)?;
     ensure!(t.key == meta.key, "Изменился хеш раздачи");
     let root = output(t)?;
     check_directory(root)?;
@@ -740,6 +798,7 @@ pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactor
 }
 
 pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Result<()> {
+    writable(t)?;
     let root = output(t)?;
     check_directory(root)?;
     let ownership = Ownership::load(t)?;
@@ -753,7 +812,7 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
     for f in meta.files.iter().filter(|f| selected(&t.files, f.id)) {
         let path = root.join(&f.name);
         ensure!(
-            !busy.contains(&normalized(&path)),
+            available(&path, busy)?,
             "Файл используется другой раздачей — {}",
             f.name
         );
@@ -944,7 +1003,8 @@ pub fn forget(cache: &Path, t: &Torrent, meta: Option<&Meta>) {
     }
     let path = Path::new(&t.source);
     let scratch = path.with_extension("parts");
-    if let Some(meta) = meta
+    if t.original.is_none()
+        && let Some(meta) = meta
         && check_directory(&scratch).is_ok()
         && scratch.is_dir()
     {
@@ -953,7 +1013,9 @@ pub fn forget(cache: &Path, t: &Torrent, meta: Option<&Meta>) {
         }
         let _ = fs::remove_dir(&scratch);
     }
-    let _ = fs::remove_file(path.with_extension("targets"));
+    if t.original.is_none() || original::owns_manifest(t) {
+        let _ = fs::remove_file(path.with_extension("targets"));
+    }
     let _ = fs::remove_file(path);
 }
 

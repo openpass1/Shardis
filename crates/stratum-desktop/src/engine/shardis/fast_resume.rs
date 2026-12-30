@@ -50,7 +50,7 @@ impl Checkpoints {
         }
         let have = task.pieces();
         if have.contains(&true)
-            && let Some(proof) = task.storage.seal()
+            && let Some(proof) = task.storage.as_ref().and_then(|s| s.seal())
             && let Some(data) = task.binding.encode(have, proof)
             && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
         {

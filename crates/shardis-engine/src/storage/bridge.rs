@@ -68,6 +68,7 @@ pub struct Layout {
     piece_fingerprint: [u8; 32],
     length: u64,
     selected: u64,
+    pub(crate) original: bool,
     entries: Arc<[Entry]>,
 }
 
@@ -151,8 +152,20 @@ impl Layout {
             piece_fingerprint: torrent.piece_fingerprint(),
             length: cursor,
             selected: useful,
+            original: false,
             entries: entries.into(),
         })
+    }
+
+    /// Require an entire v1 seed, including padding-only pieces. There is
+    /// no selectable subset, checkpoint restore or writable fallback.
+    pub fn original(info: &Info, files: &[(u32, u64)]) -> io::Result<Self> {
+        if info.is_v2() {
+            return Err(invalid("original sources require v1"));
+        }
+        let mut layout = Self::new(info, files, &[])?;
+        layout.original = true;
+        Ok(layout)
     }
 
     /// Bind a trusted checkpoint to this exact selection. For each previously
@@ -263,6 +276,9 @@ impl Layout {
     }
 
     pub(crate) fn write(&self, io: &dyn FileIo, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.original {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         for span in self.spans(offset, data.len())?.filter(|s| !s.padding) {
             io.write(span.id, span.offset, &data[span.bytes])?;
         }

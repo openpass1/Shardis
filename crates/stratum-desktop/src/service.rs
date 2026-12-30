@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use shardis::{
-    engine::{Engine, PublicLookup},
+    engine::{CheckedOriginal, Engine, OriginalContext, PublicLookup},
     files::Plan,
     metainfo::{Preview, Source},
     update::{self, Update},
@@ -41,6 +41,8 @@ pub enum Command {
     Tab(i32),
     Filter(i32),
     Inspect(Source, i32),
+    OriginalContext(std::sync::mpsc::Sender<Result<OriginalContext>>),
+    SeedOriginal(Box<CheckedOriginal>, std::sync::mpsc::Sender<Result<()>>),
     AllowLookup(i32, String),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
@@ -234,6 +236,20 @@ impl Worker {
         let mut recheck = false;
         match cmd {
             Command::Quit => return Ok(Some(Exit::Quit)),
+            Command::OriginalContext(reply) => {
+                let _ = reply.send(self.engine.original_context());
+            }
+            Command::SeedOriginal(checked, reply) => {
+                let key = checked.key().to_owned();
+                let result = self.engine.seed_original(*checked).await;
+                if result.is_ok() {
+                    // Even a failed re-open has a durable row with the exact
+                    // cause. Do not hide it behind a downloads-only filter.
+                    self.view.key = key;
+                    self.view.filter = 0;
+                }
+                let _ = reply.send(result);
+            }
             Command::Monitor(enabled) => {
                 if !self.closing_logs.is_empty() {
                     // The writer's completion will re-enable the button.
@@ -395,6 +411,7 @@ impl Worker {
                     .map(|e| e.torrent())
                     .find(|t| t.key == key)
                     .context("Торрент удалён")?;
+                ensure!(torrent.original.is_none(), "Состав оригиналов менять нельзя");
                 let ids = &torrent.files;
                 let tree = Tree::new(&meta.files, (!ids.is_empty()).then_some(ids));
                 let title = meta.name.clone();

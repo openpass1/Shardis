@@ -173,6 +173,9 @@ impl Backend {
         checkpoint: Option<Vec<u8>>,
     ) -> Result<(Running, Handles)> {
         self.check_format(meta)?;
+        if t.original.is_some() && !matches!(self, Self::Shardis(_)) {
+            bail!("Исходные файлы можно раздавать только через Shardis");
+        }
         let folder = t.directory.as_deref().context("Не указана папка")?;
         match self {
             Self::Shardis(session) => {

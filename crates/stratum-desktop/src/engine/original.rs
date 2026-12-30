@@ -1,0 +1,121 @@
+//! A checked set of originals cannot enter the download reservation path.
+//! The UI owns the check until an explicit command transfers it to the queue.
+use std::sync::atomic::AtomicBool;
+
+use super::*;
+use crate::files::OriginalPlan;
+
+pub struct OriginalContext {
+    cache: PathBuf,
+    busy: HashSet<String>,
+}
+
+pub struct CheckedOriginal {
+    preview: Preview,
+    plan: OriginalPlan,
+}
+
+impl CheckedOriginal {
+    pub fn key(&self) -> &str {
+        &self.preview.meta.key
+    }
+}
+
+impl OriginalContext {
+    /// Run on the creator's background thread, without a live session.
+    pub fn check(
+        self,
+        preview: Preview,
+        path: &Path,
+        stop: &AtomicBool,
+        progress: impl FnMut(u64),
+    ) -> Result<CheckedOriginal> {
+        ensure!(
+            !preview.meta.is_v2() && preview.hybrid_btih.is_none(),
+            "Для раздачи оригиналов нужен файл .torrent v1"
+        );
+        let plan = OriginalPlan::new(&preview, path, &self.cache, &self.busy, stop, progress)?;
+        Ok(CheckedOriginal { preview, plan })
+    }
+}
+
+impl Engine {
+    pub(super) fn allow_original(&self) -> Result<()> {
+        ensure!(
+            self.running_engine() == EngineKind::Shardis
+                && self.queue.settings().engine == EngineKind::Shardis,
+            "Для раздачи исходных файлов выберите движок Shardis"
+        );
+        ensure!(
+            self.queue.settings().seed_after_completion,
+            "Включите раздачу после завершения в настройках"
+        );
+        Ok(())
+    }
+
+    // Recheck again on an ordinary launch. An old plan must never authorize
+    // an overwrite after the same path has been reserved as an original.
+    pub(super) fn protect_originals(&self, torrent: &Torrent, meta: &Meta) -> Result<()> {
+        let mut busy = HashSet::new();
+        for entry in self.queue.entries() {
+            let t = entry.torrent();
+            if t.original.is_some() {
+                files::mark_busy(&mut busy, t, None)?;
+            }
+        }
+        if !busy.is_empty() {
+            let root = files::output(torrent)?;
+            for file in &meta.files {
+                if files::selected(&torrent.files, file.id) {
+                    ensure!(
+                        files::available(&root.join(&file.name), &busy)?,
+                        "Путь занят исходной раздачей"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn original_context(&self) -> Result<OriginalContext> {
+        self.allow_original()?;
+        let mut busy = HashSet::new();
+        for entry in self.queue.entries() {
+            let t = entry.torrent();
+            files::mark_busy(&mut busy, t, self.meta.get(&t.key).map(Arc::as_ref))?;
+        }
+        Ok(OriginalContext {
+            cache: self.cache.clone(),
+            busy,
+        })
+    }
+
+    /// A local check by itself is never permission to announce. Consume this
+    /// particular result, recheck conflicts and persist the original mode in
+    /// the same transaction as the new entry. The worker rehashes on startup.
+    pub async fn seed_original(&mut self, checked: CheckedOriginal) -> Result<()> {
+        self.drain().await?;
+        let CheckedOriginal { preview, plan } = checked;
+        self.ensure_new(&preview)?;
+        let context = self.original_context()?;
+        self.backend.validate(
+            &preview.meta,
+            &preview.bytes,
+            crate::metainfo::Admission::New,
+        )?;
+        let key = preview.meta.key.clone();
+        let torrent = plan.torrent();
+        ensure!(
+            torrent.key == key && torrent.original.is_some() && torrent.files.is_empty(),
+            "Проверьте исходные файлы повторно"
+        );
+        let mut guard = plan.reserve(&preview, &context.cache, &context.busy)?;
+        self.checkpoints.take(&key);
+        let effects = self.queue.apply(now(), Input::Add(torrent.clone()))?;
+        guard.committed = true;
+        self.invalidate_lookups();
+        self.meta.insert(key, preview.meta);
+        self.effects(effects).await?;
+        self.drain().await
+    }
+}

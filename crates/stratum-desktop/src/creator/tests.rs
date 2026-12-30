@@ -92,6 +92,7 @@ pub(crate) fn exercise(app: &App) -> Result<()> {
     assert!(meta.info.check_piece(0, b"test"));
     assert_eq!(meta.trackers.len(), 1);
     capture(app, "create-saved")?;
+    seed_dialog(app, &state, home.path())?;
     app.invoke_cancel();
     assert_eq!(app.get_modal(), 0);
     assert!(app.get_create_tracker().is_empty());
@@ -112,5 +113,92 @@ pub(crate) fn exercise(app: &App) -> Result<()> {
     wait(app);
     assert_eq!(app.get_modal(), 0);
     assert!(!app.get_create_busy());
+    Ok(())
+}
+
+fn next_command(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::service::Command>,
+) -> crate::service::Command {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(command) = rx.try_recv() {
+            return command;
+        }
+        assert!(std::time::Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn seed_dialog(app: &App, state: &Rc<RefCell<Dialog>>, home: &std::path::Path) -> Result<()> {
+    use crate::service::Command;
+    use shardis::engine::Engine;
+    use stratum_core::Queue;
+
+    let profile = home.join("profile");
+    std::fs::create_dir(&profile)?;
+    let db = Queue::open(profile.join("queue.sqlite"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let engine = runtime.block_on(Engine::open(db, &profile))?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    state.borrow_mut().channel = Some(tx);
+
+    click(app, 486., 535.);
+    assert_eq!(app.get_modal(), original::MODAL);
+    assert!(!app.get_origin_path().is_empty());
+    assert!(!app.get_origin_ready());
+    assert!(rx.try_recv().is_err());
+    capture(app, "original-unchecked")?;
+    app.invoke_creator("seed".into());
+    assert!(rx.try_recv().is_err());
+    app.invoke_creator("check".into());
+    let Command::OriginalContext(reply) = next_command(&mut rx) else {
+        panic!("unexpected registration before approval");
+    };
+    assert!(reply.send(engine.original_context()).is_ok());
+    wait(app);
+    assert!(app.get_origin_ready(), "{}", app.get_create_error());
+    capture(app, "original-checked")?;
+    assert!(rx.try_recv().is_err());
+    assert!(engine.queue.entries().is_empty());
+
+    // Changing the source consumes the previous proof. Neither a stale
+    // button event nor closing the dialog may send a register command.
+    state.borrow_mut().choose_original(app, home.to_owned())?;
+    assert!(!app.get_origin_ready());
+    app.invoke_creator("seed".into());
+    assert!(rx.try_recv().is_err());
+    assert!(!app.get_create_error().is_empty());
+    capture(app, "original-changed")?;
+    state
+        .borrow_mut()
+        .choose_original(app, home.join("Исходники"))?;
+    app.invoke_creator("check".into());
+    let Command::OriginalContext(reply) = next_command(&mut rx) else {
+        panic!("expected a second local check");
+    };
+    assert!(reply.send(engine.original_context()).is_ok());
+    wait(app);
+    assert!(app.get_origin_ready());
+    capture(app, "original-confirm")?;
+    click(app, 700., 535.);
+    assert!(app.get_origin_committing());
+    let Command::SeedOriginal(checked, reply) = next_command(&mut rx) else {
+        panic!("missing one-time consent");
+    };
+    assert_eq!(checked.key().len(), 40);
+    app.invoke_creator("seed".into());
+    app.invoke_cancel();
+    assert_eq!(app.get_modal(), original::MODAL);
+    assert!(rx.try_recv().is_err());
+    // The real service is covered by engine::tests::original. This view
+    // test only acknowledges its message, without creating a network task.
+    assert!(reply.send(Ok(())).is_ok());
+    wait(app);
+    assert_eq!(app.get_modal(), 0);
+    assert!(!app.get_origin_ready());
+    assert!(app.get_origin_path().is_empty());
+    assert!(rx.try_recv().is_err());
     Ok(())
 }

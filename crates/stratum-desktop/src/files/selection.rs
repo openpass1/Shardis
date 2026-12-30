@@ -16,6 +16,7 @@ impl Selection {
         cache: &Path,
         busy: &HashSet<String>,
     ) -> Result<Self> {
+        super::writable(t)?;
         validate_files(meta, &mut ids)?;
         if ids.len() == meta.files.len() {
             ids.clear();
@@ -37,7 +38,7 @@ impl Selection {
                 "Нельзя загружать файлы в папку профиля"
             );
             ensure!(
-                !busy.contains(&name),
+                super::available(&path, busy)?,
                 "Этот файл уже принадлежит другой раздаче — {}",
                 f.name
             );
@@ -58,6 +59,7 @@ impl Selection {
     /// The caller has stopped the previous run. Reload the write journal now,
     /// after all modification records for the old selection are final.
     pub fn reserve(&self, t: &Torrent, meta: &Meta, bytes: &[u8]) -> Result<Reservations> {
+        super::writable(t)?;
         let root = output(t)?;
         let mut ownership = Ownership::load(t)?;
         let mut guard = Reservations::default();

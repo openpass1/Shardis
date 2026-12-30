@@ -249,7 +249,12 @@ impl<'a> Uploader<'a> {
         } else {
             // Fixed seeds can reopen different files on each connection.
             // Their private checked copy is never visible to another peer.
-            let hit = cache.is_cached(index);
+            let allowed = self
+                .network
+                .monitor
+                .as_ref()
+                .is_none_or(|monitor| monitor.allow_connection_cache());
+            let hit = allowed && cache.is_cached(index);
             (cache, hit, false)
         };
         if !hit {

@@ -14,7 +14,10 @@ pub(crate) struct State {
 
 impl Entry {
     fn eligible(&self) -> bool {
-        !self.forced && !self.job.complete && self.job.intent == Intent::Enabled
+        !self.is_original()
+            && !self.forced
+            && !self.job.complete
+            && self.job.intent == Intent::Enabled
     }
 
     fn due(&self, now: u64, smart: bool) -> bool {
@@ -30,6 +33,22 @@ impl State {
             .ok_or(Error::NotFound)
     }
 
+    fn ordinary(&mut self, key: &str) -> Result<&mut Entry, Error> {
+        let i = self.index(key)?;
+        let entry = &mut self.entries[i];
+        if entry.is_original() {
+            return Err(Error::Invalid("read-only originals cannot be modified"));
+        }
+        Ok(entry)
+    }
+
+    fn allow_original(&self) -> Result<(), Error> {
+        if !self.settings.can_seed_originals() {
+            return Err(Error::Invalid("originals require Shardis seeding"));
+        }
+        Ok(())
+    }
+
     fn limit(&self) -> usize {
         self.settings
             .max_downloads
@@ -39,7 +58,10 @@ impl State {
     pub fn progress(&self, id: RunId, downloaded: u64, now: u64) -> Option<(usize, Entry)> {
         let i = self.entries.iter().position(|e| e.run_id() == Some(id))?;
         let current = &self.entries[i];
-        if current.job.complete || downloaded <= current.transfer_downloaded() {
+        if current.is_original()
+            || current.job.complete
+            || downloaded <= current.transfer_downloaded()
+        {
             return None;
         }
         let mut next = current.clone();
@@ -56,6 +78,9 @@ impl State {
                 parent,
                 subfolder,
             } => {
+                if torrent.original.is_some() {
+                    return Err(Error::Invalid("originals require an explicit add"));
+                }
                 self.settings.default_directory = Some(parent);
                 self.settings.create_subfolder = Some(subfolder);
                 self.settings.validate()?;
@@ -65,6 +90,10 @@ impl State {
                 torrent.validate()?;
                 if self.index(&torrent.key).is_ok() {
                     return Err(Error::Duplicate);
+                }
+                let original = torrent.original.is_some();
+                if original {
+                    self.allow_original()?;
                 }
                 if torrent.directory.is_none() {
                     torrent
@@ -80,7 +109,7 @@ impl State {
                         repair_file: None,
                         repair_downloaded: None,
                         complete: false,
-                        intent: if self.settings.auto_start {
+                        intent: if original || self.settings.auto_start {
                             Intent::Enabled
                         } else {
                             Intent::Stopped
@@ -95,8 +124,7 @@ impl State {
                 mut files,
                 released,
             } => {
-                let i = self.index(&key)?;
-                let entry = &mut self.entries[i];
+                let entry = self.ordinary(&key)?;
                 if entry.run_id() != released || entry.run.is_some_and(|run| run.stopping) {
                     return Err(Error::Busy);
                 }
@@ -138,8 +166,7 @@ impl State {
                 problem,
                 seed,
             } => {
-                let i = self.index(&key)?;
-                let entry = &mut self.entries[i];
+                let entry = self.ordinary(&key)?;
                 if entry.run.is_some() {
                     return Err(Error::Busy);
                 }
@@ -154,8 +181,7 @@ impl State {
                 };
             }
             Input::CheckFailed { key, reason } => {
-                let i = self.index(&key)?;
-                let entry = &mut self.entries[i];
+                let entry = self.ordinary(&key)?;
                 if entry.run.is_some() {
                     return Err(Error::Busy);
                 }
@@ -163,8 +189,7 @@ impl State {
                 entry.job.intent = Intent::Failed(reason);
             }
             Input::Repair { key, file } => {
-                let i = self.index(&key)?;
-                let entry = &mut self.entries[i];
+                let entry = self.ordinary(&key)?;
                 if entry.run.is_some() {
                     return Err(Error::Busy);
                 }
@@ -186,8 +211,7 @@ impl State {
                 self.entries[i].job.intent = Intent::Stopped;
             }
             Input::SetForced { key, enabled } => {
-                let i = self.index(&key)?;
-                let entry = &mut self.entries[i];
+                let entry = self.ordinary(&key)?;
                 // A context menu can outlive a completion or an explicit
                 // stop request. Never revive a draining run or a seed.
                 if entry.job.complete || entry.run.is_some_and(|run| run.stopping) {
@@ -200,6 +224,9 @@ impl State {
             }
             Input::Resume(key) => {
                 let i = self.index(&key)?;
+                if self.entries[i].is_original() {
+                    self.allow_original()?;
+                }
                 if self.entries[i].job.intent != Intent::Enabled {
                     let mut entry = self.entries.remove(i);
                     entry.job.intent = Intent::Enabled;
@@ -235,6 +262,7 @@ impl State {
                 let Some(entry) = self.entries.iter_mut().find(|e| e.run_id() == Some(id)) else {
                     return Ok(vec![]); // Old run or duplicate acknowledgement.
                 };
+                let original = entry.is_original();
                 let run = entry.run.as_mut().expect("matched an existing run");
                 // A final checkpoint is valid only for a real termination.
                 // A seed's counter was committed by the completion report.
@@ -254,7 +282,21 @@ impl State {
                     report
                 };
                 match report {
-                    Report::Checking if !run.stopping => run.idle_since = Duration::from_secs(now),
+                    Report::Checking if !run.stopping => {
+                        if original {
+                            entry.job.clear_verification();
+                        }
+                        run.idle_since = Duration::from_secs(now);
+                    }
+                    Report::VerifiedIncomplete { .. } | Report::Completed { downloaded: 0 }
+                        if original && !run.stopping =>
+                    {
+                        // This worker is still alive. Reconcile requests its
+                        // release without ever switching to download mode.
+                        let reason = "Исходные файлы раздачи не прошли проверку";
+                        entry.job.intent = Intent::Failed(reason.into());
+                    }
+                    Report::Completed { .. } if original && run.stopping => return Ok(vec![]),
                     Report::VerifiedIncomplete { downloaded } if !run.stopping => {
                         entry.job.complete = false;
                         *entry.job.transfer_counter() = downloaded;
@@ -338,7 +380,7 @@ impl State {
             || self
                 .entries
                 .iter()
-                .any(|e| e.run.is_some_and(|r| r.stopping))
+                .any(|e| !e.is_original() && e.run.is_some_and(|r| r.stopping))
         {
             return;
         }
@@ -365,11 +407,21 @@ impl State {
         let mut remaining = self.limit();
         let mut stopping_download = false;
         for (index, entry) in self.entries.iter_mut().enumerate() {
+            let original = entry.is_original();
+            if original {
+                if !self.settings.can_seed_originals() && entry.job.intent == Intent::Enabled {
+                    // Restoring the previous settings must not grant fresh consent.
+                    entry.job.intent = Intent::Stopped;
+                }
+                if entry.run.is_none() || entry.job.intent != Intent::Enabled {
+                    entry.job.clear_verification();
+                }
+            }
             // Stop, failure and completion all end the exception, including
             // transitions that leave a worker draining or switch to seeding.
             entry.forced &= entry.job.intent == Intent::Enabled && !entry.job.complete;
             let wanted = match entry.job.intent {
-                Intent::Enabled if entry.job.complete => Some(Transfer::Seed),
+                Intent::Enabled if original || entry.job.complete => Some(Transfer::Seed),
                 Intent::Enabled if entry.forced => Some(Transfer::Download),
                 Intent::Enabled if remaining > 0 => {
                     remaining -= 1;

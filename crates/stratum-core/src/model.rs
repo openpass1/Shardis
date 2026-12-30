@@ -160,6 +160,10 @@ fn blank(value: &str) -> bool {
 }
 
 impl Settings {
+    pub(crate) fn can_seed_originals(&self) -> bool {
+        self.engine == EngineKind::Shardis && self.seed_after_completion
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Error> {
         if matches!(self.upload, UploadLimit::Mbps(n) if n.get() > UploadLimit::MAX_MBPS) {
             return Err(Error::Invalid("upload rate exceeds the engine limit"));
@@ -171,14 +175,98 @@ impl Settings {
     }
 }
 
-/// Opaque inputs for the future adapter. The caller supplies a canonical key
-/// (e.g. info hash). An empty file list selects all files.
+/// The local files in torrent order, relative to the read-only source
+/// directory, and SHA-256 of the entire cached torrent document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginalSource {
+    pub files: Vec<String>,
+    pub digest: String,
+    pub manifest_digest: String,
+}
+
+const ORIGINAL_SUFFIX: &str = ".original.torrent";
+
+impl OriginalSource {
+    fn validate(&self, torrent: &Torrent, name: &str) -> Result<(), Error> {
+        fn hex(s: &str, len: usize) -> bool {
+            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+
+        let bad = || Error::Invalid("invalid read-only original source");
+        let stem = name.strip_suffix(ORIGINAL_SUFFIX).ok_or_else(bad)?;
+        let mut fields = stem.split('.');
+        if torrent.directory.is_none()
+            || !torrent.files.is_empty()
+            || !hex(&torrent.key, 40)
+            || !hex(&self.digest, 64)
+            || !hex(&self.manifest_digest, 64)
+            || fields.next() != Some(torrent.key.as_str())
+            || fields.next() != Some(self.digest.as_str())
+        {
+            return Err(bad());
+        }
+        if let Some(suffix) = fields.next() {
+            let index = suffix.parse::<u16>().map_err(|_| bad())?;
+            if index == 0 || index.to_string() != suffix || fields.next().is_some() {
+                return Err(bad());
+            }
+        }
+
+        // Even flat v1 entries cost at least six of the 65,536 bencode
+        // values per file. The adapter verifies the actual metadata and
+        // filesystem identities before opening any source for reading.
+        if !(1..=10_920).contains(&self.files.len()) {
+            return Err(bad());
+        }
+        let mut paths = Vec::with_capacity(self.files.len());
+        for path in &self.files {
+            let mut parts = Vec::new();
+            for part in path.split('/') {
+                if parts.len() >= 100
+                    || part.is_empty()
+                    || part.ends_with(['.', ' '])
+                    || part.encode_utf16().count() > 255
+                    || part
+                        .chars()
+                        .any(|c| c.is_control() || r#"<>:"\|?*"#.contains(c))
+                {
+                    return Err(bad());
+                }
+                let upper = part.to_uppercase();
+                let stem = upper.split('.').next().unwrap_or_default().trim_end();
+                let devices = ["AUX", "NUL", "CON", "PRN", "CONIN$", "CONOUT$"];
+                if devices.contains(&stem)
+                    || ["COM", "LPT"].iter().any(|prefix| {
+                        stem.strip_prefix(prefix).is_some_and(|s| {
+                            s.chars().count() == 1 && "0123456789¹²³".contains(s)
+                        })
+                    })
+                {
+                    return Err(bad());
+                }
+                parts.push(upper);
+            }
+            paths.push(parts);
+        }
+        paths.sort_unstable();
+        if paths.windows(2).any(|p| p[1].starts_with(&p[0])) {
+            return Err(bad());
+        }
+        Ok(())
+    }
+}
+
+/// The adapter supplies a canonical key (e.g. info hash). An empty file
+/// list selects all files. Originals always use the full read-only layout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Torrent {
     pub key: String,
     pub source: String,
     pub directory: Option<String>,
     pub files: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<OriginalSource>,
 }
 
 impl Torrent {
@@ -188,6 +276,7 @@ impl Torrent {
             source: source.into(),
             directory: None,
             files: vec![],
+            original: None,
         }
     }
 
@@ -196,6 +285,12 @@ impl Torrent {
             return Err(Error::Invalid(
                 "missing or invalid key, source or directory",
             ));
+        }
+        let name = self.source.rsplit(['/', '\\']).next().unwrap_or_default();
+        if let Some(original) = &self.original {
+            original.validate(self, name)?;
+        } else if name.to_ascii_lowercase().ends_with(ORIGINAL_SUFFIX) {
+            return Err(Error::Invalid("missing read-only original source"));
         }
         Ok(())
     }
@@ -227,6 +322,11 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    pub(crate) fn clear_verification(&mut self) {
+        self.downloaded = 0;
+        self.complete = false;
+    }
+
     pub fn transfer_counter(&mut self) -> &mut u64 {
         self.repair_downloaded
             .as_mut()
@@ -278,6 +378,10 @@ pub enum Status<'a> {
 }
 
 impl Entry {
+    pub(crate) fn is_original(&self) -> bool {
+        self.torrent().original.is_some()
+    }
+
     pub fn torrent(&self) -> &Torrent {
         &self.job.torrent
     }
@@ -301,6 +405,8 @@ impl Entry {
         self.job.repair_file
     }
 
+    /// An original starts in seed mode but remains incomplete until its
+    /// current run verifies every file. Status alone cannot authorize upload.
     pub fn complete(&self) -> bool {
         self.job.complete
     }
@@ -339,6 +445,7 @@ pub enum Direction {
 
 #[derive(Clone, Debug)]
 pub enum Input {
+    /// For an original this is explicit consent to verify and seed in Shardis.
     Add(Torrent),
     AddAt {
         torrent: Torrent,
