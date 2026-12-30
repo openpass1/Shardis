@@ -28,6 +28,8 @@ PHASES = (
     "initial_start_ms", "initial_polls", "initial_tick_ms", "initial_queue_us", "initial_finish_us",
     "initial_peak_requests", "hello_ms", "first_request_ms", "all_request_ms", "send_span_ms",
     "tail_ms", "have_frames", "wall_ms",
+    "initial_usn_attempts", "initial_usn_valid", "initial_usn_us", "initial_usn_max_us",
+    "initial_sync_us", "usn_share_pct", "other_finish_us",
 )
 
 
@@ -151,6 +153,20 @@ def client(executable, root, idle_ms):
     }, begin, done
 
 
+def finish_breakdown(usage):
+    """Split each sample before aggregating. Calls with no valid USN are not timed."""
+    if usage.get("initial_usn_attempts") is None:
+        return dict(usn_share_pct=None, other_finish_us=None)
+    total = usage["initial_finish_us"]
+    usn = usage["initial_usn_us"]
+    if not (0 <= usage["initial_usn_valid"] <= usage["initial_usn_attempts"]
+            and 0 <= usage["initial_usn_max_us"] <= usn <= total
+            and 0 <= usage["initial_sync_us"] <= total - usn):
+        raise ValueError("inconsistent Windows file completion timers")
+    return dict(usn_share_pct=100 * usn / total if total else 0,
+                other_finish_us=total - usn - usage["initial_sync_us"])
+
+
 def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0):
     with tempfile.TemporaryDirectory(dir=work_dir, prefix="shardis-bench-") as temp:
         root = Path(temp).resolve()
@@ -160,6 +176,11 @@ def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0):
             usage, begin, done = client(executable, root, idle_ms)
         traffic = seed.verify(root / "files")
         clocks = seed.phases(begin, done)
+        if mode == "full":
+            span = clocks["first_request_ms"] + clocks["send_span_ms"] + clocks["tail_ms"]
+            if (not 0 <= clocks["hello_ms"] <= clocks["first_request_ms"] <= clocks["all_request_ms"]
+                    or abs(span - usage["wall_ms"]) > 0.001):
+                raise ValueError("inconsistent peer phase clocks")
     useful = jobs * mib * MIB
     if traffic["payload_bytes"] != useful + traffic["repeat_bytes"]:
         raise ValueError("inconsistent wire byte counts")
@@ -168,7 +189,7 @@ def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0):
     return {
         "jobs": jobs, "mode": mode, "engine": engine, "useful_bytes": useful,
         "goodput_mbps": useful * 8 / (1000 * usage["download_ms"]) if mode == "full" else None,
-        **traffic, **usage, **clocks,
+        **traffic, **usage, **clocks, **finish_breakdown(usage),
     }
 
 

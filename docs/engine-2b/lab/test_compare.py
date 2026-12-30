@@ -11,7 +11,10 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from compare import ENGINES, LT_BASELINE, main, paired_clients, probe_start, schedule, summarize, wait_signal
+from compare import (
+    ENGINES, LT_BASELINE, finish_breakdown, main, paired_clients,
+    probe_start, schedule, summarize, wait_signal,
+)
 
 
 class ComparisonTests(unittest.TestCase):
@@ -43,6 +46,18 @@ class ComparisonTests(unittest.TestCase):
         self.assertIsNone(one["goodput_mbps"])
         self.assertEqual((one["samples"], one["stop_ms"], one["repeat_bytes"]), (2, 5, 0))
         self.assertEqual(five["stop_ms"], 18)
+
+    def test_finish_breakdown_is_per_sample_and_distinguishes_unsupported_hosts(self):
+        self.assertIsNone(finish_breakdown({"initial_usn_attempts": None})["usn_share_pct"])
+        off = dict(initial_finish_us=0, initial_usn_attempts=0, initial_usn_valid=0,
+                   initial_usn_us=0, initial_usn_max_us=0, initial_sync_us=0)
+        self.assertEqual(finish_breakdown(off), {"usn_share_pct": 0, "other_finish_us": 0})
+        sample = dict(initial_finish_us=1000, initial_usn_attempts=5, initial_usn_valid=4,
+                      initial_usn_us=875, initial_usn_max_us=310, initial_sync_us=90)
+        self.assertEqual(finish_breakdown(sample), {"usn_share_pct": 87.5, "other_finish_us": 35})
+        for key, n in (("initial_usn_valid", 6), ("initial_usn_max_us", 900), ("initial_sync_us", 126)):
+            with self.assertRaisesRegex(ValueError, "inconsistent Windows"):
+                finish_breakdown({**sample, key: n})
 
     def test_delayed_starts_have_their_own_balanced_table(self):
         def fake_measure(binary, _, jobs, mode, engine, mib, idle_ms):

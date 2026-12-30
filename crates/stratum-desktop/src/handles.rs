@@ -355,6 +355,26 @@ pub(crate) fn revision(file: &File) -> Option<i128> {
     (usn > 0).then_some(i128::from(usn))
 }
 
+// The comparison runs one case per test process. No file names or USNs
+// enter its report. These counters do not exist in client builds.
+#[cfg(all(windows, test, feature = "engine-lab"))]
+pub(crate) mod close_probe {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static VALID: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SYNC_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn completed(start: std::time::Instant) {
+        let us = start.elapsed().as_micros() as u64;
+        VALID.fetch_add(1, Relaxed);
+        TOTAL_US.fetch_add(us, Relaxed);
+        LONGEST_US.fetch_max(us, Relaxed);
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub(crate) fn close_revision(file: &File) -> Option<i128> {
@@ -368,6 +388,11 @@ pub(crate) fn close_revision(file: &File) -> Option<i128> {
     // other writers. An intervening editor will have a different USN.
     let mut usn = 0i64;
     let mut received = 0;
+    #[cfg(all(test, feature = "engine-lab"))]
+    let start = {
+        close_probe::ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::time::Instant::now()
+    };
     // SAFETY: this synchronous request accepts no input and returns one
     // signed 64-bit USN. Both output locations outlive the call.
     let ok = unsafe {
@@ -382,7 +407,13 @@ pub(crate) fn close_revision(file: &File) -> Option<i128> {
             null_mut(),
         )
     };
-    (ok != 0 && received as usize == size_of::<i64>() && usn > 0).then_some(i128::from(usn))
+    let valid = ok != 0 && received as usize == size_of::<i64>() && usn > 0;
+    // Do not call into the OS on failure before the caller reads LastError.
+    #[cfg(all(test, feature = "engine-lab"))]
+    if valid {
+        close_probe::completed(start);
+    }
+    valid.then_some(i128::from(usn))
 }
 
 #[test]

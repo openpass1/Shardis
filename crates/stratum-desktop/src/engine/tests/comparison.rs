@@ -42,6 +42,11 @@ struct Times {
     initial_queue_us: u128,
     initial_finish_us: u128,
     initial_peak_requests: Option<u32>,
+    initial_usn_attempts: Option<u64>,
+    initial_usn_valid: Option<u64>,
+    initial_usn_us: Option<u64>,
+    initial_usn_max_us: Option<u64>,
+    initial_sync_us: Option<u64>,
     stop_ms: Option<f64>,
     release_checked_ms: Option<f64>,
     resume_first_ms: Option<f64>,
@@ -209,9 +214,32 @@ async fn run_case(engine: &mut Engine, root: &Path, case: &Case) -> Result<Times
         ..Times::default()
     };
     let pause = case.mode != Mode::Full;
+    #[cfg(windows)]
+    {
+        use crate::handles::close_probe as probe;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        probe::ATTEMPTS.store(0, Relaxed);
+        probe::VALID.store(0, Relaxed);
+        probe::TOTAL_US.store(0, Relaxed);
+        probe::LONGEST_US.store(0, Relaxed);
+        probe::SYNC_US.store(0, Relaxed);
+    }
     let begin = start(engine, &keys).await?;
     times.initial_start_ms = elapsed(begin);
     transfer(engine, begin, size, pause, false, &mut times).await?;
+    #[cfg(windows)]
+    {
+        use crate::handles::close_probe as probe;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Snapshot before Stop can write a separate close record.
+        times.initial_usn_attempts = Some(probe::ATTEMPTS.load(Relaxed));
+        times.initial_usn_valid = Some(probe::VALID.load(Relaxed));
+        times.initial_usn_us = Some(probe::TOTAL_US.load(Relaxed));
+        times.initial_usn_max_us = Some(probe::LONGEST_US.load(Relaxed));
+        times.initial_sync_us = Some(probe::SYNC_US.load(Relaxed));
+    }
     if pause {
         let stop = Instant::now();
         for key in &keys {
