@@ -126,6 +126,33 @@ jobs:
           path: ${{ runner.temp }}/engine-results/
           if-no-files-found: error
           retention-days: 30
+      - uses: actions/checkout@v6
+        with:
+          ref: 787696b48c8867d1d5cf75cef3e9b237f56805eb
+          path: target/desktop-control
+          persist-credentials: false
+      - name: Build the synchronous desktop control with the same libtorrent
+        working-directory: target/desktop-control
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          CARGO_TARGET_DIR: ${{ runner.temp }}/control-target
+        run: python -B docs/engine-2b/lab/compare.py --build-only "$env:RUNNER_TEMP/desktop-control.exe"
+      - name: Alternate synchronous and background finalization per adapter
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($adapter in 'Shardis', 'Rqbit') {
+            python -B docs/engine-2b/lab/compare.py --adapter $adapter --desktop-pair "$env:RUNNER_TEMP/desktop-control.exe" "$env:RUNNER_TEMP/lt21.exe" `
+              --output "$env:RUNNER_TEMP/finish-results/$adapter" --mib 32 --repeats 4 --storage github-hosted-windows
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-finish-Windows-x64
+          path: ${{ runner.temp }}/finish-results/
+          if-no-files-found: error
+          retention-days: 30
       - name: Verify continued service through repairs, session restarts and faulty peers
         id: soak
         timeout-minutes: 9

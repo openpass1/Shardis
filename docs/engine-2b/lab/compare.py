@@ -54,13 +54,17 @@ def paired_clients(baseline, candidate, manifest):
     if version == LT_BASELINE:
         raise ValueError("the candidate manifest still names the baseline")
     clients = {LT_BASELINE: baseline.resolve(strict=True), version: candidate.resolve(strict=True)}
+    return clients, executable_hashes(clients)
+
+
+def executable_hashes(clients):
     digests = {}
     for label, path in clients.items():
         with path.open("rb") as binary:
             digests[label] = hashlib.file_digest(binary, "sha256").hexdigest()
     if len(set(digests.values())) != 2:
         raise ValueError("baseline and candidate binaries are identical")
-    return clients, digests
+    return digests
 
 
 def conditions(args):
@@ -249,15 +253,22 @@ def main(argv=None):
     action.add_argument("--build-only", type=Path, help="save a release test executable and exit")
     parser.add_argument("--lt-baseline", type=Path, help="release test executable linked to libtorrent 2.0.16")
     parser.add_argument("--lt-candidate", type=Path, help="release test executable linked to the Windows port")
+    parser.add_argument("--desktop-pair", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="compare two releases with a fixed adapter")
+    parser.add_argument("--adapter", choices=ENGINES)
     parser.add_argument("--mib", type=int, default=32, choices=range(1, 52), metavar="1..51")
     parser.add_argument("--repeats", type=int, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--work-dir", type=Path, help="existing directory on the volume to test")
     parser.add_argument("--storage", default="unknown", help="label only; no device detection")
     parser.add_argument("--start-probe", action="store_true", help="also measure delayed starts of one job")
     args = parser.parse_args(argv)
-    paired = args.lt_baseline is not None
-    if paired != (args.lt_candidate is not None) or (paired and args.build_only):
+    lt_pair = args.lt_baseline is not None
+    if lt_pair != (args.lt_candidate is not None) or (lt_pair and args.build_only):
         parser.error("use --lt-baseline and --lt-candidate together with --output")
+    desktop = args.desktop_pair is not None
+    if desktop != (args.adapter is not None) or (desktop and (lt_pair or args.build_only)):
+        parser.error("use --desktop-pair and --adapter together with --output only")
+    paired = lt_pair or desktop
     if args.start_probe and (paired or args.build_only):
         parser.error("--start-probe requires a three-engine comparison")
     if args.build_only:
@@ -272,11 +283,17 @@ def main(argv=None):
     info = conditions(args)
     info["start_probe"] = args.start_probe
     if paired:
+        info["order"] = "alternating A/B and B/A, baseline first in odd trials"
+    if desktop:
+        clients = dict(zip(("before", "after"), args.desktop_pair, strict=True))
+        clients = {key: path.resolve(strict=True) for key, path in clients.items()}
+        info["adapter"] = args.adapter
+        info["desktop_executable_sha256"] = executable_hashes(clients)
+    elif lt_pair:
         clients, digests = paired_clients(
             args.lt_baseline, args.lt_candidate, ROOT / "native/ports/libtorrent/vcpkg.json"
         )
         info["libtorrent_executable_sha256"] = digests
-        info["order"] = "alternating A/B and B/A, baseline first in odd trials"
     else:
         executable = build()
         clients = dict.fromkeys(ENGINES, executable)
@@ -290,9 +307,14 @@ def main(argv=None):
     with (args.output / "raw.csv").open("x", newline="", encoding="utf-8") as raw:
         for index, (trial, jobs, mode, label) in enumerate(schedule(args.repeats, tuple(clients)), 1):
             print(f"Case {index}, trial {trial}, {jobs} job(s), {mode}, {label}", flush=True)
-            engine = "Libtorrent" if paired else label
+            engine = args.adapter or ("Libtorrent" if lt_pair else label)
             metrics = measure(clients[label], args.work_dir, jobs, mode, engine, args.mib)
-            if paired:
+            if desktop:
+                if rows and metrics["libtorrent_version"] != rows[0]["libtorrent_version"]:
+                    raise ValueError("use the same native dependency in both desktop builds")
+                metrics["engine"] = f"{engine} {label}"
+                metrics.setdefault("initial_finish_worker_us", None)
+            elif lt_pair:
                 actual = metrics.get("libtorrent_version")
                 if actual != label:
                     raise ValueError(f"libtorrent reported {actual!r}, expected {label}")

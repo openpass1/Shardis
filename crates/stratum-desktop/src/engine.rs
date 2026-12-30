@@ -825,6 +825,16 @@ impl Engine {
             let Some(completed) = active.poll_finish(&mut self.measuring) else {
                 continue;
             };
+            // A cancelled Stop may be resumed by a tick. Preserve the
+            // release barrier even if the worker has since succeeded.
+            if entry.status() == Status::Stopping {
+                if !matches!(completed, Ok(None)) {
+                    active.latest = None;
+                }
+                self.end_run(run, None).await?;
+                self.drain().await?;
+                continue;
+            }
             // Resample after a successful pass. A transfer can fail or
             // complete more files while the disk worker holds its snapshot.
             let stats = completed.and_then(|previous| {
@@ -884,7 +894,6 @@ impl Engine {
                 continue;
             }
             let report = match stats.phase {
-                _ if entry.status() == Status::Stopping => Report::Stopped,
                 Phase::Checking => Report::Checking,
                 Phase::Ready if entry.complete() && !stats.finished => {
                     Report::VerifiedIncomplete { downloaded }
@@ -909,7 +918,6 @@ impl Engine {
                 Phase::Live => continue,
             };
             match report {
-                Report::Stopped => self.end_run(run, None).await?,
                 Report::Failed(error) => self.end_run(run, Some(error)).await?,
                 other => self.pending.push_back(Input::Report(run, other)),
             }

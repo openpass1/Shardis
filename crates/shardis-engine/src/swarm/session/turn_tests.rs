@@ -673,3 +673,102 @@ async fn full_torrent_window_does_not_reserve_or_overrun_the_shared_receive_pool
     assert!(!pair.session.picker.has_requests());
     assert_eq!(host.memory.blocks.available_permits(), 256);
 }
+
+#[tokio::test]
+async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
+    use crate::picker::MAX_REQUESTS;
+
+    fn answer(pair: &mut Pair<'_>, block: Block, now: u64) {
+        let picker = &mut pair.session.picker;
+        let (ticket, cancel) = picker.accept_at(0, block, Some(now)).unwrap();
+        assert_eq!(cancel, None);
+        let piece = picker.piece_mut(block.index);
+        if let Some(check) = piece.written(ticket) {
+            assert!(piece.checked(check, true));
+        }
+    }
+
+    // Poll each lock acquisition to register its FIFO position. No timer
+    // or scheduling race determines when the next block may be charged.
+    async fn poll_once(turn: &mut Turn) -> bool {
+        tokio::task::yield_now().await;
+        tokio::select! {
+            biased;
+            _ = turn.ready() => true,
+            _ = std::future::ready(()) => false,
+        }
+    }
+
+    let mut inputs = [(); 5].map(|_| ([false; 64], SwarmStats::default()));
+    let mut jobs: Vec<_> = inputs
+        .iter_mut()
+        .map(|(have, stats)| {
+            let mut pair = Pair::with_blocks(have, stats, 256);
+            pair.choke(1);
+            pair.session.network.monitor = None;
+            (pair, std::collections::VecDeque::new())
+        })
+        .collect();
+
+    // One fast seed per torrent. Refill after every reply at 100 ms RTT.
+    let mut now = 0;
+    for _ in 0..8192 {
+        for (pair, pending) in &mut jobs {
+            pair.session.assign(now, 25_000, &mut pair.turn);
+            while let Ok(Command::Request(block)) = pair.wires[0].try_recv() {
+                pending.push_back((block, now + 100));
+            }
+        }
+        if jobs.iter().all(|(_, q)| q.len() == MAX_REQUESTS) {
+            break;
+        }
+        now = jobs[0].1.front().unwrap().1;
+        for (pair, pending) in &mut jobs {
+            let (block, due) = pending.pop_front().unwrap();
+            assert_eq!(due, now);
+            answer(pair, block, now);
+        }
+    }
+
+    // Switch all five to the same closed gate. Two previously granted
+    // responses still count, but neither vacancy can be filled for free.
+    let gate = Arc::<Gate>::default();
+    for (i, (pair, pending)) in jobs.iter_mut().enumerate() {
+        assert_eq!(pending.len(), MAX_REQUESTS);
+        pair.gate = gate.clone();
+        pair.session.network.monitor = Some(gate.clone());
+        for (block, due) in pending.drain(..2) {
+            now = due;
+            answer(pair, block, now);
+        }
+        pair.session.assign(now, 25_000, &mut pair.turn);
+        assert!(pair.turn.waiting() && pair.wires[0].is_empty());
+        assert_eq!(pair.session.picker.in_flight(0), MAX_REQUESTS - 2);
+        if i != 0 {
+            assert!(!poll_once(&mut pair.turn).await);
+        }
+    }
+
+    // Each winner immediately retries, behind all four older waiters.
+    for round in 0..2 {
+        for (i, (pair, pending)) in jobs.iter_mut().enumerate() {
+            if round + i != 0 {
+                assert!(poll_once(&mut pair.turn).await);
+            }
+            pending.push_back((pair.grant(now, 0), now + 100));
+            assert!(!gate.available.load(Ordering::Relaxed));
+            assert_eq!(pair.session.picker.in_flight(0), MAX_REQUESTS - 1 + round);
+            assert_eq!(pair.turn.waiting(), round == 0);
+            if round == 0 {
+                assert!(!poll_once(&mut pair.turn).await);
+            }
+        }
+    }
+    for (mut pair, pending) in jobs {
+        for (block, due) in pending {
+            answer(&mut pair, block, due);
+        }
+        assert!(!pair.session.picker.has_requests());
+        assert_eq!(pair.session.stats.peak_requests, MAX_REQUESTS);
+    }
+}
