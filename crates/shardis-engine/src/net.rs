@@ -190,14 +190,47 @@ impl Policy {
         if self.private.is_none() {
             return writer.write_all(bytes).await;
         }
-        // Check after every wait, including a partial handshake or a full
-        // socket buffer. Never hold a monitor lock across socket I/O.
-        let mut write = std::pin::pin!(writer.write_all(bytes));
-        std::future::poll_fn(|cx| {
-            self.network.check_peer(self.private, self.addr)?;
-            write.as_mut().poll(cx)
-        })
-        .await
+        // write_all can issue several short writes in a single poll. Check
+        // authorization before every attempt, even without a Pending in between.
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let written = std::future::poll_fn(|cx| {
+                self.network.check_peer(self.private, self.addr)?;
+                std::pin::Pin::new(&mut *writer).poll_write(cx, rest)
+            })
+            .await;
+            match written {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn reply_packet(
+        &self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        packet: Packet,
+    ) -> io::Result<()> {
+        timeout(IDLE, self.write(writer, &packet.bytes)).await??;
+        if packet.credit > 0
+            && let Some(monitor) = &self.network.monitor
+        {
+            monitor.uploaded(self.addr, packet.credit);
+        }
+        Ok(())
+    }
+}
+
+async fn until_closed(
+    events: &Events,
+    operation: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    tokio::select! {
+        _ = events.closed() => Ok(()),
+        result = operation => result,
     }
 }
 
@@ -225,24 +258,25 @@ pub(super) fn spawn_with(
     policy.duplex = duplex;
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
-        let result = tokio::select! {
-            _ = events.closed() => return,
-            result = async {
-                let connect = connect(&mut geometry, &policy);
-                let (socket, exchange) = timeout(IDLE, connect).await??;
-                let event = Event::Connected(geometry.protocol());
-                if events.send((id, event)).await.is_err() {
-                    return Ok(());
+        let connection = async {
+            let connect = connect(&mut geometry, &policy);
+            let (socket, exchange) = timeout(IDLE, connect).await??;
+            let event = Event::Connected(geometry.protocol());
+            if events.send((id, event)).await.is_err() {
+                return Ok(());
+            }
+            match socket {
+                Connection::Tcp(mut stream) => {
+                    let pair = stream.split();
+                    session(id, pair, geometry, &events, commands, exchange, policy).await
                 }
-                match socket {
-                    Connection::Tcp(mut stream) =>
-                        session(id, stream.split(), geometry, &events, commands, exchange, policy).await,
-                    Connection::Utp(stream, _guard) =>
-                        session(id, stream.split(), geometry, &events, commands, exchange, policy).await,
+                Connection::Utp(stream, _guard) => {
+                    let pair = stream.split();
+                    session(id, pair, geometry, &events, commands, exchange, policy).await
                 }
-            } => result,
+            }
         };
-        if let Err(error) = result {
+        if let Err(error) = until_closed(&events, connection).await {
             let _ = events.send((id, Event::Closed(error))).await;
         }
     });
@@ -472,10 +506,7 @@ async fn transmit(
                 }
             } => command,
             Some(packet) = replies.recv(), if policy.duplex.is_some() => {
-                timeout(IDLE, policy.write(&mut writer, &packet.bytes)).await??;
-                if packet.credit > 0 && let Some(monitor) = &policy.network.monitor {
-                    monitor.uploaded(policy.addr, packet.credit);
-                }
+                policy.reply_packet(&mut writer, packet).await?;
                 keepalive.reset();
                 continue;
             }
@@ -499,6 +530,14 @@ async fn transmit(
             Command::Request(b) => {
                 deferred = requests.ready(b, &geometry, &mut commands, policy)?;
                 timeout(IDLE, policy.write(&mut writer, requests.take())).await??;
+                // One ready upload may pass between request bursts. Never
+                // wait for one or jump ahead of a buffered control command.
+                if deferred.is_none()
+                    && policy.duplex.is_some()
+                    && let Ok(packet) = replies.try_recv()
+                {
+                    policy.reply_packet(&mut writer, packet).await?;
+                }
                 keepalive.reset();
                 continue;
             }

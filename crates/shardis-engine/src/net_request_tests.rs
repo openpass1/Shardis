@@ -37,6 +37,7 @@ struct Writer {
     bytes: Vec<u8>,
     partial: bool,
     waiting: bool,
+    limit: Option<usize>,
 }
 
 impl AsyncWrite for Writer {
@@ -50,7 +51,7 @@ impl AsyncWrite for Writer {
             return Poll::Pending;
         }
         let limit = if self.partial { 7 } else { usize::MAX };
-        let n = bytes.len().min(limit);
+        let n = bytes.len().min(limit).min(self.limit.unwrap_or(usize::MAX));
         self.waiting = self.partial;
         self.bytes.extend_from_slice(&bytes[..n]);
         self.writes.push(n);
@@ -201,6 +202,99 @@ async fn revocation_after_a_partial_write_stops_the_remaining_requests() -> io::
     .await?
 }
 
+#[tokio::test]
+async fn stop_interrupts_a_batch_blocked_after_one_byte() -> io::Result<()> {
+    let policy = Policy::new(&Network::default(), LOCAL.into(), None);
+    let geometry = Geometry::from(&torrent());
+    let (send, commands) = mpsc::channel(2);
+    send.try_send(Command::Request(block(0))).unwrap();
+    send.try_send(Command::Request(block(1))).unwrap();
+    let (writer, mut reader) = tokio::io::duplex(1);
+    let (_, replies) = mpsc::channel(1);
+    let (events, mut stop) = mpsc::channel(1);
+    let pump = transmit(writer, geometry, commands, None, &policy, replies);
+    let connection = super::super::until_closed(&events, pump);
+    timeout(WAIT, async {
+        let (result, stopped) = tokio::join!(connection, async {
+            assert_eq!(reader.read_u8().await?, codec::request(block(0))[0]);
+            // Do not drain the pipe. The remaining 33 bytes cannot fit.
+            stop.close();
+            Ok::<_, io::Error>(())
+        });
+        stopped?;
+        result?;
+        assert!(send.is_closed());
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).await?;
+        assert!(tail.len() <= 1);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_second_immediately_ready_write_requires_fresh_permission() {
+    use crate::network::{Monitor, Scope};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct Once(AtomicBool);
+    impl Monitor for Once {
+        fn allows_private_session(&self) -> bool {
+            true
+        }
+
+        fn allows_private_peer(&self, _: SocketAddr) -> bool {
+            self.0.swap(false, Ordering::AcqRel)
+        }
+    }
+
+    let network = Network {
+        monitor: Some(Arc::new(Once(AtomicBool::new(true)))),
+        ..Network::default()
+    };
+    let addr = (Ipv4Addr::LOCALHOST, 4242).into();
+    let policy = Policy::new(&network, addr, Some(Scope::Loopback));
+    let mut writer = Writer {
+        limit: Some(codec::REQUEST_SIZE),
+        ..Writer::default()
+    };
+    let both = [codec::request(block(0)), codec::request(block(1))].concat();
+    let error = policy.write(&mut writer, &both).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(writer.bytes, codec::request(block(0)));
+}
+
+#[tokio::test]
+async fn a_ready_upload_does_not_wait_for_the_entire_mailbox() -> io::Result<()> {
+    use super::super::{Duplex, Packet};
+
+    let mut policy = Policy::new(&Network::default(), LOCAL.into(), None);
+    let (duplex, _work) = Duplex::channel(Default::default(), 64, Default::default());
+    policy.duplex = Some(duplex);
+    let (send, commands) = mpsc::channel(64);
+    for i in 0..64 {
+        send.try_send(Command::Request(block(i))).unwrap();
+    }
+    drop(send);
+    let geometry = Geometry::from(&torrent());
+    let (ready, replies) = mpsc::channel(1);
+    let packet = Packet {
+        bytes: codec::piece(block(0), &[9; BLOCK_SIZE as usize]),
+        credit: 0,
+    };
+    let size = packet.bytes.len();
+    assert!(ready.try_send(packet).is_ok());
+    let mut writer = Writer::default();
+    transmit(&mut writer, geometry, commands, None, &policy, replies).await?;
+    let position = writer.writes.iter().position(|&n| n == size).unwrap();
+    assert!(position <= 1);
+    assert_eq!(writer.bytes.len(), 64 * codec::REQUEST_SIZE + size);
+    Ok(())
+}
+
 #[test]
 fn v2_duplicates_keep_two_receipts_across_a_cancel_boundary() -> io::Result<()> {
     use crate::{metainfo::TorrentFile, network::Scope};
@@ -224,6 +318,14 @@ fn v2_duplicates_keep_two_receipts_across_a_cancel_boundary() -> io::Result<()> 
     assert_eq!(commands.len(), 1);
     assert_eq!(batch.take().len(), 2 * codec::REQUEST_SIZE);
     policy.reply(b)?;
+    policy.reply(b)?;
+    assert!(policy.reply(b).is_err());
+    let Ok(Command::Request(next)) = commands.try_recv() else {
+        panic!("missing post-CANCEL request");
+    };
+    let control = batch.ready(next, &geometry, &mut commands, &policy)?;
+    assert!(control.is_none());
+    assert_eq!(batch.take(), codec::request(b));
     policy.reply(b)?;
     assert!(policy.reply(b).is_err());
     Ok(())
