@@ -6,11 +6,23 @@ import struct
 import unittest
 from unittest.mock import patch
 
-from window import BLOCK, MIB, Seed, frame, reply, wait_until
+from window import BLOCK, MIB, Seed, frame, ramp, reply, wait_until
 from window_compare import CLIENT, ROOT, baseline_client, schedule
 
 
 class CompareTests(unittest.TestCase):
+    def test_ramp_requires_three_consecutive_intervals(self):
+        # 1 MiB every 9 ms is about 932 Mbps. A 100 ms stall after 16 MiB
+        # breaks that streak and a single quick interval must not qualify.
+        marks = [i * 9_000_000 + (i > 16) * 100_000_000 for i in range(1, 49)]
+        self.assertEqual(ramp(marks, 48, marks[-1], 1000),
+                         dict(first_mib_ns=9_000_000, sustained_90_ns=marks[-1]))
+        self.assertIsNone(ramp(marks[:40], 40, marks[-1], 1000)["sustained_90_ns"])
+        self.assertIsNone(ramp(marks, 48, marks[-1], None)["sustained_90_ns"])
+        for bad in (marks[1:], marks[::-1], [0, *marks[1:]]):
+            with self.assertRaises(ValueError):
+                ramp(bad, 48, marks[-1], 1000)
+
     def test_baseline_changes_only_the_missing_stats_field(self):
         source = (ROOT / CLIENT).read_text(encoding="utf-8")
         previous = baseline_client(source)

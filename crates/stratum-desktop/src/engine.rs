@@ -905,6 +905,7 @@ impl Engine {
 mod tests {
     #[cfg(feature = "engine-lab")]
     mod comparison;
+    mod finish_jobs;
     mod force;
     mod hash_pause;
     mod hybrid;

@@ -64,12 +64,33 @@ def schedule(repeats):
         yield 1, (128, 8, delay, 192, None)
 
 
+def compare_ramp(control, candidate, repeats, output):
+    # Alternate the order on the same host. Include a short transfer,
+    # a constrained source, a small negotiated queue and long-RTT transfers.
+    variants = [("base", control.resolve(strict=True)), ("new", candidate.resolve(strict=True))]
+    for trial in range(1, repeats + 1):
+        for mib, delay, reqq, cap in ((8, 50, None, 1000), (256, 100, None, 1000),
+                                      (256, 200, None, 1000), (8, 200, 64, 1000),
+                                      (128, 100, None, 100)):
+            for label, binary in variants:
+                row = asyncio.run(measure(binary, mib, 1, delay, reqq, cap))
+                if not row.get("first_mib_ns"):
+                    raise ValueError("use the current window_lab.rs on both revisions")
+                print(json.dumps(dict(variant=label, trial=trial, **row)), file=output, flush=True)
+            variants.reverse()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ramp", nargs=2, type=Path, metavar=("CONTROL", "CANDIDATE"),
+                        help="compare two release binaries with the same milestone instrumentation")
     parser.add_argument("--repeats", type=int, choices=range(1, 11), default=3)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     with args.out.open("x", encoding="utf-8") as output, tempfile.TemporaryDirectory() as temp:
+        if args.ramp:
+            compare_ramp(*args.ramp, args.repeats, output)
+            return
         folder = Path(temp)
         for label, project in (("base", baseline(folder)), ("new", ROOT)):
             binary = folder / BINARY
