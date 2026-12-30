@@ -167,7 +167,11 @@ fn dht_start(
 }
 
 pub(super) fn discover(scope: Scope, torrent: &TorrentFile, request: Announce, state: &State) {
-    discover_with(scope, torrent, request, state, &[], DHT_INTERVAL);
+    #[cfg(test)]
+    let nodes = state.test_nodes();
+    #[cfg(not(test))]
+    let nodes = &[];
+    discover_with(scope, torrent, request, state, nodes, DHT_INTERVAL);
 }
 
 fn discover_with(

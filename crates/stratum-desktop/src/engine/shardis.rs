@@ -215,6 +215,12 @@ impl Session {
         self.quarantines.remove(key);
     }
     #[cfg(test)]
+    pub(super) fn use_test_node(&self, node: SocketAddr) {
+        assert_eq!(self.scope, Scope::Loopback);
+        assert!(node.ip().is_loopback());
+        self.limits.test_node.set(node).unwrap();
+    }
+    #[cfg(test)]
     pub(super) fn dht_enabled(&self) -> bool {
         self.limits.dht_permission().load(Ordering::Acquire)
     }

@@ -116,6 +116,8 @@ impl Default for DhtPermission {
 #[derive(Default)]
 pub(super) struct Limits {
     dht: DhtPermission,
+    #[cfg(test)]
+    pub(super) test_node: OnceLock<SocketAddr>,
     memory: MemoryBudget,
     down: Mutex<Budget>,
     down_limited: AtomicBool,
@@ -418,6 +420,14 @@ impl State {
                 last_up: 0,
             }),
         }
+    }
+    #[cfg(test)]
+    pub(super) fn test_nodes(&self) -> &[SocketAddr] {
+        self.limits
+            .test_node
+            .get()
+            .map(std::slice::from_ref)
+            .unwrap_or_default()
     }
     pub(super) fn dht_permission(&self) -> Arc<AtomicBool> {
         self.limits.dht_permission()

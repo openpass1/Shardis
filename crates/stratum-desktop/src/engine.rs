@@ -916,6 +916,7 @@ mod tests {
     mod hash_pause;
     mod hybrid;
     mod magnet;
+    mod magnet_roundtrip;
     mod private;
     mod resume;
     mod selection;
