@@ -80,13 +80,17 @@ impl Tree {
     }
 
     pub fn show(self, app: &App, key: &str) {
-        self.summary(app);
+        app.set_modal(3);
         app.set_edit_key(key.into());
+        self.attach(app);
+    }
+
+    pub fn attach(self, app: &App) {
+        self.summary(app);
         app.set_choices(ModelRc::new(Choices {
             tree: RefCell::new(self),
             notify: ModelNotify::default(),
         }));
-        app.set_modal(3);
     }
 
     fn summary(&self, app: &App) {
@@ -100,9 +104,14 @@ impl Tree {
                 size = size.saturating_add(f.size);
             }
         }
+        let label = if app.get_modal() == crate::creator::MODAL {
+            "В раздаче"
+        } else {
+            "К загрузке"
+        };
         app.set_selection(
             format!(
-                "К загрузке   {count} из {}   ·   {}",
+                "{label}   {count} из {}   ·   {}",
                 self.files.len(),
                 view::bytes(size)
             )
@@ -244,7 +253,10 @@ pub fn bind(app: &App) {
     let weak = app.as_weak();
     app.on_choose(move |action, index, ctrl, shift| {
         let Some(app) = weak.upgrade() else { return };
-        if app.get_pending_action() {
+        if app.get_pending_action()
+            || (app.get_modal() == crate::creator::MODAL
+                && (app.get_create_busy() || app.get_create_done()))
+        {
             return;
         }
         let choices = app.get_choices();

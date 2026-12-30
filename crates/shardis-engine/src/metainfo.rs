@@ -348,6 +348,11 @@ fn component(value: &Value<'_>) -> io::Result<String> {
         .bytes()
         .and_then(|b| str::from_utf8(b).ok())
         .ok_or_else(|| invalid("expected a UTF-8 path component"))?;
+    check_name(part)?;
+    Ok(part.to_owned())
+}
+
+pub(crate) fn check_name(part: &str) -> io::Result<()> {
     if part.is_empty()
         || part.ends_with(['.', ' '])
         || part.encode_utf16().count() > 255
@@ -372,7 +377,7 @@ fn component(value: &Value<'_>) -> io::Result<String> {
     }) {
         return Err(invalid("reserved Windows device name"));
     }
-    Ok(part.to_owned())
+    Ok(())
 }
 
 fn check_paths(name: &str, files: &[FileSpec]) -> io::Result<()> {

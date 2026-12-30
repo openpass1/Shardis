@@ -9,7 +9,7 @@ use std::{
 
 pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
-const MAX_VALUES: usize = 65_536; // Includes dictionary keys.
+pub(crate) const MAX_VALUES: usize = 65_536; // Includes dictionary keys.
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Value<'a> {

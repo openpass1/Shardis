@@ -3,7 +3,7 @@ use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
 use shardis::metainfo::File;
 use slint::{LogicalSize, Model};
 
-fn capture(app: &impl ComponentHandle, name: &str) -> Result<()> {
+pub(super) fn capture(app: &impl ComponentHandle, name: &str) -> Result<()> {
     slint::platform::update_timers_and_animations();
     let buffer = app.window().take_snapshot()?;
     assert!(buffer.width() >= 930 && buffer.height() >= 600);
@@ -21,7 +21,7 @@ fn capture(app: &impl ComponentHandle, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn click(app: &App, x: f32, y: f32) {
+pub(super) fn click(app: &App, x: f32, y: f32) {
     pointer(app, x, y, slint::platform::PointerEventButton::Left);
 }
 
@@ -777,6 +777,8 @@ fn network_controls(
     app.invoke_cancel();
     app.set_modal(1);
     capture(app, "add-shardis")?;
+    creator::tests::exercise(app)?;
+    assert!(rx.try_recv().is_err());
     magnet_without_sources(app, rx)?;
     assert!(app.get_magnet().is_empty());
     app.set_running_engine(EngineChoice::Libtorrent);
