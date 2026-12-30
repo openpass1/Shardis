@@ -4,6 +4,10 @@
 #[path = "net_peer.rs"]
 mod peer;
 
+#[path = "net_requests.rs"]
+mod requests;
+use requests::{REQUEST_BATCH, RequestBatch};
+
 #[path = "net_incoming.rs"]
 mod incoming;
 pub(super) use incoming::{Incoming, Offers, Output};
@@ -158,10 +162,6 @@ struct Policy {
 }
 
 impl Policy {
-    fn sent(&self, block: Block) -> io::Result<()> {
-        self.pending.lock().unwrap().sent(block)
-    }
-
     fn reply(&self, block: Block) -> io::Result<()> {
         self.pending
             .lock()
@@ -461,9 +461,16 @@ async fn transmit(
 ) -> io::Result<()> {
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(90));
     keepalive.reset();
+    let mut requests = RequestBatch::default();
+    let mut deferred = None;
     loop {
         let command = tokio::select! {
-            command = commands.recv() => command,
+            command = async {
+                match deferred.take() {
+                    Some(control) => Some(control),
+                    None => commands.recv().await,
+                }
+            } => command,
             Some(packet) = replies.recv(), if policy.duplex.is_some() => {
                 timeout(IDLE, policy.write(&mut writer, &packet.bytes)).await??;
                 if packet.credit > 0 && let Some(monitor) = &policy.network.monitor {
@@ -490,11 +497,10 @@ async fn transmit(
             Command::HashReject(request) => super::hashes::reject(&request),
             Command::Reject(b) => codec::reject(b),
             Command::Request(b) => {
-                geometry.validate_block(b)?;
-                if geometry.is_v2() {
-                    policy.sent(b)?;
-                }
-                codec::request(geometry.protocol().on_wire(b))
+                deferred = requests.ready(b, &geometry, &mut commands, policy)?;
+                timeout(IDLE, policy.write(&mut writer, requests.take())).await??;
+                keepalive.reset();
+                continue;
             }
             Command::Cancel(b) => {
                 geometry.validate_block(b)?;

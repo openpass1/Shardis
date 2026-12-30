@@ -532,8 +532,15 @@ pub(super) fn extension(id: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-pub(super) fn request(b: Block) -> Vec<u8> {
-    frame(6, &[b.index, b.begin, b.len], &[])
+pub(super) const REQUEST_SIZE: usize = 17;
+
+pub(super) fn request(b: Block) -> [u8; REQUEST_SIZE] {
+    let mut bytes = [0; REQUEST_SIZE];
+    bytes[..5].copy_from_slice(&[0, 0, 0, 13, 6]);
+    bytes[5..9].copy_from_slice(&b.index.to_be_bytes());
+    bytes[9..13].copy_from_slice(&b.begin.to_be_bytes());
+    bytes[13..].copy_from_slice(&b.len.to_be_bytes());
+    bytes
 }
 
 pub(super) fn reject(b: Block) -> Vec<u8> {
