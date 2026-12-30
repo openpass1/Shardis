@@ -187,6 +187,19 @@ impl Session {
         Ok(Self(Arc::new(Mutex::new(handle))))
     }
 
+    /// Run the old or current startup order on loopback only. A nonzero
+    /// port selects the lab's own HTTP tracker instead of supplied peers.
+    #[cfg(feature = "engine-lab")]
+    pub fn start_probe(resume_first: bool, tracker_port: u16) -> Result<Self> {
+        let mut ptr = ptr::null_mut();
+        // SAFETY: the isolated constructor initializes the pointer on success.
+        ffi::call(|e| unsafe {
+            ffi::shardis_lt_open_probe(resume_first.into(), tracker_port, &mut ptr, e)
+        })?;
+        let handle = NativeSession(NonNull::new(ptr).context("libtorrent session unavailable")?);
+        Ok(Self(Arc::new(Mutex::new(handle))))
+    }
+
     /// Zero if the session has not yet bound a port.
     pub fn listen_port(&self) -> u16 {
         // SAFETY: the mutex guard keeps this native session live during the call.

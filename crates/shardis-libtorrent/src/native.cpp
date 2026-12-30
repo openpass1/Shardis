@@ -141,6 +141,10 @@ struct Session {
     std::shared_ptr<shardis::Registry> const registry = shardis::registry();
     lt::session engine;
     std::uint64_t next_id = 0;
+#ifdef SHARDIS_ENGINE_LAB
+    bool resume_first = false;
+    std::uint16_t tracker_port = 0;
+#endif
 
     explicit Session(bool local)
         : loopback(local), engine(parameters(local, registry)) {
@@ -273,6 +277,16 @@ std::unique_ptr<Transfer> add(Session& s, Request const& request, Shape& shape) 
     if (s.loopback) {
         p.trackers.clear();
         p.tracker_tiers.clear();
+#ifdef SHARDIS_ENGINE_LAB
+        // Never allow URLs from the fixture. The explicit discovery probe
+        // may only use its own loopback tracker and no pre-supplied peers.
+        if (s.tracker_port != 0) {
+            if (request.num_peers != 0)
+                throw std::invalid_argument("tracker probe requires an empty peer list");
+            p.trackers.push_back("http://127.0.0.1:" + std::to_string(s.tracker_port) + "/announce");
+            p.tracker_tiers.push_back(0);
+        }
+#endif
 #if LIBTORRENT_VERSION_NUM < 20100
         p.flags |= lt::torrent_flags::override_trackers;
 #endif
@@ -308,6 +322,25 @@ int shardis_lt_validate(Metadata const* request, Error* err) noexcept {
         prepare(*request, p, shape);
     });
 }
+
+#ifdef SHARDIS_ENGINE_LAB
+int shardis_lt_open_probe(int resume_first, std::uint16_t tracker_port,
+                          Session** result, Error* err) noexcept {
+    return protect(err, [&] {
+        auto s = std::make_unique<Session>(true);
+        // A tracker response must never redirect this probe to a public peer.
+        lt::ip_filter only_local;
+        only_local.add_rule(lt::address_v4::any(), lt::address_v4::broadcast(), lt::ip_filter::blocked);
+        only_local.add_rule(lt::address_v6::any(),
+            lt::make_address_v6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), lt::ip_filter::blocked);
+        only_local.add_rule(lt::address_v4::loopback(), lt::address_v4::loopback(), 0);
+        s->engine.set_ip_filter(std::move(only_local));
+        s->resume_first = resume_first != 0;
+        s->tracker_port = tracker_port;
+        *result = s.release();
+    });
+}
+#endif
 
 int shardis_lt_open(int loopback, Session** result, Error* err) noexcept {
     return protect(err, [&] { *result = new Session(loopback != 0); });
@@ -362,9 +395,22 @@ int shardis_lt_resume(Transfer* t, Error* err) noexcept {
         auto const st = t->handle.status({});
         if (st.errc) throw lt::system_error(st.errc);
         if (checking(st)) throw std::logic_error("initial verification still in progress");
+        // Only here, after the queue's permission and the disk check:
+        // adding a public address can itself cause a DHT ping. Hand the
+        // candidates to the session before resume runs its connection boost.
+        // The paused peer list is smaller. Prime only the default boost
+        // (30 in both pinned versions) and submit every remaining address
+        // to the active torrent, preserving order.
+        std::size_t prime = (std::min)(t->peers.size(), std::size_t{30});
+#ifdef SHARDIS_ENGINE_LAB
+        if (t->owner.resume_first) prime = 0;
+#endif
+        std::size_t i = 0;
+        for (; i < prime; ++i)
+            t->handle.connect_peer(t->peers[i], {}, {});
         t->handle.resume();
-        for (auto const& peer : t->peers)
-            t->handle.connect_peer(peer, {}, {});
+        for (; i < t->peers.size(); ++i)
+            t->handle.connect_peer(t->peers[i], {}, {});
         t->peers.clear();
     });
 }

@@ -109,6 +109,10 @@ class FixturePeer(ThreadingTCPServer):
         super().__init__(("127.0.0.1", 0), self._serve)
         self.port = self.server_address[1]
 
+    @property
+    def info_hashes(self):
+        return tuple(self._cases)
+
     def __enter__(self):
         self._listener = threading.Thread(target=self.serve_forever, args=(0.05,))
         self._listener.start()
