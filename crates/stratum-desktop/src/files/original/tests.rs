@@ -163,10 +163,18 @@ fn private_single_uses_the_mapped_name_and_releases_only_on_stop() -> Result<()>
     Ok(())
 }
 
+// These cases exercise the contents of an authenticated manifest.
+// The replacement test above deliberately keeps the original digest.
+fn write_manifest(t: &mut Torrent, data: Vec<u8>) -> Result<()> {
+    fs::write(Ownership::path(t), &data)?;
+    t.original.as_mut().unwrap().manifest_digest = metainfo::metadata_digest(&data);
+    Ok(())
+}
+
 #[test]
 fn a_matching_stamp_cannot_authorize_truncation_or_extension() -> Result<()> {
     let home = tempfile::tempdir()?;
-    let (t, meta) = fixture(home.path(), false)?;
+    let (mut t, meta) = fixture(home.path(), false)?;
     let path = output(&t)?.join("local-marker.bin");
     for len in [6, 1024 * 1024] {
         let mut bytes = b"payload".to_vec();
@@ -174,7 +182,8 @@ fn a_matching_stamp_cannot_authorize_truncation_or_extension() -> Result<()> {
         fs::write(&path, &bytes)?;
         let mut map = manifest(&t, 1)?;
         map.files.insert(0, inspect_file(&path)?.unwrap());
-        fs::write(Ownership::path(&t), serde_json::to_vec(&map)?)?;
+        write_manifest(&mut t, serde_json::to_vec(&map)?)?;
+        assert!(owns_manifest(&t));
         assert!(Original::open(&t, &meta).is_err());
         assert_eq!(fs::read(&path)?, bytes);
     }
@@ -194,16 +203,16 @@ fn require_an_exact_mapping_and_a_closed_reused_only_manifest() -> Result<()> {
     let path = Ownership::path(&t);
     let mut map = manifest(&t, 3)?;
     map.owns_root = true;
-    fs::write(&path, serde_json::to_vec(&map)?)?;
+    write_manifest(&mut t, serde_json::to_vec(&map)?)?;
     assert!(Original::open(&t, &meta).is_err());
     map.owns_root = false;
     map.reused.remove(&2);
-    fs::write(&path, serde_json::to_vec(&map)?)?;
+    write_manifest(&mut t, serde_json::to_vec(&map)?)?;
     assert!(Original::open(&t, &meta).is_err());
     map.reused.insert(2);
     let mut raw = serde_json::to_vec(&map)?;
     raw.extend_from_slice(b"\n[1]");
-    fs::write(&path, raw)?;
+    write_manifest(&mut t, raw)?;
     assert!(Original::open(&t, &meta).is_err());
     fs::remove_file(&path)?;
     assert!(Original::open(&t, &meta).is_err());
@@ -223,7 +232,8 @@ fn a_single_original_must_stay_a_basename_even_when_the_stamp_matches() -> Resul
     fs::rename(old, &new)?;
     let mut map = manifest(&t, 1)?;
     map.files.insert(0, inspect_file(&new)?.unwrap());
-    fs::write(Ownership::path(&t), serde_json::to_vec(&map)?)?;
+    write_manifest(&mut t, serde_json::to_vec(&map)?)?;
+    assert!(owns_manifest(&t));
     for name in [
         "folder/local-marker.bin",
         r"folder\local-marker.bin",
