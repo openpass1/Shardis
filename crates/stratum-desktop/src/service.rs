@@ -411,7 +411,10 @@ impl Worker {
                     .map(|e| e.torrent())
                     .find(|t| t.key == key)
                     .context("Торрент удалён")?;
-                ensure!(torrent.original.is_none(), "Состав оригиналов менять нельзя");
+                ensure!(
+                    torrent.original.is_none(),
+                    "Состав оригиналов менять нельзя"
+                );
                 let ids = &torrent.files;
                 let tree = Tree::new(&meta.files, (!ids.is_empty()).then_some(ids));
                 let title = meta.name.clone();

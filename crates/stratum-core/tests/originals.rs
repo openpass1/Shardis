@@ -21,11 +21,13 @@ fn original(ch: char) -> Torrent {
 }
 
 fn start(effects: &[Effect]) -> RunId {
-    let [Effect::Start {
-        run,
-        torrent,
-        transfer: Transfer::Seed,
-    }] = effects
+    let [
+        Effect::Start {
+            run,
+            torrent,
+            transfer: Transfer::Seed,
+        },
+    ] = effects
     else {
         panic!("expected exactly one seed start");
     };

@@ -75,7 +75,9 @@ impl Dialog {
         let own = self.original.input.as_ref();
         let reference = own.map(|saved| &saved.preview);
         let comparison = if site.is_some() { reference } else { None };
-        let preview = site.or_else(|| reference.cloned()).context("Выберите .torrent")?;
+        let preview = site
+            .or_else(|| reference.cloned())
+            .context("Выберите .torrent")?;
         let summary = describe(&preview, comparison)?;
         let path = own
             .filter(|saved| saved.preview.meta.multi == preview.meta.multi)
@@ -125,19 +127,23 @@ impl Dialog {
                 let preview = input.preview.clone();
                 let service = self.channel.clone().context(UNAVAILABLE)?;
                 self.clear_check(app);
-                self.start(app, "Проверяем исходные файлы…", move |p| {
-                    let (tx, rx) = mpsc::channel();
-                    service
-                        .send(Command::OriginalContext(tx))
-                        .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
-                    let context = rx.recv().context(UNAVAILABLE)??;
-                    let total = preview.meta.selected_size(&[]);
-                    p.total.store(total, Ordering::Release);
-                    let result = context.check(preview, &path, &p.stop, |n| {
-                        p.done.store(n, Ordering::Release);
-                    })?;
-                    Ok(Finished::Checked(Box::new(result)))
-                })?;
+                self.start(
+                    app,
+                    "Проверяем исходные файлы…",
+                    move |p| {
+                        let (tx, rx) = mpsc::channel();
+                        service
+                            .send(Command::OriginalContext(tx))
+                            .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
+                        let context = rx.recv().context(UNAVAILABLE)??;
+                        let total = preview.meta.selected_size(&[]);
+                        p.total.store(total, Ordering::Release);
+                        let result = context.check(preview, &path, &p.stop, |n| {
+                            p.done.store(n, Ordering::Release);
+                        })?;
+                        Ok(Finished::Checked(Box::new(result)))
+                    },
+                )?;
             }
             "seed" => {
                 let service = self.channel.clone().context(UNAVAILABLE)?;

@@ -238,9 +238,8 @@ impl OriginalSource {
                 let devices = ["AUX", "NUL", "CON", "PRN", "CONIN$", "CONOUT$"];
                 if devices.contains(&stem)
                     || ["COM", "LPT"].iter().any(|prefix| {
-                        stem.strip_prefix(prefix).is_some_and(|s| {
-                            s.chars().count() == 1 && "0123456789¹²³".contains(s)
-                        })
+                        stem.strip_prefix(prefix)
+                            .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
                     })
                 {
                     return Err(bad());

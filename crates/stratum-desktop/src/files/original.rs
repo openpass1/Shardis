@@ -124,7 +124,9 @@ impl Original {
         let source = Path::new(&t.source);
         let cache = source.parent().context(INVALID)?;
         super::check_source(t, cache).map_err(|_| anyhow!(INVALID))?;
-        inspect_file(source).map_err(unavailable)?.context(INVALID)?;
+        inspect_file(source)
+            .map_err(unavailable)?
+            .context(INVALID)?;
         let count = meta.files.len();
         ensure!(t.key == meta.key && t.key.len() == 40, INVALID);
         ensure!(t.files.is_empty() && original.files.len() == count, INVALID);
