@@ -120,7 +120,9 @@ impl BlockStats {
         self.allocations += usize::from(!reused);
         self.reused += usize::from(reused);
         self.copied_bytes += bytes;
-        self.peak = self.peak.max(self.allocations + self.reused - self.returned);
+        self.peak = self
+            .peak
+            .max(self.allocations + self.reused - self.returned);
     }
 }
 

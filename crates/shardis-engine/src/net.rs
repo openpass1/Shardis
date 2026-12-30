@@ -850,7 +850,10 @@ mod tests {
             assert_eq!(full.as_slice(), bytes.as_slice());
             assert!(!format!("{full:?}").contains("149, 149"));
             slow.write_all(&tail[14..]).await?;
-            assert!(matches!(events.recv().await, Some((8, Event::WaitingForBuffer(_)))));
+            assert!(matches!(
+                events.recv().await,
+                Some((8, Event::WaitingForBuffer(_)))
+            ));
             drop(full);
             let Some((8, Event::Block(b, short))) = events.recv().await else {
                 panic!("expected the completed tail");
