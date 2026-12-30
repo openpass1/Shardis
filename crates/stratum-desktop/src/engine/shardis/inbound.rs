@@ -274,10 +274,19 @@ fn measure(kib: u32, grants: &[(Instant, u32)], done: &[Served]) -> Result<()> {
     Ok(())
 }
 
-async fn exercise(engine: &mut Engine, folder: &Path, jobs: usize, kib: u32) -> Result<()> {
+#[derive(Clone, Copy, Debug)]
+enum Trial {
+    Pacing(u32),
+    Locks(usize, bool),
+}
+
+async fn exercise(engine: &mut Engine, folder: &Path, jobs: usize, trial: Trial) -> Result<()> {
     let mut settings = engine.queue.settings().clone();
     settings.max_downloads = NonZeroU32::new(jobs as u32);
-    settings.download_kib_per_sec = NonZeroU32::new(kib);
+    settings.download_kib_per_sec = match trial {
+        Trial::Pacing(kib) => NonZeroU32::new(kib),
+        Trial::Locks(..) => None,
+    };
     settings.seed_after_completion = true;
     engine.apply(Input::Configure(settings)).await?;
     let Backend::Shardis(session) = &engine.backend else {
@@ -285,6 +294,9 @@ async fn exercise(engine: &mut Engine, folder: &Path, jobs: usize, kib: u32) -> 
     };
     let limits = session.limits.clone();
     limits.record_reservations();
+    if let Trial::Locks(_, slow_path) = trial {
+        limits.track_request_locks(slow_path);
+    }
     let ready = Arc::new(Barrier::new(jobs));
     let mut seeds = JoinSet::new();
     for id in 0..jobs {
@@ -317,8 +329,30 @@ async fn exercise(engine: &mut Engine, folder: &Path, jobs: usize, kib: u32) -> 
     }
     let [down, up] = limits.take_reservations();
     assert!(up.is_empty());
-    assert_eq!(down.len(), jobs * PIECES);
-    measure(kib, &down, &done)?;
+    match trial {
+        Trial::Pacing(kib) => {
+            assert_eq!(down.len(), jobs * PIECES);
+            measure(kib, &down, &done)?;
+        }
+        Trial::Locks(round, slow_path) => {
+            // Unlimited transfers leave no rate debt. Count grants at the
+            // peer, where answer() checks every index and exact block length.
+            assert!(down.is_empty());
+            let requests: usize = done.iter().map(|peer| peer.requests.len()).sum();
+            assert_eq!(requests, jobs * PIECES);
+            let (locks, conflicts, wait) = limits.request_locks();
+            println!(
+                "jobs={jobs} round={round} slow_path={slow_path} requests={requests} bytes={} locks={locks} conflicts={conflicts} wait_ns={}",
+                requests * BLOCK,
+                wait.as_nanos()
+            );
+            assert_eq!(locks, if slow_path { requests * 2 } else { 0 });
+            assert!(conflicts <= locks);
+            if conflicts == 0 {
+                assert!(wait.is_zero());
+            }
+        }
+    }
     for job in done {
         ensure!(
             fs::read(job.path)? == job.data,
@@ -329,27 +363,48 @@ async fn exercise(engine: &mut Engine, folder: &Path, jobs: usize, kib: u32) -> 
     Ok(())
 }
 
+async fn run_trial(jobs: usize, trial: Trial) -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let folder = home.path().join("files");
+    fs::create_dir(&folder)?;
+    let mut engine = Engine::with_backend(
+        Queue::open(home.path().join("queue.sqlite"))?,
+        Backend::Shardis(super::Session::new(true)),
+        home.path().join("profile/torrents"),
+    )?;
+    let result = timeout(
+        Duration::from_secs(30),
+        exercise(&mut engine, &folder, jobs, trial),
+    )
+    .await;
+    timeout(Duration::from_secs(5), engine.shutdown())
+        .await
+        .context("shutdown stalled")??;
+    result.with_context(|| format!("timed out for jobs={jobs} {trial:?}"))??;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "local timing experiment with immediate loopback responses"]
 async fn measure_inbound_pacing() -> Result<()> {
     for (jobs, kib) in [(1, 2048), (1, 8192), (5, 2048), (5, 8192)] {
-        let home = tempfile::tempdir()?;
-        let folder = home.path().join("files");
-        fs::create_dir(&folder)?;
-        let mut engine = Engine::with_backend(
-            Queue::open(home.path().join("queue.sqlite"))?,
-            Backend::Shardis(super::Session::new(true)),
-            home.path().join("profile/torrents"),
-        )?;
-        let result = timeout(
-            Duration::from_secs(30),
-            exercise(&mut engine, &folder, jobs, kib),
-        )
-        .await;
-        timeout(Duration::from_secs(5), engine.shutdown())
-            .await
-            .context("shutdown stalled")??;
-        result.with_context(|| format!("timed out for jobs={jobs} cap={kib}"))??;
+        run_trial(jobs, Trial::Pacing(kib)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "compare shared download mutex use on unlimited loopback transfers"]
+async fn measure_request_locks() -> Result<()> {
+    for jobs in [1, 5] {
+        // Alternate which path goes first. Each run gets a fresh session,
+        // queue, directory and one independent set of counters.
+        for round in 1usize..=4 {
+            let first = !round.is_multiple_of(2);
+            for slow_path in [first, !first] {
+                run_trial(jobs, Trial::Locks(round, slow_path)).await?;
+            }
+        }
     }
     Ok(())
 }

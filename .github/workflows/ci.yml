@@ -163,6 +163,10 @@ jobs:
           path: target/debug/shardis.exe
           if-no-files-found: error
           retention-days: 14
+      - name: Count download budget locks for one and five unlimited transfers
+        run: >-
+          cargo +stable test --locked --release -p shardis --lib
+          measure_request_locks -- --ignored --nocapture --test-threads=1
       - name: Compare Shardis wire changes with the PR base on the same runner
         id: wire
         if: github.event_name == 'pull_request'
@@ -173,7 +177,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $files = @(git diff --name-only $env:BASE_SHA HEAD -- crates/shardis-engine/src/net.rs crates/shardis-engine/src/net_incoming.rs crates/shardis-engine/src/net_requests.rs crates/shardis-engine/src/wire_memory/blocks.rs crates/shardis-engine/src/swarm/session.rs crates/shardis-engine/src/wire_availability.rs crates/shardis-engine/src/wire_codec.rs crates/shardis-engine/src/wire.rs)
+          $files = @(git diff --name-only $env:BASE_SHA HEAD -- crates/shardis-engine/src/net.rs crates/shardis-engine/src/net_incoming.rs crates/shardis-engine/src/net_requests.rs crates/shardis-engine/src/wire_memory/blocks.rs crates/shardis-engine/src/swarm/session.rs crates/shardis-engine/src/wire_availability.rs crates/shardis-engine/src/wire_codec.rs crates/shardis-engine/src/wire.rs crates/stratum-desktop/src/engine/shardis/state.rs)
           if ($files.Count -eq 0) { return }
           $control = "$env:RUNNER_TEMP/wire-control"
           $out = "$env:RUNNER_TEMP/wire-results"
