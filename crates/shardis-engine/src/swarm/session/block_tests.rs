@@ -43,6 +43,7 @@ impl FileIo for Host {
 
     fn write(&self, _: u32, at: u64, buf: &[u8]) -> io::Result<()> {
         assert_eq!(self.budget.blocks.available_permits(), 0);
+        assert_eq!(self.budget.block_stats().idle, 0);
         match self.failure {
             Some(ErrorKind::Interrupted) => self.stop.store(true, Ordering::Release),
             Some(error) => return Err(error.into()),
@@ -75,6 +76,7 @@ fn block_budget_follows_live_writes_and_returns_on_stop_or_disk_failure() -> io:
         Some(ErrorKind::Interrupted),
         None,
     ] {
+        let before = budget.block_stats().returned;
         let mut options = SwarmOptions {
             timeout: LIMIT,
             ..SwarmOptions::default()
@@ -118,6 +120,11 @@ fn block_budget_follows_live_writes_and_returns_on_stop_or_disk_failure() -> io:
             Ok(())
         })?;
         assert_eq!(budget.blocks.available_permits(), 1);
+        let stats = budget.block_stats();
+        assert!(stats.returned > before);
+        assert_eq!(stats.allocations, 1);
+        assert_eq!(stats.returned, stats.allocations + stats.reused);
+        assert_eq!(stats.idle, 1);
     }
     Ok(())
 }

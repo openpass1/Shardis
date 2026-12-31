@@ -425,3 +425,165 @@ fn five_live_downloads_share_one_piece_and_one_block_in_fifo_order() -> io::Resu
     assert_eq!(shared.0.pieces.lock().unwrap().bytes, 0);
     Ok(())
 }
+
+#[test]
+#[ignore = "release loopback comparison of receive-buffer allocations"]
+fn measure_block_reuse() -> io::Result<()> {
+    use crate::{storage::Part, wire::Verified};
+
+    const PIECE: usize = 256 * 1024;
+
+    fn serve(listener: TcpListener, seed: &Verified<'_>) -> io::Result<u64> {
+        let start = Instant::now();
+        while start.elapsed() < LIMIT {
+            match listener.accept() {
+                Ok((socket, peer)) => {
+                    assert!(peer.ip().is_loopback());
+                    socket.set_nonblocking(false)?;
+                    return seed.serve_one(socket);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ErrorKind::TimedOut.into())
+    }
+
+    fn sample(seeds: &[Verified<'_>], trial: usize, reuse: bool) -> io::Result<()> {
+        let budget = if reuse {
+            MemoryBudget::default()
+        } else {
+            MemoryBudget::without_block_reuse()
+        };
+        let shared = Arc::new(Shared(budget));
+        let jobs = seeds.len();
+        let len = seeds[0].bytes.len();
+        let files = (0..jobs)
+            .map(|_| tempfile::tempfile())
+            .collect::<io::Result<Vec<_>>>()?;
+        let elapsed = thread::scope(|scope| -> io::Result<Duration> {
+            let mut servers = Vec::new();
+            let mut clients = Vec::new();
+            let mut starts = Vec::new();
+            for (seed, file) in seeds.iter().zip(&files) {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                let addr = listener.local_addr()?;
+                listener.set_nonblocking(true)?;
+                servers.push(scope.spawn(move || serve(listener, seed)));
+                let options = SwarmOptions {
+                    network: Network {
+                        monitor: Some(shared.clone()),
+                        ..Network::default()
+                    },
+                    ..SwarmOptions::default()
+                };
+                let part = Part {
+                    file: file.try_clone()?,
+                    len: len as u64,
+                    selected: true,
+                };
+                let (start, go) = mpsc::channel();
+                starts.push(start);
+                clients.push(scope.spawn(move || -> io::Result<()> {
+                    go.recv_timeout(LIMIT).unwrap();
+                    let result = seed.meta.download_to_disk(&[addr], vec![part], &options)?;
+                    assert_eq!(result.stats.selected_bytes, len as u64);
+                    assert_eq!(result.stats.reused_bytes, 0);
+                    assert_eq!(result.stats.network_bytes, len as u64);
+                    assert_eq!(result.stats.hash_failures, 0);
+                    assert!((0..len / PIECE).all(|i| result.verified.has_piece(i as u32)));
+                    Ok(())
+                }));
+            }
+            let begin = Instant::now();
+            for start in starts {
+                start.send(()).unwrap();
+            }
+            for client in clients {
+                client.join().unwrap()?;
+            }
+            let elapsed = begin.elapsed();
+            for server in servers {
+                assert_eq!(server.join().unwrap()?, len as u64);
+            }
+            Ok(elapsed)
+        })?;
+
+        // Independently reread every file after the timed transfer.
+        for (seed, mut file) in seeds.iter().zip(files) {
+            assert!(seed.meta.verify(&mut file)?.bytes == seed.bytes);
+        }
+        let total = jobs * len;
+        let blocks = total / BLOCK_SIZE as usize;
+        let stats = shared.0.block_stats();
+        assert_eq!(shared.0.blocks.available_permits(), 256);
+        assert_eq!(shared.0.pieces.lock().unwrap().bytes, 0);
+        assert!((1..=256).contains(&stats.peak));
+        assert_eq!(stats.allocations + stats.reused, blocks);
+        assert_eq!(stats.returned, blocks);
+        assert_eq!(stats.copied_bytes, total);
+        if reuse {
+            assert!(stats.reused > 0);
+            assert!(stats.idle <= 32);
+        } else {
+            assert_eq!(stats.reused, 0);
+            assert_eq!(stats.idle, 0);
+        }
+        let mode = if reuse { "pool" } else { "baseline" };
+        println!(
+            "block_reuse trial={trial} jobs={jobs} mode={mode} bytes={total} blocks={blocks} \
+             allocations={} reused={} copied_bytes={} returned={} idle={} peak={} elapsed_us={}",
+            stats.allocations,
+            stats.reused,
+            stats.copied_bytes,
+            stats.returned,
+            stats.idle,
+            stats.peak,
+            elapsed.as_micros(),
+        );
+        Ok(())
+    }
+
+    // Give each job and block a distinct payload. Keep --include-ignored
+    // cheap in debug builds and reuse the exact same sources in every trial.
+    let mib = if cfg!(debug_assertions) { 1 } else { 32 };
+    let len = mib * MIB;
+    let mut torrents = Vec::new();
+    let mut sources = Vec::new();
+    for id in 1..=5 {
+        let mut data = vec![id; len];
+        let (blocks, tail) = data.as_chunks_mut::<{ BLOCK_SIZE as usize }>();
+        assert!(tail.is_empty());
+        for (index, block) in blocks.iter_mut().enumerate() {
+            block[..4].copy_from_slice(&(index as u32).to_be_bytes());
+        }
+        let mut bytes = format!(
+            "d4:infod6:lengthi{len}e4:name1:{id}12:piece lengthi{PIECE}e6:pieces{}:",
+            len / PIECE * 20
+        )
+        .into_bytes();
+        let (pieces, tail) = data.as_chunks::<PIECE>();
+        assert!(tail.is_empty());
+        for piece in pieces {
+            bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, piece).as_ref());
+        }
+        bytes.extend_from_slice(b"ee");
+        torrents.push(TorrentFile::parse(&bytes)?);
+        sources.push(data);
+    }
+    let mut seeds = Vec::new();
+    for (torrent, bytes) in torrents.iter().zip(sources) {
+        seeds.push(torrent.info.torrent()?.complete(bytes));
+    }
+    for trial in 1..=4 {
+        let pool_first = trial % 2 == 0;
+        for jobs in [1, 5] {
+            for reuse in [pool_first, !pool_first] {
+                sample(&seeds[..jobs], trial, reuse)?;
+            }
+        }
+    }
+    Ok(())
+}
