@@ -17,6 +17,13 @@ PEER_ID = b"-SB0043-LOCALFIXTURE"
 
 
 @dataclass
+class _Protocol:
+    # One per connection, so counting complete BEP 3 frames needs no extra
+    # lock on each block. This excludes TCP/IP and the payload of PIECE.
+    size: int = 0
+
+
+@dataclass
 class _Case:
     name: str
     data: bytes
@@ -78,6 +85,7 @@ class FixturePeer(ThreadingTCPServer):
         self._cases = {}
         self._lock = threading.Lock()
         self._errors = []
+        self._protocol_bytes = 0
         self._sockets = []
         self._closing = threading.Event()
         self._closed = False
@@ -117,6 +125,7 @@ class FixturePeer(ThreadingTCPServer):
 
     @staticmethod
     def _serve(sock, _address, server):
+        protocol = _Protocol()
         try:
             partial = server._partial and not server._resume.exists()
             # Winsock shutdown can leave an already posted blocking recv
@@ -125,12 +134,15 @@ class FixturePeer(ThreadingTCPServer):
                 sock.settimeout(10)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with sock.makefile("rb") as stream:
-                server._exchange(sock, stream, partial)
+                server._exchange(sock, stream, partial, protocol)
         except (EOFError, ConnectionError):
             pass  # Stop and completion may close a connection at any frame.
         except Exception as error:
             with server._lock:
                 server._errors.append(error)
+        finally:
+            with server._lock:
+                server._protocol_bytes += protocol.size
 
     def _read(self, stream, size: int) -> bytes:
         try:
@@ -147,8 +159,9 @@ class FixturePeer(ThreadingTCPServer):
             raise EOFError
         return data
 
-    def _exchange(self, sock, stream, partial: bool):
+    def _exchange(self, sock, stream, partial: bool, protocol: _Protocol):
         hello = self._read(stream, 68)
+        protocol.size += len(hello)
         info_hash = hello[28:48]
         case = self._cases.get(info_hash)
         if not hello.startswith(PROTOCOL) or case is None:
@@ -158,7 +171,9 @@ class FixturePeer(ThreadingTCPServer):
         size = (pieces + 7) // 8
         bits = ((1 << available) - 1) << (8 * size - available)
         bitfield = struct.pack(">IB", size + 1, 5) + bits.to_bytes(size, "big")
-        sock.sendall(PROTOCOL + bytes(8) + info_hash + PEER_ID + bitfield)
+        reply = PROTOCOL + bytes(8) + info_hash + PEER_ID + bitfield
+        sock.sendall(reply)
+        protocol.size += len(reply)
         # REQUEST is served synchronously, so CANCEL always arrives late.
         ignored = {(0, 1), (1, 1), (3, 1), (4, 5), (5, size + 1), (8, 13)}
         repairing = self._changed and not partial
@@ -166,13 +181,16 @@ class FixturePeer(ThreadingTCPServer):
         while True:
             (length,) = struct.unpack(">I", self._read(stream, 4))
             if length == 0:
+                protocol.size += 4
                 continue
             if length > max(13, size + 1):
                 raise ValueError("oversized message")
             frame = self._read(stream, length)
+            protocol.size += 4 + length
             if frame == b"\x02":
                 if not unchoked:
                     sock.sendall(b"\0\0\0\1\1")
+                    protocol.size += 5
                     unchoked = True
                 continue
             if (frame[0], length) in ignored:
@@ -199,6 +217,7 @@ class FixturePeer(ThreadingTCPServer):
                 with self._lock:
                     case.repair_started = True
             sock.sendall(header + case.data[start:end])
+            protocol.size += len(header)
             with self._lock:
                 case.ranges.append((start, end, partial))
 
@@ -215,5 +234,6 @@ class FixturePeer(ThreadingTCPServer):
         return {
             "payload_bytes": payload,
             "repeat_bytes": repeated,
+            "protocol_bytes": self._protocol_bytes,
             "fixture_sha256": self._sha256,
         }

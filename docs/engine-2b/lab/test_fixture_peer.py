@@ -15,6 +15,9 @@ BLOCK = 16_384
 PIECE = 262_144
 MIB = 4 * PIECE
 HAVE_ZERO = struct.pack(">IBI", 5, 4, 0)
+# Two handshakes, bitfield, keep-alive, interested and unchoke.
+OPEN_BYTES = 2 * 68 + 6 + 4 + 5 + 5
+BLOCK_HEADERS = 17 + 13  # REQUEST and PIECE
 
 
 def request(index, begin, length):
@@ -81,6 +84,7 @@ class FixtureTests(unittest.TestCase):
             {
                 "payload_bytes": 5 * MIB,
                 "repeat_bytes": 0,
+                "protocol_bytes": 5 * (OPEN_BYTES + MIB // BLOCK * BLOCK_HEADERS),
                 "fixture_sha256": "09d112c9266c75ca744879e0aaee5be910d83fe0b92c42427713e7adad4af6fb",
             },
         )
@@ -117,11 +121,15 @@ class FixtureTests(unittest.TestCase):
                         self.fetch(second, 2, 100, 200)
                         data += self.fetch(second, 2) + self.fetch(second, 3)
                     (self.files / "case-0.bin").write_bytes(data)
+                protocol = 2 * OPEN_BYTES + len(other) + (MIB // BLOCK + 3) * BLOCK_HEADERS
+                if mode == "changed":
+                    protocol += OPEN_BYTES + len(HAVE_ZERO) + PIECE // BLOCK * BLOCK_HEADERS
                 self.assertEqual(
                     peer.verify(self.files),
                     {
                         "payload_bytes": MIB + extra,
                         "repeat_bytes": extra,
+                        "protocol_bytes": protocol,
                         "fixture_sha256": hashlib.sha256(data).hexdigest(),
                     },
                 )

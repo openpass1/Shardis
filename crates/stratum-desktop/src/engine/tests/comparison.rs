@@ -29,6 +29,7 @@ struct Case {
 
 #[derive(Default, Serialize)]
 struct Times {
+    libtorrent_version: String,
     // Time from the first Resume to the last job reaching the common
     // checkpoint (full file for Full, verified first half otherwise).
     download_ms: f64,
@@ -180,7 +181,10 @@ async fn run_case(engine: &mut Engine, root: &Path, case: &Case) -> Result<Times
         .map(|e| e.torrent().key.clone())
         .collect();
     let size = case.mib * 1024 * 1024;
-    let mut times = Times::default();
+    let mut times = Times {
+        libtorrent_version: shardis_libtorrent::version(),
+        ..Times::default()
+    };
     let pause = case.mode != Mode::Full;
     let begin = start(engine, &keys).await?;
     transfer(engine, begin, size, pause, false, &mut times).await?;
@@ -217,6 +221,10 @@ async fn run_case(engine: &mut Engine, root: &Path, case: &Case) -> Result<Times
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measurement subprocess for docs/engine-2b/lab/compare.py"]
 async fn measure_engine() -> Result<()> {
+    ensure!(
+        !cfg!(debug_assertions),
+        "use a release build for comparisons"
+    );
     let root = PathBuf::from(std::env::var_os("SHARDIS_LAB_CASE").context("use compare.py")?);
     ensure!(root.is_absolute());
     let case = serde_json::from_slice(&fs::read(root.join("case.json"))?)?;

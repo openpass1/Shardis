@@ -1,4 +1,4 @@
-//! A libtorrent 2.0 session that never opens user paths. The caller owns the
+//! A libtorrent session that never opens user paths. The caller owns the
 //! file layout, approval of overwrites, handle lifetime and persisted queue.
 //! Disk callbacks run on a worker thread. All other results are owned copies.
 

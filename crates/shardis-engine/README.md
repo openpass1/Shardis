@@ -1021,7 +1021,7 @@ cargo test --locked -p shardis-engine --all-targets
 cargo clippy --locked -p shardis-engine --all-targets -- -D warnings
 ```
 
-Шесть дополнительных тестов требуют Python с бинарным пакетом libtorrent 2.1.3. Для основного приложения Windows используется отдельная сборка libtorrent 2.0.16. В виртуальном окружении Python выполните
+Шесть дополнительных тестов требуют Python с бинарным пакетом libtorrent 2.1.3. Для основного приложения Windows используется отдельная статическая сборка libtorrent 2.1.3 без WebRTC. В виртуальном окружении Python выполните
 
 ```powershell
 python -m pip install --only-binary=:all: libtorrent==2.1.3

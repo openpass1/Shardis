@@ -5,6 +5,7 @@
 #include <libtorrent/file_storage.hpp>
 #include <libtorrent/hasher.hpp>
 #include <libtorrent/peer_request.hpp>
+#include <libtorrent/version.hpp>
 #include <boost/asio/error.hpp>
 
 #include <algorithm>
@@ -29,6 +30,11 @@ using lt::file_index_t;
 using lt::disk_job_flags_t;
 using Priorities = lt::aux::vector<lt::download_priority_t, file_index_t>;
 namespace errc = boost::system::errc;
+#if LIBTORRENT_VERSION_NUM >= 20100
+namespace disk_status = lt::disk_status;
+#else
+using disk_status = lt::status_t;
+#endif
 
 namespace {
 
@@ -58,7 +64,7 @@ struct Registry {
     std::mutex mutex;
     std::map<std::string, std::shared_ptr<Target>, std::less<>> entries;
 
-    std::shared_ptr<Target> lookup(std::string const& path) {
+    std::shared_ptr<Target> lookup(std::string_view path) {
         std::lock_guard<std::mutex> lock(mutex);
         auto it = entries.find(key(path));
         return it == entries.end() ? nullptr : it->second;
@@ -174,6 +180,11 @@ struct Storage {
 // the lifetime of a particular Storage or its Rust registration.
 struct Buffers final : lt::buffer_allocator_interface {
     void free_disk_buffer(char* data) override { delete[] data; }
+#if LIBTORRENT_VERSION_NUM >= 20100
+    void free_multiple_buffers(lt::span<char*> batch) override {
+        for (auto* data : batch) free_disk_buffer(data);
+    }
+#endif
 };
 Buffers buffers;
 
@@ -301,7 +312,11 @@ public:
             lt::post(network_, [done = std::move(done), error] { done({}, error); });
             return;
         }
+#if LIBTORRENT_VERSION_NUM >= 20100
+        lt::disk_buffer_holder buffer(buffers, new char[r.length]);
+#else
         lt::disk_buffer_holder buffer(buffers, new char[r.length], r.length);
+#endif
         auto* data = buffer.data();
         submit(Job::read, [slot, r, data] { return slot->transfer(r, data, false); },
                [done = std::move(done), buffer = std::move(buffer)](storage_error const& e) mutable {
@@ -361,14 +376,16 @@ public:
     }
 
     void async_check_files(storage_index_t id, lt::add_torrent_params const*,
-                           lt::aux::vector<std::string, file_index_t> links,
+                           lt::aux::vector<std::string, file_index_t> /*links*/,
                            std::function<void(lt::status_t, storage_error const&)> done) override {
         auto slot = get(id);
-        auto const valid = slot && slot->valid() && links.empty();
+        // BEP 38 collections can supply one link hint per file, including
+        // empty hints. Never create links or trust data from another torrent.
+        auto const valid = slot && slot->valid();
         fence([done = std::move(done), valid] {
             // A saved progress counter is never sufficient evidence of data.
-            if (valid) done(lt::status_t::need_full_check, {});
-            else done(lt::status_t::fatal_disk_error,
+            if (valid) done(disk_status::need_full_check, {});
+            else done(disk_status::fatal_disk_error,
                       failure(errc::invalid_argument, operation_t::check_resume));
         });
     }
@@ -401,7 +418,7 @@ public:
                             std::function<void(lt::status_t, std::string const&,
                             storage_error const&)> done) override {
         fence([done = std::move(done), path = std::move(path)] {
-            done(lt::status_t::fatal_disk_error, path, failure(errc::operation_not_supported));
+            done(disk_status::fatal_disk_error, path, failure(errc::operation_not_supported));
         });
     }
     void async_rename_file(storage_index_t, file_index_t id, std::string name,

@@ -1,7 +1,7 @@
 {
   "name": "libtorrent",
-  "version": "2.0.16",
-  "description": "Libtorrent 2.0 with the disk interface used by Shardis",
+  "version": "2.1.3",
+  "description": "Libtorrent 2.1 with the Shardis disk interface and no WebRTC",
   "homepage": "https://libtorrent.org",
   "dependencies": [
     "boost-asio", "boost-chrono", "boost-config", "boost-crc",

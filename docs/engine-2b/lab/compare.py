@@ -1,11 +1,13 @@
-"""Measure the three real queue adapters, one isolated release process per row."""
+"""Measure three queue adapters or a libtorrent pair, one release process per row."""
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -19,6 +21,7 @@ from process_usage import sample
 
 ROOT = Path(__file__).resolve().parents[3]
 ENGINES = ("Shardis", "Rqbit", "Libtorrent")
+LT_BASELINE = "2.0.16.0"
 TEST = "engine::tests::comparison::measure_engine"
 MIB = 1024 * 1024
 
@@ -39,13 +42,24 @@ def build():
     return executables[0]
 
 
+def paired_clients(baseline, candidate, manifest):
+    version = json.loads(manifest.read_text(encoding="utf-8"))["version"] + ".0"
+    if version == LT_BASELINE:
+        raise ValueError("the candidate manifest still names the baseline")
+    clients = {LT_BASELINE: baseline.resolve(strict=True), version: candidate.resolve(strict=True)}
+    digests = {}
+    for label, path in clients.items():
+        with path.open("rb") as binary:
+            digests[label] = hashlib.file_digest(binary, "sha256").hexdigest()
+    if len(set(digests.values())) != 2:
+        raise ValueError("baseline and candidate binaries are identical")
+    return clients, digests
+
+
 def conditions(args):
     def command(*cmd):
         return subprocess.check_output(cmd, cwd=ROOT, text=True).strip()
 
-    prefix = Path(os.environ.get("LT_PREFIX", "/usr"))
-    header = (prefix / "include/libtorrent/version.hpp").read_text(encoding="utf-8")
-    version = re.search(r'#define LIBTORRENT_VERSION "([^"]+)"', header)[1]
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     packages = {p["name"]: p["version"] for p in lock["package"]}
     quota = Path("/sys/fs/cgroup/cpu.max")
@@ -60,7 +74,6 @@ def conditions(args):
         "profile": "release",
         "shardis": packages["shardis"],
         "librqbit": packages["librqbit"],
-        "libtorrent_headers": version,
         "jobs": [1, 5],
         "mib_per_job": args.mib,
         "piece_bytes": PIECE,
@@ -73,17 +86,18 @@ def conditions(args):
     }
 
 
-def schedule(repeats):
+def schedule(repeats, engines=ENGINES):
     # Three rotations balance each engine's position. The next three
-    # reverse each order so six trials also balance ordered pairs.
+    # reverse each order so six trials also balance ordered pairs. For
+    # two binaries plain rotation already gives A/B, B/A, A/B, B/A.
     for trial in range(repeats):
-        index = trial % 3
-        engines = ENGINES[index:] + ENGINES[:index]
-        if trial // 3 % 2:
-            engines = engines[::-1]
+        index = trial % len(engines)
+        order = engines[index:] + engines[:index]
+        if len(engines) == 3 and trial // 3 % 2:
+            order = order[::-1]
         for jobs in (1, 5):
             for mode in ("full", "resume", "changed"):
-                for engine in engines:
+                for engine in order:
                     yield trial + 1, jobs, mode, engine
 
 
@@ -153,7 +167,7 @@ def summarize(rows):
         groups[row["jobs"], row["mode"], row["engine"]].append(row)
     for (jobs, mode, engine), trials in groups.items():
         out = dict(jobs=jobs, mode=mode, engine=engine, samples=len(trials))
-        for field in ("goodput_mbps", "peak_rss_bytes", "cpu_ms", "cpu_pct", "repeat_bytes",
+        for field in ("goodput_mbps", "peak_rss_bytes", "cpu_ms", "cpu_pct", "repeat_bytes", "protocol_bytes",
                       "stop_ms", "release_checked_ms", "resume_first_ms", "resume_all_ms", "resume_complete_ms"):
             out[field] = None if trials[0][field] is None else round(
                 statistics.median(t[field] for t in trials), 3
@@ -161,24 +175,57 @@ def summarize(rows):
         yield out
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True, help="new directory for results")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output", type=Path, help="new directory for results")
+    action.add_argument("--build-only", type=Path, help="save a release test executable and exit")
+    parser.add_argument("--lt-baseline", type=Path, help="release test executable linked to libtorrent 2.0.16")
+    parser.add_argument("--lt-candidate", type=Path, help="release test executable linked to the Windows port")
     parser.add_argument("--mib", type=int, default=32, choices=range(1, 52), metavar="1..51")
-    parser.add_argument("--repeats", type=int, default=3, choices=range(1, 101), metavar="1..100")
+    parser.add_argument("--repeats", type=int, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--work-dir", type=Path, help="existing directory on the volume to test")
     parser.add_argument("--storage", default="unknown", help="label only; no device detection")
-    args = parser.parse_args()
-    executable = build()
+    args = parser.parse_args(argv)
+    paired = args.lt_baseline is not None
+    if paired != (args.lt_candidate is not None) or (paired and args.build_only):
+        parser.error("use --lt-baseline and --lt-candidate together with --output")
+    if args.build_only:
+        executable = Path(build())
+        with executable.open("rb") as src, args.build_only.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        shutil.copymode(executable, args.build_only)
+        return
+    args.repeats = args.repeats or (4 if paired else 3)
+    if paired and args.repeats % 2:
+        parser.error("use an even --repeats count to balance A/B and B/A")
     info = conditions(args)
+    if paired:
+        clients, digests = paired_clients(
+            args.lt_baseline, args.lt_candidate, ROOT / "native/ports/libtorrent/vcpkg.json"
+        )
+        info["libtorrent_executable_sha256"] = digests
+        info["order"] = "alternating A/B and B/A, baseline first in odd trials"
+    else:
+        executable = build()
+        clients = dict.fromkeys(ENGINES, executable)
+        prefix = Path(os.environ.get("LT_PREFIX", "/usr"))
+        header = (prefix / "include/libtorrent/version.hpp").read_text(encoding="utf-8")
+        info["libtorrent_headers"] = re.search(r'#define LIBTORRENT_VERSION "([^"]+)"', header)[1]
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "environment.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     rows = []
     fixtures = {}
     with (args.output / "raw.csv").open("x", newline="", encoding="utf-8") as raw:
-        for index, (trial, jobs, mode, engine) in enumerate(schedule(args.repeats), 1):
-            print(f"Case {index}, trial {trial}, {jobs} job(s), {mode}, {engine}", flush=True)
-            metrics = measure(executable, args.work_dir, jobs, mode, engine, args.mib)
+        for index, (trial, jobs, mode, label) in enumerate(schedule(args.repeats, tuple(clients)), 1):
+            print(f"Case {index}, trial {trial}, {jobs} job(s), {mode}, {label}", flush=True)
+            engine = "Libtorrent" if paired else label
+            metrics = measure(clients[label], args.work_dir, jobs, mode, engine, args.mib)
+            if paired:
+                actual = metrics.get("libtorrent_version")
+                if actual != label:
+                    raise ValueError(f"libtorrent reported {actual!r}, expected {label}")
+                metrics["engine"] = f"Libtorrent {actual}"
             fingerprint = metrics["fixture_sha256"]
             if fixtures.setdefault(jobs, fingerprint) != fingerprint:
                 raise ValueError("different fixture within the same job count")

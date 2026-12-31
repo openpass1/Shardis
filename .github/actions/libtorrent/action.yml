@@ -1,5 +1,5 @@
 name: Prepare static libtorrent
-description: Build the native 2.0 release library for the Rust MSVC target
+description: Build the native 2.1 release library for the Rust MSVC target
 runs:
   using: composite
   steps:

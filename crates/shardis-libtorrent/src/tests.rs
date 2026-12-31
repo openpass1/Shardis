@@ -92,7 +92,11 @@ fn wait(t: &Torrent, ready: impl Fn(&Stats) -> bool) -> Result<Stats> {
 #[test]
 fn global_limits_are_applied_and_can_be_removed() -> Result<()> {
     let s = Session::new(true)?;
-    assert!(version().starts_with("2.0."));
+    if let Some(expected) = option_env!("SHARDIS_LT_HEADER_VERSION") {
+        assert_eq!(version(), expected, "headers and linked library differ");
+    } else {
+        assert!(version().starts_with("2.0."));
+    }
     let max = i32::MAX as u32 - 1;
     s.set_limits(Some(NonZeroU32::MAX), Some(NonZeroU32::MAX))?;
     assert_eq!(s.limits()?, (max, max));
@@ -158,10 +162,61 @@ fn shared_upload_budget_on_loopback() -> Result<()> {
 }
 
 #[test]
+fn collection_hints_never_replace_local_file_verification() -> Result<()> {
+    let mut raw = b"d11:collectionsl4:demoe".to_vec();
+    raw.extend_from_slice(&fixture()[1..]);
+    let session = Session::new(true)?;
+    for (fill, complete) in [(0, false), (15, true)] {
+        let t = session.add(&raw, &[], &[], Arc::new(Memory::new(fill)))?;
+        let stats = wait(&t, |s| !s.checking)?;
+        assert!(stats.paused);
+        assert_eq!(stats.finished, complete);
+        t.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn loopback_does_not_contact_embedded_tracker_or_web_seed() -> Result<()> {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    probe.set_nonblocking(true)?;
+    let tracker = format!("http://{}/announce", probe.local_addr()?);
+    let seed = format!("http://{}/test.bin", probe.local_addr()?);
+    let base = fixture();
+    let mut raw = format!("d8:announce{}:{tracker}", tracker.len()).into_bytes();
+    raw.extend_from_slice(&base[1..base.len() - 1]);
+    raw.extend_from_slice(format!("8:url-list{}:{seed}e", seed.len()).as_bytes());
+    let session = Session::new(true)?;
+    let t = session.add(&raw, &[], &[], Arc::new(Memory::new(0)))?;
+    assert!(wait(&t, |s| !s.checking)?.paused);
+    t.resume()?;
+    wait(&t, |s| !s.paused)?;
+    thread::sleep(Duration::from_secs(3));
+    assert!(!t.stats()?.finished);
+    t.stop()?;
+    drop(session);
+    assert_eq!(probe.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
+fn metadata_validation_requires_the_info_dictionary() {
+    let uri = format!("magnet:?xt=urn:btih:{HASH}");
+    let metadata = format!("d10:magnet-uri{}:{uri}e", uri.len());
+    assert!(validate(metadata.as_bytes(), HASH, vec![(0, SIZE as u64)]).is_err());
+}
+
+#[test]
 fn preview_checks_hash_and_layout_without_a_session() -> Result<()> {
     let data = fixture();
     let layout = vec![(0, SIZE as u64)];
     validate(&data, HASH, layout.clone())?;
+    {
+        let url = "http://example.i2p/announce";
+        let mut i2p = format!("d8:announce{}:{url}", url.len()).into_bytes();
+        i2p.extend(&data[1..]);
+        assert!(validate(&i2p, HASH, layout.clone()).is_err());
+    }
     assert!(validate(&data, &"1".repeat(40), layout.clone()).is_err());
     assert!(validate(&data, "bogus", layout.clone()).is_err());
     assert!(validate(&data, HASH, vec![(1, SIZE as u64)]).is_err());
