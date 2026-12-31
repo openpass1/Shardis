@@ -1,6 +1,7 @@
 //! Map a torrent's selected files to a download directory. All disk operations
 //! use paths rebuilt from validated metainfo, never strings supplied by a row.
 mod audit;
+pub mod creator;
 mod native;
 mod selection;
 pub use audit::Audit;

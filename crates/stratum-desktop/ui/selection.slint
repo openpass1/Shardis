@@ -11,6 +11,7 @@ export component FileSelection inherits VerticalLayout {
     in property <[Choice]> rows;
     in property <string> summary;
     in property <int> marked;
+    in property <bool> creating;
     callback choose(ChoiceAction, int, bool, bool);
     spacing: 6px;
     HorizontalLayout {
@@ -87,12 +88,12 @@ export component FileSelection inherits VerticalLayout {
             color: root.marked > 0 ? Colors.ink : Colors.muted;
         }
         Action {
-            has-icon: false; label: "Скачать выделенные"; width: 170px;
+            has-icon: false; label: root.creating ? "Включить выделенные" : "Скачать выделенные"; width: 170px;
             enabled: root.marked > 0; selected: self.enabled;
             clicked => { root.choose(ChoiceAction.include,0,false,false); }
         }
         Action {
-            has-icon: false; label: "Пропустить выделенные"; width: 185px;
+            has-icon: false; label: root.creating ? "Исключить выделенные" : "Пропустить выделенные"; width: 185px;
             enabled: root.marked > 0; selected: self.enabled;
             clicked => { root.choose(ChoiceAction.exclude,0,false,false); }
         }

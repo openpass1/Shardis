@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod creator;
 mod launch;
 mod locks;
 mod monitor;
@@ -268,6 +269,7 @@ fn bind(app: &App, tx: Sender) {
         }
     });
     selection::bind(app);
+    creator::bind(app);
     let send = tx.clone();
     app.on_edit_files(move |key| {
         let _ = send.send(Command::EditFiles(key.to_string()));
@@ -343,6 +345,12 @@ fn bind(app: &App, tx: Sender) {
                     Key::Named(NamedKey::Escape) if app.get_menu() != 0 => app.set_menu(0),
                     Key::Named(NamedKey::Escape) if app.get_modal() != 0 => app.invoke_cancel(),
                     Key::Named(NamedKey::Delete) if delete_shortcut(&app, modifiers) => (),
+                    _ if creator::shortcut(&event.logical_key, event.physical_key, modifiers)
+                        && matches!(app.get_modal(), 0 | 1)
+                        && app.get_menu() == 0 =>
+                    {
+                        app.invoke_creator("open".into());
+                    }
                     Key::Character(c)
                         if modifiers.control_key()
                             && app.get_modal() == 0
@@ -526,6 +534,7 @@ fn run() -> Result<()> {
     });
     let event_loop = slint::run_event_loop();
     let _ = tx.send(Command::Quit);
+    app.invoke_creator("shutdown".into());
     let exit = worker
         .join()
         .map_err(|_| anyhow::anyhow!("Поток загрузок завершился с ошибкой"))??;

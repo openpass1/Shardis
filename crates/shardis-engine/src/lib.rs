@@ -3,6 +3,7 @@
 //! freely in tests.
 
 mod bencode;
+pub mod create;
 pub mod dht;
 pub mod magnet;
 pub mod metadata;
