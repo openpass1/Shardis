@@ -61,10 +61,45 @@ impl<'a> Target<'a> {
         }
     }
 
-    pub(super) fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    // A read-back may be passed to one uploader only while its full
+    // storage range stays protected. Scans, resume maps and snapshots
+    // never supply upload buffers. The checksum must still pass.
+    pub(super) fn read(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<Option<crate::wire::PieceLog>> {
         match self {
-            Self::Files(storage) => storage.read(offset, buf),
-            Self::Host { layout, io, .. } => layout.read(*io, offset, buf),
+            Self::Files(storage) => {
+                storage.read(offset, buf)?;
+                Ok(None)
+            }
+            Self::Host {
+                layout,
+                io,
+                live,
+                progress,
+                ..
+            } => {
+                let protected = live.filter(|_| {
+                    !progress.checking && layout.protects_upload(*io, offset, buf.len())
+                });
+                layout.read(*io, offset, buf)?;
+                Ok(protected.cloned())
+            }
+        }
+    }
+
+    // With no hash in flight this also reaches the speculative buffer.
+    fn revoke_downloads(&self, buffer: &Buffer<'_>) {
+        if let (
+            Self::Host {
+                live: Some(log), ..
+            },
+            Buffer::Disk(cache),
+        ) = (self, buffer)
+        {
+            cache.revoke_downloads(log);
         }
     }
 
@@ -251,6 +286,7 @@ fn execute(
 ) -> io::Result<Done> {
     match job {
         Job::Revalidate => {
+            storage.revoke_downloads(buffer);
             if let Target::Host { layout, io, .. } = storage {
                 layout.validate(meta.full_hash(), meta.length, *io)?;
                 io.validate_cached()?;
@@ -442,6 +478,9 @@ impl Worker {
                 if let Some(start) = start {
                     cost.observe(start.elapsed());
                 }
+                if write_error.is_some() {
+                    storage.revoke_downloads(buffer);
+                }
                 // Preserve both ticket order and write errors across a hash.
                 let published = std::iter::once(done).chain(writes).try_for_each(|done| {
                     clock.check()?;
@@ -455,6 +494,7 @@ impl Worker {
                 write_error.map_or(published, Err)
             });
             if let Err(error) = result {
+                storage.revoke_downloads(buffer);
                 let retained = (!matches!(
                     error.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::TimedOut

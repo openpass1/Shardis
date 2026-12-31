@@ -22,9 +22,15 @@ pub enum UpdateChannel {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineKind {
     Libtorrent,
-    #[default]
     Rqbit,
+    #[default]
     Shardis,
+}
+
+// Queue::open writes the entire default Settings for a fresh database.
+// Only pre-engine profiles omit the field. Preserve their previous backend.
+fn legacy_engine() -> EngineKind {
+    EngineKind::Rqbit
 }
 
 /// One aggregate budget for all uploading torrents in a session. Keep the
@@ -91,6 +97,7 @@ pub const DEFAULT_COLUMNS: [bool; 9] = [true, true, true, true, true, true, true
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default = "legacy_engine")]
     pub engine: EngineKind,
     pub max_downloads: Option<NonZeroU32>,
     pub smart_queue: bool,

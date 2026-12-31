@@ -43,6 +43,10 @@ impl FileIo for Disk {
         Ok(())
     }
 
+    fn can_reuse_upload(&self, id: u32) -> bool {
+        !self.1.load(Ordering::Acquire) && self.0.can_reuse_upload(id)
+    }
+
     fn validate_cached(&self) -> io::Result<()> {
         self.0.validate_cached(&self.1).map_err(failure)
     }
@@ -121,10 +125,21 @@ mod tests {
         disk.write(0, 0, b"ok")?;
         assert!(disk.write(1, 0, b"!").is_err());
         disk.write(2, 0, b"data")?;
+        assert_eq!(disk.can_reuse_upload(0), cfg!(windows));
+        assert_eq!(disk.can_reuse_upload(2), cfg!(windows));
+        assert!(!disk.can_reuse_upload(1));
+        #[cfg(windows)]
+        {
+            let path = root.join("one.dat");
+            assert!(fs::OpenOptions::new().write(true).open(&path).is_err());
+            assert!(fs::rename(&path, root.join("swap.dat")).is_err());
+        }
         disk.validate_cached()?;
         let checked = torrent.check_storage(&layout, &disk, &opts, |_| {})?;
         assert_eq!(checked.stats.reused_bytes, 2);
         handles.finish_verified(true, &[2, 0, 0])?;
+        assert!(!disk.can_reuse_upload(0));
+        assert!(!disk.can_reuse_upload(2));
         disk.validate_cached()?;
         assert_eq!(fs::read(&untouched)?, b"mine");
         let scratch = Path::new(&plan.torrent.source).with_extension("parts");

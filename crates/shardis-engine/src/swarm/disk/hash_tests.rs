@@ -42,6 +42,10 @@ struct Host {
 }
 
 impl FileIo for Host {
+    fn can_reuse_upload(&self, _: u32) -> bool {
+        true
+    }
+
     fn read(&self, _: u32, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.events.borrow_mut().push("read");
         if offset != 0
@@ -143,6 +147,19 @@ fn independent_writes_overlap_without_reordering_tickets_or_publishing_on_stop()
         assert_eq!(policy.slots.available_permits(), 1);
         assert_eq!(budget.blocks.available_permits(), 1);
         assert_eq!(log.contains(0), matches!(mode, Mode::Clean | Mode::Failed));
+        // A successful hash of the read-back (even on the speculative
+        // worker) can be transferred only after it becomes available.
+        let mut peer = budget.cache();
+        if mode == Mode::Clean {
+            assert!(peer.take_download(&log, 0, LARGE as usize, || true));
+            assert!(
+                peer.acquire(LARGE as usize, || Ok(()))?
+                    .iter()
+                    .all(|&b| b == 7)
+            );
+        } else {
+            assert!(!peer.take_download(&log, 0, LARGE as usize, || true));
+        }
         let first = reports.try_recv().unwrap();
         if matches!(mode, Mode::Stop | Mode::FailedOnStop) {
             let expected = if mode == Mode::FailedOnStop {

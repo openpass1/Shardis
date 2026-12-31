@@ -107,10 +107,16 @@ fn restores_five_tasks_with_priority_selection_stops_preferences_and_fresh_runs(
 }
 
 #[test]
-fn new_profiles_use_rqbit_tray_and_auto_with_decimal_megabits() {
+fn new_profiles_use_shardis_tray_and_auto_with_decimal_megabits() {
     let dir = tempfile::tempdir().unwrap();
-    let q = Queue::open(dir.path().join("rates.sqlite")).unwrap();
-    assert_eq!(q.settings().engine, EngineKind::Rqbit);
+    let path = dir.path().join("rates.sqlite");
+    assert_eq!(EngineKind::default(), EngineKind::Shardis);
+    assert_eq!(Settings::default().engine, EngineKind::Shardis);
+    let q = Queue::open(&path).unwrap();
+    assert_eq!(q.settings().engine, EngineKind::Shardis);
+    drop(q);
+    let q = Queue::open(&path).unwrap();
+    assert_eq!(q.settings().engine, EngineKind::Shardis);
     assert!(q.settings().minimize_to_tray);
     let auto = q.settings().upload;
     assert_eq!(auto, UploadLimit::Auto);
@@ -120,6 +126,35 @@ fn new_profiles_use_rqbit_tray_and_auto_with_decimal_megabits() {
         let custom = UploadLimit::Mbps(NonZeroU32::new(100).unwrap());
         assert_eq!(custom.bytes_per_second(ssd), NonZeroU32::new(12_500_000));
         assert_eq!(UploadLimit::Unlimited.bytes_per_second(ssd), None);
+    }
+}
+
+#[test]
+fn upgrade_preserves_the_saved_engine_and_legacy_implicit_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    let mut queue = Queue::open(&path).unwrap();
+    queue.apply(0, add("keep")).unwrap();
+    drop(queue);
+    for (json, expected) in [
+        (r#"{"engine":"Libtorrent"}"#, EngineKind::Libtorrent),
+        (r#"{"engine":"Rqbit"}"#, EngineKind::Rqbit),
+        (r#"{"engine":"Shardis"}"#, EngineKind::Shardis),
+        (r#"{"smart_queue":false}"#, EngineKind::Rqbit),
+    ] {
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE profile SET settings = ?1", [json])
+            .unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        assert_eq!(queue.settings().engine, expected);
+        let mut settings = queue.settings().clone();
+        settings.minimize_to_tray = false;
+        queue.apply(1, Configure(settings)).unwrap();
+        drop(queue);
+        let saved = Queue::open(&path).unwrap();
+        assert_eq!(saved.settings().engine, expected);
+        assert_eq!(order(&saved), ["keep"]);
     }
 }
 

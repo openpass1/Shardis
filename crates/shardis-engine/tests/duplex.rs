@@ -35,6 +35,8 @@ struct Host {
     memory: MemoryBudget,
     stop: Arc<AtomicBool>,
     reads: AtomicU32,
+    file_bytes: AtomicU32,
+    protected: AtomicBool,
     sent: AtomicU32,
     waiting: Notify,
     release: AtomicBool,
@@ -77,7 +79,13 @@ impl Monitor for Host {
 }
 
 impl FileIo for Host {
+    fn can_reuse_upload(&self, _: u32) -> bool {
+        self.protected.load(Ordering::Acquire)
+    }
+
     fn read(&self, _: u32, pos: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.file_bytes
+            .fetch_add(buf.len() as u32, Ordering::SeqCst);
         buf.copy_from_slice(&self.disk.lock().unwrap()[pos as usize..][..buf.len()]);
         Ok(())
     }
@@ -217,7 +225,17 @@ async fn exchange(
     assert_eq!(stats.network_bytes, 2 * N as u64);
     assert_eq!(stats.reused_bytes, N as u64);
     assert_eq!(host.sent.load(Ordering::Acquire), 2 * N as u32);
-    assert_eq!(host.reads.load(Ordering::Acquire), 2 * N as u32);
+    let protected = host.protected.load(Ordering::Acquire);
+    let cold = host.reads.load(Ordering::Acquire);
+    let actual = host.file_bytes.load(Ordering::Acquire);
+    eprintln!(
+        "protected={protected} sent={} upload_reads={cold} file_reads={actual}",
+        2 * N
+    );
+    // Initial scan reads three pieces, write verification reads two.
+    // The existing first piece must still be reloaded for upload.
+    assert_eq!(cold, (2 - u32::from(protected)) * N as u32);
+    assert_eq!(actual, 5 * N as u32 + cold);
     assert_eq!(
         *host.disk.lock().unwrap(),
         [[1; N], [2; N], [3; N]].concat()
@@ -226,10 +244,27 @@ async fn exchange(
 }
 
 #[tokio::test]
+async fn fresh_upload_reads_on_protected_and_unprotected_storage() -> io::Result<()> {
+    for protected in [false, true] {
+        timeout(WAIT, async {
+            let listener = TcpListener::bind(LOCAL).await?;
+            let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, false);
+            host.protected.store(protected, Ordering::Release);
+            let (peer, _) = listener.accept().await?;
+            peer.set_nodelay(true)?;
+            exchange(peer, host, task).await
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bidirectional_tcp_while_upload_is_throttled() -> io::Result<()> {
     timeout(WAIT, async {
         let listener = TcpListener::bind(LOCAL).await?;
-        let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, false);
+        let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, true);
+        host.protected.store(true, Ordering::Release);
         let (peer, _) = listener.accept().await?;
         peer.set_nodelay(true)?;
         exchange(peer, host, task).await
@@ -249,6 +284,7 @@ async fn bidirectional_utp_while_upload_is_throttled() -> io::Result<()> {
             .await
             .map_err(io::Error::other)?;
         let (host, task) = start(socket.bind_addr(), PeerTransport::Utp, false);
+        host.protected.store(true, Ordering::Release);
         let peer = socket.accept().await.map_err(io::Error::other)?;
         exchange(peer, host, task).await
     })

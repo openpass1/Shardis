@@ -10,6 +10,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+use super::PieceLog;
 use crate::pieces::BLOCK_SIZE;
 
 const MIB: usize = 1024 * 1024;
@@ -77,9 +78,19 @@ impl std::fmt::Debug for Pool {
     }
 }
 
+#[derive(Default)]
+enum Content {
+    #[default]
+    Scratch,
+    Peer(u32),
+    // A verified, freshly written piece still owned by the disk worker.
+    // The session identity prevents cross-job and cross-run reuse.
+    Download(PieceLog, u32),
+}
+
 struct CopyBuffer {
     owner: Arc<Condvar>,
-    verified: Option<u32>,
+    content: Content,
     bytes: Box<[u8]>,
 }
 
@@ -99,8 +110,8 @@ impl Pool {
     }
 }
 
-// One owner per transfer or incoming connection. A hit on another peer's
-// checked copy would let a fresh connection bypass source validation.
+// One owner per transfer or incoming connection. A fresh connection may
+// claim an idle, protected download buffer, never another peer's copy.
 pub(super) struct PieceCache {
     pool: Arc<Mutex<Pool>>,
     owner: Arc<Condvar>,
@@ -109,12 +120,64 @@ pub(super) struct PieceCache {
 impl PieceCache {
     // A hint only: another owner may evict the idle copy before acquire.
     pub(super) fn is_cached(&self, index: u32) -> bool {
-        self.pool
-            .lock()
-            .unwrap()
-            .idle
-            .iter()
-            .any(|copy| Arc::ptr_eq(&copy.owner, &self.owner) && copy.verified == Some(index))
+        self.pool.lock().unwrap().idle.iter().any(|copy| {
+            Arc::ptr_eq(&copy.owner, &self.owner)
+                && matches!(copy.content, Content::Peer(i) if i == index)
+        })
+    }
+
+    // Move one idle read-back buffer to the first interested peer. Recheck
+    // both eligibility and ownership after the host callback, which must
+    // never run under the pool lock. Other peers and waiters retain their
+    // normal admission order. No new buffer, payload copy or pinned lease.
+    pub(super) fn take_download(
+        &mut self,
+        live: &PieceLog,
+        index: u32,
+        size: usize,
+        protected: impl FnOnce() -> bool,
+    ) -> bool {
+        let eligible = |b: &CopyBuffer| {
+            b.bytes.len() == size
+                && matches!(&b.content, Content::Download(source, i)
+                    if *i == index && live.same_session(source))
+        };
+        {
+            let pool = self.pool.lock().unwrap();
+            if !pool.waiting.is_empty() || !pool.idle.iter().any(eligible) {
+                return false;
+            }
+        }
+        if !live.contains(index) || !protected() {
+            return false;
+        }
+        let mut pool = self.pool.lock().unwrap();
+        if !pool.waiting.is_empty() {
+            return false;
+        }
+        let Some(i) = pool.idle.iter().position(eligible) else {
+            return false;
+        };
+        let mut copy = pool.idle.remove(i).unwrap();
+        if let Some(mut old) = pool.take(&self.owner) {
+            // Return a usable scratch buffer to the disk owner in exchange.
+            old.owner = copy.owner;
+            old.content = Content::Scratch;
+            pool.idle.push_back(old);
+        }
+        copy.owner = self.owner.clone();
+        copy.content = Content::Peer(index);
+        pool.idle.push_back(copy);
+        true
+    }
+
+    pub(super) fn revoke_downloads(&self, live: &PieceLog) {
+        let mut pool = self.pool.lock().unwrap();
+        for b in &mut pool.idle {
+            if matches!(&b.content, Content::Download(source, _) if live.same_session(source)) {
+                b.content = Content::Scratch;
+            }
+        }
     }
 
     // A separate owner lets a scoped hash worker borrow a second buffer
@@ -150,7 +213,7 @@ impl PieceCache {
                 drop(pool);
                 CopyBuffer {
                     owner,
-                    verified: None,
+                    content: Content::Scratch,
                     bytes: vec![0; size].into_boxed_slice(),
                 }
             }
@@ -220,7 +283,7 @@ impl PieceCache {
                     drop(pool);
                     let copy = hit.unwrap_or_else(|| CopyBuffer {
                         owner: self.owner.clone(),
-                        verified: None,
+                        content: Content::Scratch,
                         bytes: vec![0; size].into_boxed_slice(),
                     });
                     return Ok(Lease { cache: self, copy });
@@ -252,11 +315,18 @@ pub(super) struct Lease<'a> {
 
 impl Lease<'_> {
     pub(super) fn verified(&self) -> Option<u32> {
-        self.copy.verified
+        match self.copy.content {
+            Content::Peer(index) => Some(index),
+            _ => None,
+        }
     }
 
     pub(super) fn mark_verified(&mut self, index: u32) {
-        self.copy.verified = Some(index);
+        self.copy.content = Content::Peer(index);
+    }
+
+    pub(super) fn mark_download(&mut self, live: PieceLog, index: u32) {
+        self.copy.content = Content::Download(live, index);
     }
 }
 
@@ -269,7 +339,7 @@ impl Deref for Lease<'_> {
 
 impl DerefMut for Lease<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.copy.verified = None;
+        self.copy.content = Content::Scratch;
         &mut self.copy.bytes
     }
 }
@@ -279,7 +349,7 @@ impl Drop for Lease<'_> {
         let mut pool = self.cache.pool.lock().unwrap();
         pool.idle.push_back(CopyBuffer {
             owner: self.copy.owner.clone(),
-            verified: self.copy.verified,
+            content: std::mem::take(&mut self.copy.content),
             bytes: std::mem::take(&mut self.copy.bytes),
         });
         pool.wake();

@@ -123,6 +123,18 @@ impl Storage for Native {
     fn layout(&self) -> Vec<(u32, u64)> {
         self.layout.clone()
     }
+    #[cfg(windows)]
+    fn can_reuse_upload(&self, id: u32) -> bool {
+        // Only a writer has uninterrupted FILE_SHARE_READ protection.
+        // Reading can be closed and reopened to acquire a writer. Writing
+        // transitions only to Verified or closed, neither of which qualifies.
+        self.files.lock().is_ok_and(|guard| {
+            guard
+                .as_ref()
+                .and_then(|files| files.slots.get(&id))
+                .is_some_and(|slot| matches!(slot.access, Access::Writing { .. }))
+        })
+    }
     fn validate_cached(&self, stop: &AtomicBool) -> Result<()> {
         // The layout is immutable. Release the close/finish barrier between
         // files, then use the current access mode when reacquiring it.

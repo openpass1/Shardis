@@ -110,6 +110,7 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
                 let magnet = Magnet::parse_in(scope, &uri)
                     .context("Shardis поддерживает magnet v1 с трекером или адресом пира")?;
                 ensure!(magnet.has_sources(), "Для magnet в Shardis нужен трекер (tr) или адрес пира (x.pe). Можно открыть файл .torrent");
+                let only = metainfo::shardis_magnet_files(&uri)?;
                 let listener = listen(scope)?;
                 let resolved = magnet
                     .resolve_with_stop(
@@ -119,7 +120,7 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
                     )
                     .context("Не удалось получить метаданные от пиров")?;
                 let bytes = TorrentFile::from_magnet(&resolved)?;
-                metainfo::preview(bytes, resolved.peers, None)?
+                metainfo::preview(bytes, resolved.peers, only)?
             }
         };
         validated(&preview.meta, &preview.bytes, scope, metainfo::Admission::New)?;
@@ -136,6 +137,7 @@ pub(super) fn validated(
     scope: Scope,
     admission: metainfo::Admission<'_>,
 ) -> Result<TorrentFile> {
+    metainfo::check_metadata_size(bytes, TorrentFile::MAX_BYTES as u64)?;
     let torrent = admission.parse(bytes, scope).map_err(|error| {
         let context = if meta.private {
             "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
@@ -521,6 +523,7 @@ fn v1_tasks_keep_original_metadata_and_report_geometry_when_switching_engines() 
         (16_777_216, 16_777_216, true, None),
         (5_100_000_000, 33_554_432, false, Some("33554432 байт")),
         (5_100_000_000, 65_536, false, Some("65536 частей")),
+        (7_400_000_000, 65_536, false, Some("2 МиБ")),
     ] {
         let count = length.div_ceil(u64::from(piece)) as usize;
         let hashes = 20 * (count + usize::from(empty_tail));

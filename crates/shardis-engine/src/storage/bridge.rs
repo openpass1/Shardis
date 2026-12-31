@@ -25,6 +25,15 @@ pub trait FileIo {
         Ok(())
     }
 
+    /// True only when this file stays protected from external edits and
+    /// replacement from read-back until upload. Once that protection is lost,
+    /// return false for the rest of the session. Called on disk workers for
+    /// every non-padding file (including scratch) before a buffer handoff.
+    /// Hosts without such protection always re-read on a new upload.
+    fn can_reuse_upload(&self, _id: u32) -> bool {
+        false
+    }
+
     /// Optional host-certified pieces for the initial LiveStorage scan only.
     /// Manual checks always read the underlying files. The host must keep
     /// the certified files protected from external changes during the run.
@@ -234,6 +243,11 @@ impl Layout {
             visit(span.id as usize, bytes as u64);
         }
         Ok(selected)
+    }
+
+    pub(crate) fn protects_upload(&self, io: &dyn FileIo, offset: u64, len: usize) -> bool {
+        self.spans(offset, len)
+            .is_ok_and(|mut spans| spans.all(|span| span.padding || io.can_reuse_upload(span.id)))
     }
 
     pub(crate) fn read(&self, io: &dyn FileIo, offset: u64, buf: &mut [u8]) -> io::Result<()> {

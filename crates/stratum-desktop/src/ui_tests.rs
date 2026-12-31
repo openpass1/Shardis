@@ -77,6 +77,7 @@ fn desktop_views() -> Result<()> {
     bind_documents(&app, tx.clone());
     bind(&app, tx);
     let mut prefs = view::prefs(&stratum_core::Settings::default());
+    assert_eq!(prefs.engine, EngineChoice::Shardis);
     // Exercise both alternatives starting from an existing libtorrent profile.
     prefs.engine = EngineChoice::Libtorrent;
     app.set_running_engine(prefs.engine);

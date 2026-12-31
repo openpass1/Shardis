@@ -31,6 +31,11 @@ pub trait Storage: Send + Sync + 'static {
     fn validate_cached(&self, _stop: &AtomicBool) -> Result<()> {
         Ok(())
     }
+    /// Host-side Shardis handoff only. A true answer certifies continuous
+    /// protection against external edits and replacement for this file.
+    fn can_reuse_upload(&self, _file: u32) -> bool {
+        false
+    }
     /// Must fill the exact range or return an error.
     fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<()>;
     /// Must write the exact range or return an error.

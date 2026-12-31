@@ -251,8 +251,11 @@ if ((Test-Path $exe) -or (Test-Path $link) -or (Test-Path $licenseFile) -or (Tes
     throw 'Uninstall left the client installed or altered its profile'
 }
 @'
-import sqlite3, sys
+import json, sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as con:
+    settings, = con.execute("SELECT settings FROM profile").fetchone()
+    if json.loads(settings).get("engine") != "Shardis":
+        raise SystemExit("Upgrade must preserve the engine selected by the offline test profile")
     if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(1,0)]:
         raise SystemExit("Expected one profile session and no committed jobs")
 '@ | python - $database

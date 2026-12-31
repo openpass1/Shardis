@@ -43,6 +43,26 @@ pub(super) enum Event<'a> {
     Closed,
 }
 
+// A TCP reader can be sleeping while a download completes its next piece.
+// On Windows every Waker::wake posts an IOCP packet. Keep at most one
+// outstanding notification per connection, even if a writer stalls.
+const PIECE_READY: mio::Token = mio::Token(1);
+
+#[derive(Debug)]
+pub(super) struct PieceSignal {
+    waker: mio::Waker,
+    queued: AtomicBool,
+}
+
+impl PieceSignal {
+    pub(super) fn post(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) && self.waker.wake().is_err() {
+            // Periodic updates remain the fallback when the OS cannot wake us.
+            self.queued.store(false, Ordering::Release);
+        }
+    }
+}
+
 // Cancelling a blocking recv by shutting down a duplicate socket does not
 // reliably wake an in-progress Winsock operation. In the desktop seeder use
 // nonblocking I/O and check the signal even in an incomplete handshake.
@@ -51,6 +71,7 @@ struct Interruptible {
     poll: mio::Poll,
     events: mio::Events,
     interest: mio::Interest,
+    signal: Option<Arc<PieceSignal>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -66,13 +87,28 @@ impl Interruptible {
             poll,
             events: mio::Events::with_capacity(2),
             interest: mio::Interest::READABLE,
+            signal: None,
             stop,
         })
+    }
+
+    fn watch(&mut self, log: &super::PieceLog) {
+        if self.signal.is_none()
+            && let Ok(waker) = mio::Waker::new(self.poll.registry(), PIECE_READY)
+        {
+            let signal = Arc::new(PieceSignal {
+                waker,
+                queued: AtomicBool::new(false),
+            });
+            log.watch(&signal);
+            self.signal = Some(signal);
+        }
     }
 
     fn perform(
         &mut self,
         timeout: Duration,
+        between_frames: bool,
         interest: mio::Interest,
         authorization: &Authorization,
         mut op: impl FnMut(&mut mio::net::TcpStream) -> io::Result<usize>,
@@ -102,6 +138,16 @@ impl Interruptible {
             }
             self.poll
                 .poll(&mut self.events, Some(remaining.min(POLL_INTERVAL)))?;
+            if let Some(signal) = &self.signal
+                && self.events.iter().any(|event| event.token() == PIECE_READY)
+            {
+                signal.queued.store(false, Ordering::Release);
+                // Only the wait for the first prefix byte can yield to HAVE.
+                // Partial reads and writes keep their original deadline.
+                if between_frames {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+            }
         }
     }
 }
@@ -176,6 +222,74 @@ fn nat_allows_a_private_bind_but_never_a_private_public_peer() {
 }
 
 #[test]
+fn publications_wake_each_live_tcp_reader_only_between_frames() -> io::Result<()> {
+    let log = super::PieceLog::default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let connect = || -> io::Result<_> {
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        let mut reader = Interruptible::new(listener.accept()?.0, Arc::default())?;
+        reader.watch(&log);
+        Ok((client, reader))
+    };
+    let (_first, mut a) = connect()?;
+    let (_second, mut b) = connect()?;
+    let wait = |reader: &mut Interruptible| -> io::Result<()> {
+        // With no input, the only way out before timeout is a notification.
+        let result = reader.perform(
+            IDLE,
+            true,
+            mio::Interest::READABLE,
+            &Authorization(None),
+            |stream| stream.read(&mut [0; 1]),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert!(
+            !reader
+                .signal
+                .as_ref()
+                .unwrap()
+                .queued
+                .load(Ordering::Acquire)
+        );
+        Ok(())
+    };
+    for index in 0..1024 {
+        log.push(index);
+    }
+    wait(&mut a)?;
+    wait(&mut b)?;
+    // A burst of HAVE updates must not leave one IOCP packet per piece.
+    for reader in [&mut a, &mut b] {
+        reader.poll.poll(&mut reader.events, Some(Duration::ZERO))?;
+        assert!(reader.events.iter().all(|e| e.token() != PIECE_READY));
+    }
+    log.push(1024);
+    // A wake cannot interrupt an unfinished frame. Simulate a WouldBlock
+    // followed by a successful read on the next attempt.
+    let mut attempts = 0;
+    let n = a.perform(
+        IDLE,
+        false,
+        mio::Interest::READABLE,
+        &Authorization(None),
+        |_| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(ErrorKind::WouldBlock.into())
+            } else {
+                Ok(3)
+            }
+        },
+    )?;
+    assert_eq!(n, 3);
+    wait(&mut b)?;
+    drop(b);
+    log.finish();
+    wait(&mut a)?;
+    Ok(())
+}
+
+#[test]
 fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Result<()> {
     use std::{
         net::{Ipv4Addr, TcpListener},
@@ -198,9 +312,13 @@ fn live_ticks_preserve_partial_frames_and_never_renew_the_idle_limit() -> io::Re
         Some(Arc::default()),
     )?;
     let mut frame = [0; 1];
+    let log = super::PieceLog::default();
+    peer.watch_pieces(&log);
     thread::scope(|scope| {
         let rest = scope.spawn(|| {
-            thread::sleep(POLL_INTERVAL * 2);
+            thread::sleep(POLL_INTERVAL);
+            log.push(0);
+            thread::sleep(POLL_INTERVAL);
             client.write_all(&INTERESTED[1..])
         });
         assert!(matches!(
@@ -603,6 +721,12 @@ impl Connection {
         self.receive_with_idle(buffer, |_| Ok(false))
     }
 
+    pub(super) fn watch_pieces(&mut self, log: &super::PieceLog) {
+        if let Socket::Cancellable(socket) = &mut self.socket {
+            socket.watch(log);
+        }
+    }
+
     // The callback sends pending announcements and returns true while
     // more pieces may become available, even without an incoming request.
     pub(super) fn receive_with_idle<'a>(
@@ -658,7 +782,7 @@ impl Connection {
             } else {
                 left
             };
-            match self.read_with_idle(&mut header, wait) {
+            match self.read_with_idle(&mut header, wait, polling) {
                 Ok(0) => return Ok(None),
                 Ok(n) => {
                     // One deadline for the rest of the prefix and payload.
@@ -695,7 +819,12 @@ impl Connection {
         result
     }
 
-    fn read_with_idle(&mut self, buf: &mut [u8], idle: Duration) -> io::Result<usize> {
+    fn read_with_idle(
+        &mut self,
+        buf: &mut [u8],
+        idle: Duration,
+        between_frames: bool,
+    ) -> io::Result<usize> {
         let timeout = self.remaining(idle)?;
         match &mut self.socket {
             Socket::Timed(stream) => {
@@ -703,11 +832,13 @@ impl Connection {
                 stream.read(buf)
             }
             Socket::Utp(p) => p.read(buf, timeout),
-            Socket::Cancellable(c) => {
-                c.perform(timeout, mio::Interest::READABLE, &self.authorization, |s| {
-                    s.read(buf)
-                })
-            }
+            Socket::Cancellable(c) => c.perform(
+                timeout,
+                between_frames,
+                mio::Interest::READABLE,
+                &self.authorization,
+                |s| s.read(buf),
+            ),
         }
     }
 
@@ -740,7 +871,7 @@ impl Connection {
 
 impl Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_with_idle(buf, IDLE)
+        self.read_with_idle(buf, IDLE, false)
     }
 }
 
@@ -757,11 +888,13 @@ impl Write for Connection {
                 self.authorization.check()?;
                 p.write(buf, timeout)
             }
-            Socket::Cancellable(c) => {
-                c.perform(timeout, mio::Interest::WRITABLE, &self.authorization, |s| {
-                    s.write(buf)
-                })
-            }
+            Socket::Cancellable(c) => c.perform(
+                timeout,
+                false,
+                mio::Interest::WRITABLE,
+                &self.authorization,
+                |s| s.write(buf),
+            ),
         }
     }
 
@@ -798,7 +931,7 @@ fn private_tcp_retry_rechecks_authorization_after_would_block() -> io::Result<()
     };
     let permission = Authorization(Some((network, addr)));
     let mut attempts = 0;
-    let result = channel.perform(IDLE, mio::Interest::WRITABLE, &permission, |_| {
+    let result = channel.perform(IDLE, false, mio::Interest::WRITABLE, &permission, |_| {
         attempts += 1;
         permit.0.store(false, Ordering::Release);
         Err(ErrorKind::WouldBlock.into())

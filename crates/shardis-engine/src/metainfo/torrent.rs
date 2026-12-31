@@ -20,6 +20,9 @@ pub struct TorrentFile {
 }
 
 impl TorrentFile {
+    /// Maximum encoded .torrent size, including top-level dictionaries.
+    pub const MAX_BYTES: usize = bencode::MAX_BYTES;
+
     /// Validate the complete original bytes before trusting any tracker.
     /// Public v1 torrents only. Tracker scope is checked at announce time.
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
