@@ -225,6 +225,11 @@ pub trait Monitor: Send + Sync {
     fn duplex(&self) -> bool {
         false
     }
+    /// Whether a peer can reuse its own checked copy between requests.
+    /// The shared cache still requires separate proof from the storage.
+    fn allow_connection_cache(&self) -> bool {
+        true
+    }
     /// All selected bytes are verified and the host disk queue is drained.
     /// A duplex host may authorize seeding while a partial peer finishes
     /// its last requests. Never block the network on that decision.

@@ -14,7 +14,12 @@ pub(in crate::wire::swarm) fn scan(
     stats: &mut SwarmStats,
 ) -> io::Result<(Vec<Option<Piece>>, Vec<bool>)> {
     let count = meta.hashes.len();
-    let resume = storage.resume(meta).filter(|map| map.len() == count);
+    let original = matches!(storage, Target::Host { layout, .. } if layout.original);
+    let resume = if original {
+        None
+    } else {
+        storage.resume(meta).filter(|map| map.len() == count)
+    };
     let mut pieces = Vec::with_capacity(count);
     let mut have = vec![false; count];
     let scratch = hash::scratch(buffer);
@@ -39,6 +44,17 @@ pub(in crate::wire::swarm) fn scan(
             let len = meta.piece_len(index)?;
             let selected = storage.selected(meta.piece_offset(index), len)?;
             if selected == 0 {
+                if original {
+                    // The original layout selects every real file. An entire
+                    // padding piece still needs a verified hash and HAVE,
+                    // but contributes zero useful bytes and no request.
+                    if !buffer.read_check(meta, index, storage, clock)? {
+                        return Err(invalid("invalid original padding piece"));
+                    }
+                    check_scan(&mut ahead)?;
+                    *present = true;
+                    storage.checked(meta, index, true)?;
+                }
                 pieces.push(None);
                 continue;
             }
@@ -75,6 +91,9 @@ pub(in crate::wire::swarm) fn scan(
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
                 Err(e) => return Err(e),
             };
+            if original && !valid {
+                return Err(invalid("original piece failed verification"));
+            }
             piece.checked(check, valid);
             *present = piece.verified();
             check_scan(&mut ahead)?;

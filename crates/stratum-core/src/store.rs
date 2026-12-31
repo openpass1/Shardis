@@ -13,6 +13,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{EngineKind, Entry, Error, Intent, Job, Settings, scheduler::State};
 
 const SCHEMA: i64 = 1;
+// Older clients ignore unknown JSON fields. Keep them out of profiles
+// that could otherwise reopen an original as an ordinary download.
+const WITH_ORIGINALS: i64 = 2;
 const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
 const MAX_TOTAL: usize = 32 * 1024 * 1024;
 type Checkpoints = HashMap<String, Vec<u8>>;
@@ -49,7 +52,7 @@ impl Store {
                 )?;
                 tx.pragma_update(None, "user_version", SCHEMA)?;
             }
-            SCHEMA => (),
+            SCHEMA | WITH_ORIGINALS => (),
             _ => return Err(Error::Schema(version)),
         }
         let (session, json): (i64, String) = tx.query_row(
@@ -61,6 +64,7 @@ impl Store {
         settings.validate()?;
 
         let mut entries = Vec::new();
+        let mut reset = Vec::new();
         {
             let mut keys = HashSet::new();
             let mut query = tx.prepare("SELECT position, job FROM queue ORDER BY position")?;
@@ -71,6 +75,22 @@ impl Store {
                 }
                 let mut job: Job = serde_json::from_str(&row.get::<_, String>(1)?)?;
                 job.torrent.validate()?;
+                if job.torrent.original.is_some() {
+                    if job.repair_file.is_some()
+                        || job.repair_downloaded.is_some()
+                        || matches!(job.intent, Intent::RetryAt(_))
+                    {
+                        return Err(Error::Invalid("original cannot be repaired or retried"));
+                    }
+                    let stop = !settings.can_seed_originals() && job.intent == Intent::Enabled;
+                    if stop || job.complete || job.downloaded != 0 {
+                        if stop {
+                            job.intent = Intent::Stopped;
+                        }
+                        job.clear_verification();
+                        reset.push(entries.len());
+                    }
+                }
                 // Older profiles kept only the scoped count while repairing.
                 // Do not count those bytes twice or infer a whole-torrent total.
                 if job.repair_file.is_some() {
@@ -98,6 +118,17 @@ impl Store {
                 });
             }
         }
+        if (version == WITH_ORIGINALS) != entries.iter().any(Entry::is_original) {
+            return Err(Error::Invalid("inconsistent read-only profile version"));
+        }
+        // Persist revoked intent as part of opening the session. Re-enabling
+        // seeding later must not revive an Enabled row left on disk.
+        for index in reset {
+            tx.execute(
+                "UPDATE queue SET job = ?1 WHERE position = ?2",
+                params![serde_json::to_string(&entries[index].job)?, index as i64],
+            )?;
+        }
         let state = State {
             settings,
             entries,
@@ -123,6 +154,9 @@ impl Store {
             )?;
             let mut remaining = MAX_TOTAL;
             for entry in &state.entries {
+                if entry.is_original() {
+                    continue;
+                }
                 let key = &entry.torrent().key;
                 let args = params![key, session - 1, remaining.min(MAX_CHECKPOINT) as i64];
                 if let Some(data) = read
@@ -152,6 +186,9 @@ impl Store {
             )?;
             let mut remaining = MAX_TOTAL;
             for entry in &state.entries {
+                if entry.is_original() {
+                    continue;
+                }
                 let key = &entry.torrent().key;
                 if let Some(data) = checkpoints.get(key)
                     && data.len() <= remaining.min(MAX_CHECKPOINT)
@@ -188,6 +225,13 @@ impl Store {
             return Ok(());
         }
         let tx = self.0.transaction()?;
+        if next.entries.len() != old.entries.len() {
+            let originals = next.entries.iter().any(Entry::is_original);
+            if originals != old.entries.iter().any(Entry::is_original) {
+                let version = if originals { WITH_ORIGINALS } else { SCHEMA };
+                tx.pragma_update(None, "user_version", version)?;
+            }
+        }
         if next.settings != old.settings {
             tx.execute(
                 "UPDATE profile SET settings = ?1 WHERE id = 1",

@@ -183,6 +183,34 @@ pub(super) fn validated(
     Ok(torrent)
 }
 
+// Only writable storage has a completion journal and can produce or use a
+// resume proof. Both storage types participate in the same shutdown barrier.
+struct Opened {
+    disk: Arc<dyn Storage>,
+    handles: Handles,
+    native: Option<Arc<files::Native>>,
+}
+
+impl Opened {
+    fn open(t: &Torrent, meta: &Meta) -> Result<Self> {
+        if t.original.is_some() {
+            let original = files::original::Original::open(t, meta)?;
+            Ok(Self {
+                disk: original.clone(),
+                handles: original,
+                native: None,
+            })
+        } else {
+            let storage = files::before_shardis_start(t, meta)?;
+            Ok(Self {
+                disk: storage.clone(),
+                handles: storage.clone(),
+                native: Some(storage),
+            })
+        }
+    }
+}
+
 impl Session {
     pub fn new(local: bool) -> Self {
         Self {
@@ -248,20 +276,30 @@ impl Session {
         let listener = listen(scope)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
-        let storage = files::before_shardis_start(t, meta)?;
-        let layout = Layout::new(&torrent.info, &storage.layout(), &t.files)?;
+        let Opened {
+            disk,
+            handles,
+            native,
+        } = Opened::open(t, meta)?;
+        let layout = if t.original.is_some() {
+            Layout::original(&torrent.info, &disk.layout())?
+        } else {
+            Layout::new(&torrent.info, &disk.layout(), &t.files)?
+        };
         let binding = fast_resume::Binding::new(t, bytes)?;
         let resume = checkpoint
             .as_deref()
-            .and_then(|bytes| binding.restore(bytes, &layout, &storage));
+            .zip(native.as_deref())
+            .and_then(|(bytes, storage)| binding.restore(bytes, &layout, storage));
         let restored = resume.as_ref().map_or(0, |map| map.verified_count());
-        let disk_storage = storage.clone();
-        let state = Arc::new(State::for_torrent(
+        let mut state = State::for_torrent(
             scope,
             self.limits.clone(),
             torrent.info.payload_length(),
             torrent.info.is_private(),
-        ));
+        );
+        state.original = t.original.is_some();
+        let state = Arc::new(state);
         if let Some(blocked) = self.quarantines.get(&t.key) {
             state.restore_quarantine(blocked);
         }
@@ -278,7 +316,7 @@ impl Session {
                     &torrent,
                     listener,
                     &layout,
-                    &Disk(disk_storage, shared.stop.clone(), resume),
+                    &Disk(disk, shared.stop.clone(), resume),
                     &shared,
                     rx,
                 );
@@ -286,7 +324,11 @@ impl Session {
                     && !(e.kind() == io::ErrorKind::Interrupted
                         && requested.load(Ordering::Acquire))
                 {
-                    shared.fail(format!("Shardis · {e}"));
+                    if shared.original {
+                        shared.invalidate_source(format!("Не удалось раздать исходные файлы. {e}"));
+                    } else {
+                        shared.fail(format!("Shardis · {e}"));
+                    }
                 }
             })?;
         // A failed spawn leaves the saved deadlines in the session.
@@ -294,7 +336,7 @@ impl Session {
         Ok((
             Task {
                 key: t.key.clone(),
-                storage: storage.clone(),
+                storage: native,
                 binding,
                 restored,
                 stopping,
@@ -304,14 +346,14 @@ impl Session {
                 #[cfg(test)]
                 address,
             },
-            storage,
+            handles,
         ))
     }
 }
 
 pub(super) struct Task {
     key: String,
-    storage: Arc<files::Native>,
+    storage: Option<Arc<files::Native>>,
     binding: fast_resume::Binding,
     pub(super) restored: usize,
     stopping: Arc<AtomicBool>,
@@ -423,6 +465,26 @@ fn wait_for_resume(rx: &mpsc::Receiver<()>, state: &State) -> bool {
     false
 }
 
+// This worker would otherwise wait in join(). Recheck idle originals too.
+// Waiting between passes must not hold a file mutex or delay Stop.
+fn watch_original(disk: &Disk, state: &State, uploads: &thread::ScopedJoinHandle<'_, ()>) {
+    while !state.stopped() && !uploads.is_finished() {
+        if let Err(e) = disk.0.validate_cached(&state.stop) {
+            if !state.stopped() {
+                state.invalidate_source(format!("Ошибка проверки исходных файлов. {e}"));
+                state.stop.store(true, Ordering::Release);
+            }
+            return;
+        }
+        for _ in 0..60 {
+            if state.stopped() || uploads.is_finished() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 fn run(
     scope: Scope,
     torrent: &TorrentFile,
@@ -490,6 +552,15 @@ fn run(
         transfer.download(&[], |p| {
             let checked = checking && !p.checking;
             let done = p.selected_bytes == p.verified_bytes;
+            if checked && state.original && (!done || p.verified_piece_bytes != length) {
+                // No transition into the ordinary download workflow. Neither
+                // discovery nor inbound handlers have been allowed to start.
+                state.invalidate_source(
+                    "Исходные файлы не прошли проверку. Докачка отключена.".into(),
+                );
+                state.stop.store(true, Ordering::Release);
+                return;
+            }
             if p.checking {
                 if scan_update.is_none_or(|t| t.elapsed() >= Duration::from_millis(150)) {
                     state.progress(p);
@@ -531,6 +602,9 @@ fn run(
         // Publication requires a successful final flush and a seed slot.
         // Zero bytes left alone can also mean we're still finishing.
         state.seed_ready.store(true, Ordering::Release);
+        if state.original {
+            watch_original(disk, state, &uploads);
+        }
         // Keep the same listener, verified map and upload budget when
         // the queue switches from downloading to seeding.
         uploads

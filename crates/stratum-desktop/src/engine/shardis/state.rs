@@ -334,6 +334,7 @@ pub(super) struct State {
     activity: Mutex<Activity>,
     scope: Scope,
     pub(super) private: bool,
+    pub(super) original: bool,
     // Initialized before discovery. None if our UDP port was busy.
     pub(super) connector: OnceLock<Option<PrivateConnector>>,
     pool: Mutex<Pool>,
@@ -372,6 +373,7 @@ impl State {
     ) -> Self {
         Self {
             private,
+            original: false,
             connector: OnceLock::new(),
             stop: Arc::default(),
             started: false.into(),
@@ -676,6 +678,12 @@ impl Monitor for State {
 
     fn duplex(&self) -> bool {
         true
+    }
+
+    fn allow_connection_cache(&self) -> bool {
+        // Original files stay open without write/delete sharing on Windows.
+        // On other platforms each request must recheck the source and bytes.
+        !self.original || cfg!(windows)
     }
 
     fn ready_to_seed(&self) {

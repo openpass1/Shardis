@@ -1,0 +1,104 @@
+import { TextEdit } from "std-widgets.slint";
+import { Action, Colors, Glyph, Hint, Label, Meter, Rule } from "controls.slint";
+
+export component Original inherits VerticalLayout {
+    in property <string> summary;
+    in property <string> source-path;
+    in property <bool> ready;
+    in property <bool> committing;
+    in property <bool> busy;
+    in property <float> progress;
+    in property <string> status;
+    in property <string> error-message;
+    callback request(string);
+    callback cancel;
+    private property <bool> running: busy || committing;
+    private property <bool> verified: ready && source-path != "";
+
+    spacing: 10px;
+    if !root.running: VerticalLayout {
+        vertical-stretch: 1; spacing: 8px;
+        HorizontalLayout {
+            height: 35px; spacing: 8px;
+            Label { text: "Сведения о раздаче"; font-weight: 600; horizontal-stretch: 1; }
+            Action {
+                label: "Сравнить с .torrent…"; width: 206px; glyph: @image-url("icons/verify.svg");
+                clicked => { root.request("compare"); }
+            }
+        }
+        TextEdit {
+            text: root.summary; accessible-label: "Метаданные и различия между файлами .torrent";
+            read-only: true; wrap: char-wrap; min-width: 0px; min-height: 90px; vertical-stretch: 1;
+        }
+        if root.error-message != "": HorizontalLayout {
+            height: 104px; spacing: 8px;
+            Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.red; cross-axis-self-alignment: center; }
+            TextEdit {
+                text: root.error-message; accessible-label: "Ошибки проверки исходных файлов";
+                read-only: true; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1;
+            }
+        }
+        HorizontalLayout {
+            height: 62px; spacing: 8px;
+            TextEdit {
+                text: root.source-path; accessible-label: "Расположение исходных данных";
+                placeholder-text: "Укажите существующий файл или папку с данными этой раздачи.";
+                read-only: true; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1;
+            }
+            Action {
+                label: "Выбрать данные…"; width: 206px; glyph: @image-url("icons/folder.svg");
+                selected: true; cross-axis-self-alignment: center;
+                clicked => { root.request("source"); }
+            }
+        }
+        Rectangle {
+            height: 68px; border-radius: 8px; background: Colors.hover;
+            HorizontalLayout {
+                padding: 8px; spacing: 8px;
+                Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.ink; cross-axis-self-alignment: center; }
+                VerticalLayout {
+                    horizontal-stretch: 1; alignment: center; spacing: 3px;
+                    Label {
+                        text: "Файл .torrent с сайта может содержать личный ключ. Не передавайте этот файл другим людям.";
+                        wrap: word-wrap; font-weight: 600;
+                    }
+                    Hint {
+                        text: "Перед отдачей Shardis повторно проверит все части. Исходные файлы откроются только для чтения.";
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+    if root.running: VerticalLayout {
+        vertical-stretch: 1; alignment: center; spacing: 16px;
+        Label {
+            text: root.status != "" ? root.status : root.committing ? "Добавляем раздачу…" : "Проверяем файлы…";
+            font-weight: 600; font-size: 15px; horizontal-alignment: center;
+            min-width: 0px; wrap: char-wrap; max-height: 180px;
+        }
+        Meter { progress: root.progress; tone: Colors.ink; live: true; }
+    }
+    if !root.committing: Rule {}
+    if !root.committing: HorizontalLayout {
+        height: 37px; spacing: 8px;
+        if root.running: Rectangle { horizontal-stretch: 1; }
+        if !root.running: Hint {
+            horizontal-stretch: 1; min-width: 0px; wrap: char-wrap;
+            color: root.verified ? Colors.green : Colors.muted;
+            text: root.status != "" ? root.status : root.verified ? "Все части совпали."
+                : root.source-path == "" ? "Выберите данные для проверки." : "Проверьте файлы перед запуском.";
+        }
+        if !root.running: Action {
+            label: "Проверить"; width: 145px; glyph: @image-url("icons/verify.svg");
+            enabled: root.source-path != ""; primary: !root.verified;
+            clicked => { root.request("check"); }
+        }
+        if !root.running: Action {
+            label: "Начать раздачу"; width: 178px; glyph: @image-url("icons/upload.svg");
+            enabled: root.verified; primary: root.verified;
+            clicked => { root.request("seed"); }
+        }
+        Action { label: "Отмена"; has-icon: false; width: 106px; clicked => { root.cancel(); } }
+    }
+}

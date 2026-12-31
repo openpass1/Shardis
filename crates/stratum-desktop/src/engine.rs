@@ -6,6 +6,8 @@ mod finish;
 mod integrity;
 mod magnet;
 pub use magnet::PublicLookup;
+mod original;
+pub use original::{CheckedOriginal, OriginalContext};
 mod resume;
 mod shardis;
 use std::{
@@ -294,9 +296,12 @@ impl Engine {
         let mut names = HashSet::new();
         for entry in self.queue.entries() {
             let t = entry.torrent();
-            if t.key != except
-                && let Some(meta) = self.meta.get(&t.key)
-            {
+            if t.key == except {
+                continue;
+            }
+            if t.original.is_some() {
+                files::mark_busy(&mut names, t, None)?;
+            } else if let Some(meta) = self.meta.get(&t.key) {
                 names.extend(files::names(t, meta)?);
             }
         }
@@ -368,6 +373,7 @@ impl Engine {
             "Изменился хеш v1 гибридной раздачи"
         );
         self.checkpoints.take(key);
+        self.protect_originals(&plan.torrent, &preview.meta)?;
         let mut reserved = plan.reserve(preview, &self.cache)?;
         let effects = self.queue.apply(
             now(),
@@ -399,6 +405,11 @@ impl Engine {
     }
 
     pub async fn remove(&mut self, key: String, with_files: bool) -> Result<()> {
+        if with_files
+            && let Some(entry) = self.queue.entries().iter().find(|e| e.torrent().key == key)
+        {
+            files::writable(entry.torrent())?;
+        }
         // Acknowledge the stop and drop all open handles before touching data.
         self.stop_for_edit(&key).await?;
         let entry = self
@@ -448,7 +459,14 @@ impl Engine {
     async fn start(&mut self, t: &Torrent, repair: Option<u32>) -> Result<Active> {
         // Consume before opening or changing any file. Failed launches and
         // alternate repair scopes must never leave an old map for a retry.
-        let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
+        let checkpoint = self
+            .checkpoints
+            .take(&t.key)
+            .filter(|_| t.original.is_none() && repair.is_none());
+        if t.original.is_some() {
+            self.allow_original()?;
+            ensure!(repair.is_none(), "Восстановление оригинала запрещено");
+        }
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
         self.check_identity(
@@ -457,6 +475,9 @@ impl Engine {
             true,
         )?;
         self.backend.check_format(&meta)?;
+        if t.original.is_none() {
+            self.protect_originals(t, &meta)?;
+        }
         if let Some(active) = self.resume_paused(t, &meta, repair).await? {
             self.meta.insert(t.key.clone(), Arc::new(meta));
             return Ok(active);
@@ -564,7 +585,7 @@ impl Engine {
             && active.invalidated.is_none()
             && changed.is_none()
             && let Running::Shardis(task) = &active.handle
-            && entry.is_some_and(|e| e.repair_file().is_none())
+            && entry.is_some_and(|e| e.repair_file().is_none() && e.torrent().original.is_none())
         {
             self.checkpoints.remember(task);
         }
@@ -917,6 +938,7 @@ mod tests {
     mod hybrid;
     mod magnet;
     mod magnet_roundtrip;
+    mod original;
     mod private;
     mod resume;
     mod selection;

@@ -1,0 +1,303 @@
+//! Original files enter the queue only after an explicit, verified seed request.
+use std::{io::ErrorKind, net::Ipv4Addr, sync::atomic::AtomicBool};
+
+use librqbit_sha1_wrapper::{ISha1, Sha1};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpSocket, UdpSocket},
+    time::timeout,
+};
+
+use super::*;
+
+fn open(home: &Path) -> Result<Engine> {
+    Engine::with_backend(
+        Queue::open(home.join("queue.db"))?,
+        Backend::Shardis(shardis::Session::new(true)),
+        home.join("profile/torrents"),
+    )
+}
+
+fn create(path: &Path, ids: &[u32], output: &Path) -> Result<Preview> {
+    let stop = AtomicBool::new(false);
+    files::creator::Source::scan(path, &stop)?
+        .prepare(ids, &Default::default())?
+        .save(output, &stop, |_| {})
+}
+
+#[tokio::test]
+async fn original_survives_stop_and_restart_and_cannot_be_edited_or_deleted() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let root = home.join("pair");
+    fs::create_dir(&root)?;
+    let first = root.join("a");
+    let last = root.join("b");
+    fs::write(&first, b"ab")?;
+    fs::write(&last, b"c")?;
+    let preview = create(&root, &[0, 1], &home.join("pair.torrent"))?;
+    let key = preview.meta.key.clone();
+    let stop = AtomicBool::new(false);
+    let mut engine = open(home)?;
+    let context = engine.original_context()?;
+    let checked = context.check(preview, &root, &stop, |_| {})?;
+    engine.tick().await?;
+    assert!(engine.active.is_empty() && engine.queue.entries().is_empty());
+    assert!(engine.meta.is_empty());
+    engine.seed_original(checked).await?;
+    super::resume::wait_live(&mut engine).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
+    engine.apply(Input::Stop(key.clone())).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Stopped);
+    assert_available(&first)?;
+    assert_available(&last)?;
+    engine.apply(Input::Resume(key.clone())).await?;
+    super::resume::wait_live(&mut engine).await?;
+    engine.shutdown().await?;
+    drop(engine);
+
+    let mut restored = open(home)?;
+    super::resume::wait_live(&mut restored).await?;
+    let entry = &restored.queue.entries()[0];
+    assert_eq!(entry.status(), Status::Seeding);
+    assert_eq!(entry.torrent().key, key);
+    assert!(entry.torrent().original.is_some());
+    restored.apply(Input::Stop(key.clone())).await?;
+    assert!(restored.change_files(&key, vec![0]).await.is_err());
+    assert!(restored.repair(key.clone(), Some(0)).await.is_err());
+    assert!(restored.repair(key.clone(), None).await.is_err());
+    assert!(restored.remove(key.clone(), true).await.is_err());
+    assert_eq!(restored.queue.entries().len(), 1);
+    assert_eq!(fs::read(&last)?, b"c");
+
+    fs::rename(&last, home.join("saved"))?;
+    fs::write(&last, b"z")?;
+    restored.apply(Input::Resume(key.clone())).await?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !matches!(restored.queue.entries()[0].status(), Status::Failed(_)) {
+        restored.tick().await?;
+        ensure!(Instant::now() < deadline, "accepted a changed file");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(restored.active.is_empty());
+    restored.remove(key, false).await?;
+    assert!(restored.queue.entries().is_empty());
+    assert_eq!(fs::read(first)?, b"ab");
+    assert_eq!(fs::read(last)?, b"z");
+    restored.shutdown().await
+}
+
+#[tokio::test]
+async fn only_shardis_can_start_and_must_recheck_permission_and_identity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let source = home.join("data");
+    let input = home.join("data.torrent");
+    fs::write(&source, b"abc")?;
+    let preview = create(&source, &[0], &input)?;
+    let stop = AtomicBool::new(false);
+    let mut engine = open(home)?;
+    let context = engine.original_context()?;
+    let checked = context.check(preview, &source, &stop, |_| {})?;
+    let mut settings = engine.queue.settings().clone();
+    settings.seed_after_completion = false;
+    engine.apply(Input::Configure(settings.clone())).await?;
+    assert!(engine.original_context().is_err());
+    assert!(engine.seed_original(checked).await.is_err());
+    settings.seed_after_completion = true;
+    engine.apply(Input::Configure(settings)).await?;
+
+    let preview = engine.preview(Source::File(input.clone())).await?;
+    let context = engine.original_context()?;
+    let checked = context.check(preview, &source, &stop, |_| {})?;
+    fs::rename(&source, home.join("saved"))?;
+    fs::write(&source, b"xyz")?;
+    assert!(engine.seed_original(checked).await.is_err());
+    let wrong = engine.preview(Source::File(input)).await?;
+    let context = engine.original_context()?;
+    assert!(context.check(wrong, &source, &stop, |_| {}).is_err());
+    assert!(engine.queue.entries().is_empty() && engine.active.is_empty());
+    assert_eq!(fs::read(source)?, b"xyz");
+    engine.shutdown().await?;
+    drop(engine);
+
+    let local_session = local(home).await?;
+    let db = home.join("queue.db");
+    let cache = home.join("profile/torrents");
+    for kind in [EngineKind::Libtorrent, EngineKind::Rqbit] {
+        let mut other = client(&db, &local_session, cache.clone(), kind)?;
+        assert!(other.original_context().is_err());
+        other.shutdown().await?;
+    }
+    Ok(())
+}
+
+const LOCAL: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
+
+// A BEP 15 tracker authorizes exactly the TCP source port we reserved.
+async fn announce(tracker: &UdpSocket, hash: &[u8], port: u16) -> Result<()> {
+    let mut packet = [0; 256];
+    let (n, from) = tracker.recv_from(&mut packet).await?;
+    assert_eq!(n, 16);
+    assert_eq!(&packet[8..12], &[0; 4]);
+    let mut reply = [0; 26];
+    reply[..8].copy_from_slice(&packet[8..16]);
+    reply[8..16].fill(42);
+    tracker.send_to(&reply[..16], from).await?;
+    let (n, client) = tracker.recv_from(&mut packet).await?;
+    assert!(n >= 98 && client == from);
+    assert_eq!(&packet[8..12], &1_u32.to_be_bytes());
+    assert_eq!(&packet[16..36], hash);
+    assert_eq!(&packet[64..72], &[0; 8]); // left
+    reply[..8].copy_from_slice(&packet[8..16]);
+    reply[8..12].copy_from_slice(&300_u32.to_be_bytes());
+    reply[12..16].copy_from_slice(&1_u32.to_be_bytes());
+    reply[20..24].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    reply[24..].copy_from_slice(&port.to_be_bytes());
+    tracker.send_to(&reply, from).await?;
+    Ok(())
+}
+
+async fn read_private(engine: &mut Engine, tracker: &UdpSocket, hash: &[u8]) -> Result<()> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(LOCAL.into())?;
+    let run = super::resume::wait_live(engine).await?;
+    announce(tracker, hash, socket.local_addr()?.port()).await?;
+    loop {
+        engine.tick().await?;
+        let sources = engine.snapshot(run).unwrap().sources.unwrap();
+        if sources.tracker == Some(1) {
+            assert!(sources.private && sources.dht.is_none() && sources.pex == 0);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut peer = socket.connect(listen_addr(engine)).await?;
+    let mut hello = [0; 68];
+    hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
+    hello[25] = 0x10; // Offer extended messaging (including PEX) and DHT.
+    hello[27] = 1;
+    hello[28..48].copy_from_slice(hash);
+    hello[48..].fill(42);
+    peer.write_all(&hello).await?;
+    peer.read_exact(&mut hello).await?;
+    assert_eq!(hello[20..28], [0; 8]);
+    assert_eq!(&hello[28..48], hash);
+    let mut bitfield = [0; 6];
+    peer.read_exact(&mut bitfield).await?;
+    assert_eq!(bitfield, [0, 0, 0, 2, 5, 0x80]);
+    peer.write_all(&[0, 0, 0, 1, 2]).await?;
+    let mut unchoke = [0; 5];
+    peer.read_exact(&mut unchoke).await?;
+    assert_eq!(unchoke, [0, 0, 0, 1, 1]);
+    let mut request = [0; 17];
+    request[3] = 13;
+    request[4] = 6;
+    request[16] = 3;
+    peer.write_all(&request).await?;
+    let mut piece = [0; 16];
+    peer.read_exact(&mut piece).await?;
+    assert_eq!(&piece, b"\0\0\0\x0c\x07\0\0\0\0\0\0\0\0abc");
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_original_has_no_public_discovery_and_pins_the_announce() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let tracker = UdpSocket::bind(LOCAL).await?;
+    let node = std::net::UdpSocket::bind(LOCAL)?;
+    node.set_nonblocking(true)?;
+    let mut engine = open(home)?;
+    let Backend::Shardis(session) = &engine.backend else {
+        unreachable!()
+    };
+    assert!(session.dht_enabled());
+    session.use_test_node(node.local_addr()?);
+    let url = format!("udp://{}/announce", tracker.local_addr()?);
+    let mut raw = format!(
+        "d8:announce{}:{url}4:infod6:lengthi3e4:name10:remote.bin12:piece lengthi16384e6:pieces20:",
+        url.len()
+    )
+    .into_bytes();
+    let mut sha = Sha1::new();
+    sha.update(b"abc");
+    raw.extend_from_slice(&sha.finish());
+    raw.extend_from_slice(b"7:privatei1eee");
+    let input = home.join("private.torrent");
+    fs::write(&input, &raw)?;
+    let source = home.join("local.bin");
+    fs::write(&source, b"abc")?;
+    let conflict = create(&source, &[0], &home.join("local.torrent"))?;
+    engine.plan(&conflict, home, vec![0], false)?;
+    let preview = engine.preview(Source::File(input)).await?;
+    let key = preview.meta.key.clone();
+    let hash = data_encoding::HEXLOWER.decode(key.as_bytes())?;
+    let stop = AtomicBool::new(false);
+    let context = engine.original_context()?;
+    let checked = context.check(preview, &source, &stop, |_| {})?;
+    let silent = tracker.try_recv_from(&mut [0]).unwrap_err();
+    assert_eq!(silent.kind(), ErrorKind::WouldBlock);
+    engine.seed_original(checked).await?;
+    let transfer = read_private(&mut engine, &tracker, &hash);
+    timeout(Duration::from_secs(15), transfer).await??;
+    assert!(engine.plan(&conflict, home, vec![0], false).is_err());
+    let saved = engine.queue.entries()[0].torrent().clone();
+    engine.shutdown().await?;
+    drop(engine);
+    let silent = node.recv_from(&mut [0]).unwrap_err();
+    assert_eq!(silent.kind(), ErrorKind::WouldBlock);
+    assert!(!home.join("remote.bin").exists());
+
+    // The info hash still matches after the tracker alone has changed.
+    let at = raw.windows(9).position(|w| w == b"/announce").unwrap();
+    raw[at + 1] = b'x';
+    fs::write(&saved.source, &raw)?;
+    let swapped = crate::metainfo::inspect_shardis_file(Path::new(&saved.source))?;
+    assert_eq!(swapped.meta.key, key);
+    assert!(Meta::load(&saved).is_err());
+    let mut restored = open(home)?;
+    restored.tick().await?;
+    assert!(restored.active.is_empty() && !restored.meta.contains_key(&key));
+    assert_eq!(fs::read(source)?, b"abc");
+    restored.shutdown().await
+}
+
+#[tokio::test]
+async fn original_seeds_the_full_padding_piece_without_counting_it_as_user_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let root = home.join("local");
+    fs::create_dir(&root)?;
+    fs::write(root.join("a"), b"abc")?;
+    fs::write(root.join("b"), b"def")?;
+    fs::write(root.join(".pad"), b"untouched")?;
+    let mut raw = b"d4:infod5:filesl\
+        d6:lengthi3e4:pathl1:aee\
+        d4:attr1:p6:lengthi32765e4:pathl4:.pad5:32765ee\
+        d6:lengthi3e4:pathl1:beee\
+        4:name4:site12:piece lengthi16384e6:pieces60:"
+        .to_vec();
+    let mut bytes = b"abc".to_vec();
+    bytes.resize(32 * 1024, 0);
+    bytes.extend_from_slice(b"def");
+    for part in bytes.chunks(16 * 1024) {
+        let mut hash = Sha1::new();
+        hash.update(part);
+        raw.extend(hash.finish());
+    }
+    raw.extend_from_slice(b"ee");
+    let file = home.join("from-site.torrent");
+    fs::write(&file, raw)?;
+    let preview = Preview::open_original(&file)?;
+    let stop = AtomicBool::new(false);
+    let mut engine = open(home)?;
+    let context = engine.original_context()?;
+    let checked = context.check(preview, &root, &stop, |_| {})?;
+    engine.seed_original(checked).await?;
+    let run = super::resume::wait_live(&mut engine).await?;
+    assert_eq!(engine.pieces(run)?, [true; 3]);
+    assert_eq!(engine.queue.entries()[0].downloaded(), 6);
+    assert_eq!(fs::read(root.join(".pad"))?, b"untouched");
+    engine.shutdown().await
+}

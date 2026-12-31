@@ -55,7 +55,12 @@ impl Queue {
     /// Take the previous clean shutdown's opaque snapshots once at startup.
     /// The engine must validate them against the actual files before use.
     pub fn take_shardis_checkpoints(&mut self) -> HashMap<String, Vec<u8>> {
-        std::mem::take(&mut self.shardis_checkpoints)
+        let mut pending = std::mem::take(&mut self.shardis_checkpoints);
+        // A key can be forgotten and added as an original before this call.
+        for entry in self.entries().iter().filter(|e| e.is_original()) {
+            pending.remove(&entry.torrent().key);
+        }
+        pending
     }
 
     /// Save as the last step of a clean shutdown, after flushing all files.

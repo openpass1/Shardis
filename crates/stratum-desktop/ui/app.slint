@@ -1,4 +1,5 @@
 import { Creator } from "creator.slint";
+import { Original } from "original.slint";
 import { Context } from "menus.slint";
 import { Wordmark } from "identity.slint";
 import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, Palette } from "std-widgets.slint";
@@ -19,7 +20,10 @@ export struct Options {
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
 export component App inherits Window {
-    title: root.modal == 3 ? root.choice-title + " — Shardis" : root.modal == 13 ? "Создать раздачу — Shardis" : logo.product; icon: logo.mark;
+    title: root.modal == 3 ? root.choice-title + " — Shardis"
+        : root.modal == 13 ? "Создать раздачу — Shardis"
+        : root.modal == 14 ? "Раздавать имеющиеся файлы — Shardis" : logo.product;
+    icon: logo.mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
     default-font-family: "Segoe UI"; default-font-size: 13px;
@@ -68,7 +72,7 @@ export component App inherits Window {
         if row.key != "" && modal == 0 && !pending-action {
             menu = 0;
             remove-row = row;
-            with-files = purge;
+            with-files = purge && !row.original;
             modal = 6;
         }
     }
@@ -154,6 +158,10 @@ export component App inherits Window {
     in-out property <string> create-tracker;
     in-out property <string> create-comment;
     in-out property <int> create-piece;
+    in property <string> origin-summary;
+    in property <string> origin-path;
+    in property <bool> origin-ready;
+    in property <bool> origin-committing;
     in property <string> update-text;
     in property <bool> update-ready;
     in property <bool> updating;
@@ -194,7 +202,8 @@ export component App inherits Window {
     init => { style(); }
     public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
     public function cancel() {
-        if modal == 13 { creator("cancel"); return; }
+        if modal == 14 && origin-committing { return; }
+        if modal == 13 || modal == 14 { creator("cancel"); return; }
         if !updating && !pending-action {
             if modal == 10 { modal = 7; return; }
             if modal == 8 {
@@ -226,7 +235,7 @@ export component App inherits Window {
                     VRule { cross-axis-self-alignment: center; height: 35px; }
                     Tool { width: 59px; label: "Выше"; glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
                     Tool { width: 59px; label: "Ниже"; glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
-                    Tool { width: 78px; label: "Проверить"; glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing; clicked => { root.action("verify"); } }
+                    Tool { width: 78px; label: "Проверить"; glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing && !root.current.original; clicked => { root.action("verify"); } }
                     Tool { width: 69px; label: "Удалить"; glyph: @image-url("icons/bin.svg"); enabled: root.current.key != ""; clicked => { root.request-remove(root.current,false); } }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
@@ -321,18 +330,26 @@ export component App inherits Window {
         background: (Colors.dark ? #000000 : Colors.text).transparentize(root.modal == 4 && root.settings-tab == 3 ? 0.8 : 0.56);
         TouchArea { clicked => { root.cancel(); } }
         Panel {
-            width: root.modal == 13 ? min(900px, root.width - 80px) : root.modal == 3 ? min(900px, root.width - 130px) : root.modal == 10 ? 726px : 596px;
-            height: root.modal == 13 ? min(720px, root.height - 44px) : root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 || root.modal == 12 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
+            width: root.modal == 13 || root.modal == 14 ? min(900px, root.width - 80px)
+                : root.modal == 3 ? min(900px, root.width - 130px)
+                : root.modal == 1 ? 688px : root.modal == 10 ? 726px : 596px;
+            height: root.modal == 13 || root.modal == 14 ? min(720px, root.height - 44px)
+                : root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 || root.modal == 12 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
                 padding: 23px; spacing: 15px;
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 13 ? "Создать раздачу" : root.modal == 12 ? "Разрешить публичный поиск в DHT?" : root.modal == 11 ? "Мониторинг" : root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
+                        text: root.modal == 14 ? "Раздавать имеющиеся файлы"
+                            : root.modal == 13 ? "Создать раздачу" : root.modal == 12 ? "Разрешить публичный поиск в DHT?" : root.modal == 11 ? "Мониторинг" : root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
-                    Action { width: 32px; height: 32px; glyph: @image-url("icons/close.svg"); enabled: !root.updating && !root.pending-action; clicked => { root.cancel(); } }
+                    Action {
+                        width: 32px; height: 32px; glyph: @image-url("icons/close.svg");
+                        enabled: !root.updating && !root.pending-action && !(root.modal == 14 && root.origin-committing);
+                        clicked => { root.cancel(); }
+                    }
                 }
                 if root.modal == 1: VerticalLayout {
                     spacing: 12px;
@@ -349,7 +366,9 @@ export component App inherits Window {
                     }
                     LineEdit { text <=> root.magnet; placeholder-text: "magnet:?xt=urn:btih:…"; accepted => { root.action("magnet"); } }
                     HorizontalLayout {
+                        spacing: 6px;
                         Action { width: 227px; label: "Создать раздачу…  Ctrl+N"; glyph: @image-url("icons/torrent.svg"); clicked => { root.creator("open"); } }
+                        Action { width: 248px; label: "Раздавать имеющиеся файлы…"; glyph: @image-url("icons/upload.svg"); clicked => { root.creator("site"); } }
                         Rectangle { horizontal-stretch: 1; }
                         Action { primary: true; width: 140px; label: "Продолжить"; glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
                     }
@@ -367,6 +386,19 @@ export component App inherits Window {
                     piece <=> root.create-piece;
                     rows: root.choices; summary: root.selection; marked: root.marked; has-data: root.has-data;
                     choose(a,i,c,s) => { root.choose(a,i,c,s); }
+                    request(command) => { root.creator(command); }
+                    cancel => { root.cancel(); }
+                }
+                if root.modal == 14: Original {
+                    vertical-stretch: 1;
+                    summary: root.origin-summary;
+                    source-path: root.origin-path;
+                    ready: root.origin-ready;
+                    committing: root.origin-committing;
+                    busy: root.create-busy;
+                    progress: root.create-progress;
+                    status: root.create-status;
+                    error-message: root.create-error;
                     request(command) => { root.creator(command); }
                     cancel => { root.cancel(); }
                 }

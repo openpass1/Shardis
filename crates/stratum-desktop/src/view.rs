@@ -209,7 +209,9 @@ fn remaining_time(entry: &Entry, total: u64, repair_size: Option<u64>, rate: u64
 // preliminary per-file counters cannot certify the current files.
 fn awaiting_files(entry: &Entry, phase: Option<Phase>) -> bool {
     phase == Some(Phase::Checking)
-        || (entry.complete() && entry.run_id().is_some() && phase.is_none())
+        || ((entry.complete() || entry.torrent().original.is_some())
+            && entry.run_id().is_some()
+            && phase.is_none())
 }
 
 #[derive(Default)]
@@ -374,6 +376,7 @@ impl View {
                 ),
                 Status::Failed(msg) => msg.to_string(),
                 _ if checking => "Проверяем файлы на диске".into(),
+                _ if t.original.is_some() => "Исходные файлы • только чтение".into(),
                 _ if entry.complete() && audit.is_some() => {
                     "Проверено · все выбранные файлы совпадают".into()
                 }
@@ -457,7 +460,8 @@ impl View {
                     seeds: member_count(live.map(|_| seeds), totals.seeds),
                     peers: member_count(live.map(|_| peers), totals.peers),
                     magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
-                    can_choose: meta.is_some_and(|m| m.files.len() > 1),
+                    original: t.original.is_some(),
+                    can_choose: t.original.is_none() && meta.is_some_and(|m| m.files.len() > 1),
                     file_count: meta.map_or(0, |m| {
                         if t.files.is_empty() {
                             m.files.len()
@@ -473,7 +477,8 @@ impl View {
                             Status::Stopped | Status::RetryAt(_) | Status::Failed(_)
                         ),
                     forced: entry.forced(),
-                    can_force: !auditing
+                    can_force: t.original.is_none()
+                        && !auditing
                         && !entry.complete()
                         && status != Status::Stopping
                         && (entry.forced() || (!missing && !mismatch)),
@@ -525,7 +530,7 @@ impl View {
                     if let Some(m) = meta {
                         let checking =
                             current.auditing || awaiting_files(entry, stats.map(|s| s.phase));
-                        for file in &m.files {
+                        for (index, file) in m.files.iter().enumerate() {
                             let selected =
                                 t.files.is_empty() || t.files.binary_search(&file.id).is_ok();
                             let count = match entry.repair_file() {
@@ -577,8 +582,13 @@ impl View {
                             };
                             item.file = true;
                             item.selected = selected;
+                            let local = t
+                                .original
+                                .as_ref()
+                                .and_then(|o| o.files.get(index))
+                                .unwrap_or(&file.name);
                             item.path = Path::new(current.path.as_str())
-                                .join(file.name.replace('/', std::path::MAIN_SEPARATOR_STR))
+                                .join(local.replace('/', std::path::MAIN_SEPARATOR_STR))
                                 .to_string_lossy()
                                 .as_ref()
                                 .into();

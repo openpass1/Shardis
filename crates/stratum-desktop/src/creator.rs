@@ -1,5 +1,7 @@
 //! The offline creator owns one worker. Only the UI thread accesses the
 //! selection model. No queue, discovery client or monitor receives a path.
+mod original;
+
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -23,7 +25,7 @@ use slint::{
     winit_030::winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey},
 };
 
-use crate::{App, selection, view};
+use crate::{App, selection, service::Sender, view};
 
 pub const MODAL: i32 = 13;
 
@@ -42,7 +44,9 @@ struct Progress {
 
 enum Finished {
     Scanned(Arc<Source>, selection::Tree),
-    Saved(PathBuf, u32),
+    Saved(PathBuf, u32, Box<original::Input>),
+    Checked(Box<shardis::engine::CheckedOriginal>),
+    Started,
 }
 
 struct Job {
@@ -54,6 +58,8 @@ struct Job {
 struct Dialog {
     source: Option<Arc<Source>>,
     job: Option<Job>,
+    channel: Option<Sender>,
+    original: original::State,
 }
 
 impl Drop for Dialog {
@@ -181,16 +187,25 @@ impl Dialog {
             move |progress| {
                 let plan = source.prepare(&ids, &options)?;
                 progress.total.store(plan.total(), Ordering::Release);
-                plan.save(&output, &progress.stop, |n| {
+                let preview = plan.save(&output, &progress.stop, |n| {
                     progress.done.store(n, Ordering::Release);
                 })?;
-                Ok(Finished::Saved(output, plan.piece_size()))
+                let data = original::Input {
+                    preview,
+                    path: Some(source.root().to_owned()),
+                };
+                Ok(Finished::Saved(output, plan.piece_size(), Box::new(data)))
             },
         )
     }
 
     fn reset(&mut self, app: &App) {
         self.source = None;
+        self.original = Default::default();
+        app.set_origin_path("".into());
+        app.set_origin_summary("".into());
+        app.set_origin_ready(false);
+        app.set_origin_committing(false);
         app.set_choices(Default::default());
         app.set_marked(0);
         app.set_has_data(false);
@@ -223,7 +238,15 @@ impl Dialog {
             app.set_modal(MODAL);
             return Ok(());
         }
-        if app.get_modal() != MODAL {
+        if matches!(name, "own" | "site")
+            && (app.get_modal() == 1 || (app.get_modal() == MODAL && app.get_create_done()))
+            && self.job.is_none()
+            && !app.get_pending_action()
+            && !app.get_updating()
+        {
+            return self.open_original(app, name);
+        }
+        if !matches!(app.get_modal(), MODAL | original::MODAL) || app.get_origin_committing() {
             return Ok(());
         }
         if name == "cancel" {
@@ -235,6 +258,9 @@ impl Dialog {
                 app.set_modal(0);
             }
             return Ok(());
+        }
+        if app.get_modal() == original::MODAL && self.job.is_none() {
+            return self.original_command(app, name);
         }
         if self.job.is_some() || app.get_create_done() {
             return Ok(());
@@ -268,11 +294,13 @@ impl Dialog {
 
     fn finish(&mut self, app: &App, result: Result<Finished>, cancelled: bool) {
         app.set_create_busy(false);
+        app.set_origin_committing(false);
         app.set_create_status("".into());
         match result {
             // A cancellation requested after the exclusive rename cannot
             // retract the published file. Always show its actual outcome.
-            Ok(Finished::Saved(path, size)) => {
+            Ok(Finished::Saved(path, size, data)) => {
+                self.original.input = Some(*data);
                 app.set_create_done(true);
                 app.set_create_progress(1.);
                 let piece = view::bytes(u64::from(size));
@@ -281,9 +309,19 @@ impl Dialog {
                 app.set_choices(Default::default());
                 self.source = None;
             }
+            Ok(Finished::Started) => {
+                self.reset(app);
+                app.set_modal(0);
+            }
             _ if cancelled => {
                 self.reset(app);
                 app.set_modal(0);
+            }
+            Ok(Finished::Checked(checked)) => {
+                self.original.checked = Some(checked);
+                app.set_origin_ready(true);
+                app.set_create_progress(1.);
+                app.set_create_status("Файлы совпадают. Можно начать раздачу.".into());
             }
             Ok(Finished::Scanned(source, tree)) => {
                 app.set_create_name(source.name().into());
@@ -337,8 +375,14 @@ fn tick(ui: slint::Weak<App>, state: Rc<RefCell<Dialog>>) {
     });
 }
 
-pub fn bind(app: &App) {
-    bind_state(app, Rc::new(RefCell::new(Dialog::default())));
+pub fn bind(app: &App, sender: Sender) {
+    let dialog = Dialog {
+        channel: Some(sender),
+        source: None,
+        job: None,
+        original: Default::default(),
+    };
+    bind_state(app, Rc::new(RefCell::new(dialog)));
 }
 
 fn bind_state(app: &App, state: Rc<RefCell<Dialog>>) {

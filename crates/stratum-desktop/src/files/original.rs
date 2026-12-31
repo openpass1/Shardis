@@ -1,0 +1,253 @@
+//! Read-only backing for an explicitly matched set of original files.
+//! Only a complete piece check on these handles can authorize seeding.
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use librqbit::storage::filesystem::OurFileExt;
+use shardis_engine::{create::check_name, metainfo::MAX_V1_PATH_COMPONENTS};
+use shardis_libtorrent::Storage;
+use stratum_core::Torrent;
+
+use super::{Ownership, Stamp, inspect_file, open_released, output, read_stamp};
+use crate::{
+    handles::{HandleControl, revision},
+    metainfo::Meta,
+};
+
+#[cfg(test)]
+mod tests;
+
+const CHANGED: &str = "Оригинал изменился или недоступен. Раздача остановлена.";
+const INVALID: &str = "Не удалось подтвердить состав исходных файлов.";
+const CLOSED: &str = "Раздача оригиналов остановлена.";
+
+// Neither private cache paths nor local filenames belong in saved failures.
+// In particular an unexpected EOF here is fatal, not an invitation to repair.
+fn unavailable<E>(_: E) -> anyhow::Error {
+    anyhow!(CHANGED)
+}
+
+struct Reader {
+    path: PathBuf,
+    file: File,
+    stamp: Stamp,
+    version: Option<i128>,
+}
+
+impl Reader {
+    fn open(path: PathBuf) -> Result<Self> {
+        let (file, stamp) = open_released(&path).map_err(unavailable)?;
+        let version = revision(&file);
+        // Windows holds FILE_SHARE_READ even on volumes without a USN journal.
+        #[cfg(unix)]
+        ensure!(version.is_some(), CHANGED);
+        Ok(Self {
+            path,
+            file,
+            stamp,
+            version,
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        let current = inspect_file(&self.path).map_err(unavailable)?;
+        ensure!(current.as_ref() == Some(&self.stamp), CHANGED);
+        let attr = self.file.metadata().map_err(unavailable)?;
+        let held = read_stamp(&self.path, &attr, Some(&self.file)).map_err(unavailable)?;
+        ensure!(held == self.stamp, CHANGED);
+        ensure!(revision(&self.file) == self.version, CHANGED);
+        Ok(())
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.check()?;
+        if !buf.is_empty() {
+            self.file.pread_exact(offset, buf).map_err(unavailable)?;
+            self.check()?;
+        }
+        Ok(())
+    }
+}
+
+fn manifest(t: &Torrent, count: usize) -> Result<Ownership> {
+    // Unlike writable downloads, an original has a single closed record.
+    // Reject append-only write logs, missing targets and legacy empty lists.
+    let reader = Reader::open(Ownership::path(t))?;
+    // Each stamp contains only two IDs, a length and two timestamps.
+    ensure!(reader.stamp.size <= 1024 + 512 * count as u64, INVALID);
+    let original = t.original.as_ref().context(INVALID)?;
+    let mut data = vec![0; reader.stamp.size as usize];
+    (&reader.file).read_exact(&mut data).map_err(unavailable)?;
+    reader.check()?;
+    ensure!(
+        super::metadata_digest(&data) == original.manifest_digest,
+        INVALID
+    );
+    let map: Ownership = serde_json::from_slice(&data).map_err(|_| anyhow!(INVALID))?;
+    ensure!(!map.owns_root, INVALID);
+    ensure!(map.files.len() == count, INVALID);
+    ensure!(map.reused.len() == count, INVALID);
+    Ok(map)
+}
+
+pub(super) fn owns_manifest(t: &Torrent) -> bool {
+    t.original
+        .as_ref()
+        .is_some_and(|source| manifest(t, source.files.len()).is_ok())
+}
+
+struct Readers {
+    files: Vec<Reader>,
+    invalidated: bool,
+}
+
+pub(crate) struct Original {
+    hash: String,
+    layout: Vec<(u32, u64)>,
+    readers: Mutex<Option<Readers>>,
+}
+
+impl Original {
+    // Meta::load_checked already authenticated the exact cached .torrent,
+    // including the digest of the tracker fields outside of info.
+    pub(crate) fn open(t: &Torrent, meta: &Meta) -> Result<Arc<Self>> {
+        let original = t.original.as_ref().context(INVALID)?;
+        let source = Path::new(&t.source);
+        let cache = source.parent().context(INVALID)?;
+        super::check_source(t, cache).map_err(|_| anyhow!(INVALID))?;
+        inspect_file(source)
+            .map_err(unavailable)?
+            .context(INVALID)?;
+        let count = meta.files.len();
+        ensure!(t.key == meta.key && t.key.len() == 40, INVALID);
+        ensure!(t.files.is_empty() && original.files.len() == count, INVALID);
+        ensure!(meta.files.iter().any(|f| f.size != 0), INVALID);
+        ensure!(meta.files.windows(2).all(|p| p[0].id < p[1].id), INVALID);
+        check_name(&meta.name).map_err(|_| anyhow!(INVALID))?;
+        if !meta.multi {
+            ensure!(count == 1 && meta.files[0].id == 0, INVALID);
+            ensure!(meta.files[0].name == meta.name, INVALID);
+        }
+        let root = output(t)?;
+        let map = manifest(t, count)?;
+        let mut names = HashSet::new();
+        let mut files = Vec::with_capacity(count);
+        let mut layout = Vec::with_capacity(count);
+        for (f, name) in meta.files.iter().zip(&original.files) {
+            if meta.multi {
+                ensure!(name == &f.name, INVALID);
+            } else {
+                ensure!(!name.contains('/'), INVALID);
+            }
+            ensure!(map.reused.contains(&f.id), INVALID);
+            let expected = map.files.get(&f.id).context(INVALID)?;
+            ensure!(expected.size == f.size, INVALID);
+            let mut path = root.to_path_buf();
+            for (depth, part) in name.split('/').enumerate() {
+                ensure!(depth < MAX_V1_PATH_COMPONENTS, INVALID);
+                check_name(part).map_err(|_| anyhow!(INVALID))?;
+                path.push(part);
+            }
+            ensure!(names.insert(name.to_uppercase()), INVALID);
+            let reader = Reader::open(path)?;
+            ensure!(&reader.stamp == expected, CHANGED);
+            files.push(reader);
+            layout.push((f.id, f.size));
+        }
+        let readers = Readers {
+            files,
+            invalidated: false,
+        };
+        let storage = Arc::new(Self {
+            hash: t.key.clone(),
+            layout,
+            readers: Mutex::new(Some(readers)),
+        });
+        storage.validate_released()?;
+        Ok(storage)
+    }
+
+    // Serialize Stop with a single disk operation. Keep the handles until
+    // close even after an error, and never resume an invalidated set in place.
+    fn with_reader(&self, index: usize, op: impl FnOnce(&Reader) -> Result<()>) -> Result<()> {
+        let mut guard = self.readers.lock().map_err(unavailable)?;
+        let readers = guard.as_mut().context(CLOSED)?;
+        ensure!(!readers.invalidated, CHANGED);
+        let result = op(&readers.files[index]);
+        if result.is_err() {
+            readers.invalidated = true;
+        }
+        result
+    }
+
+    fn check_all(&self, stop: Option<&AtomicBool>) -> Result<()> {
+        for index in 0..self.layout.len() {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
+            self.with_reader(index, Reader::check)?;
+        }
+        Ok(())
+    }
+}
+
+impl Storage for Original {
+    fn info_hash(&self) -> String {
+        self.hash.clone()
+    }
+
+    fn layout(&self) -> Vec<(u32, u64)> {
+        self.layout.clone()
+    }
+
+    // Keep the default can_reuse_upload=false. A held handle alone cannot
+    // prove the name and all its ancestors still resolve to the original.
+    fn validate_cached(&self, stop: &AtomicBool) -> Result<()> {
+        self.check_all(Some(stop))
+    }
+
+    fn read(&self, id: u32, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let index = self
+            .layout
+            .binary_search_by_key(&id, |entry| entry.0)
+            .map_err(|_| anyhow!(INVALID))?;
+        let size = self.layout[index].1;
+        ensure!(
+            offset <= size && buf.len() as u64 <= size - offset,
+            "Запрос за границей оригинала"
+        );
+        let result = self.with_reader(index, |reader| reader.read(offset, buf));
+        if result.is_err() {
+            buf.fill(0);
+        }
+        result
+    }
+
+    fn write(&self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+        bail!("Запись в исходные файлы запрещена")
+    }
+}
+
+impl HandleControl for Original {
+    fn validate_released(&self) -> Result<()> {
+        self.check_all(None)
+    }
+
+    fn finish_verified(&self, _: bool, _: &[u64]) -> Result<()> {
+        self.validate_released()
+    }
+
+    fn close(&self) {
+        let mut guard = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take();
+    }
+}

@@ -207,6 +207,10 @@ impl Engine {
 
     pub(super) async fn begin_check(&mut self, key: String, seed: bool) -> Result<()> {
         ensure!(!self.checking(&key), "Проверка уже запущена");
+        ensure!(
+            self.transfer(&key)?.original.is_none(),
+            "Оригиналы полностью проверяются при каждом запуске раздачи"
+        );
         self.stop_for_edit(&key).await?;
         let t = self.transfer(&key)?;
         let cache = self.cache.clone();
@@ -218,6 +222,7 @@ impl Engine {
     pub async fn repair(&mut self, key: String, file: Option<u32>) -> Result<()> {
         ensure!(!self.checking(&key), "Дождитесь окончания проверки");
         let t = self.transfer(&key)?;
+        files::writable(&t)?;
         files::check_source(&t, &self.cache)?;
         let (meta, bytes) = Meta::load(&t)?;
         self.backend
@@ -386,7 +391,10 @@ impl Engine {
                 .iter()
                 .filter_map(|entry| {
                     let t = entry.torrent();
-                    if self.checking(&t.key) || entry.repair_file().is_some() {
+                    if t.original.is_some()
+                        || self.checking(&t.key)
+                        || entry.repair_file().is_some()
+                    {
                         return None;
                     }
                     let prior = self

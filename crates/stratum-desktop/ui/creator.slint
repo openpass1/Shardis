@@ -116,6 +116,14 @@ export component Creator inherits VerticalLayout {
                 : root.source-name != "" && !root.has-data ? "Выберите хотя бы один непустой файл."
                 : root.status != "" ? root.status : "Сохранится только файл .torrent v1. Раздача не запустится.";
         }
+        if root.done && !root.busy: Action {
+            label: "Начать раздачу…"; width: 176px; glyph: @image-url("icons/upload.svg");
+            clicked => { root.request("own"); }
+        }
+        if root.done && !root.busy: Action {
+            label: "Файл с сайта…"; width: 158px; glyph: @image-url("icons/file.svg");
+            clicked => { root.request("site"); }
+        }
         Action {
             label: root.done ? "Закрыть" : "Отмена"; has-icon: false; width: 116px;
             primary: root.done; selected: root.busy;
