@@ -1,50 +1,101 @@
 name: Prepare Windows release
+run-name: Package v0.2.0-alpha.38 from main 69b5534ec
 on:
   push:
-    tags: ['v*']
+    branches: [codex/package-windows-alpha-38]
+    paths: ['.github/workflows/release.yml']
 
-permissions:
-  contents: write
+permissions: {}
+concurrency: shardis-windows-alpha-38
+env:
+  SOURCE_SHA: '69b5534ece8dfb88bfbb2f0258b6baf439c5045d'
+  VERSION: '0.2.0-alpha.38'
+  ENGINES: 'librqbit 9.1.0, libtorrent 2.1.3'
 
 jobs:
   package:
+    if: github.repository == 'openpass1/Shardis' && github.ref == 'refs/heads/codex/package-windows-alpha-38' && github.event.before == '69b5534ece8dfb88bfbb2f0258b6baf439c5045d'
+    permissions:
+      contents: read
     runs-on: windows-latest
     timeout-minutes: 100
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ env.SOURCE_SHA }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Check the release tag and identify the locked desktop engines
+      - name: Check the main revision, version and embedded engines
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -cne $env:SOURCE_SHA) { throw 'Wrong checkout' }
           $metadata = cargo +stable metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
-          $version = ($metadata.packages | Where-Object name -eq 'shardis').version
-          if (!$version -or $version.Contains('+') -or $env:GITHUB_REF_NAME -cne "v$version") {
-            throw 'Tag must match v<Cargo version> without build metadata'
+          $packages = @($metadata.packages)
+          if ($packages.Count -ne 4 -or @($packages | Where-Object version -cne $env:VERSION).Count -ne 0) {
+            throw 'Unexpected version in the workspace'
           }
           $engines = python -B .github/scripts/engines.py
-          if ($LASTEXITCODE -or !$engines) { throw 'Check engine pins before packaging' }
-          "VERSION=$version" >> $env:GITHUB_ENV
-          "ENGINES=$engines" >> $env:GITHUB_ENV
+          if ($engines -cne $env:ENGINES) { throw 'Unexpected engine versions' }
+          Write-Host "Building $env:SOURCE_SHA with $engines"
       - uses: ./.github/actions/libtorrent
       - run: cargo +stable build -p shardis --locked --release
       - uses: ./.github/actions/installer
-      - name: Prepare a draft for manual review and publication
+      - name: Replay mixed transfers and four private tracker checks in release
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+        timeout-minutes: 30
         run: |
-          $asset = "Shardis-$env:VERSION-windows-x64.exe"
-          # Alpha 1 and 2 clients only recognize the original asset name.
-          $compat = "StratumBiT-$env:VERSION-windows-x64.exe"
-          Copy-Item target/release/shardis.exe $asset
-          Copy-Item target/release/shardis.exe $compat
-          $flags = @('--draft', '--verify-tag', '--generate-notes')
-          if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
-          $setup = "target/installer/Shardis-$env:VERSION-Setup-x64.exe"
-          # gh uses the text after '#' as the label, leaving asset names and URLs unchanged.
-          gh release create $env:GITHUB_REF_NAME "$asset#$asset ($env:ENGINES)" $compat $setup @flags
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cases = @(
+            'engine::shardis::sustained::utp::five_mixed_uploads_share_the_budget_and_stop_with_a_partial_handshake'
+            'engine::shardis::private::private_clients_exchange_using_only_announced_endpoints'
+            'engine::shardis::private::private_v2_clients_skip_gaps_in_tracker_and_transfer_counters'
+            'engine::shardis::private::private_hybrid_uses_one_tracker_identity_and_excludes_padding'
+            'engine::shardis::private::private_tracker_only_download_upload_failure_and_resume'
+          )
+          foreach ($trial in 1..8) {
+            $threads = if ($trial % 2 -eq 1) { 1 } else { 4 }
+            Write-Host "Release loopback trial $trial with $threads test threads"
+            cargo +stable test --locked --release -p shardis --lib -- --exact @cases --test-threads $threads --nocapture | Tee-Object -Variable lines
+            if ($LASTEXITCODE -ne 0 -or !(($lines -join " ") -match 'test result: ok\. 5 passed')) {
+              throw "Expected five successful tests in trial $trial"
+            }
+          }
+      - name: Validate the Windows x64 binary and record the two file digests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git diff --exit-code HEAD --
+          $program = "Shardis-$env:VERSION-windows-x64.exe"
+          $setup = "Shardis-$env:VERSION-Setup-x64.exe"
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/shardis.exe "dist/$program"
+          Copy-Item "target/installer/$setup" "dist/$setup"
+          foreach ($name in $program, $setup) {
+            $item = Get-Item -LiteralPath "dist/$name"
+            if ($item.Length -lt 1024 -or $item.Length -gt 256MB) { throw 'Unexpected file size' }
+            $reader = [System.IO.BinaryReader]::new($item.OpenRead())
+            try {
+              if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'Missing DOS signature' }
+              $reader.BaseStream.Position = 0x3c
+              $offset = $reader.ReadUInt32()
+              $reader.BaseStream.Position = $offset
+              if ($reader.ReadUInt32() -ne 0x4550) { throw 'Missing PE signature' }
+              $machine = $reader.ReadUInt16()
+              if ($name -eq $program -and $machine -ne 0x8664) { throw 'Expected AMD64 application' }
+            } finally { $reader.Dispose() }
+            $sha = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "RELEASE_FILE $name $($item.Length) $sha"
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-alpha-38-verified
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 7
