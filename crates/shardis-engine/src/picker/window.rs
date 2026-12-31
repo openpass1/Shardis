@@ -13,6 +13,7 @@ pub(super) struct Window {
     // First late response and minimum latency since, for route changes.
     delayed: Option<(u64, u64)>,
     jitter: Jitter,
+    startup: Startup,
     short_bytes: u32,
     short_time: u128,
     turnaround: Option<Turnaround>,
@@ -20,6 +21,48 @@ pub(super) struct Window {
     replies: u64,
     target: usize,
     previous: usize,
+}
+
+// A short, well supplied train can exhaust the initial window long before
+// the first rate sample. Only the first MiB may accelerate a probe, and
+// only up to 2 MiB in flight. Larger windows need the normal rate estimate.
+const STARTUP_CREDITS: u8 = 64;
+const STARTUP_LIMIT: usize = 128;
+
+#[derive(Default)]
+struct Startup {
+    seen: u8,
+    run: u8,
+    first_ms: u64,
+}
+
+impl Startup {
+    fn rapid(&mut self, now: u64, elapsed: u64, base: u64, full: bool) -> bool {
+        if self.seen == STARTUP_CREDITS {
+            return false;
+        }
+        // On short links normal growth is quick. Avoid the extra probe
+        // on slow links and stop at the first sign of queueing, without
+        // applying the more generous jitter allowance used in steady state.
+        if base < 40 || elapsed > 250 || elapsed > base.saturating_add(4) {
+            self.seen = STARTUP_CREDITS;
+            return false;
+        }
+        self.seen += 1;
+        if !full {
+            self.run = 0;
+            return false;
+        }
+        // Require four full replies within two clock ticks. A single
+        // scheduler wakeup can batch replies, so keep this signal out of
+        // the long-term rate estimate and bound the probe separately.
+        if self.run == 0 || now.saturating_sub(self.first_ms) > 2 {
+            self.first_ms = now;
+            self.run = 0;
+        }
+        self.run += 1;
+        self.run >= 4
+    }
 }
 
 // Estimate the usual response time independently from the minimum used
@@ -86,7 +129,7 @@ impl Window {
     // Short tails (notably one per small v2 file) may never deliver a
     // full block. Accumulate useful bytes only, with a byte-weighted
     // turnaround for each 16 KiB credit. Carry any remainder exactly.
-    pub(super) fn accepted(&mut self, now: u64, elapsed: u64, len: u32) {
+    pub(super) fn accepted(&mut self, now: u64, elapsed: u64, len: u32, full: bool) {
         debug_assert!((1..=BLOCK_SIZE).contains(&len));
         match &mut self.turnaround {
             Some(t) => t.update(elapsed),
@@ -98,9 +141,10 @@ impl Window {
             }
         }
         if len == BLOCK_SIZE {
-            self.delivered(now, elapsed);
+            self.delivered(now, elapsed, full);
             return;
         }
+        self.startup.run = 0;
         let take = len.min(BLOCK_SIZE - self.short_bytes);
         self.short_time += u128::from(elapsed) * u128::from(take);
         self.short_bytes += take;
@@ -108,7 +152,7 @@ impl Window {
             let mean = (self.short_time / u128::from(BLOCK_SIZE)) as u64;
             self.short_bytes = len - take;
             self.short_time = u128::from(elapsed) * u128::from(self.short_bytes);
-            self.delivered(now, mean);
+            self.delivered(now, mean, false);
         }
     }
 
@@ -116,11 +160,18 @@ impl Window {
         WINDOW + self.extra
     }
 
-    pub(super) fn limit(&mut self, n: usize) {
-        self.extra = self.extra.min(n.saturating_sub(WINDOW));
+    pub(super) fn end_startup(&mut self) {
+        self.startup.seen = STARTUP_CREDITS;
     }
 
-    pub(super) fn delivered(&mut self, now: u64, elapsed: u64) {
+    pub(super) fn limit(&mut self, n: usize) {
+        if n < self.slots() {
+            self.end_startup();
+            self.extra = n.saturating_sub(WINDOW);
+        }
+    }
+
+    fn delivered(&mut self, now: u64, elapsed: u64, full: bool) {
         if self.baseline_ms.is_none() {
             self.sample_start = now;
         }
@@ -165,16 +216,24 @@ impl Window {
         self.replies += 1;
         let target = self.target.max(self.previous).max(WINDOW);
         // When window-limited the measured rate itself is capped by the
-        // old window. Probe up to twice the estimate while delay stays low,
-        // never adding more than one request per useful reply.
-        let probe = (target * 2).clamp(BASE_REQUESTS, MAX_REQUESTS);
+        // old window. Probe up to twice the estimate while delay stays low.
+        // On a confirmed fast start, at most one extra initial window can
+        // be earned per reply. The peer and group limits still apply.
+        let mut probe = (target * 2).clamp(BASE_REQUESTS, MAX_REQUESTS);
+        let step = if self.startup.rapid(now, elapsed, base, full) {
+            probe = probe.max(STARTUP_LIMIT);
+            let room = STARTUP_LIMIT.saturating_sub(self.slots());
+            room.clamp(1, WINDOW + 1)
+        } else {
+            1
+        };
         if elapsed > base.saturating_add(180).max(350)
             || self.slots() > probe
             || (elapsed > horizon && self.slots() > target)
         {
             self.extra = self.extra.saturating_sub(1);
         } else if elapsed <= horizon && elapsed < 500 && self.slots() < probe {
-            self.extra += 1;
+            self.extra += step.min(probe - self.slots());
         }
     }
 }
@@ -186,15 +245,15 @@ mod tests {
     #[test]
     fn short_credits_preserve_exact_remainders_and_weight_latency_by_bytes() {
         let mut w = Window::default();
-        w.accepted(100, 100, BLOCK_SIZE / 4);
+        w.accepted(100, 100, BLOCK_SIZE / 4, true);
         assert_eq!(w.slots(), WINDOW);
-        w.accepted(200, 200, BLOCK_SIZE - 1);
+        w.accepted(200, 200, BLOCK_SIZE - 1, true);
         assert_eq!(w.baseline_ms, Some(175));
         assert_eq!(w.slots(), WINDOW + 1);
         assert_eq!(w.short_bytes, BLOCK_SIZE / 4 - 1);
-        w.accepted(300, 100, BLOCK_SIZE * 3 / 4);
+        w.accepted(300, 100, BLOCK_SIZE * 3 / 4, true);
         assert_eq!(w.slots(), WINDOW + 1);
-        w.accepted(301, 100, 1);
+        w.accepted(301, 100, 1, true);
         assert_eq!(w.slots(), WINDOW + 2);
         assert_eq!((w.short_bytes, w.short_time), (0, 0));
     }
@@ -206,16 +265,16 @@ mod tests {
         for ms in 0..600 {
             // At 200 ms, eight full blocks/ms need at least 1600 slots.
             for _ in 0..8 {
-                fast.delivered(ms, 200);
+                fast.delivered(ms, 200, true);
             }
             if ms % 2 == 0 {
-                slow.delivered(ms, 200);
+                slow.delivered(ms, 200, true);
             }
         }
         assert_eq!(fast.slots(), MAX_REQUESTS);
         assert!((100..=230).contains(&slow.slots()));
         for ms in 600..2800 {
-            fast.delivered(ms, 400);
+            fast.delivered(ms, 400, true);
         }
         assert_eq!(fast.slots(), WINDOW);
     }
@@ -223,22 +282,66 @@ mod tests {
     #[test]
     fn stale_latency_floor_recovers_but_a_single_spike_cannot_raise_it() {
         let mut w = Window::default();
-        w.delivered(0, 1);
-        w.delivered(400, 400);
+        w.delivered(0, 1, true);
+        w.delivered(400, 400, true);
         assert_eq!(w.baseline_ms, Some(1));
         for n in 1..=35 {
-            w.delivered(400 + n * 200, 200);
+            w.delivered(400 + n * 200, 200, true);
         }
         assert_eq!(w.baseline_ms, Some(200));
         for i in 1..=300 {
             for _ in 0..8 {
-                w.delivered(7400 + i, 200);
+                w.delivered(7400 + i, 200, true);
             }
         }
         assert!(w.slots() > 1600);
         // A later shorter observation immediately lowers the baseline.
-        w.delivered(7701, 10);
+        w.delivered(7701, 10, true);
         assert_eq!(w.baseline_ms, Some(10));
+    }
+
+    #[test]
+    fn startup_needs_full_blocks_and_a_continuously_refilled_window() {
+        let mut w = Window::default();
+        for _ in 0..3 {
+            w.accepted(100, 100, BLOCK_SIZE, true);
+        }
+        w.accepted(100, 100, BLOCK_SIZE, false);
+        for _ in 0..3 {
+            w.accepted(100, 100, BLOCK_SIZE, true);
+        }
+        w.accepted(100, 100, BLOCK_SIZE / 2, true);
+        w.accepted(100, 100, BLOCK_SIZE / 2, true);
+        for _ in 0..3 {
+            w.accepted(100, 100, BLOCK_SIZE, true);
+        }
+        assert_eq!(w.slots(), WINDOW + 11);
+        w.accepted(100, 100, BLOCK_SIZE, true);
+        assert_eq!(w.slots(), WINDOW + 12 + WINDOW);
+
+        // A 5 ms increase ends the bonus even inside the normal margin.
+        // Another dense train cannot bring it back on this pipeline.
+        let before = w.slots();
+        w.accepted(105, 105, BLOCK_SIZE, true);
+        for _ in 0..8 {
+            w.accepted(106, 100, BLOCK_SIZE, true);
+        }
+        assert_eq!(w.slots(), before + 9);
+        w.accepted(506, 400, BLOCK_SIZE, true);
+        assert_eq!(w.slots(), before + 8);
+    }
+
+    #[test]
+    fn a_coalesced_burst_cannot_immediately_open_the_whole_window() {
+        let mut w = Window::default();
+        for _ in 0..STARTUP_CREDITS {
+            w.accepted(100, 100, BLOCK_SIZE, true);
+            assert!(w.slots() <= STARTUP_LIMIT);
+        }
+        assert_eq!(w.slots(), STARTUP_LIMIT);
+        // No subsequent rate sample. The usual probe drains the excess.
+        w.accepted(100, 100, BLOCK_SIZE, true);
+        assert_eq!(w.slots(), STARTUP_LIMIT - 1);
     }
 
     const MS: u64 = 1_000_000;
@@ -262,7 +365,8 @@ mod tests {
             }
             let (sent, due) = pending.pop_front().unwrap();
             now = due;
-            w.delivered(now / MS, now / MS - sent);
+            let full = pending.len() + 1 == w.slots();
+            w.delivered(now / MS, now / MS - sent, full);
             if (15_000 * MS..18_000 * MS).contains(&now) {
                 delivered += block_ns;
             }

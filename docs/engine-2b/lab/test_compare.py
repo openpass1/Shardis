@@ -55,6 +55,10 @@ class ComparisonTests(unittest.TestCase):
         sample = dict(initial_finish_us=1000, initial_usn_attempts=5, initial_usn_valid=4,
                       initial_usn_us=875, initial_usn_max_us=310, initial_sync_us=90)
         self.assertEqual(finish_breakdown(sample), {"usn_share_pct": 87.5, "other_finish_us": 35})
+        parallel = dict(sample, initial_finish_us=5, initial_finish_worker_us=1000)
+        self.assertEqual(finish_breakdown(parallel), finish_breakdown(sample))
+        with self.assertRaisesRegex(ValueError, "inconsistent Windows"):
+            finish_breakdown(dict(parallel, initial_finish_worker_us=900))
         for key, n in (("initial_usn_valid", 6), ("initial_usn_max_us", 900), ("initial_sync_us", 126)):
             with self.assertRaisesRegex(ValueError, "inconsistent Windows"):
                 finish_breakdown({**sample, key: n})
@@ -126,6 +130,28 @@ class LibtorrentComparisonTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different fixture"):
                 main(["--output", str(self.root / "changed"), *self.args[2:]])
         self.assertFalse((self.root / "changed/medians.csv").exists())
+
+    def test_desktop_pair_preserves_separate_worker_and_queue_timers(self):
+        def fake_measure(binary, _, jobs, mode, engine, mib):
+            self.assertEqual(engine, "Shardis")
+            before = binary == self.base
+            fields = {} if before else dict(initial_finish_worker_us=850)
+            return dict(libtorrent_version="2.1.3.0", fixture_sha256=str(jobs), jobs=jobs, mode=mode,
+                        initial_finish_us=900 if before else 5, **fields,
+                        goodput_mbps=mib if mode == "full" else None, peak_rss_bytes=10, cpu_ms=50,
+                        cpu_pct=8, repeat_bytes=0, protocol_bytes=42, stop_ms=3, release_checked_ms=4,
+                        resume_first_ms=5, resume_all_ms=6, resume_complete_ms=7)
+
+        with patch("compare.measure", side_effect=fake_measure):
+            main(["--output", str(self.out), "--desktop-pair", str(self.base), str(self.new),
+                  "--adapter", "Shardis", "--repeats", "2"])
+        with (self.out / "raw.csv").open(newline="", encoding="utf-8") as file:
+            rows = list(csv.DictReader(file))
+        full = [r for r in rows if r["jobs"] == "5" and r["mode"] == "full"]
+        self.assertEqual([r["engine"] for r in full],
+                         ["Shardis before", "Shardis after", "Shardis after", "Shardis before"])
+        self.assertEqual([r["initial_finish_worker_us"] for r in full], ["", "850", "850", ""])
+        self.assertEqual([r["initial_finish_us"] for r in full], ["900", "5", "5", "900"])
 
     def test_order_and_medians_across_both_clients(self):
         def fake_measure(binary, _, jobs, mode, engine, mib):

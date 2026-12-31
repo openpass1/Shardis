@@ -13,6 +13,10 @@ use tokio::sync::Semaphore;
 use super::PieceLog;
 use crate::pieces::BLOCK_SIZE;
 
+#[path = "wire_memory/reads.rs"]
+mod reads;
+pub(super) use reads::SharedReads;
+
 const MIB: usize = 1024 * 1024;
 const PIECE_POOL_BYTES: usize = 16 * MIB;
 const _: () = assert!(super::MAX_V1_PIECE_SIZE as usize <= PIECE_POOL_BYTES);
@@ -64,6 +68,7 @@ struct Pool {
     bytes: usize,
     idle: VecDeque<CopyBuffer>,
     waiting: VecDeque<Arc<Condvar>>,
+    readers: VecDeque<reads::Waiter>,
 }
 
 // Avoid dumping cached file data into debug logs.
@@ -83,7 +88,7 @@ enum Content {
     #[default]
     Scratch,
     Peer(u32),
-    // A verified, freshly written piece still owned by the disk worker.
+    // A protected, verified copy from the disk worker or a live upload.
     // The session identity prevents cross-job and cross-run reuse.
     Download(PieceLog, u32),
 }
@@ -110,14 +115,24 @@ impl Pool {
     }
 }
 
-// One owner per transfer or incoming connection. A fresh connection may
-// claim an idle, protected download buffer, never another peer's copy.
+// One owner per worker, connection or active protected read. Only copies
+// explicitly marked for the same live session can change owners.
 pub(super) struct PieceCache {
     pool: Arc<Mutex<Pool>>,
     owner: Arc<Condvar>,
 }
 
 impl PieceCache {
+    // A private copy cannot outlive a transition to shared reads. The
+    // file may lose protection again while this connection remains open.
+    pub(super) fn clear(&mut self) {
+        let mut pool = self.pool.lock().unwrap();
+        if let Some(old) = pool.take(&self.owner) {
+            pool.bytes -= old.bytes.len();
+            pool.wake();
+        }
+    }
+
     // A hint only: another owner may evict the idle copy before acquire.
     pub(super) fn is_cached(&self, index: u32) -> bool {
         self.pool.lock().unwrap().idle.iter().any(|copy| {
@@ -126,7 +141,7 @@ impl PieceCache {
         })
     }
 
-    // Move one idle read-back buffer to the first interested peer. Recheck
+    // Move one idle protected buffer to the active reader. Recheck
     // both eligibility and ownership after the host callback, which must
     // never run under the pool lock. Other peers and waiters retain their
     // normal admission order. No new buffer, payload copy or pinned lease.
@@ -173,6 +188,7 @@ impl PieceCache {
 
     pub(super) fn revoke_downloads(&self, live: &PieceLog) {
         let mut pool = self.pool.lock().unwrap();
+        pool.revoke_reads(live);
         for b in &mut pool.idle {
             if matches!(&b.content, Content::Download(source, _) if live.same_session(source)) {
                 b.content = Content::Scratch;
@@ -300,11 +316,7 @@ impl PieceCache {
 
 impl Drop for PieceCache {
     fn drop(&mut self) {
-        let mut pool = self.pool.lock().unwrap();
-        if let Some(old) = pool.take(&self.owner) {
-            pool.bytes -= old.bytes.len();
-            pool.wake();
-        }
+        self.clear();
     }
 }
 

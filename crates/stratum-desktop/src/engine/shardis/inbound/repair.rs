@@ -183,7 +183,17 @@ async fn repair(home: &Path, end: End) -> Result<()> {
         ticks.tick().await;
     }
     assert_eq!(state.downloaded.load(Ordering::Acquire), (2 * BLOCK) as u64);
+    let signal = engine.finish_signal();
     engine.tick().await?;
+    // The first poll submits the repaired file. The original selection
+    // must not be audited or seeded before that writer has been released.
+    assert!(!engine.checking(&key));
+    assert!(engine.active.values().any(|a| a.finishing.is_some()));
+    while engine.active.values().any(|a| a.finishing.is_some()) {
+        assert!(!engine.queue.entries()[0].complete());
+        signal.notified().await;
+        engine.tick().await?;
+    }
     assert!(engine.checking(&key));
     assert!(engine.active.is_empty());
     check_pending_repair(&engine);

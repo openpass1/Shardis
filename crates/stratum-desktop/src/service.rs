@@ -467,6 +467,7 @@ impl Worker {
         }
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let finished = self.engine.finish_signal();
         loop {
             let mut sample = false;
             let mut event = None;
@@ -479,8 +480,14 @@ impl Worker {
                     started = Some(Instant::now());
                     self.command(cmd).await
                 },
-                _=timer.tick()=>{
-                    sample = true;
+                periodic=async {
+                    tokio::select! {
+                        _ = timer.tick() => true,
+                        _ = finished.notified() => false,
+                    }
+                }=>{
+                    // Only the one-second clock advances the speed graph.
+                    sample = periodic;
                     event = Some("tick");
                     started = Some(Instant::now());
                     if self.recorder.is_some() {

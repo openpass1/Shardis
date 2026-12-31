@@ -34,7 +34,13 @@ async fn missing_file_probe_keeps_the_invalidated_counter() -> Result<()> {
     released_file_change(ReleaseCase::Missing).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rqbit_stop_rechecks_a_release_before_the_queue_has_consumed_it() -> Result<()> {
+    released_file_change(ReleaseCase::BeforePublish).await
+}
+
 enum ReleaseCase {
+    BeforePublish,
     BeforeStop,
     AfterResume,
     Missing,
@@ -89,8 +95,28 @@ async fn released_file_change(case: ReleaseCase) -> Result<()> {
     incomplete[PIECE] ^= 1;
     fs::write(&second, &incomplete)?;
     engine.apply(Input::Resume(key.clone())).await?;
-    wait_live(&mut engine).await?;
-    assert_eq!(engine.queue.entries()[0].downloaded(), (3 * PIECE) as u64);
+    if matches!(case, ReleaseCase::BeforePublish) {
+        let run = engine.queue.entries()[0].run_id().unwrap();
+        let ready = engine.finish_signal();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine.active[&run].finishing.is_none() {
+                engine.tick().await?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The writer is closed, but tick hasn't consumed the reply.
+            ready.notified().await;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(
+            engine
+                .snapshot(run)
+                .is_none_or(|s| s.phase == Phase::Checking)
+        );
+    } else {
+        wait_live(&mut engine).await?;
+        assert_eq!(engine.queue.entries()[0].downloaded(), (3 * PIECE) as u64);
+    }
     assert_available(&first)?;
     if matches!(case, ReleaseCase::AfterResume) {
         engine.apply(Input::Stop(key.clone())).await?;

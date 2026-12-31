@@ -3,14 +3,37 @@
 import asyncio
 import hashlib
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from window import BLOCK, MIB, Seed, frame, reply, wait_until
-from window_compare import CLIENT, ROOT, baseline_client, schedule
+from window import BLOCK, MIB, Seed, frame, ramp, reply, wait_until
+from window_compare import CLIENT, ROOT, baseline_client, compare_ramp, schedule
 
 
 class CompareTests(unittest.TestCase):
+    def test_ramp_requires_three_consecutive_intervals(self):
+        # 1 MiB every 9 ms is about 932 Mbps. A 100 ms stall after 16 MiB
+        # breaks that streak and a single quick interval must not qualify.
+        marks = [i * 9_000_000 + (i > 16) * 100_000_000 for i in range(1, 49)]
+        self.assertEqual(ramp(marks, 48, marks[-1], 1000),
+                         dict(first_mib_ns=9_000_000, sustained_90_ns=marks[-1]))
+        self.assertIsNone(ramp(marks[:40], 40, marks[-1], 1000)["sustained_90_ns"])
+        self.assertIsNone(ramp(marks, 48, marks[-1], None)["sustained_90_ns"])
+        for bad in (marks[1:], marks[::-1], [0, *marks[1:]]):
+            with self.assertRaises(ValueError):
+                ramp(bad, 48, marks[-1], 1000)
+
+    def test_ramp_rejects_reused_executables(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a = Path(folder) / "old"
+            b = Path(folder) / "new"
+            a.write_bytes(b"same")
+            b.write_bytes(b"same")
+            with self.assertRaisesRegex(ValueError, "identical executables"):
+                compare_ramp(a, b, 1, None)
+
     def test_baseline_changes_only_the_missing_stats_field(self):
         source = (ROOT / CLIENT).read_text(encoding="utf-8")
         previous = baseline_client(source)

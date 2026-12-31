@@ -274,15 +274,18 @@ impl Slot {
 
     // Capture this writer's own revision while it still excludes other
     // writers. Never certify a newly observed revision after releasing it.
-    pub(super) fn before_release(&self) -> Tracking {
+    pub(super) fn before_release(&self) -> std::io::Result<Tracking> {
         let Access::Writing { file, .. } = &self.access else {
-            return self.tracking;
+            return Ok(self.tracking);
         };
         #[cfg(all(windows, test, feature = "engine-lab"))]
         let sync_start = std::time::Instant::now();
-        if !self.tracking.enabled() || file.sync_all().is_err() {
-            return Tracking::Off;
+        if !self.tracking.enabled() {
+            return Ok(Tracking::Off);
         }
+        // A missing journal merely disables fast resume. A failed flush
+        // must never turn into a successful completion.
+        file.sync_all()?;
         #[cfg(all(windows, test, feature = "engine-lab"))]
         crate::handles::close_probe::SYNC_US.fetch_add(
             sync_start.elapsed().as_micros() as u64,
@@ -296,15 +299,15 @@ impl Slot {
                     "No writer close revision: {}",
                     std::io::Error::last_os_error()
                 );
-                return Tracking::Off;
+                return Ok(Tracking::Off);
             };
             let Some(journal) = journal(file, revision) else {
-                return Tracking::Off;
+                return Ok(Tracking::Off);
             };
-            Tracking::Known(Marker { journal, revision })
+            Ok(Tracking::Known(Marker { journal, revision }))
         }
         #[cfg(not(windows))]
-        self.tracking
+        Ok(self.tracking)
     }
 
     fn seal(mut self, id: u32) -> Option<Entry> {
@@ -313,7 +316,7 @@ impl Slot {
         }
         let backing = if let Some(expected) = &self.expected {
             let writing = matches!(self.access, Access::Writing { .. });
-            let before = self.before_release();
+            let before = self.before_release().ok()?;
             self.access = Access::Verified;
             let (reader, current) = open_released(&self.path).ok()?;
             // LastWriteTime may be deferred until the writer closes. Its

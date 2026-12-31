@@ -41,6 +41,7 @@ struct Sample {
     sent: AtomicUsize,
     accepted: AtomicUsize,
     peak: AtomicUsize,
+    milestones: Vec<OnceLock<Instant>>,
     begin: OnceLock<Instant>,
     end: OnceLock<Instant>,
 }
@@ -60,6 +61,11 @@ impl Monitor for Sample {
     fn downloaded(&self, block: Block) {
         assert_eq!(block.len, BLOCK_SIZE);
         let now = self.accepted.fetch_add(1, Relaxed) + 1;
+        if now.is_multiple_of(BLOCKS) {
+            self.milestones[now / BLOCKS - 1]
+                .set(Instant::now())
+                .unwrap();
+        }
         if now == self.blocks / 2 {
             self.begin.set(Instant::now()).unwrap();
         }
@@ -121,6 +127,7 @@ fn main() -> io::Result<()> {
     };
     let sample = Arc::new(Sample {
         blocks: mib as usize * BLOCKS,
+        milestones: (0..mib).map(|_| OnceLock::new()).collect(),
         ..Default::default()
     });
     let options = SwarmOptions {
@@ -161,8 +168,14 @@ fn main() -> io::Result<()> {
     {
         return Err(io::Error::other("request count mismatch or duplicate"));
     }
+    let milestones = sample
+        .milestones
+        .iter()
+        .map(|t| (*t.get().unwrap() - start).as_nanos().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     signal(&format!(
-        "{} {} {} {} {} {}",
+        "{} {} {} {} {} {} {milestones}",
         elapsed.as_nanos(),
         steady.as_nanos(),
         peak,

@@ -214,7 +214,7 @@ impl<'a> Uploader<'a> {
         check: &dyn Fn() -> io::Result<()>,
         index: u32,
         load: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-        consume: impl FnOnce(&[u8]) -> T,
+        consume: impl Fn(&[u8]) -> T,
     ) -> io::Result<T> {
         let size = self.meta.piece_len(index)? as usize;
         let charge = || {
@@ -228,36 +228,79 @@ impl<'a> Uploader<'a> {
             }
             Ok::<_, io::Error>(())
         };
-        let hit = cache.is_cached(index)
-            || live.is_some_and(|source| {
-                cache.take_download(&source.pieces, index, size, || {
-                    !source.options.stop.load(Ordering::Acquire)
-                        && source.layout.protects_upload(
-                            source.io,
-                            self.meta.piece_offset(index),
-                            size,
-                        )
-                })
-            });
+        let offset = self.meta.piece_offset(index);
+        let protected = || {
+            live.is_some_and(|s| {
+                !s.options.stop.load(Ordering::Acquire)
+                    && s.layout.protects_upload(s.io, offset, size)
+            })
+        };
+        let mut turn = None;
+        let (cache, hit, shared) = if let Some(source) = live
+            && source.pieces.contains(index)
+            && protected()
+        {
+            cache.clear();
+            let read = turn.insert(source.reads.begin(&source.pieces, index, check)?);
+            let hit = read
+                .cache
+                .take_download(&source.pieces, index, size, protected);
+            (&mut read.cache, hit, true)
+        } else {
+            // Fixed seeds can reopen different files on each connection.
+            // Their private checked copy is never visible to another peer.
+            let hit = cache.is_cached(index);
+            (cache, hit, false)
+        };
         if !hit {
             charge()?;
         }
         let mut piece = cache.acquire(size, check)?;
-        if hit && piece.verified() != Some(index) {
-            // Evicted between the hint and acquisition. Never hold a
-            // scarce buffer while queuing for a cold read.
+        let reuse = hit && piece.verified() == Some(index) && (!shared || protected());
+        if hit && !reuse {
+            // Evicted or no longer protected. Never hold a scarce buffer
+            // while queuing for a cold read.
             drop(piece);
             charge()?;
             piece = cache.acquire(size, check)?;
         }
-        if piece.verified() != Some(index) {
-            load(self.meta.piece_offset(index), &mut piece).map_err(source_error)?;
-            if !self.meta.check(index, &piece).map_err(source_error)? {
+        let mut verify = |piece: &mut memory::Lease<'_>| -> io::Result<()> {
+            load(offset, piece).map_err(source_error)?;
+            if !self.meta.check(index, piece).map_err(source_error)? {
                 return Err(source_error(invalid("seed piece checksum mismatch")));
             }
             piece.mark_verified(index);
+            Ok(())
+        };
+        if !reuse {
+            verify(&mut piece)?;
         }
-        Ok(consume(&piece))
+        let mut value = consume(&piece);
+        drop(piece);
+        if let Some(mut read) = turn {
+            check()?;
+            if protected() {
+                read.publish()?;
+            } else {
+                check()?;
+                read.ensure_current()?;
+                if reuse {
+                    // Finalization can release the writer while we build a
+                    // frame. Discard that frame and verify one fresh read
+                    // without publishing it. Keep the revalidation barrier.
+                    drop(value);
+                    read.cache.clear();
+                    charge()?;
+                    let mut fresh = read.cache.acquire(size, check)?;
+                    verify(&mut fresh)?;
+                    value = consume(&fresh);
+                    drop(fresh);
+                    check()?;
+                    read.ensure_current()?;
+                }
+            }
+        }
+        Ok(value)
     }
 
     fn response(
@@ -319,8 +362,7 @@ impl<'a> Uploader<'a> {
             &self.network,
             self.stop.clone(),
         )?;
-        // A new connection may receive the disk verifier's protected
-        // read-back, but never a copy from another connection.
+        // Only a live session binds one FileIo to all its connections.
         let (availability, live) = match source {
             Serving::Fixed(have) => (Availability::Fixed(have), None),
             Serving::Live(live) => (Availability::Live(&live.pieces), Some(live)),
@@ -358,15 +400,16 @@ impl<'a> Uploader<'a> {
 /// each connection generates its own id. The host must serialize file access
 /// with finalization and close.
 /// A new run needs a new session. Only a host-certified resume map
-/// can skip reads in the initial check. One uploader can take an idle
-/// verified read-back in the same budget while [`FileIo::can_reuse_upload`]
-/// confirms continuous protection of every backing file.
+/// can skip reads in the initial check. Uploaders can reuse a verified
+/// copy in the same budget while [`FileIo::can_reuse_upload`] confirms
+/// continuous protection of every backing file.
 pub struct LiveStorage<'a, 's> {
     upload: Uploader<'a>,
     layout: &'s Layout,
     io: &'s (dyn FileIo + Sync),
     options: &'s SwarmOptions,
     started: AtomicBool,
+    reads: memory::SharedReads,
     pub(super) pieces: PieceLog,
 }
 
@@ -392,8 +435,11 @@ impl<'a, 's> LiveStorage<'a, 's> {
         }
         upload.stop = Some(options.stop.clone());
         upload.timeout = upload_timeout;
+        let memory = upload.memory.get_or_insert_default();
+        let reads = memory::SharedReads::new(memory.clone());
         Ok(Self {
             upload,
+            reads,
             layout,
             io,
             options,
@@ -628,6 +674,10 @@ impl<'a, 's> LiveStorage<'a, 's> {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "seed/shared_tests.rs"]
+mod shared_tests;
 
 #[cfg(test)]
 mod tests {
@@ -889,7 +939,7 @@ mod tests {
                 let (_peer, socket) = requests(&meta, 1)?;
                 assert_eq!(live.serve(socket, |_| Ok(()), |_| {})?, 1);
                 assert_eq!(io.reads.load(Ordering::Relaxed), 2);
-                // The original peer consumed the sole handoff.
+                // Losing protection also invalidates the shared copy.
                 io.protected.store(false, Ordering::Release);
             }
             // Only the unrequested scratch tail changed. The new connection

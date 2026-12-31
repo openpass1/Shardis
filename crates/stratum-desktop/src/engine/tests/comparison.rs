@@ -41,6 +41,8 @@ struct Times {
     initial_tick_ms: f64,
     initial_queue_us: u128,
     initial_finish_us: u128,
+    // Overlapping work, outside the queue tick budget.
+    initial_finish_worker_us: u128,
     initial_peak_requests: Option<u32>,
     initial_usn_attempts: Option<u64>,
     initial_usn_valid: Option<u64>,
@@ -137,6 +139,7 @@ async fn transfer(
             times.initial_tick_ms += elapsed(at);
             times.initial_queue_us += tick.queue_apply;
             times.initial_finish_us += tick.finish_files;
+            times.initial_finish_worker_us += tick.finish_worker;
         }
         let mut ready = true;
         for (i, entry) in engine.queue.entries().iter().enumerate() {

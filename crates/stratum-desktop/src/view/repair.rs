@@ -139,6 +139,21 @@ async fn stopped_and_failed_repairs_display_file_progress_after_reopening() -> R
         assert_eq!(checked.current.percent, "100%");
         assert_eq!(checked.lines[1].value, "Готово");
         assert_eq!(checked.lines[2].value, "Пропущен");
+
+        // A newly started seed has no accepted snapshot until its disk
+        // barrier succeeds. Do not expose the persisted 100% as ready.
+        engine.queue.apply(3, Input::Resume(KEY.into()))?;
+        let seed = &engine.queue.entries()[0];
+        assert!(awaiting_files(seed, Some(Phase::Checking)));
+        assert!(!awaiting_files(seed, Some(Phase::Live)));
+        let history = view.history.len();
+        let pending = view.snapshot(&engine, false);
+        assert_eq!(view.history.len(), history);
+        assert_eq!(pending.current.status, "Проверка");
+        assert_ne!(pending.current.percent, "100%");
+        assert_eq!(pending.lines[1].value, "Проверка");
+        assert_ne!(pending.lines[1].progress, "100%");
+        assert_eq!(pending.lines[2].value, "Пропущен");
     }
     Ok(())
 }

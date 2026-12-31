@@ -15,7 +15,55 @@ on:
 permissions:
   contents: read
 
+# A new revision of a PR supersedes its earlier, unfinished checks.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  ramp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: 787696b48c8867d1d5cf75cef3e9b237f56805eb
+          path: target/window-control
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Alternate the previous and current window on the same loopback source
+        run: |
+          set -euo pipefail
+          client=crates/shardis-engine/examples/window_lab.rs
+          cp "$client" "target/window-control/$client"
+          # The crates use the same name and version. Never let Cargo
+          # satisfy the second build from the first revision's artifacts.
+          cargo +stable build --locked --release -p shardis-engine --example window_lab --manifest-path target/window-control/Cargo.toml --target-dir "$RUNNER_TEMP/old"
+          cargo +stable build --locked --release -p shardis-engine --example window_lab --target-dir "$PWD/target"
+          old="$RUNNER_TEMP/old/release/examples/window_lab"
+          new="$PWD/target/release/examples/window_lab"
+          sha256sum "$old" "$new"
+          if cmp -s "$old" "$new"; then
+            echo "Both revisions produced the same executable"
+            exit 1
+          fi
+          python -B docs/engine-2b/lab/window_compare.py --ramp "$old" "$new" --out "$RUNNER_TEMP/ramp.jsonl"
+          cat "$RUNNER_TEMP/ramp.jsonl"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-window-ramp
+          path: ${{ runner.temp }}/ramp.jsonl
+          if-no-files-found: error
+          retention-days: 30
+      - name: Check four upload readers with and without source protection
+        run: cargo +stable test --release --locked -p shardis-engine --lib four_peers_share_only_protected_reads -- --nocapture
+
   compare:
     runs-on: windows-latest
     timeout-minutes: 110
@@ -81,6 +129,33 @@ jobs:
         with:
           name: Shardis-engine-comparison-Windows-x64
           path: ${{ runner.temp }}/engine-results/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/checkout@v6
+        with:
+          ref: 787696b48c8867d1d5cf75cef3e9b237f56805eb
+          path: target/desktop-control
+          persist-credentials: false
+      - name: Build the synchronous desktop control with the same libtorrent
+        working-directory: target/desktop-control
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          CARGO_TARGET_DIR: ${{ runner.temp }}/control-target
+        run: python -B docs/engine-2b/lab/compare.py --build-only "$env:RUNNER_TEMP/desktop-control.exe"
+      - name: Alternate synchronous and background finalization per adapter
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($adapter in 'Shardis', 'Rqbit') {
+            python -B docs/engine-2b/lab/compare.py --adapter $adapter --desktop-pair "$env:RUNNER_TEMP/desktop-control.exe" "$env:RUNNER_TEMP/lt21.exe" `
+              --output "$env:RUNNER_TEMP/finish-results/$adapter" --mib 32 --repeats 4 --storage github-hosted-windows
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-finish-Windows-x64
+          path: ${{ runner.temp }}/finish-results/
           if-no-files-found: error
           retention-days: 30
       - name: Verify continued service through repairs, session restarts and faulty peers

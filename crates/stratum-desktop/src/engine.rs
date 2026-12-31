@@ -2,6 +2,7 @@ mod backend;
 mod checkpoint;
 use backend::{Backend, Running};
 pub use backend::{Peer, Phase, Snapshot, Sources};
+mod finish;
 mod integrity;
 mod resume;
 mod shardis;
@@ -45,6 +46,7 @@ struct Active {
     // Retain an invalidation across an interrupted stop/join.
     invalidated: Option<String>,
     latest: Option<Snapshot>,
+    finishing: Option<finish::Job>,
     ssd: bool,
     handles: crate::handles::Handles,
 }
@@ -79,11 +81,12 @@ fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
     }
 }
 
-/// Disjoint spans on the queue worker, summed over all jobs in one tick.
-/// Background hashing and peer traffic are not timed here.
+/// Queue worker spans in one tick, plus separate background file timings.
 #[derive(Default, serde::Serialize)]
 pub struct TickMicros {
     finish_files: u128,
+    // Sum across workers. Can overlap queue time and other file operations.
+    finish_worker: u128,
     queue_apply: u128,
     start_transfer: u128,
 }
@@ -95,6 +98,7 @@ pub struct Engine {
     default_ssd: bool,
     pub meta: HashMap<String, Arc<Meta>>,
     active: HashMap<RunId, Active>,
+    finishes: finish::Pool,
     paused: Option<resume::Paused>,
     checkpoints: shardis::Checkpoints,
     integrity: integrity::Integrity,
@@ -142,6 +146,7 @@ impl Engine {
             cache,
             meta,
             active: HashMap::new(),
+            finishes: finish::Pool::default(),
             paused: None,
             integrity: integrity::Integrity::default(),
             swarms: crate::swarm::Swarms::new(),
@@ -521,14 +526,23 @@ impl Engine {
             invalidated: None,
             handles,
             latest: None,
+            finishing: None,
             ssd,
         })
     }
 
     async fn release(&mut self, run: RunId, checkpoint: bool) -> Result<FinalState> {
-        let Some(active) = self.active.get(&run) else {
+        let Some(active) = self.active.get_mut(&run) else {
             return Ok(FinalState::default());
         };
+        if active.finishing.is_some()
+            && let Running::Shardis(task) = &active.handle
+        {
+            // Stop network traffic before waiting on a slow flush.
+            task.cancel();
+        }
+        active.drain_finish().await;
+        let active = &self.active[&run];
         // The integrated backends remove the torrent on stop. Their last
         // available verified counters must be sampled before that boundary.
         let verified = match &active.handle {
@@ -550,7 +564,7 @@ impl Engine {
         let check_released = matches!(active.handle, Running::Shardis(_))
             || match active.latest.as_ref() {
                 Some(s) => s.phase != Phase::Checking && !s.finished,
-                None => matches!(active.handle, Running::Rqbit(..)),
+                None => true,
             };
         let entry = self
             .queue
@@ -653,6 +667,9 @@ impl Engine {
             // Collect after potentially slow stops or file checks. Use the same
             // second for all observations and the idle decision that follows.
             for (&run, active) in &self.active {
+                if active.finishing.is_some() {
+                    self.queue.note_activity(at, run);
+                }
                 if let Running::Shardis(t) = &active.handle {
                     t.report_activity(&mut self.queue, at, run);
                 }
@@ -805,43 +822,65 @@ impl Engine {
             else {
                 continue;
             };
-            let stats = active.handle.snapshot().and_then(|s| {
+            let Some(completed) = active.poll_finish(&mut self.measuring) else {
+                continue;
+            };
+            // A cancelled Stop may be resumed by a tick. Preserve the
+            // release barrier even if the worker has since succeeded.
+            if entry.status() == Status::Stopping {
+                if !matches!(completed, Ok(None)) {
+                    active.latest = None;
+                }
+                self.end_run(run, None).await?;
+                self.drain().await?;
+                continue;
+            }
+            // Resample after a successful pass. A transfer can fail or
+            // complete more files while the disk worker holds its snapshot.
+            let stats = completed.and_then(|previous| {
+                let s = active.handle.snapshot()?;
                 if s.phase == Phase::Checking {
-                    return Ok((s, 0)); // No byte report during the scan.
+                    return Ok(Some((s, 0))); // No byte report during the scan.
                 }
-                let downloaded = if matches!(active.handle, Running::Shardis(_)) {
-                    // The Shardis disk worker counts only selected spans.
-                    s.progress_bytes
-                } else {
-                    let meta = self
-                        .meta
-                        .get(&entry.torrent().key)
-                        .context("Нет списка файлов")?;
-                    checkpoint::selected_bytes(meta, entry, &s)
-                        .context("Движок вернул неполные сведения о файлах")?
+                let meta = self
+                    .meta
+                    .get(&entry.torrent().key)
+                    .context("Нет списка файлов")?;
+                let bytes = |snapshot: &Snapshot| {
+                    if matches!(active.handle, Running::Shardis(_)) {
+                        // The Shardis disk worker counts only selected spans.
+                        Ok(snapshot.progress_bytes)
+                    } else {
+                        checkpoint::selected_bytes(meta, entry, snapshot)
+                            .context("Движок вернул неполные сведения о файлах")
+                    }
                 };
-                // Recheck earlier releases once at completion. Reopening
-                // a whole directory on every seeding tick would hold up
-                // every other job and interfere with access to ready files.
-                let already_finished = active
-                    .latest
-                    .as_ref()
-                    .is_some_and(|old| old.phase != Phase::Checking && old.finished);
-                if !s.finished || !already_finished {
-                    let start = self.measuring.as_ref().map(|_| Instant::now());
-                    let result = active.handles.finish_verified(s.finished, &s.file_progress);
-                    if let (Some(t), Some(start)) = (&mut self.measuring, start) {
-                        t.finish_files += start.elapsed().as_micros();
-                    }
-                    if let Err(error) = result {
-                        active.invalidated = Some(format!("{error:#}"));
-                        return Err(error);
-                    }
+                let downloaded = bytes(&s)?;
+                let start = self.measuring.as_ref().map(|_| Instant::now());
+                let prior = previous.as_ref().or(active.latest.as_ref());
+                let result = if finish::needed(meta, prior, &s) {
+                    // Continuous small files can finish during every pass.
+                    // Publish the prior verified subset while the next runs.
+                    let ready = match previous {
+                        Some(old) if finish::covered(&old, &s) => {
+                            let count = bytes(&old)?;
+                            Some((old, count))
+                        }
+                        _ => None,
+                    };
+                    active.finishing = Some(self.finishes.submit(active.handles.clone(), s));
+                    ready
+                } else {
+                    Some((s, downloaded))
+                };
+                if let (Some(t), Some(start)) = (&mut self.measuring, start) {
+                    t.finish_files += start.elapsed().as_micros();
                 }
-                Ok((s, downloaded))
+                Ok(result)
             });
             let (stats, downloaded) = match stats {
-                Ok((stats, downloaded)) => (active.latest.insert(stats), downloaded),
+                Ok(None) => continue,
+                Ok(Some((stats, downloaded))) => (active.latest.insert(stats), downloaded),
                 Err(err) => {
                     self.end_run(run, Some(format!("{err:#}"))).await?;
                     self.drain().await?;
@@ -855,7 +894,6 @@ impl Engine {
                 continue;
             }
             let report = match stats.phase {
-                _ if entry.status() == Status::Stopping => Report::Stopped,
                 Phase::Checking => Report::Checking,
                 Phase::Ready if entry.complete() && !stats.finished => {
                     Report::VerifiedIncomplete { downloaded }
@@ -880,7 +918,6 @@ impl Engine {
                 Phase::Live => continue,
             };
             match report {
-                Report::Stopped => self.end_run(run, None).await?,
                 Report::Failed(error) => self.end_run(run, Some(error)).await?,
                 other => self.pending.push_back(Input::Report(run, other)),
             }
@@ -894,6 +931,7 @@ impl Engine {
 mod tests {
     #[cfg(feature = "engine-lab")]
     mod comparison;
+    mod finish_jobs;
     mod force;
     mod hash_pause;
     mod hybrid;

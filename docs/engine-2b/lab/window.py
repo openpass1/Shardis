@@ -116,7 +116,29 @@ class Seed:
             await writer.wait_closed()
 
 
-async def run_client(binary, ports, mib, *, stalled=0):
+def ramp(milestones, mib, total_ns, target_mbps):
+    """First accepted MiB and first sustained 90% interval, measured from go."""
+    if (len(milestones) != mib or not 0 < milestones[0] <= milestones[-1] <= total_ns
+            or any(t > u for t, u in zip(milestones, milestones[1:]))):
+        raise ValueError("invalid payload milestones")
+    sustained = None
+    if target_mbps:
+        # Three consecutive non-overlapping 8 MiB samples. Report the end
+        # of the third interval, not a single fast burst or the start time.
+        previous, count = 0, 0
+        for ns in milestones[7::8]:
+            if (ns - previous) * target_mbps * 9 <= 8000 * 8 * MIB * 10:
+                count += 1
+                if count == 3:
+                    sustained = ns
+                    break
+            else:
+                count = 0
+            previous = ns
+    return dict(first_mib_ns=milestones[0], sustained_90_ns=sustained)
+
+
+async def run_client(binary, ports, mib, *, stalled=0, target_mbps=None):
     pipe = asyncio.subprocess.PIPE
     options = ["--stalled", str(stalled)] if stalled else []
     client = await asyncio.create_subprocess_exec(
@@ -128,7 +150,7 @@ async def run_client(binary, ports, mib, *, stalled=0):
         before = sample(client.pid)
         client.stdin.write(b"go\n")
         fields = (await client.stdout.readline()).split()
-        if len(fields) != 6:
+        if len(fields) not in (6, 7):
             raise ValueError("client returned no result")
         after = sample(client.pid)
         client.stdin.write(b"ack\n")
@@ -139,10 +161,12 @@ async def run_client(binary, ports, mib, *, stalled=0):
         if client.returncode is None:
             client.kill()
             await client.wait()
-    total_ns, steady_ns, peak, extra, repeated, disk = map(int, fields)
+    total_ns, steady_ns, peak, extra, repeated, disk = map(int, fields[:6])
+    onset = (ramp(list(map(int, fields[6].split(b","))), mib, total_ns, target_mbps)
+             if len(fields) == 7 else {})
     # The 50% to 87.5% interval excludes ramp-up and the tail. It measures
     # accepted bytes. The entire result must also pass disk verification.
-    return dict(total_ns=total_ns, steady_ns=steady_ns,
+    return dict(**onset, total_ns=total_ns, steady_ns=steady_ns,
                 total_mbps=round(8000 * mib * MIB / total_ns, 2),
                 steady_mbps=round(3000 * mib * MIB / steady_ns, 2),
                 client_peak=peak, extra_requests=extra, repeat_bytes=repeated,
@@ -164,7 +188,7 @@ async def measure(binary, mib, peers, delay_ms, reqq, seed_mbps):
                 listener.listen(1)
                 group.create_task(seed.serve(listener))
             ports = [s.getsockname()[1] for s in sockets]
-            stats = await run_client(binary, ports, mib)
+            stats = await run_client(binary, ports, mib, target_mbps=seed_mbps if peers == 1 else None)
     finally:
         for listener in sockets:
             listener.close()

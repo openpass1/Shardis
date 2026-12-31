@@ -88,7 +88,10 @@ impl Peer {
     }
 
     fn delivered(&mut self, now: u64, elapsed: u64, len: u32) {
-        self.pipeline.accepted(now, elapsed, len);
+        // The winner has just left flights. Only a pipeline refilled
+        // between replies can be held back by its learned window.
+        let full = self.flights.len() + 1 == self.pipeline.slots();
+        self.pipeline.accepted(now, elapsed, len, full);
         if let Some(limit) = self.request_limit {
             self.pipeline.limit(limit);
         }
@@ -474,11 +477,10 @@ impl Picker {
     /// Roll back the block just selected by next, before sending REQUEST
     /// or processing another event. No wire CANCEL is needed for this copy.
     pub(crate) fn withdraw(&mut self, peer: usize, block: Block) {
-        let flight = self
-            .peers
-            .get_mut(&peer)
-            .and_then(|p| p.remove(block))
-            .expect("just selected a block for this peer");
+        let p = self.peers.get_mut(&peer).expect("just selected a peer");
+        let flight = p.remove(block).expect("just selected a block");
+        // The session could not grant this request at the current rate.
+        p.pipeline.end_startup();
         self.release(flight);
     }
 
@@ -582,6 +584,7 @@ impl Picker {
             && (p.flights.contains_key(&block) || p.retired.contains_key(&block))
         {
             p.buffer_wait = Some((block, now_ms));
+            p.pipeline.end_startup();
             self.buffer_waits = self.buffer_waits.saturating_add(1);
         }
     }
