@@ -89,6 +89,28 @@ impl Feed {
         !self.events.is_closed() && !self.cancel.is_cancelled()
     }
 
+    // The listener may outlive the download. Register receipts only when
+    // dispatching a ready run so a detached feed can discard staged requests.
+    fn send_requests(
+        &self,
+        peer: &mut Connection,
+        pending: &mut super::Receipts,
+        requests: &[Option<Block>],
+    ) -> io::Result<()> {
+        if requests.is_empty() || !self.active() {
+            return Ok(());
+        }
+        let mut batch = super::RequestBatch::default();
+        let checked = requests
+            .iter()
+            .flatten()
+            .try_for_each(|&b| batch.push(b, &peer.geometry, Some(pending)));
+        // A bad command must not discard the valid prefix. Connection still
+        // checks Stop and private authorization on partial writes.
+        peer.write_all(batch.take())?;
+        checked
+    }
+
     fn post(&self, peer: &Connection, mut event: Event) -> io::Result<()> {
         while self.active() {
             peer.check()?;
@@ -457,26 +479,40 @@ impl<'a> Incoming<'a> {
         let Some(feed) = &mut self.feed else {
             return Ok(());
         };
-        if !feed.active() && std::mem::take(&mut self.interested) {
-            peer.write_all(&[0, 0, 0, 1, 3])?;
+        if !feed.active() {
+            if std::mem::take(&mut self.interested) {
+                peer.write_all(&[0, 0, 0, 1, 3])?;
+            }
+            return Ok(());
         }
         let protocol = peer.geometry.protocol();
+        let mut requests = [None; super::REQUEST_BATCH];
+        let mut count = 0;
         for _ in 0..64 {
             if !feed.active() {
-                break;
+                return Ok(());
             }
             let Ok(command) = feed.rx.try_recv() else {
                 break;
             };
+            if let Command::Request(b) = command {
+                requests[count] = Some(b);
+                count += 1;
+                if count < requests.len() {
+                    continue;
+                }
+            }
+            // Every other command is a barrier, including a listener-owned HAVE.
+            feed.send_requests(peer, &mut self.pending, &requests[..count])?;
+            count = 0;
+            if !feed.active() {
+                return Ok(());
+            }
             let frame = match command {
+                Command::Request(_) => continue,
                 Command::Interest(yes) => {
                     self.interested = yes;
                     vec![0, 0, 0, 1, if yes { 2 } else { 3 }]
-                }
-                Command::Request(b) => {
-                    peer.geometry.validate_block(b)?;
-                    self.pending.sent(b)?;
-                    codec::request(protocol.on_wire(b))
                 }
                 Command::Cancel(b) => {
                     // v1 permits silence after CANCEL. v2 still owes a reply.
@@ -491,7 +527,7 @@ impl<'a> Incoming<'a> {
             };
             peer.write_all(&frame)?;
         }
-        Ok(())
+        feed.send_requests(peer, &mut self.pending, &requests[..count])
     }
 
     fn trim(retired: &mut VecDeque<Block>) {
@@ -638,6 +674,125 @@ async fn accepted_socket_preserves_early_reqq_and_forwards_changes_without_pex()
     }
     assert!(rx.is_empty());
     task.abort();
+    Ok(())
+}
+
+#[test]
+fn accepted_requests_keep_cancel_order_and_detach_after_one_run() -> io::Result<()> {
+    use crate::network::{Monitor, Scope};
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+    };
+
+    fn set_choke(
+        client: &mut TcpStream,
+        peer: &mut Connection,
+        link: &mut Incoming<'_>,
+        choked: bool,
+    ) -> io::Result<()> {
+        client.write_all(&[0, 0, 0, 1, u8::from(!choked)])?;
+        let mut buffer = [0];
+        let event = peer.receive(&mut buffer)?;
+        assert_eq!(peer.choked, choked);
+        link.receive(peer, &event, &[false], true)?;
+        Ok(())
+    }
+
+    // Detach the scheduler at the next authorized write, without revoking
+    // the listener. This observes a batch boundary even if TCP segments it.
+    struct Detach {
+        armed: AtomicBool,
+        token: CancellationToken,
+    }
+    impl Monitor for Detach {
+        fn allows_private_session(&self) -> bool {
+            true
+        }
+        fn allows_private_peer(&self, _: SocketAddr) -> bool {
+            if self.armed.swap(false, Ordering::AcqRel) {
+                self.token.cancel();
+            }
+            true
+        }
+    }
+
+    let detach = Arc::new(Detach {
+        armed: AtomicBool::new(false),
+        token: CancellationToken::new(),
+    });
+    let network = Network {
+        monitor: Some(detach.clone()),
+        peer_id: Some([7; 20]),
+        ..Network::default()
+    };
+    let mut spec = super::V1::new([3; 20], 64, 16384, &[[1; 20]])?;
+    spec.private_scope = Some(Scope::Loopback);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let (socket, addr) = listener.accept()?;
+    let mut hello = codec::Geometry::from(&spec).handshake(Some([42; 20]))?;
+    client.write_all(&hello)?;
+    let mut peer = Connection::accept(socket, &spec, codec::IDLE, &network, None)?;
+    client.read_exact(&mut hello)?;
+    let offers = Offers::default();
+    let mut link = Incoming::new(&offers, addr, &network);
+    let (commands, rx) = mpsc::channel(64);
+    let (events, _receiver) = mpsc::channel(8);
+    let (work, _jobs) = mpsc::channel(1);
+    link.feed = Some(Feed {
+        id: 7,
+        events,
+        work: work.downgrade(),
+        rx,
+        cancel: detach.token.clone(),
+    });
+    set_choke(&mut client, &mut peer, &mut link, false)?;
+    let block = |begin| Block {
+        index: 0,
+        begin,
+        len: 1,
+    };
+    let mut expected = codec::INTERESTED.to_vec();
+    commands.try_send(Command::Interest(true)).unwrap();
+    for i in 0..4 {
+        commands.try_send(Command::Request(block(i))).unwrap();
+        expected.extend(codec::request(block(i)));
+        if i == 1 {
+            commands.try_send(Command::Cancel(block(0))).unwrap();
+            expected.extend(codec::cancel(block(0)));
+        }
+    }
+    link.pump(&mut peer, true)?;
+    let mut actual = vec![0; expected.len()];
+    client.read_exact(&mut actual)?;
+    assert_eq!(actual, expected);
+    assert_eq!(link.pending.outstanding, 3);
+    assert_eq!(link.retired.len(), 1);
+    assert_eq!(link.retired[0], block(0));
+    set_choke(&mut client, &mut peer, &mut link, true)?;
+    assert_eq!(link.pending.outstanding, 0);
+    assert_eq!(link.retired.len(), 4);
+    set_choke(&mut client, &mut peer, &mut link, false)?;
+
+    let limit = super::REQUEST_BATCH as u32;
+    for i in 0..=limit {
+        commands.try_send(Command::Request(block(i))).unwrap();
+    }
+    detach.armed.store(true, Ordering::Release);
+    link.pump(&mut peer, true)?;
+    link.pump(&mut peer, true)?;
+    assert_eq!(link.pending.outstanding, super::REQUEST_BATCH);
+    assert!(!link.pending.counts.contains_key(&block(limit)));
+    for i in 0..limit {
+        let mut request = [0; 17];
+        client.read_exact(&mut request)?;
+        assert_eq!(request.as_slice(), codec::request(block(i)));
+    }
+    let mut end = [0; 5];
+    client.read_exact(&mut end)?;
+    assert_eq!(end, [0, 0, 0, 1, 3]);
     Ok(())
 }
 

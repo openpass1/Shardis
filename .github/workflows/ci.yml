@@ -119,6 +119,10 @@ jobs:
           retention-days: 14
       - name: Verify the read counts for recent and pre-existing pieces on loopback
         run: cargo +stable test --locked --release -p shardis-engine --test duplex fresh_upload_reads -- --nocapture
+      - name: Count writes of ready requests and compare window refills in release
+        run: >-
+          cargo +stable test --locked --release -p shardis-engine --lib --
+          measure_ready_requests request_refills choke_prevents --nocapture --test-threads=1
       - name: Count received block allocations and copies with one and five jobs
         timeout-minutes: 8
         run: >-
@@ -169,7 +173,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $files = @(git diff --name-only $env:BASE_SHA HEAD -- crates/shardis-engine/src/net.rs crates/shardis-engine/src/net_incoming.rs crates/shardis-engine/src/wire_memory/blocks.rs)
+          $files = @(git diff --name-only $env:BASE_SHA HEAD -- crates/shardis-engine/src/net.rs crates/shardis-engine/src/net_incoming.rs crates/shardis-engine/src/net_requests.rs crates/shardis-engine/src/wire_memory/blocks.rs)
           if ($files.Count -eq 0) { return }
           $control = "$env:RUNNER_TEMP/wire-control"
           $out = "$env:RUNNER_TEMP/wire-results"

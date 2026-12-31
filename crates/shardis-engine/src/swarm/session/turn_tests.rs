@@ -302,6 +302,129 @@ async fn late_pex_spares_cannot_reopen_retired_deferred_or_denied_addresses() {
     assert!(s.spare_pex.is_empty());
 }
 
+fn answer(pair: &mut Pair<'_>, block: Block, now: u64) {
+    let picker = &mut pair.session.picker;
+    let (ticket, cancel) = picker.accept_at(0, block, Some(now)).unwrap();
+    assert_eq!(cancel, None);
+    let piece = picker.piece_mut(block.index);
+    if let Some(check) = piece.written(ticket) {
+        assert!(piece.checked(check, true));
+    }
+}
+
+#[tokio::test]
+async fn request_refills_respect_reqq_without_waiting_for_a_full_batch() {
+    use crate::picker::WINDOW;
+
+    // Model one sender at 1 Gbit/s (one bit per ns) and 100 ms RTT. Only
+    // change when we call assign. Both runs use the real adaptive window.
+    const MS: u64 = 1_000_000;
+    const RTT: u64 = 100 * MS;
+    for reqq in [1, 3, 7, 8, 15, 16, 17, 64] {
+        for half in [false, true] {
+            let mut have = [false];
+            let mut stats = SwarmStats::default();
+            let mut pair = Pair::with_blocks(&mut have, &mut stats, 256);
+            pair.choke(1);
+            pair.session.network.monitor = None;
+            pair.session.picker.request_limit(0, reqq);
+            let mut pending = std::collections::VecDeque::new();
+            let (mut now, mut idle) = (0, 0);
+            let (mut filled, mut calls, mut after_start) = (0, 0, 0);
+            for received in 0..64 {
+                // The comparison threshold follows the last filled
+                // window as the peer earns more requests.
+                if !half || pending.len() <= filled / 2 {
+                    let before = pending.len();
+                    pair.session.assign(now / MS, 25_000, &mut pair.turn);
+                    calls += 1;
+                    while let Ok(command) = pair.wires[0].try_recv() {
+                        let Command::Request(block) = command else {
+                            panic!("unexpected control frame");
+                        };
+                        pending.push_back((block, now + RTT));
+                    }
+                    filled = pending.len();
+                    assert!(filled > before && filled <= reqq);
+                    if received == 0 {
+                        assert_eq!(filled, WINDOW.min(reqq));
+                    }
+                }
+                assert_eq!(pair.session.picker.in_flight(0), pending.len());
+                if received == WINDOW {
+                    after_start = pending.len();
+                }
+                let (block, ready) = pending.pop_front().unwrap();
+                // Only count gaps between replies, excluding startup.
+                if received != 0 {
+                    idle += ready.saturating_sub(now);
+                }
+                now = now.max(ready) + u64::from(block.len) * 8;
+                answer(&mut pair, block, now / MS);
+            }
+            assert_eq!(pair.session.picker.totals().full_replies, 64);
+            let peak = pair.session.stats.peak_requests;
+            assert!(peak >= reqq.min(WINDOW + 1) && peak <= reqq);
+            eprintln!(
+                "reqq={reqq} half={half} calls={calls} at8={after_start} peak={peak} idle_us={}",
+                idle / 1_000
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn choke_prevents_a_blocked_refill_until_unchoke_and_the_last_v2_reply() {
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 16);
+    pair.choke(1);
+    pair.session.network.monitor = None;
+    pair.session.peers[0].protocol = super::Protocol::V2;
+    pair.session.picker.require_replies(0);
+    pair.session.picker.request_limit(0, 3);
+    let (commands, mut wire) = mpsc::channel(1);
+    pair.session.peers[0].commands = commands.clone();
+    let mut issued = Vec::new();
+    for count in 1..=3 {
+        pair.session.assign(0, 1_000, &mut pair.turn);
+        assert_eq!(pair.session.picker.in_flight(0), count);
+        let Ok(Command::Request(block)) = wire.try_recv() else {
+            panic!("a single open command slot must suffice");
+        };
+        issued.push(block);
+    }
+
+    // The first reply drains to the reduced limit. The second frees room
+    // in the window, but the writer still has no space for a new command.
+    pair.session.picker.request_limit(0, 2);
+    answer(&mut pair, issued[0], 100);
+    pair.session.assign(100, 1_000, &mut pair.turn);
+    assert!(wire.is_empty());
+    let held = commands.try_reserve().unwrap();
+    answer(&mut pair, issued[1], 100);
+    pair.session.assign(100, 1_000, &mut pair.turn);
+    assert_eq!(pair.session.picker.in_flight(0), 1);
+    pair.choke(0);
+    drop(held);
+
+    let s = &mut pair.session;
+    s.assign(101, 1_000, &mut pair.turn);
+    assert!(wire.is_empty() && !s.picker.has_requests());
+    s.peers[0].unchoked = true;
+    s.picker.unchoke(0);
+    s.assign(102, 1_000, &mut pair.turn);
+    assert!(wire.is_empty());
+    s.rejected(0, issued[2], 103);
+    s.assign(103, 1_000, &mut pair.turn);
+    assert!(matches!(wire.try_recv(), Ok(Command::Request(b)) if b == issued[2]));
+    s.assign(103, 1_000, &mut pair.turn);
+    assert!(matches!(wire.try_recv(), Ok(Command::Request(b)) if !issued.contains(&b)));
+    s.assign(103, 1_000, &mut pair.turn);
+    assert!(wire.is_empty());
+    assert_eq!(s.picker.in_flight(0), 2);
+}
+
 #[tokio::test]
 async fn two_fast_peers_share_the_same_bounded_request_budget() {
     let mut have = [false];
@@ -677,16 +800,6 @@ async fn full_torrent_window_does_not_reserve_or_overrun_the_shared_receive_pool
 #[tokio::test]
 async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
     use crate::picker::MAX_REQUESTS;
-
-    fn answer(pair: &mut Pair<'_>, block: Block, now: u64) {
-        let picker = &mut pair.session.picker;
-        let (ticket, cancel) = picker.accept_at(0, block, Some(now)).unwrap();
-        assert_eq!(cancel, None);
-        let piece = picker.piece_mut(block.index);
-        if let Some(check) = piece.written(ticket) {
-            assert!(piece.checked(check, true));
-        }
-    }
 
     // Poll each lock acquisition to register its FIFO position. No timer
     // or scheduling race determines when the next block may be charged.
