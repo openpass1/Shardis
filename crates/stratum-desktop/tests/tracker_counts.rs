@@ -4,11 +4,7 @@ use std::{fs, time::Duration};
 
 use anyhow::Result;
 use librqbit::{CreateTorrentOptions, Session, SessionOptions};
-use shardis::{
-    engine::Engine,
-    metainfo::{Source, inspect},
-    swarm::Totals,
-};
+use shardis::{engine::Engine, metainfo::Source, swarm::Totals};
 use stratum_core::Queue;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -94,13 +90,13 @@ async fn counts_arrive_on_http_and_udp_announces_without_peers() -> Result<()> {
         },
     )
     .await?;
-    let preview = inspect(client.clone(), Source::File(file), vec![]).await?;
-    let key = preview.meta.key.clone();
     let mut engine = Engine::new(
         Queue::open(root.path().join("queue.db"))?,
         client.clone(),
         root.path().join("profile/torrents"),
     );
+    let preview = engine.preview(Source::File(file)).await?;
+    let key = preview.meta.key.clone();
     let plan = engine.plan(&preview, &folder, vec![0], false)?;
     engine.commit(&preview, plan).await?;
     let receive = async {

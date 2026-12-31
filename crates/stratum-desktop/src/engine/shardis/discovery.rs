@@ -1,7 +1,11 @@
 //! One serial discovery loop per run. Tracker URLs (including passkeys)
 //! and untrusted error messages never leave this worker.
 
+#[cfg(test)]
+mod dht_tests;
+
 use std::{
+    net::SocketAddr,
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -20,6 +24,7 @@ use crate::swarm::Totals;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_BUDGET: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(150);
+const DHT_INTERVAL: Duration = Duration::from_secs(900);
 
 // Bound DNS and HTTP work across all active torrents. Leave two slots for
 // terminal announces so a busy download queue cannot block every Stop.
@@ -161,7 +166,22 @@ fn dht_start(
         .then(|| if has_tracker { start + POLL } else { start })
 }
 
-pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announce, state: &State) {
+pub(super) fn discover(scope: Scope, torrent: &TorrentFile, request: Announce, state: &State) {
+    #[cfg(test)]
+    let nodes = state.test_nodes();
+    #[cfg(not(test))]
+    let nodes = &[];
+    discover_with(scope, torrent, request, state, nodes, DHT_INTERVAL);
+}
+
+fn discover_with(
+    scope: Scope,
+    torrent: &TorrentFile,
+    mut request: Announce,
+    state: &State,
+    bootstrap: &[SocketAddr],
+    refresh: Duration,
+) {
     let private = torrent.info.is_private();
     if request.info_hash != torrent.hash || request.port == 0 || state.private != private {
         return;
@@ -178,6 +198,13 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
         .map(|(index, _)| Source::new(index, start))
         .collect();
     let mut dht_at = dht_start(scope, torrent, start, !sources.is_empty());
+    // Loopback tests inject their own node. Never resolve a public router
+    // on behalf of a local session.
+    if scope == Scope::Loopback && !bootstrap.is_empty() && !private {
+        dht_at = Some(start);
+    }
+    let mut enabled = state.dht_permission();
+    let mut publishing = false;
     let mut had_left = false;
     let mut completed = false;
     let mut previous = None;
@@ -193,18 +220,47 @@ pub(super) fn discover(scope: Scope, torrent: &TorrentFile, mut request: Announc
         }
         let allow_fallback = private && sources.len() > 1;
         let next = next_tracker(&mut sources, now, completion_pending);
-        // DHT only provides outbound candidates. The current seeder accepts
-        // incoming requests on IPv4 and never advertises a dual-stack port.
-        let query_dht = request.left > 0 && dht_at.is_some_and(|due| now >= due);
+        let seed = state.seed_ready.load(Ordering::Acquire);
+        // A completed selection may still be missing entire pieces.
+        let publish = seed && request.left == 0 && !torrent.info.is_v2();
+        if dht_at.is_some() {
+            if !enabled.load(Ordering::Acquire) {
+                enabled = state.dht_permission();
+                dht_at = Some(now);
+            }
+            if publish && !publishing {
+                // Don't inherit a download lookup's 15-minute deadline.
+                dht_at = Some(now);
+            }
+            publishing = publish;
+        }
+        let query_dht = (publish || (!seed && request.left > 0))
+            && dht_at.is_some_and(|due| now >= due)
+            && enabled.load(Ordering::Acquire)
+            && !matches!(next, Some((_, Event::Completed)));
         if (query_dht || next.is_some())
             && let Some(_slot) = Permit::take(false)
         {
             if query_dht {
-                let peers =
-                    dht::lookup(scope, torrent.hash, &[], None, REQUEST_TIMEOUT, &state.stop);
-                state.discovery(Discovery::Dht, peers.as_deref().ok());
-                let found = peers.is_ok_and(|peers| !peers.is_empty());
-                dht_at = Some(Instant::now() + Duration::from_secs(if found { 900 } else { 300 }));
+                let peers = dht::discover(
+                    scope,
+                    torrent,
+                    bootstrap,
+                    publish.then_some(request.port),
+                    REQUEST_TIMEOUT,
+                    &state.stop,
+                    &enabled,
+                );
+                if !publish && enabled.load(Ordering::Acquire) && !state.stopped() {
+                    state.discovery(Discovery::Dht, peers.as_deref().ok());
+                }
+                // A successful lookup on a new seed can return zero peers.
+                let interval = match peers {
+                    Ok(_) if publish => refresh,
+                    Ok(peers) if !peers.is_empty() => DHT_INTERVAL,
+                    _ => Duration::from_secs(300),
+                };
+                dht_at = Some(Instant::now() + interval);
             } else if let Some((source, event)) = next {
                 request.event = event;
                 source.tried = true;
@@ -322,6 +378,19 @@ mod tests {
             incomplete,
             peers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_quick_reenable_cannot_revive_a_revoked_traversal() {
+        let limits = super::super::state::Limits::default();
+        let first = limits.dht_permission();
+        assert!(first.load(Ordering::Acquire));
+        limits.set_dht(false);
+        let disabled = limits.dht_permission();
+        limits.set_dht(true);
+        assert!(!first.load(Ordering::Acquire));
+        assert!(!disabled.load(Ordering::Acquire));
+        assert!(limits.dht_permission().load(Ordering::Acquire));
     }
 
     #[test]

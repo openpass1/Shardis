@@ -5,13 +5,12 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Magnet, Session, torrent_from_bytes,
-};
+use librqbit::torrent_from_bytes;
+#[cfg(test)]
+use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Magnet, Session};
 use librqbit_sha1_wrapper::{ISha1, Sha1};
 use sha2::{Digest, Sha256};
 use shardis_engine::{
@@ -261,6 +260,7 @@ pub(crate) fn shardis_magnet_files(url: &str) -> Result<Option<Vec<usize>>> {
     Ok((!ids.is_empty()).then_some(ids))
 }
 
+#[cfg(test)]
 fn parse_magnet(url: &str) -> Result<Magnet> {
     ensure!(
         url.starts_with("magnet:?") && url.len() <= 65536,
@@ -279,21 +279,10 @@ fn parse_magnet(url: &str) -> Result<Magnet> {
     Ok(magnet)
 }
 
-// Use the same parser as the eventual resolver, including its handling of
-// escaped fields, base32, and multiple exact topics. Neither parser uses DNS.
-pub(crate) fn magnet_key(url: &str, shardis: Option<Scope>) -> Result<String> {
-    if let Some(scope) = shardis {
-        let parsed = shardis_engine::magnet::Magnet::parse_in(scope, url)
-            .context("Shardis поддерживает magnet v1 с трекером или адресом пира")?;
-        return Ok(data_encoding::HEXLOWER.encode(&parsed.info_hash()));
-    }
-    Ok(parse_magnet(url)?
-        .as_id20()
-        .context("Нужен magnet с BTIH (v1)")?
-        .as_string())
-}
-
-pub async fn inspect(
+// Independent librqbit comparison for a test session with DHT disabled.
+// No production metadata import uses list_only or initializes a session.
+#[cfg(test)]
+pub(crate) async fn inspect(
     session: Arc<Session>,
     source: Source,
     peers: Vec<SocketAddr>,
@@ -310,7 +299,7 @@ pub async fn inspect(
                 ..Default::default()
             };
             let response = tokio::time::timeout(
-                Duration::from_secs(90),
+                std::time::Duration::from_secs(90),
                 session.add_torrent(AddTorrent::from_url(url), Some(opts)),
             )
             .await

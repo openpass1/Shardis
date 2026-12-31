@@ -98,7 +98,11 @@ impl Drop for Cancel {
     }
 }
 
-pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
+pub(super) async fn preview(
+    scope: Scope,
+    source: Source,
+    search: Option<super::magnet::Search>,
+) -> Result<Preview> {
     // Dropping a Tokio blocking task only detaches the thread. Signal the
     // resolver explicitly when the add dialog or the application closes.
     let stop = Arc::new(AtomicBool::new(false));
@@ -108,22 +112,31 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
             Source::File(path) => metainfo::inspect_shardis_file(&path)?,
             Source::Magnet(uri) => {
                 let magnet = Magnet::parse_in(scope, &uri)
-                    .context("Shardis поддерживает magnet v1 с трекером или адресом пира")?;
-                ensure!(magnet.has_sources(), "Для magnet в Shardis нужен трекер (tr) или адрес пира (x.pe). Можно открыть файл .torrent");
+                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
-                let listener = listen(scope)?;
-                let resolved = magnet
-                    .resolve_with_stop(
-                        listener.local_addr()?.port(),
-                        Duration::from_secs(60),
-                        &stop,
-                    )
-                    .context("Не удалось получить метаданные от пиров")?;
+                let timeout = Duration::from_secs(60);
+                let resolved = if let Some(search) = search {
+                    magnet
+                        .resolve_public(&search.nodes, timeout, &stop, &search.enabled)
+                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?
+                } else {
+                    ensure!(magnet.has_sources(), "Нужен трекер (tr) или пир (x.pe)");
+                    let listener = listen(scope)?;
+                    let port = listener.local_addr()?.port();
+                    magnet
+                        .resolve_with_stop(port, timeout, &stop)
+                        .context("Не удалось получить метаданные от указанных источников")?
+                };
                 let bytes = TorrentFile::from_magnet(&resolved)?;
                 metainfo::preview(bytes, resolved.peers, only)?
             }
         };
-        validated(&preview.meta, &preview.bytes, scope, metainfo::Admission::New)?;
+        validated(
+            &preview.meta,
+            &preview.bytes,
+            scope,
+            metainfo::Admission::New,
+        )?;
         Ok(preview)
     })
     .await?
@@ -205,6 +218,19 @@ impl Session {
     }
     pub(super) fn forget(&mut self, key: &str) {
         self.quarantines.remove(key);
+    }
+    #[cfg(test)]
+    pub(super) fn use_test_node(&self, node: SocketAddr) {
+        assert_eq!(self.scope, Scope::Loopback);
+        assert!(node.ip().is_loopback());
+        self.limits.test_node.set(node).unwrap();
+    }
+    #[cfg(test)]
+    pub(super) fn dht_enabled(&self) -> bool {
+        self.limits.dht_permission().load(Ordering::Acquire)
+    }
+    pub(super) fn set_dht(&self, enabled: bool) {
+        self.limits.set_dht(enabled);
     }
     pub fn limits(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
         self.limits.set(down, up);
@@ -407,7 +433,7 @@ fn run(
     rx: mpsc::Receiver<()>,
 ) -> io::Result<()> {
     let length = torrent.info.payload_length();
-    let wire = torrent.info.torrent()?;
+    let wire = torrent.info.torrent_with_metadata()?;
     let request = Announce::new(torrent.hash, listener.local_addr()?.port(), length)?;
     let options = SwarmOptions {
         // A slow but productive download may take weeks. Socket, request
@@ -502,6 +528,9 @@ fn run(
         if !wait_for_resume(&rx, state) {
             return Ok(());
         }
+        // Publication requires a successful final flush and a seed slot.
+        // Zero bytes left alone can also mean we're still finishing.
+        state.seed_ready.store(true, Ordering::Release);
         // Keep the same listener, verified map and upload budget when
         // the queue switches from downloading to seeding.
         uploads

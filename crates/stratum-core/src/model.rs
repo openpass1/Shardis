@@ -99,6 +99,8 @@ pub const DEFAULT_COLUMNS: [bool; 9] = [true, true, true, true, true, true, true
 pub struct Settings {
     #[serde(default = "legacy_engine")]
     pub engine: EngineKind,
+    /// Allow peer lookup and seed announcements for public Shardis tasks only.
+    pub shardis_dht: bool,
     pub max_downloads: Option<NonZeroU32>,
     pub smart_queue: bool,
     pub idle_secs: NonZeroU32,
@@ -129,6 +131,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             engine: EngineKind::default(),
+            shardis_dht: true,
             max_downloads: NonZeroU32::new(1),
             smart_queue: true,
             idle_secs: NonZeroU32::new(120).unwrap(),

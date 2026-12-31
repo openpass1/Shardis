@@ -1,6 +1,6 @@
 //! BEP 9 v1 discovery. A magnet supplies a hash, never a trusted file name.
-//! Only explicit trackers and x.pe hints are used before the private flag
-//! is known. File creation and consent remain separate operations.
+//! Ordinary resolution uses only explicit trackers and x.pe hints. Public
+//! DHT disclosure of an unknown hash requires a separate opt-in call.
 
 use std::{
     fmt, io,
@@ -11,17 +11,18 @@ use std::{
 
 use data_encoding::{BASE32_NOPAD, HEXLOWER_PERMISSIVE};
 use percent_encoding::percent_decode_str;
+use ring::rand::{SecureRandom, SystemRandom};
 use url::Url;
 
 use crate::{
-    metadata,
+    dht, metadata,
     metainfo::Info,
     network::{Scope, cancel},
     tracker::{self, Announce, Event},
 };
 
 const MAX_PEERS: usize = 32;
-const MAX_TRACKERS: usize = 16;
+const MAX_TRACKERS: usize = 32;
 
 #[derive(Clone)]
 pub struct Magnet {
@@ -101,6 +102,13 @@ fn direct_hint(scope: Scope, value: &str) -> io::Result<(String, u16)> {
     Ok((host.to_ascii_lowercase(), port))
 }
 
+fn discovery_deadline(timeout: Duration) -> io::Result<Instant> {
+    if timeout.is_zero() || timeout > Duration::from_secs(120) {
+        return Err(invalid("invalid discovery timeout"));
+    }
+    Ok(Instant::now() + timeout)
+}
+
 fn remaining(until: Instant) -> io::Result<Duration> {
     until
         .checked_duration_since(Instant::now())
@@ -138,7 +146,7 @@ impl Magnet {
     /// Parse without DNS. The selected scope also applies to every peer
     /// and tracker contacted by subsequent calls to `resolve`.
     pub fn parse_in(scope: Scope, input: &str) -> io::Result<Self> {
-        if input.len() > 32 * 1024
+        if input.len() > 64 * 1024
             || !input
                 .get(..8)
                 .is_some_and(|s| s.eq_ignore_ascii_case("magnet:?"))
@@ -150,6 +158,7 @@ impl Magnet {
         }
         let mut hash = None;
         let mut trackers = Vec::new();
+        let mut blocked_tracker = None;
         let mut direct = Vec::new();
         for field in input[8..].split('&').filter(|s| !s.is_empty()) {
             let (key, value) = field
@@ -178,7 +187,15 @@ impl Magnet {
                 }
                 "tr" => {
                     let url = Url::parse(&value).map_err(|_| invalid("invalid tracker URL"))?;
-                    tracker::validate_in(scope, &url)?;
+                    // Public magnets can include an extra local retracker.
+                    // Ignore it only if another explicit source is usable.
+                    if let Err(error) = tracker::validate_in(scope, &url) {
+                        if error.kind() == io::ErrorKind::PermissionDenied {
+                            blocked_tracker = Some(error);
+                            continue;
+                        }
+                        return Err(error);
+                    }
                     if !trackers.contains(&url) {
                         trackers.push(url);
                     }
@@ -195,6 +212,12 @@ impl Magnet {
                 return Err(invalid("too many magnet endpoints"));
             }
         }
+        if trackers.is_empty()
+            && direct.is_empty()
+            && let Some(error) = blocked_tracker
+        {
+            return Err(error);
+        }
         Ok(Self {
             scope,
             hash: hash.ok_or_else(|| invalid("missing btih"))?,
@@ -203,13 +226,79 @@ impl Magnet {
         })
     }
 
-    /// Metadata must be obtained without publicly exposing an unknown hash.
+    /// Explicit sources keep a magnet out of the opt-in DHT path.
     pub fn has_sources(&self) -> bool {
         !self.direct.is_empty() || !self.trackers.is_empty()
     }
 
     pub fn info_hash(&self) -> [u8; 20] {
         self.hash
+    }
+
+    fn verified(
+        &self,
+        peers: Vec<SocketAddr>,
+        raw_info: Vec<u8>,
+        guard: cancel::Guard<'_>,
+    ) -> io::Result<Resolved> {
+        // Once the hash matches, invalid content (e.g. private, v2 or
+        // an unsafe path) must stop discovery across all sources.
+        let info = Info::parse(self.hash, &raw_info)?;
+        guard.check()?;
+        Ok(Resolved {
+            info,
+            peers,
+            raw_info,
+            trackers: self.trackers.clone(),
+        })
+    }
+
+    /// Resolve a bare BTIH only after the user explicitly authorizes disclosure
+    /// of this unknown hash to DHT nodes and peers. The caller must first rule
+    /// out known hashes, including private torrents whose cache is missing.
+    /// No tracker or listener is announced. Clearing `enabled` or setting `stop`
+    /// cancels discovery and metadata exchange. Use a fresh grant for a retry.
+    /// Loopback scope requires explicit loopback bootstrap addresses.
+    pub fn resolve_public(
+        &self,
+        bootstrap: &[SocketAddr],
+        timeout: Duration,
+        stop: &AtomicBool,
+        enabled: &AtomicBool,
+    ) -> io::Result<Resolved> {
+        let guard = cancel::Guard::permitted(stop, enabled);
+        guard.check()?;
+        if self.has_sources() {
+            return Err(invalid("DHT import requires a magnet without tr or x.pe"));
+        }
+        let deadline = discovery_deadline(timeout)?;
+        let budget = allowance(remaining(deadline)?, 8, true);
+        let found = dht::lookup_magnet(self.scope, self.hash, bootstrap, budget, guard);
+        guard.check()?;
+        let mut peers = Vec::new();
+        add_peers(&mut peers, found?);
+        if peers.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no peers from DHT"));
+        }
+
+        let mut peer_id = *b"-SH0001-000000000000";
+        SystemRandom::new()
+            .fill(&mut peer_id[8..])
+            .map_err(|_| io::Error::other("metadata peer ID generation failed"))?;
+        let mut last_error = io::ErrorKind::NotFound.into();
+        for (i, &peer) in peers.iter().enumerate() {
+            guard.check()?;
+            let budget = allowance(remaining(deadline)?, 8, i + 1 < peers.len());
+            let data = metadata::fetch_guarded(self.scope, peer, self.hash, peer_id, budget, guard);
+            guard.check()?;
+            match data {
+                Ok(raw) => return self.verified(peers, raw, guard),
+                Err(error) => last_error = error,
+            }
+        }
+        guard.check()?;
+        remaining(deadline)?;
+        Err(last_error)
     }
 
     /// Blocking one-shot discovery, including a best-effort stopped event
@@ -228,10 +317,7 @@ impl Magnet {
         stop: &AtomicBool,
     ) -> io::Result<Resolved> {
         cancel::check(stop)?;
-        if timeout.is_zero() || timeout > Duration::from_secs(120) {
-            return Err(invalid("invalid discovery timeout"));
-        }
-        let deadline = Instant::now() + timeout;
+        let deadline = discovery_deadline(timeout)?;
         // A nonzero sentinel avoids announcing as a seed before we know
         // the size of the data. Discovery never sends a completed event.
         let mut request = Announce::new(self.hash, port, 1)?;
@@ -326,16 +412,7 @@ impl Magnet {
                 cancel::check(stop)?;
             }
             if let Some(raw) = verified {
-                // Once the hash matches, invalid content (e.g. private, v2,
-                // or an unsafe path) must stop discovery across all trackers.
-                let info = Info::parse(self.hash, &raw)?;
-                cancel::check(stop)?;
-                return Ok(Resolved {
-                    info,
-                    peers,
-                    raw_info: raw,
-                    trackers: self.trackers.clone(),
-                });
+                return self.verified(peers, raw, cancel::Guard::new(stop));
             }
             if peers.len() == MAX_PEERS {
                 break;
@@ -360,6 +437,24 @@ mod tests {
 
     const LINK: &str = "magnet:?xt=urn:btih:0000000000000000000000000000000000000000";
     const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn long_magnets_keep_valid_explicit_trackers_and_never_infer_consent() {
+        let mut uri = format!("{LINK}&tr=http://retracker.local/announce");
+        assert!(Magnet::parse_in(Scope::Public, &uri).is_err());
+        uri.push_str("&dn=");
+        uri.push_str(&"a".repeat(33 * 1024));
+        for i in 0..32 {
+            uri.push_str(&format!("&tr=https://tracker{i}.example.org/announce"));
+        }
+        let magnet = Magnet::parse_in(Scope::Public, &uri).unwrap();
+        assert_eq!(magnet.trackers.len(), 32);
+        assert!(magnet.has_sources());
+        let extra = format!("{uri}&tr=https://more.example.org/announce");
+        assert!(Magnet::parse_in(Scope::Public, &extra).is_err());
+        uri.push_str(&"b".repeat(32 * 1024));
+        assert!(Magnet::parse_in(Scope::Public, &uri).is_err());
+    }
 
     #[test]
     fn cancelled_magnet_never_starts_an_announce() -> io::Result<()> {

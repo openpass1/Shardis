@@ -8,42 +8,78 @@ use std::{
 
 pub(crate) const POLL: Duration = Duration::from_millis(80);
 
-pub(crate) fn check(stop: &AtomicBool) -> io::Result<()> {
-    if stop.load(Ordering::Acquire) {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+pub(crate) struct Guard<'a> {
+    pub(crate) stop: &'a AtomicBool,
+    enabled: Option<&'a AtomicBool>,
 }
 
-// The caller may already be inside Tokio. Poll sockets on an isolated
-// current-thread runtime and drop the pending future on cancellation.
-// Join the worker before giving control or borrowed state back to the caller.
+impl<'a> Guard<'a> {
+    pub(crate) fn new(stop: &'a AtomicBool) -> Self {
+        Self {
+            stop,
+            enabled: None,
+        }
+    }
+
+    // Revocation applies to this entire operation, including metadata I/O.
+    // Re-enabling discovery requires a fresh flag.
+    pub(crate) fn permitted(stop: &'a AtomicBool, enabled: &'a AtomicBool) -> Self {
+        Self {
+            stop,
+            enabled: Some(enabled),
+        }
+    }
+
+    pub(crate) fn check(self) -> io::Result<()> {
+        let revoked = self.enabled.is_some_and(|e| !e.load(Ordering::Acquire));
+        if self.stop.load(Ordering::Acquire) || revoked {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
+    // The caller may already be inside Tokio. Poll sockets on an isolated
+    // current-thread runtime and drop the pending future on cancellation.
+    // Join the worker before giving control or borrowed state back to the caller.
+    pub(crate) fn run<T: Send>(
+        self,
+        operation: impl Future<Output = io::Result<T>> + Send,
+    ) -> io::Result<T> {
+        self.check()?;
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    runtime.block_on(async {
+                        self.check()?;
+                        let cancelled = async {
+                            loop {
+                                tokio::time::sleep(POLL).await;
+                                self.check()?;
+                            }
+                        };
+                        tokio::select! {
+                            result = operation => result,
+                            result = cancelled => result,
+                        }
+                    })
+                })?
+                .join()
+                .map_err(|_| io::Error::other("discovery worker stopped"))?
+        })
+    }
+}
+
+pub(crate) fn check(stop: &AtomicBool) -> io::Result<()> {
+    Guard::new(stop).check()
+}
+
 pub(crate) fn run<T: Send>(
     stop: &AtomicBool,
     operation: impl Future<Output = io::Result<T>> + Send,
 ) -> io::Result<T> {
-    check(stop)?;
-    thread::scope(|scope| {
-        thread::Builder::new()
-            .spawn_scoped(scope, move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                runtime.block_on(async {
-                    check(stop)?;
-                    let cancelled = async {
-                        loop {
-                            tokio::time::sleep(POLL).await;
-                            check(stop)?;
-                        }
-                    };
-                    tokio::select! {
-                        result = operation => result,
-                        result = cancelled => result,
-                    }
-                })
-            })?
-            .join()
-            .map_err(|_| io::Error::other("discovery worker stopped"))?
-    })
+    Guard::new(stop).run(operation)
 }

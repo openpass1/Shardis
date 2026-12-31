@@ -406,6 +406,12 @@ impl<'a> Incoming<'a> {
         self.last_payload = std::time::Instant::now();
     }
 
+    pub(in crate::wire) fn metadata_sent(&mut self, data: bool) {
+        if data {
+            self.progress();
+        }
+    }
+
     pub(in crate::wire) fn under_pressure(&self) -> io::Result<bool> {
         let full = self
             .network
@@ -815,6 +821,11 @@ fn idle_handler_yields_under_pressure_but_recent_payload_survives() {
         incoming.under_pressure().unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
+    incoming.metadata_sent(false);
+    assert!(incoming.under_pressure().is_err());
+    incoming.metadata_sent(true);
+    assert!(incoming.under_pressure().unwrap());
+    incoming.last_payload -= Duration::from_secs(31);
     incoming.progress();
     assert!(incoming.under_pressure().unwrap());
 }

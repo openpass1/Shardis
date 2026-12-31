@@ -65,6 +65,7 @@ enum Digests {
 #[derive(Debug)]
 pub struct Info {
     digests: Digests,
+    public_v1: Option<crate::metadata::PublicInfo>,
     private_scope: Option<Scope>,
     multi: bool,
     name: String,
@@ -130,6 +131,7 @@ impl Info {
                 hash: expected,
                 pieces: hashes.to_vec(),
             },
+            public_v1: None,
             private_scope,
             multi: info.get(b"files").is_some(),
             name,
@@ -148,6 +150,18 @@ impl Info {
             }
         };
         meta.private_scope = self.private_scope;
+        Ok(meta)
+    }
+
+    /// Opt in to BEP 9 on a complete public v1 seed. Only session-aware
+    /// parsing of an original torrent file retains the authenticated info
+    /// dictionary. Hand-built swarms, private, v2 and hybrid torrents never
+    /// advertise metadata through this path.
+    pub fn torrent_with_metadata(&self) -> io::Result<V1<'_>> {
+        let mut meta = self.torrent()?;
+        if !self.is_private() && !self.is_v2() {
+            meta.public_v1 = self.public_v1.as_ref();
+        }
         Ok(meta)
     }
 

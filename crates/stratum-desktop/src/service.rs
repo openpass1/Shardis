@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use shardis::{
-    engine::Engine,
+    engine::{Engine, PublicLookup},
     files::Plan,
     metainfo::{Preview, Source},
     update::{self, Update},
@@ -41,6 +41,7 @@ pub enum Command {
     Tab(i32),
     Filter(i32),
     Inspect(Source, i32),
+    AllowLookup(i32, String),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
     EditFiles(String),
@@ -87,6 +88,7 @@ struct Worker {
     ui: Weak<App>,
     view: View,
     pending: Option<Preview>,
+    lookup: Option<(i32, PublicLookup)>,
     replacement: Option<Plan>,
     previews: JoinSet<(i32, Result<Preview>)>,
     checks: JoinSet<Result<Option<Update>>>,
@@ -96,6 +98,20 @@ struct Worker {
     log_file: Option<PathBuf>,
     recorder: Option<Recorder>,
     closing_logs: JoinSet<Result<End>>,
+}
+
+// A delayed click must not consume a newer prompt. A changed link for the
+// current request invalidates that prompt even if the old URL is restored.
+pub(super) fn take_lookup(
+    pending: &mut Option<(i32, PublicLookup)>,
+    request: i32,
+    uri: &str,
+) -> Result<Option<PublicLookup>> {
+    let Some((_, lookup)) = pending.take_if(|(id, _)| *id == request) else {
+        return Ok(None);
+    };
+    ensure!(lookup.matches(uri), "Magnet-ссылка изменилась.");
+    Ok(Some(lookup))
 }
 
 fn error(ui: &Weak<App>, err: anyhow::Error) {
@@ -327,10 +343,39 @@ impl Worker {
                 self.replacement = None;
                 self.pending = None;
                 self.previews = JoinSet::new();
-                let preview = self.engine.preview(source);
-                self.previews.spawn(async move { (request, preview.await) });
+                self.lookup = None;
+                let check = self.engine.public_lookup(&source);
+                match (source, check) {
+                    (Source::Magnet(uri), Ok(Some(lookup))) => {
+                        let hash = lookup.hash().to_owned();
+                        self.lookup = Some((request, lookup));
+                        let _ = self.ui.upgrade_in_event_loop(move |app| {
+                            app.invoke_offer_lookup(request, uri.into(), hash.into());
+                        });
+                    }
+                    (source, Ok(None)) => {
+                        let preview = self.engine.preview(source);
+                        self.previews.spawn(async move { (request, preview.await) });
+                    }
+                    (_, Err(e)) => self.preview(request, Err(e)),
+                    (Source::File(_), Ok(Some(_))) => {
+                        self.preview(request, Err(anyhow::anyhow!("Ожидалась magnet-ссылка")));
+                    }
+                }
+            }
+            Command::AllowLookup(request, uri) => {
+                let consent = take_lookup(&mut self.lookup, request, &uri);
+                match consent {
+                    Ok(Some(lookup)) => {
+                        let preview = self.engine.preview_public(lookup);
+                        self.previews.spawn(async move { (request, preview.await) });
+                    }
+                    Ok(None) => (),
+                    Err(e) => self.preview(request, Err(e)),
+                }
             }
             Command::Cancel => {
+                self.lookup = None;
                 self.replacement = None;
                 self.pending = None;
                 self.previews = JoinSet::new();
@@ -444,7 +489,9 @@ impl Worker {
             self.check();
         }
         if close {
+            self.lookup = None;
             let _ = self.ui.upgrade_in_event_loop(move |app| {
+                app.invoke_clear_lookup();
                 // End the live preview and publish the saved colors in a single frame.
                 if let Some(prefs) = saved_prefs {
                     app.set_prefs(prefs);
@@ -575,6 +622,7 @@ pub async fn start(
         ui,
         view: View::default(),
         pending: None,
+        lookup: None,
         replacement: None,
         previews: JoinSet::new(),
         checks: JoinSet::new(),

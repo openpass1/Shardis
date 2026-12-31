@@ -8,7 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use shardis_engine::{dht::lookup, network::Scope};
+use shardis_engine::{
+    dht::{discover, lookup},
+    metainfo::TorrentFile,
+    network::Scope,
+};
 
 const TARGET: [u8; 20] = [0xff; 20];
 const LIMIT: Duration = Duration::from_secs(3);
@@ -38,6 +42,10 @@ struct Request {
 }
 
 fn read(s: &UdpSocket) -> Request {
+    read_for(s, TARGET)
+}
+
+fn read_for(s: &UdpSocket, expected: [u8; 20]) -> Request {
     let mut buffer = [0; 512];
     let (n, from) = s.recv_from(&mut buffer).unwrap();
     let data = buffer[..n].strip_prefix(b"d1:ad2:id20:").unwrap();
@@ -47,7 +55,7 @@ fn read(s: &UdpSocket) -> Request {
         .unwrap()
         .split_first_chunk::<20>()
         .unwrap();
-    assert_eq!(target, &TARGET);
+    assert_eq!(target, &expected);
     let (data, tx) = data
         .strip_suffix(b"1:y1:qe")
         .unwrap()
@@ -298,4 +306,212 @@ fn dht_rpc_error_never_echoes_remote_content() {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(!err.to_string().contains("secret"));
     });
+}
+
+fn v1(private: bool) -> TorrentFile {
+    let mut raw = b"d8:announce17:http://127.0.0.1/4:infod6:lengthi3e4:name1:x".to_vec();
+    raw.extend(b"12:piece lengthi16384e6:pieces20:");
+    raw.extend([1; 20]);
+    if private {
+        raw.extend(b"7:privatei1e");
+    }
+    raw.extend(b"ee");
+    TorrentFile::parse_for_session(&raw, Scope::Loopback).unwrap()
+}
+
+fn v2(hybrid: bool) -> TorrentFile {
+    let mut raw = b"d4:infod9:file treed1:xd0:d6:lengthi3e11:pieces root32:".to_vec();
+    raw.extend([2; 32]);
+    raw.extend(b"eee");
+    if hybrid {
+        raw.extend(b"6:lengthi3e");
+    }
+    raw.extend(b"12:meta versioni2e4:name1:x12:piece lengthi16384e");
+    if hybrid {
+        raw.extend(b"6:pieces20:");
+        raw.extend([1; 20]);
+    }
+    raw.extend(b"e12:piece layersdee");
+    TorrentFile::parse_for_session(&raw, Scope::Loopback).unwrap()
+}
+
+#[test]
+fn discovery_checks_permission_identity_and_port_before_sending() {
+    let root = socket();
+    let nodes = [root.local_addr().unwrap()];
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(true);
+    let denied = |file: &TorrentFile, port| {
+        discover(Scope::Loopback, file, &nodes, port, LIMIT, &stop, &enabled)
+            .unwrap_err()
+            .kind()
+    };
+    let mut wrong = v1(false);
+    wrong.hash[0] ^= 1;
+    let private = v1(true);
+    for port in [None, Some(6881)] {
+        assert_eq!(denied(&private, port), ErrorKind::PermissionDenied);
+        assert_eq!(denied(&wrong, port), ErrorKind::InvalidInput);
+    }
+    for file in [v2(false), v2(true)] {
+        assert_eq!(denied(&file, Some(6881)), ErrorKind::PermissionDenied);
+    }
+    let file = v1(false);
+    assert_eq!(denied(&file, Some(0)), ErrorKind::InvalidInput);
+    enabled.store(false, Ordering::Release);
+    assert_eq!(denied(&file, None), ErrorKind::Interrupted);
+    assert_eq!(denied(&file, Some(6881)), ErrorKind::Interrupted);
+    assert_quiet(&root);
+}
+
+#[test]
+fn public_downloads_keep_both_families_without_announcing() {
+    let root = socket();
+    let nodes = [root.local_addr().unwrap()];
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(true);
+    let peers = [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 6801)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 6802)),
+    ];
+    for file in [v1(false), v2(false), v2(true)] {
+        thread::scope(|scope| {
+            let task = scope
+                .spawn(|| discover(Scope::Loopback, &file, &nodes, None, LIMIT, &stop, &enabled));
+            let req = read_for(&root, file.hash);
+            assert_eq!(req.body, b"4:wantl2:n42:n6ee1:q9:get_peers");
+            let mut fields = b"5:token1:x".to_vec();
+            fields.extend(values(&peers));
+            respond(&root, &req, 1, &fields);
+            assert_eq!(task.join().unwrap().unwrap(), peers);
+            assert_quiet(&root);
+        });
+    }
+}
+
+#[test]
+fn public_seed_announces_only_its_tcp_port_to_ipv4_token_issuers() {
+    let root = socket();
+    let leaf = socket();
+    let v6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).ok();
+    let mut nodes = vec![root.local_addr().unwrap()];
+    if let Some(s) = &v6 {
+        nodes.push(s.local_addr().unwrap());
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let file = v1(false);
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            discover(
+                Scope::Loopback,
+                &file,
+                &nodes,
+                Some(port),
+                LIMIT,
+                &stop,
+                &enabled,
+            )
+        });
+        let first = read_for(&root, file.hash);
+        assert_eq!(first.body, b"4:wantl2:n4ee1:q9:get_peers");
+        let mut fields = b"5:nodes26:".to_vec();
+        fields.extend(node(2, &leaf));
+        if let Some(s) = &v6 {
+            fields.extend(b"6:nodes638:");
+            fields.extend(node(3, s));
+        }
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 6801));
+        let other = SocketAddr::from((Ipv6Addr::LOCALHOST, 6802));
+        fields.extend(b"5:token4:seed");
+        fields.extend(values(&[peer, other]));
+        respond(&root, &first, 1, &fields);
+        let second = read_for(&leaf, file.hash);
+        assert_eq!(second.body, first.body);
+        respond(&leaf, &second, 2, b"5:nodes0:");
+        assert_eq!(task.join().unwrap().unwrap(), [peer]);
+        let published = read_for(&root, file.hash);
+        assert_eq!(published.from, first.from);
+        assert_eq!(published.node, first.node);
+        let expected = format!("4:porti{port}e5:token4:seede1:q13:announce_peer");
+        assert_eq!(published.body, expected.as_bytes());
+        assert_quiet(&root);
+        assert_quiet(&leaf);
+        if let Some(s) = &v6 {
+            assert_quiet(s);
+        }
+    });
+}
+
+#[test]
+fn a_tokenless_lookup_is_not_a_successful_seed_refresh() {
+    let root = socket();
+    let nodes = [root.local_addr().unwrap()];
+    let file = v1(false);
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            discover(
+                Scope::Loopback,
+                &file,
+                &nodes,
+                Some(6811),
+                LIMIT,
+                &stop,
+                &enabled,
+            )
+        });
+        let req = read_for(&root, file.hash);
+        respond(&root, &req, 1, b"5:nodes0:");
+        assert_eq!(task.join().unwrap().unwrap_err().kind(), ErrorKind::Other);
+        assert_quiet(&root);
+    });
+}
+
+#[test]
+fn stop_or_revocation_after_a_token_prevents_publication() {
+    let file = v1(false);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for disable in [false, true] {
+        let root = socket();
+        let leaf = socket();
+        let nodes = [root.local_addr().unwrap()];
+        let stop = AtomicBool::new(false);
+        let enabled = AtomicBool::new(true);
+        thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                discover(
+                    Scope::Loopback,
+                    &file,
+                    &nodes,
+                    Some(port),
+                    LIMIT,
+                    &stop,
+                    &enabled,
+                )
+            });
+            let first = read_for(&root, file.hash);
+            let mut fields = b"5:nodes26:".to_vec();
+            fields.extend(node(2, &leaf));
+            fields.extend(b"5:token4:seed");
+            respond(&root, &first, 1, &fields);
+            // The referral proves the token has been processed. Hold its
+            // response so no announcement can race ahead of cancellation.
+            let second = read_for(&leaf, file.hash);
+            assert_eq!(second.body, b"4:wantl2:n4ee1:q9:get_peers");
+            if disable {
+                enabled.store(false, Ordering::Release);
+            } else {
+                stop.store(true, Ordering::Release);
+            }
+            let err = task.join().unwrap().unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Interrupted);
+            assert_quiet(&root);
+            assert_quiet(&leaf);
+        });
+    }
 }

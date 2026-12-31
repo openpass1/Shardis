@@ -25,7 +25,14 @@ use service::{Command, Sender};
 
 slint::include_modules!();
 
+fn pasted_magnet(text: &str) -> Option<&str> {
+    let uri = text.trim();
+    let scheme = uri.get(..8)?;
+    scheme.eq_ignore_ascii_case("magnet:?").then_some(uri)
+}
+
 fn inspect(app: &App, tx: &Sender, source: Source) {
+    app.invoke_clear_lookup();
     app.set_error_message("".into());
     app.set_modal(2);
     let request = app.get_preview_request().wrapping_add(1);
@@ -164,7 +171,21 @@ fn action(app: &App, tx: &Sender, name: &str) {
             }
             return;
         }
-        "magnet" => return inspect(app, tx, Source::Magnet(app.get_magnet().trim().to_owned())),
+        "magnet" if app.get_modal() == 1 => {
+            let uri = app.get_magnet().trim().to_owned();
+            app.set_magnet(uri.as_str().into());
+            return inspect(app, tx, Source::Magnet(uri));
+        }
+        "allow-lookup" if app.get_modal() == 12 => {
+            let request = app.get_lookup_request();
+            if app.get_preview_request() != request || app.get_lookup_hash().is_empty() {
+                return;
+            }
+            // Leave the confirmation dialog before another click can fire.
+            app.set_modal(2);
+            app.invoke_clear_lookup();
+            Command::AllowLookup(request, app.get_magnet().to_string())
+        }
         "folder" => {
             let initial = if app.get_modal() == 4 {
                 app.get_draft().folder
@@ -329,9 +350,9 @@ fn bind(app: &App, tx: Sender) {
                             && c.eq_ignore_ascii_case("v") =>
                     {
                         if let Ok(url) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
-                            && url.trim().starts_with("magnet:?")
+                            && let Some(uri) = pasted_magnet(&url)
                         {
-                            app.set_magnet(url.trim().into());
+                            app.set_magnet(uri.into());
                             app.set_modal(1);
                         }
                     }

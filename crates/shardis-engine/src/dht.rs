@@ -1,4 +1,4 @@
-//! One bounded BEP 5 lookup for a public v1 torrent. No background routing
+//! One bounded BEP 5 lookup for a public torrent. No background routing
 //! table, inbound service, or announcement of a temporary UDP socket.
 
 mod identity;
@@ -8,16 +8,19 @@ use std::{
     collections::HashSet,
     io::{self, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::network::Scope;
+use crate::{
+    metainfo::TorrentFile,
+    network::{Scope, cancel::Guard},
+};
 use identity::Identity;
-use protocol::{Reply, Response};
+use protocol::{Query, Reply, Response};
 
 type Id = [u8; 20];
 type Transaction = [u8; 4];
@@ -43,11 +46,20 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
     Ok(buffer)
 }
 
-fn check_stop(stop: &AtomicBool) -> io::Result<()> {
-    if stop.load(Ordering::Acquire) {
-        return Err(ErrorKind::Interrupted.into());
+struct Policy<'a> {
+    scope: Scope,
+    guard: Guard<'a>,
+    ipv4_only: bool,
+}
+
+impl Policy<'_> {
+    fn check(&self) -> io::Result<()> {
+        self.guard.check()
     }
-    Ok(())
+
+    fn allows(&self, addr: SocketAddr) -> bool {
+        (!self.ipv4_only || addr.is_ipv4()) && self.scope.allows(addr)
+    }
 }
 
 fn distance(a: Id, b: Id) -> Id {
@@ -91,9 +103,9 @@ struct Responder {
     token: Option<Vec<u8>>,
 }
 
-struct Search {
-    scope: Scope,
-    enabled: [bool; 2],
+struct Search<'a> {
+    policy: Policy<'a>,
+    families: [bool; 2],
     target: Id,
     candidates: Vec<Node>,
     visited: HashSet<SocketAddr>,
@@ -103,10 +115,10 @@ struct Search {
     last_error: Option<io::Error>,
 }
 
-impl Search {
+impl Search<'_> {
     fn enqueue(&mut self, node: Node) {
-        if self.enabled[usize::from(node.addr.is_ipv6())]
-            && self.scope.allows(node.addr)
+        if self.families[usize::from(node.addr.is_ipv6())]
+            && self.policy.allows(node.addr)
             && !self.visited.contains(&node.addr)
             && !self.candidates.iter().any(|old| old.addr == node.addr)
         {
@@ -131,18 +143,13 @@ impl Search {
         }
     }
 
-    fn request(
-        &mut self,
-        channels: &[Option<Channel>; 2],
-        until: Instant,
-        stop: &AtomicBool,
-    ) -> io::Result<()> {
+    fn request(&mut self, channels: &[Option<Channel>; 2], until: Instant) -> io::Result<()> {
         while self.pending.len() < ALPHA
             && self.visited.len() < REQUEST_LIMIT
             && !self.candidates.is_empty()
             && Instant::now() < until
         {
-            check_stop(stop)?;
+            self.policy.check()?;
             let node = self.candidates.remove(0);
             self.visited.insert(node.addr);
             let Some(channel) = &channels[usize::from(node.addr.is_ipv6())] else {
@@ -150,7 +157,11 @@ impl Search {
             };
             let transaction = random()?;
             let local_id = channel.identity.id;
-            let packet = protocol::query(&local_id, &self.target, &transaction, None);
+            let method = Query::GetPeers {
+                ipv4_only: self.policy.ipv4_only,
+            };
+            let packet = protocol::query(&local_id, &self.target, &transaction, method);
+            self.policy.check()?;
             if let Err(error) = channel.socket.send_to(&packet, node.addr) {
                 self.last_error = Some(error);
                 continue;
@@ -190,7 +201,7 @@ impl Search {
                 if reply.id == request.local_id {
                     return;
                 }
-                if let Some(addr) = reply.observed.filter(|&addr| self.scope.allows(addr)) {
+                if let Some(addr) = reply.observed.filter(|&addr| self.policy.allows(addr)) {
                     channel.identity.observe(source.ip(), addr.ip());
                 }
                 let sent = self.pending.swap_remove(i);
@@ -204,7 +215,7 @@ impl Search {
             if self.peers.len() >= PEER_LIMIT {
                 break;
             }
-            if self.scope.allows(addr) && !self.peers.contains(&addr) {
+            if self.policy.allows(addr) && !self.peers.contains(&addr) {
                 self.peers.push(addr);
             }
         }
@@ -227,21 +238,16 @@ impl Search {
         self.rank();
     }
 
-    fn run(
-        &mut self,
-        channels: &mut [Option<Channel>; 2],
-        until: Instant,
-        stop: &AtomicBool,
-    ) -> io::Result<()> {
+    fn run(&mut self, channels: &mut [Option<Channel>; 2], until: Instant) -> io::Result<()> {
         // Receive the whole UDP datagram so a truncated prefix cannot be
         // accepted as a smaller, syntactically valid KRPC response.
         let mut buffer = vec![0; 65_536];
         let mut received = 0;
         while Instant::now() < until && self.peers.len() < PEER_LIMIT && received < PACKET_LIMIT {
-            check_stop(stop)?;
+            self.policy.check()?;
             let now = Instant::now();
             self.pending.retain(|p| p.expires > now);
-            self.request(channels, until, stop)?;
+            self.request(channels, until)?;
             if self.pending.is_empty() {
                 break;
             }
@@ -273,30 +279,31 @@ impl Search {
         channels: &[Option<Channel>; 2],
         port: u16,
         deadline: Instant,
-        stop: &AtomicBool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
+        let mut sent = false;
         for node in &self.closest {
-            check_stop(stop)?;
+            self.policy.check()?;
             if Instant::now() >= deadline {
                 break;
             }
             if let Some(token) = &node.token
                 && let Some(channel) = &channels[usize::from(node.addr.is_ipv6())]
             {
-                let packet = protocol::query(
-                    &node.local_id,
-                    &self.target,
-                    &random()?,
-                    Some((port, token)),
-                );
-                let _ = channel.socket.send_to(&packet, node.addr);
+                let method = Query::Announce { port, token };
+                let packet = protocol::query(&node.local_id, &self.target, &random()?, method);
+                self.policy.check()?;
+                if let Ok(n) = channel.socket.send_to(&packet, node.addr) {
+                    sent |= n == packet.len();
+                }
             }
         }
-        Ok(())
+        self.policy.check()?;
+        Ok(sent)
     }
 }
 
-fn routers(scope: Scope, deadline: Instant, stop: &AtomicBool) -> io::Result<Vec<SocketAddr>> {
+fn routers(policy: &Policy<'_>, deadline: Instant) -> io::Result<Vec<SocketAddr>> {
+    let scope = policy.scope;
     if scope != Scope::Public {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -305,18 +312,19 @@ fn routers(scope: Scope, deadline: Instant, stop: &AtomicBool) -> io::Result<Vec
     }
     let mut nodes = Vec::new();
     for host in ROUTERS {
-        check_stop(stop)?;
         let budget = deadline.saturating_duration_since(Instant::now()) / 4;
         if budget.is_zero() {
             break;
         }
-        if let Ok(addresses) =
-            scope.resolve_with_stop(host, 6881, budget.min(Duration::from_millis(500)), stop)
-        {
-            nodes.extend(addresses.into_iter().filter(|&a| scope.allows(a)).take(4));
+        // Stop interrupts the resolver. A revoked DHT grant prevents the
+        // next resolution even if the current OS lookup is still running.
+        let timeout = budget.min(Duration::from_millis(500));
+        policy.check()?;
+        if let Ok(addresses) = scope.resolve_with_stop(host, 6881, timeout, policy.guard.stop) {
+            nodes.extend(addresses.into_iter().filter(|&a| policy.allows(a)).take(4));
         }
     }
-    check_stop(stop)?;
+    policy.check()?;
     if nodes.is_empty() {
         return Err(io::Error::new(
             ErrorKind::AddrNotAvailable,
@@ -341,12 +349,81 @@ pub fn lookup(
     timeout: Duration,
     stop: &AtomicBool,
 ) -> io::Result<Vec<SocketAddr>> {
-    check_stop(stop)?;
+    let policy = Policy {
+        scope,
+        guard: Guard::new(stop),
+        ipv4_only: false,
+    };
+    traverse(policy, hash, bootstrap, announce_port, timeout)
+}
+
+// Only for the explicitly authorized bare-BTIH import path. The hash may
+// still be private, so never publish a listener even if a node sends a token.
+pub(crate) fn lookup_magnet(
+    scope: Scope,
+    hash: Id,
+    bootstrap: &[SocketAddr],
+    timeout: Duration,
+    guard: Guard<'_>,
+) -> io::Result<Vec<SocketAddr>> {
+    let policy = Policy {
+        scope,
+        guard,
+        ipv4_only: false,
+    };
+    traverse(policy, hash, bootstrap, None, timeout)
+}
+
+/// Discover peers for an authenticated public torrent. Never pass an unknown
+/// magnet hash here. Private torrents are refused before any network I/O.
+///
+/// Use Some(port) only while holding an active IPv4 TCP listener for a
+/// complete public v1 seed. Publication is best effort, with no IPv6 queries
+/// or announcements. None preserves dual-stack discovery for v1, v2 and hybrids.
+/// Revoke this run by clearing enabled. Use a fresh flag when re-enabling DHT.
+pub fn discover(
+    scope: Scope,
+    torrent: &TorrentFile,
+    bootstrap: &[SocketAddr],
+    announce_v4: Option<u16>,
+    timeout: Duration,
+    stop: &AtomicBool,
+    enabled: &AtomicBool,
+) -> io::Result<Vec<SocketAddr>> {
+    let policy = Policy {
+        scope,
+        guard: Guard::permitted(stop, enabled),
+        ipv4_only: announce_v4.is_some(),
+    };
+    policy.check()?;
+    if torrent.info.is_private() || (announce_v4.is_some() && torrent.info.is_v2()) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    // TorrentFile.hash is public. Recheck it against the parsed identity,
+    // including the independent v1 alias of a hybrid torrent.
+    let hash = torrent
+        .info
+        .v1_hash()
+        .unwrap_or_else(|| torrent.info.full_hash()[..20].try_into().unwrap());
+    if torrent.hash != hash {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    traverse(policy, hash, bootstrap, announce_v4, timeout)
+}
+
+fn traverse(
+    policy: Policy<'_>,
+    hash: Id,
+    bootstrap: &[SocketAddr],
+    announce_port: Option<u16>,
+    timeout: Duration,
+) -> io::Result<Vec<SocketAddr>> {
+    policy.check()?;
     if announce_port == Some(0) || bootstrap.len() > REQUEST_LIMIT {
         return Err(ErrorKind::InvalidInput.into());
     }
     for &addr in bootstrap {
-        scope.check(addr)?;
+        policy.scope.check(addr)?;
     }
     if timeout.is_zero() {
         return Err(ErrorKind::TimedOut.into());
@@ -355,18 +432,26 @@ pub fn lookup(
         .checked_add(timeout)
         .ok_or(ErrorKind::InvalidInput)?;
     let nodes = if bootstrap.is_empty() {
-        routers(scope, deadline, stop)?
+        routers(&policy, deadline)?
     } else {
         bootstrap.to_vec()
     };
-    let (v4, v6) = match scope {
+    let (v4, v6) = match policy.scope {
         Scope::Loopback => (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST),
         Scope::Public => (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED),
     };
-    let mut channels = [Channel::bind(v4.into()).ok(), Channel::bind(v6.into()).ok()];
+    policy.check()?;
+    let v4 = Channel::bind(v4.into()).ok();
+    policy.check()?;
+    let v6 = if policy.ipv4_only {
+        None
+    } else {
+        Channel::bind(v6.into()).ok()
+    };
+    let mut channels = [v4, v6];
     let mut search = Search {
-        scope,
-        enabled: channels.each_ref().map(Option::is_some),
+        policy,
+        families: channels.each_ref().map(Option::is_some),
         target: hash,
         candidates: Vec::new(),
         visited: HashSet::new(),
@@ -378,6 +463,7 @@ pub fn lookup(
     for addr in nodes {
         search.enqueue(Node { addr, id: None });
     }
+    search.policy.check()?;
     if search.candidates.is_empty() {
         return Err(ErrorKind::AddrNotAvailable.into());
     }
@@ -386,15 +472,21 @@ pub fn lookup(
     } else {
         deadline
     };
-    search.run(&mut channels, until, stop)?;
-    check_stop(stop)?;
+    search.run(&mut channels, until)?;
+    search.policy.check()?;
     if search.closest.is_empty() {
         return Err(search
             .last_error
             .unwrap_or_else(|| ErrorKind::TimedOut.into()));
     }
     if let Some(port) = announce_port {
-        search.announce(&channels, port, deadline, stop)?;
+        let sent = search.announce(&channels, port, deadline)?;
+        // A lookup may still return usable addresses without a token. For
+        // a seed refresh, report that we could not send even one announce.
+        if !sent && search.policy.ipv4_only {
+            return Err(io::Error::other("no DHT announcement sent"));
+        }
     }
+    search.policy.check()?;
     Ok(search.peers)
 }

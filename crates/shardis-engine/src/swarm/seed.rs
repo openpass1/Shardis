@@ -2,7 +2,7 @@
 //! a piece, but each new copy must be verified before sending any block.
 
 use std::{
-    io::{self, Write},
+    io,
     net::{SocketAddr, TcpStream},
     sync::{
         Arc,
@@ -327,6 +327,10 @@ impl<'a> Uploader<'a> {
                 };
                 (frame, block.len)
             }
+            Upload::Metadata(frame) => {
+                let charge = frame.len() as u32;
+                (frame, charge)
+            }
             Upload::Hashes(request, have) => {
                 let Hashes::V2 { pieces, .. } = self.meta.hashes else {
                     return Err(invalid("unexpected v1 hash request"));
@@ -379,16 +383,7 @@ impl<'a> Uploader<'a> {
             |peer, request| {
                 let (frame, charge) =
                     self.response(&mut cache, live, request, &|| peer.check(), &mut load)?;
-                // Release the piece before pacing. A proof frame can be a
-                // little larger than the maximum single-block reservation.
-                let mut left = charge;
-                while left > 0 {
-                    peer.check()?;
-                    let n = left.min(crate::pieces::BLOCK_SIZE);
-                    reserve(n)?;
-                    left -= n;
-                }
-                peer.write_all(&frame)
+                peer.write_paced(&frame, charge, &mut reserve)
             },
         )
     }

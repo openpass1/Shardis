@@ -234,8 +234,7 @@ async fn private_hybrid_blocks_both_wire_ids_without_cache_across_backends() -> 
             key[..40].to_owned(),
         ] {
             let uri = format!("magnet:?xt=urn:btih:{id}");
-            let err = engine.preview(Source::Magnet(uri)).await.err().unwrap();
-            assert_eq!(err.to_string(), "Торрент уже в списке");
+            private::assert_known_magnet_blocked(&engine, uri).await;
         }
         assert!(engine.plan(&preview, &home, vec![0], false).is_err());
         fs::copy(&input, &saved.source)?;

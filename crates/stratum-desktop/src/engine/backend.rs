@@ -95,14 +95,14 @@ pub struct Peer {
     pub uploaded: u64,
 }
 
-pub(super) async fn rqbit_session(profile: &Path, metadata_only: bool) -> Result<Arc<Session>> {
+async fn rqbit_session(profile: &Path) -> Result<Arc<Session>> {
     let options = SessionOptions {
-        listen: (!metadata_only).then(ListenerOptions::default),
+        listen: Some(ListenerOptions::default()),
         dht: Some(DhtSessionConfig {
             persistence: None,
             ..Default::default()
         }),
-        disable_local_service_discovery: metadata_only,
+        disable_local_service_discovery: false,
         client_name_and_version: Some(format!("Shardis {}", update::VERSION)),
         ..Default::default()
     };
@@ -142,7 +142,7 @@ impl Backend {
     pub async fn open(choice: EngineKind, profile: &Path, local: bool) -> Result<Self> {
         match choice {
             EngineKind::Shardis => Ok(Self::Shardis(shardis::Session::new(local))),
-            EngineKind::Rqbit => Ok(Self::Rqbit(rqbit_session(profile, false).await?)),
+            EngineKind::Rqbit => Ok(Self::Rqbit(rqbit_session(profile).await?)),
             EngineKind::Libtorrent => Ok(Self::Libtorrent(
                 lt::Session::new(local).context("Не удалось запустить libtorrent")?,
             )),
