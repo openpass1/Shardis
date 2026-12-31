@@ -29,6 +29,8 @@ if ($setup.Count -ne 1) { throw 'Expected one Shardis setup file' }
 $temp = [IO.Directory]::CreateTempSubdirectory('shardis-').FullName
 $appDir = Join-Path $temp 'Shardis Программы'
 $exe = Join-Path $appDir 'shardis.exe'
+$licenseFile = Join-Path $appDir 'LICENSE.txt'
+$thirdParty = Join-Path $appDir 'THIRD_PARTY.txt'
 $database = Join-Path $homeDir 'queue.sqlite'
 $first = Join-Path $temp 'Первый файл.torrent'
 $second = Join-Path $temp 'Второй файл.TORRENT'
@@ -38,6 +40,15 @@ function Invoke-Installer($Path, $Options, $ExpectedExit = 0) {
     $proc = Start-Process -FilePath $Path -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $Options" -PassThru
     if (!$proc.WaitForExit(60000)) { throw 'Setup or uninstall stalled' }
     if ($proc.ExitCode -ne $ExpectedExit) { throw "Setup exited with $($proc.ExitCode), expected $ExpectedExit" }
+}
+
+function Assert-InstalledNotices {
+    if ((Get-FileHash -LiteralPath $licenseFile).Hash -ne (Get-FileHash -LiteralPath 'LICENSE').Hash) {
+        throw 'Installed GPL text differs from LICENSE'
+    }
+    if ((Get-FileHash -LiteralPath $thirdParty).Hash -ne (Get-FileHash -LiteralPath 'THIRD_PARTY.txt').Hash) {
+        throw 'Installed third-party notices differ from THIRD_PARTY.txt'
+    }
 }
 
 function Assert-Registration([bool]$Enabled) {
@@ -144,12 +155,13 @@ if ($LASTEXITCODE) { throw 'Cannot prepare local fixtures' }
 Assert-Registration $false
 $destination = '/DIR="' + $appDir + '" '
 Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
+Assert-InstalledNotices
 Assert-Registration $true
 Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"')
 Assert-Registration $false
 Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
 Assert-Registration $true
-foreach ($file in $link, "$appDir\THIRD_PARTY.txt", "$appDir\msvcp140.dll", "$appDir\vcruntime140.dll", "$appDir\vcruntime140_1.dll") {
+foreach ($file in $link, "$appDir\msvcp140.dll", "$appDir\vcruntime140.dll", "$appDir\vcruntime140_1.dll") {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file $file" }
 }
 if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/shardis.exe).Hash) { throw 'Installed binary changed' }
@@ -219,8 +231,11 @@ Assert-Registration $true
 if ($app.HasExited) { throw 'Setup closed a client without a matching session or permission' }
 
 Write-Output 'Requesting normal exit and upgrade of the hidden client'
+# Verify that the upgrade replaces stale notices, even when the app version is unchanged.
+Set-Content -LiteralPath $licenseFile, $thirdParty -Value 'Old notice fixture'
 Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"')
 if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Tray client did not exit cleanly for setup' }
+Assert-InstalledNotices
 Assert-Registration $false
 if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/shardis.exe).Hash) { throw 'Upgrade changed the binary' }
 Write-Output 'Upgrade gracefully closed the installed tray client and respected incompatible sessions'
@@ -231,7 +246,8 @@ Assert-Registration $true
 $before = (Get-FileHash $database).Hash
 Invoke-Installer "$appDir\unins000.exe" ''
 Assert-Registration $false
-if ((Test-Path $exe) -or (Test-Path $link) -or (Get-FileHash $database).Hash -ne $before) {
+if ((Test-Path $exe) -or (Test-Path $link) -or (Test-Path $licenseFile) -or (Test-Path $thirdParty) -or
+    (Get-FileHash $database).Hash -ne $before) {
     throw 'Uninstall left the client installed or altered its profile'
 }
 @'

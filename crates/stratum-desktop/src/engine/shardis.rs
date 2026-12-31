@@ -122,7 +122,7 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
                 metainfo::preview(bytes, resolved.peers, None)?
             }
         };
-        validated(&preview.meta, &preview.bytes, scope)?;
+        validated(&preview.meta, &preview.bytes, scope, metainfo::Admission::New)?;
         Ok(preview)
     })
     .await?
@@ -130,8 +130,13 @@ pub(super) async fn preview(scope: Scope, source: Source) -> Result<Preview> {
 
 /// The native storage journal and the wire engine must agree on every file
 /// and on its original index, including gaps occupied by padding.
-pub(super) fn validated(meta: &Meta, bytes: &[u8], scope: Scope) -> Result<TorrentFile> {
-    let torrent = TorrentFile::parse_for_session(bytes, scope).map_err(|error| {
+pub(super) fn validated(
+    meta: &Meta,
+    bytes: &[u8],
+    scope: Scope,
+    admission: metainfo::Admission<'_>,
+) -> Result<TorrentFile> {
+    let torrent = admission.parse(bytes, scope).map_err(|error| {
         let context = if meta.private {
             "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
         } else {
@@ -211,7 +216,7 @@ impl Session {
         checkpoint: Option<Vec<u8>>,
     ) -> Result<(Task, Handles)> {
         let scope = self.scope;
-        let torrent = validated(meta, bytes, scope)?;
+        let torrent = validated(meta, bytes, scope, metainfo::Admission::Queued(&t.key))?;
         let listener = listen(scope)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
@@ -535,7 +540,7 @@ fn v1_tasks_keep_original_metadata_and_report_geometry_when_switching_engines() 
         plan.reserve(&preview, &cache)?.committed = true;
         let (meta, bytes) = Meta::load(&plan.torrent)?;
         assert!(bytes == raw);
-        let parsed = validated(&meta, &bytes, Scope::Loopback);
+        let parsed = validated(&meta, &bytes, Scope::Loopback, metainfo::Admission::New);
         if let Some(reason) = error {
             let failure = parsed.err().unwrap().to_string();
             assert!(failure.contains(reason), "{failure}");

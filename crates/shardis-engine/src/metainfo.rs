@@ -17,6 +17,29 @@ use crate::{
     wire::{V1, validate_v1_geometry},
 };
 
+/// Same bound as libtorrent 2.1. A v1 path is a flat list, so bencode's
+/// nesting limit does not bound its length. Count the filename, not the root.
+pub const MAX_V1_PATH_COMPONENTS: usize = 100;
+
+#[derive(Debug, thiserror::Error)]
+#[error("v1 file path exceeds {MAX_V1_PATH_COMPONENTS} components")]
+pub struct V1PathTooDeep;
+
+// Check the flat v1 list in both v1 and hybrid metadata before allocating
+// the owned paths. The v2 tree itself is bounded by the bencode depth.
+fn check_new_paths(info: &Value<'_>) -> io::Result<()> {
+    if let Some(files) = info.get(b"files").and_then(Value::list) {
+        for file in files {
+            if let Some(path) = file.get(b"path").and_then(Value::list)
+                && path.len() > MAX_V1_PATH_COMPONENTS
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, V1PathTooDeep));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// An entry in piece address order. For multi-file torrents, `path` is
 /// relative to the torrent root. For a single file it contains its name.
 #[derive(Debug, Eq, PartialEq)]
@@ -65,7 +88,9 @@ impl Info {
         if digest(&SHA1_FOR_LEGACY_USE_ONLY, raw).as_ref() != expected {
             return Err(invalid("metadata does not match the requested info hash"));
         }
-        Self::parse_v1(expected, &bencode::parse(raw)?, None)
+        let info = bencode::parse(raw)?;
+        check_new_paths(&info)?;
+        Self::parse_v1(expected, &info, None)
     }
 
     fn parse_v1(expected: [u8; 20], info: &Value<'_>, session: Option<Scope>) -> io::Result<Self> {

@@ -23,20 +23,34 @@ impl TorrentFile {
     /// Validate the complete original bytes before trusting any tracker.
     /// Public v1 torrents only. Tracker scope is checked at announce time.
     pub fn parse(bytes: &[u8]) -> io::Result<Self> {
-        Self::parse_file(bytes, None)
+        Self::parse_file(bytes, None, None)
     }
 
     /// Admit v1, v2 or hybrid. Private files need a complete, validated tracker list.
     /// This does no DNS or I/O. Use a single tracker per private session.
     pub fn parse_for_session(bytes: &[u8], scope: Scope) -> io::Result<Self> {
-        Self::parse_file(bytes, Some(scope))
+        Self::parse_file(bytes, Some(scope), None)
     }
 
-    fn parse_file(bytes: &[u8], session: Option<Scope>) -> io::Result<Self> {
+    /// Reopen an existing queue entry, including paths admitted before alpha.35.
+    /// Require its full stored identity. All path safety, layout and tracker
+    /// checks still apply. Never use a hash supplied by a new torrent here.
+    pub fn parse_queued(bytes: &[u8], scope: Scope, expected: &[u8]) -> io::Result<Self> {
+        Self::parse_file(bytes, Some(scope), Some(expected))
+    }
+
+    fn parse_file(
+        bytes: &[u8],
+        session: Option<Scope>,
+        expected: Option<&[u8]>,
+    ) -> io::Result<Self> {
         let (fields, raw, sorted) = bencode::torrent(bytes)?;
         let dict = fields
             .get(b"info")
             .ok_or_else(|| invalid("missing torrent info"))?;
+        if expected.is_none() {
+            super::check_new_paths(dict)?;
+        }
         let info = match dict.get(b"meta version") {
             Some(Value::Int(version)) if *version > 2 => {
                 return Err(invalid("unsupported newer torrent version"));
@@ -60,6 +74,9 @@ impl TorrentFile {
                 Info::parse_v1(hash, dict, session)?
             }
         };
+        if expected.is_some_and(|id| id != info.full_hash()) {
+            return Err(invalid("queued torrent identity mismatch"));
+        }
         let hash = info
             .v1_hash()
             .unwrap_or_else(|| info.full_hash()[..20].try_into().unwrap());

@@ -86,6 +86,16 @@ fn v2_identity_is_the_complete_original_sha256_and_only_session_parsing_opts_in(
         "12da356577ff1f2955be1ba699ea0dcc5a4603e6c1b4d69c419c4c66c5a355b8"
     );
     assert_eq!(torrent.hash, meta.full_hash()[..20]);
+    // A wire prefix is not a durable queue identity.
+    TorrentFile::parse_queued(&bytes, Scope::Public, meta.full_hash())?;
+    reject(TorrentFile::parse_queued(
+        &bytes,
+        Scope::Public,
+        &torrent.hash,
+    ));
+    let mut changed = sha(&raw);
+    changed[31] ^= 1;
+    reject(TorrentFile::parse_queued(&bytes, Scope::Public, &changed));
     assert!(meta.check_piece(0, b"abc"));
     assert!(!meta.check_piece(0, b"abd"));
     assert!(!meta.check_piece(0, b"ab"));

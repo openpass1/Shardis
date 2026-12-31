@@ -1,5 +1,71 @@
 use super::*;
 
+#[tokio::test]
+async fn flat_v1_paths_in_an_existing_queue_keep_their_files_reserved() -> Result<()> {
+    use crate::metainfo::{Admission, inspect_file};
+
+    let home = tempfile::tempdir()?;
+    let cache = home.path().join("torrents");
+    let target = home.path().join("data");
+    fs::create_dir(&cache)?;
+    fs::create_dir(&target)?;
+    fs::write(target.join("ok"), b"a")?;
+    // An alpha.34 queue with a normal selected file and a deep skipped file.
+    let raw = format!(
+        "d4:infod5:filesld6:lengthi1e4:pathl2:okeed6:lengthi1e4:pathl{}eee4:name4:demo12:piece lengthi16384e6:pieces20:12345678901234567890ee",
+        "1:x".repeat(101)
+    );
+    let key = librqbit::torrent_from_bytes(raw.as_bytes())?
+        .info_hash
+        .as_string();
+    let source = cache.join(format!("{key}.v2.torrent"));
+    fs::write(&source, &raw)?;
+    assert!(inspect_file(&source).is_err());
+    let mut torrent = Torrent::new(&key, source.to_string_lossy());
+    torrent.files = vec![0];
+    torrent.directory = Some(target.to_string_lossy().into_owned());
+    let db = home.path().join("queue.sqlite");
+    {
+        let mut queue = Queue::open(&db)?;
+        let mut settings = queue.settings().clone();
+        settings.auto_start = false;
+        settings.engine = EngineKind::Shardis;
+        queue.apply(now(), Input::Configure(settings))?;
+        queue.apply(now(), Input::Add(torrent.clone()))?;
+    }
+
+    let mut engine = Engine::with_backend(
+        Queue::open(&db)?,
+        Backend::Shardis(shardis::Session::new(true)),
+        cache,
+    )?;
+    let meta = engine.meta.get(&key).expect("queued metadata");
+    assert_eq!(meta.files.len(), 2);
+    assert_eq!(engine.occupied("")?.len(), 1);
+    engine
+        .backend
+        .validate(meta, raw.as_bytes(), Admission::Queued(&key))?;
+    assert!(
+        engine
+            .backend
+            .validate(meta, raw.as_bytes(), Admission::New)
+            .is_err()
+    );
+
+    let changed = raw.replace("4:demo", "4:swap");
+    fs::write(&source, &changed)?;
+    assert!(Meta::load(&torrent).is_err());
+    assert!(
+        Admission::Queued(&key)
+            .parse(changed.as_bytes(), shardis_engine::network::Scope::Loopback)
+            .is_err()
+    );
+    fs::write(&source, &raw)?;
+    engine.remove(key, false).await?;
+    assert_eq!(fs::read(target.join("ok"))?, b"a");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn edit_selection_across_engines() -> Result<()> {
     for kind in [
