@@ -133,6 +133,20 @@ class FixturePeer(ThreadingTCPServer):
                 sock.shutdown(socket.SHUT_RDWR)
         self.server_close()  # joins all request threads
         self._closed = True
+        if len(exc) > 1 and exc[1] is not None:
+            # A failed client skips verify() and phases(). Report only
+            # counts from the joined workers and never raw exception text.
+            traces = self._traces
+            sent = sum(end - start for job in self._cases.values()
+                       for start, end, _ in job.ranges)
+            errors = ",".join(sorted({type(err).__name__ for err in self._errors})) or "none"
+            exc[1].add_note(
+                f"fixture connections={len(self._sockets)} "
+                f"handshakes={sum(bool(t.job) for t in traces)} "
+                f"requesting={sum(t.request_at is not None for t in traces)} "
+                f"sending={sum(t.sent_at is not None for t in traces)} "
+                f"sent_bytes={sent} worker_errors={len(self._errors)} types={errors}"
+            )
 
     @staticmethod
     def _serve(sock, _address, server):

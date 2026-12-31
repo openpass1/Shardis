@@ -370,6 +370,41 @@ fn disjoint_peers_must_both_receive_requests_before_either_replies() -> io::Resu
 }
 
 #[test]
+fn four_disjoint_peers_each_get_a_request_after_one_unchoke() -> io::Result<()> {
+    use std::sync::{Condvar, Mutex};
+
+    let output = NamedTempFile::new()?;
+    let data: Vec<_> = (0..4 * SIZE).map(|i| (i % 251) as u8).collect();
+    let requested = &Mutex::new(0);
+    let all = &Condvar::new();
+    let mut scripts: Vec<Script<'_>> = Vec::new();
+    for (index, block) in data.as_chunks::<SIZE>().0.iter().enumerate() {
+        scripts.push(Box::new(move |mut peer| {
+            let index = index as u32;
+            peer.advertise(0x80 >> index)?;
+            peer.request(index, SIZE)?;
+            // No block can arrive until every socket has seen its own
+            // REQUEST. A lost notification must fail instead of hanging.
+            {
+                let mut count = requested.lock().unwrap();
+                *count += 1;
+                all.notify_all();
+                let (count, _) = all.wait_timeout_while(count, LIMIT, |n| *n < 4).unwrap();
+                assert_eq!(*count, 4, "missing REQUEST");
+            }
+            peer.block(index, block)?;
+            peer.wait_closed_excluding(&[index])
+        }));
+    }
+    let stats = run(scripts, |peers| download(peers, &data, &output, &options()))?;
+    assert_eq!(stats.by_peer, [SIZE as u64; 4]);
+    assert_eq!(stats.network_bytes, data.len() as u64);
+    assert_eq!(stats.hash_failures, 0);
+    assert_eq!(stats.reconnections, 0);
+    Ok(())
+}
+
+#[test]
 fn invalid_swarm_is_rejected_before_opening_any_connection() -> io::Result<()> {
     let output = NamedTempFile::new()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;

@@ -60,6 +60,18 @@ class TrackerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             tracker.phases(0, perf_counter())
 
+    def test_failure_preserves_replied_and_rejected_counts_without_urls(self):
+        with self.assertRaises(TimeoutError) as result:
+            with LoopbackTracker() as tracker:
+                tracker.configure(6881, [HASH])
+                self.assertEqual(get(tracker, announce()), (200, SEED))
+                self.assertEqual(get(tracker, "/announce?token=secret")[0], 400)
+                self.assertEqual(get(tracker, announce() + "&event=stopped")[0], 200)
+                raise TimeoutError
+        self.assertEqual(result.exception.__notes__, [
+            "tracker discoveries=1 peer_replies=1 rejected=1 disconnects=0"
+        ])
+
     def test_invalid_and_repeated_configuration(self):
         with LoopbackTracker() as tracker:
             for port in (0, 65536, True, tracker.port):

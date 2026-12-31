@@ -18,6 +18,75 @@ fn switching_between_caps_cannot_issue_a_new_block_each_time() {
     assert!(u128::from(bytes_after_first) * 1_000_000_000 <= elapsed.as_nanos() * 17 * 1024);
 }
 
+#[test]
+fn unlimited_checks_and_stop_do_not_wait_for_the_shared_download_mutex() {
+    let limits = Arc::new(Limits::default());
+    let job = State::new(Scope::Loopback, limits.clone(), u64::from(BLOCK_SIZE));
+    let (send, receive) = std::sync::mpsc::channel();
+    let guard = limits.down.lock().unwrap();
+    let worker = thread::spawn(move || {
+        assert!(job.can_request());
+        assert!(job.request_schedule().is_none());
+        assert!(job.try_reserve_request(BLOCK_SIZE));
+        job.stop.store(true, Ordering::Release);
+        assert!(!job.try_reserve_request(BLOCK_SIZE));
+        send.send(()).unwrap();
+    });
+    let result = receive.recv_timeout(Duration::from_secs(3));
+    drop(guard);
+    worker.join().unwrap();
+    result.expect("an unlimited job waited for the rate mutex");
+}
+
+#[test]
+fn enabling_a_limit_between_five_hints_and_the_grants_charges_only_once() {
+    use std::sync::Barrier;
+
+    let limits = Arc::new(Limits::default());
+    let jobs: Vec<_> = (0..5)
+        .map(|_| State::new(Scope::Loopback, limits.clone(), u64::from(BLOCK_SIZE)))
+        .collect();
+    limits.record_reservations();
+    let ready = &Barrier::new(jobs.len() + 1);
+    let resume = &Barrier::new(jobs.len() + 1);
+    let grants = thread::scope(|scope| {
+        let workers: Vec<_> = jobs
+            .iter()
+            .map(|job| {
+                scope.spawn(move || {
+                    let unlimited = job.request_schedule().is_none();
+                    ready.wait();
+                    resume.wait();
+                    assert!(unlimited);
+                    job.try_reserve_request(BLOCK_SIZE)
+                })
+            })
+            .collect();
+        ready.wait();
+        limits.set(NonZeroU32::new(1024), None);
+        resume.wait();
+        workers
+            .into_iter()
+            .map(|worker| usize::from(worker.join().unwrap()))
+            .sum::<usize>()
+    });
+    assert_eq!(grants, 1);
+    assert!(jobs.iter().all(|job| job.request_schedule().is_some()));
+    limits.set(None, None);
+    jobs[0].stop.store(true, Ordering::Release);
+    assert!(!jobs[0].try_reserve_request(BLOCK_SIZE));
+    for job in &jobs[1..] {
+        assert!(job.request_schedule().is_none());
+        assert!(job.try_reserve_request(BLOCK_SIZE));
+    }
+    limits.set(NonZeroU32::new(1024), None);
+    assert!(!jobs[0].try_reserve_request(BLOCK_SIZE));
+    assert!(jobs[1].try_reserve_request(17));
+    let [trace, _] = limits.take_reservations();
+    assert_eq!(trace.len(), 2);
+    assert_eq!((trace[0].1, trace[1].1), (BLOCK_SIZE, 17));
+}
+
 fn charged(bytes: u32, rate: u32) -> (Budget, Instant) {
     let mut budget = Budget::default();
     budget.set(NonZeroU32::new(rate), Instant::now());

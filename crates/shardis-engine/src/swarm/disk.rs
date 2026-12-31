@@ -233,6 +233,12 @@ fn channel() -> (Queue, Worker) {
 }
 
 impl Queue {
+    #[cfg(test)]
+    pub(super) fn with_test_worker<T>(f: impl FnOnce(&mut Self) -> T) -> T {
+        let (mut queue, _worker) = channel();
+        f(&mut queue)
+    }
+
     pub fn pending(&self) -> usize {
         self.pending
     }

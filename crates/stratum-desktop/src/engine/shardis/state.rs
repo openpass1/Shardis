@@ -6,6 +6,8 @@ mod changes;
 #[cfg(test)]
 mod fair_tests;
 #[cfg(test)]
+mod lock_probe;
+#[cfg(test)]
 mod upload_tests;
 mod uploads;
 
@@ -107,6 +109,9 @@ impl Budget {
 pub(super) struct Limits {
     memory: MemoryBudget,
     down: Mutex<Budget>,
+    down_limited: AtomicBool,
+    #[cfg(test)]
+    probe: lock_probe::Probe,
     turns: network::RequestQueue,
     up: Mutex<Queue<Budget>>,
     reads: Mutex<Queue<ReadBudget>>,
@@ -115,8 +120,33 @@ pub(super) struct Limits {
 }
 impl Limits {
     pub fn set(&self, down: Option<NonZeroU32>, up: Option<NonZeroU32>) {
-        self.down.lock().unwrap().set(down, Instant::now());
+        {
+            let mut budget = self.down.lock().unwrap();
+            budget.set(down, Instant::now());
+            // Publish under the same lock so concurrent updates cannot
+            // replace a newer decision with an older one.
+            self.down_limited.store(down.is_some(), Ordering::Release);
+        }
         self.up.lock().unwrap().set_rate(up, Instant::now());
+    }
+
+    fn download_limited(&self) -> bool {
+        #[cfg(test)]
+        if self.probe.force_slow_path() {
+            return true;
+        }
+        self.down_limited.load(Ordering::Acquire)
+    }
+
+    fn down_budget(&self) -> std::sync::MutexGuard<'_, Budget> {
+        #[cfg(test)]
+        {
+            self.probe.acquire(&self.down)
+        }
+        #[cfg(not(test))]
+        {
+            self.down.lock().unwrap()
+        }
     }
 }
 
@@ -761,10 +791,13 @@ impl Monitor for State {
         last.outgoing = peers.to_vec();
     }
     fn can_request(&self) -> bool {
-        self.limits.down.lock().unwrap().wait().is_zero()
+        !self.limits.download_limited() || self.limits.down_budget().wait().is_zero()
     }
     fn request_schedule(&self) -> Option<(&network::RequestQueue, Instant)> {
-        let budget = self.limits.down.lock().unwrap();
+        if !self.limits.download_limited() {
+            return None;
+        }
+        let budget = self.limits.down_budget();
         budget.rate?;
         Some((
             &self.limits.turns,
@@ -772,9 +805,14 @@ impl Monitor for State {
         ))
     }
     fn try_reserve_request(&self, bytes: u32) -> bool {
+        // The earlier scheduling hint is never a grant. Recheck on every
+        // block, even when the last observation was unlimited.
+        if !self.limits.download_limited() {
+            return !self.stopped();
+        }
         // A different torrent can consume the slot while this coordinator
         // picks its block. Check and charge under the shared session lock.
-        let mut budget = self.limits.down.lock().unwrap();
+        let mut budget = self.limits.down_budget();
         if self.stopped() || !budget.wait().is_zero() {
             return false;
         }
