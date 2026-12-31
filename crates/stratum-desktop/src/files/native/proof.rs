@@ -278,9 +278,16 @@ impl Slot {
         let Access::Writing { file, .. } = &self.access else {
             return self.tracking;
         };
+        #[cfg(all(windows, test, feature = "engine-lab"))]
+        let sync_start = std::time::Instant::now();
         if !self.tracking.enabled() || file.sync_all().is_err() {
             return Tracking::Off;
         }
+        #[cfg(all(windows, test, feature = "engine-lab"))]
+        crate::handles::close_probe::SYNC_US.fetch_add(
+            sync_start.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         #[cfg(windows)]
         {
             let Some(revision) = crate::handles::close_revision(file) else {

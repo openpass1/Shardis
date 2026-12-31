@@ -76,7 +76,7 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         run: >-
           python -B docs/engine-2b/lab/compare.py
-          --output "$env:RUNNER_TEMP/engine-results" --mib 32 --repeats 3 --storage github-hosted-windows
+          --output "$env:RUNNER_TEMP/engine-results" --mib 32 --repeats 3 --storage github-hosted-windows --start-probe
       - uses: actions/upload-artifact@v6
         with:
           name: Shardis-engine-comparison-Windows-x64

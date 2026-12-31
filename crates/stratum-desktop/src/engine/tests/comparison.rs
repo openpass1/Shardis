@@ -33,6 +33,20 @@ struct Times {
     // Time from the first Resume to the last job reaching the common
     // checkpoint (full file for Full, verified first half otherwise).
     download_ms: f64,
+    // Initial transfer only, up to the same checkpoint as download_ms.
+    // Tick spans overlap background networking. Queue and file costs
+    // are subsets of tick time, not extra phases after the last block.
+    initial_start_ms: f64,
+    initial_polls: u64,
+    initial_tick_ms: f64,
+    initial_queue_us: u128,
+    initial_finish_us: u128,
+    initial_peak_requests: Option<u32>,
+    initial_usn_attempts: Option<u64>,
+    initial_usn_valid: Option<u64>,
+    initial_usn_us: Option<u64>,
+    initial_usn_max_us: Option<u64>,
+    initial_sync_us: Option<u64>,
     stop_ms: Option<f64>,
     release_checked_ms: Option<f64>,
     resume_first_ms: Option<f64>,
@@ -113,13 +127,27 @@ async fn transfer(
 ) -> Result<()> {
     let mut progressed = vec![false; engine.queue.entries().len()];
     loop {
-        engine.tick().await?;
+        if resumed {
+            engine.tick().await?;
+        } else {
+            let at = Instant::now();
+            let (result, tick) = engine.timed_tick().await;
+            result?;
+            times.initial_polls += 1;
+            times.initial_tick_ms += elapsed(at);
+            times.initial_queue_us += tick.queue_apply;
+            times.initial_finish_us += tick.finish_files;
+        }
         let mut ready = true;
         for (i, entry) in engine.queue.entries().iter().enumerate() {
             if let Status::Failed(reason) = entry.status() {
                 bail!("job {i} failed: {reason}");
             }
             let run = entry.run_id().context("job left the active queue")?;
+            if !resumed && let Some(s) = engine.snapshot(run).and_then(|s| s.sources) {
+                let prior = times.initial_peak_requests;
+                times.initial_peak_requests = prior.max(Some(s.peak_requests));
+            }
             if half {
                 ensure!(entry.status() == Status::Downloading && entry.downloaded() <= size / 2);
                 if entry.downloaded() != size / 2 {
@@ -186,8 +214,32 @@ async fn run_case(engine: &mut Engine, root: &Path, case: &Case) -> Result<Times
         ..Times::default()
     };
     let pause = case.mode != Mode::Full;
+    #[cfg(windows)]
+    {
+        use crate::handles::close_probe as probe;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        probe::ATTEMPTS.store(0, Relaxed);
+        probe::VALID.store(0, Relaxed);
+        probe::TOTAL_US.store(0, Relaxed);
+        probe::LONGEST_US.store(0, Relaxed);
+        probe::SYNC_US.store(0, Relaxed);
+    }
     let begin = start(engine, &keys).await?;
+    times.initial_start_ms = elapsed(begin);
     transfer(engine, begin, size, pause, false, &mut times).await?;
+    #[cfg(windows)]
+    {
+        use crate::handles::close_probe as probe;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Snapshot before Stop can write a separate close record.
+        times.initial_usn_attempts = Some(probe::ATTEMPTS.load(Relaxed));
+        times.initial_usn_valid = Some(probe::VALID.load(Relaxed));
+        times.initial_usn_us = Some(probe::TOTAL_US.load(Relaxed));
+        times.initial_usn_max_us = Some(probe::LONGEST_US.load(Relaxed));
+        times.initial_sync_us = Some(probe::SYNC_US.load(Relaxed));
+    }
     if pause {
         let stop = Instant::now();
         for key in &keys {
