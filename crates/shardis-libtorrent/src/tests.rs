@@ -283,6 +283,68 @@ fn short_tail_needs_redownload_but_permission_failure_stops_the_job() -> Result<
 }
 
 #[test]
+fn explicit_peer_is_not_registered_during_check_or_stop_before_resume() -> Result<()> {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    probe.set_nonblocking(true)?;
+    let session = Session::new(true)?;
+    let (begin, entered) = mpsc::channel();
+    let (unblock, permit) = mpsc::channel();
+    let storage = Arc::new(Memory {
+        gate: Some((begin, Mutex::new(permit))),
+        ..Memory::new(0)
+    });
+    let t = session.add(&fixture(), &[], &[probe.local_addr()?], storage)?;
+    // Drop the sender before the torrent even on failure. Unregistering the
+    // storage waits for the read callback, which is waiting for this channel.
+    let release = unblock;
+    entered.recv_timeout(Duration::from_secs(10))?;
+    assert!(t.resume().is_err());
+    let pending = t.stats()?;
+    assert!(pending.checking);
+    assert_eq!(pending.discovered, 0);
+    assert_eq!(probe.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    release.send(())?;
+
+    let ready = wait(&t, |s| !s.checking)?;
+    assert!(ready.paused && !ready.finished);
+    assert_eq!(ready.discovered, 0);
+    assert_eq!(probe.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    t.stop()?;
+    assert!(t.resume().is_err());
+    drop(t);
+    drop(session);
+    assert_eq!(probe.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
+fn explicit_peers_beyond_the_startup_batch_can_supply_data() -> Result<()> {
+    // Keep the first endpoint bound but never answer a handshake. Only
+    // the 31st entry can provide any data, via the normal peer scheduler.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut peers = vec![silent.local_addr()?; 30];
+    let seed = Session::new(true)?;
+    let upload = seed.add(&fixture(), &[], &[], Arc::new(Memory::new(15)))?;
+    let ready = wait(&upload, |s| !s.checking)?;
+    assert!(ready.paused && ready.finished);
+    upload.resume()?;
+    wait(&upload, |s| !s.paused)?;
+    peers.push(([127, 0, 0, 1], seed.listen_port()).into());
+
+    let target = Session::new(true)?;
+    let destination = Arc::new(Memory::new(0));
+    let download = target.add(&fixture(), &[], &peers, destination.clone())?;
+    let ready = wait(&download, |s| !s.checking)?;
+    assert!(ready.paused && !ready.finished);
+    assert_eq!(ready.discovered, 0);
+    download.resume()?;
+    let done = wait(&download, |s| s.finished)?;
+    assert_eq!(done.progress_bytes, SIZE as u64);
+    assert!(lock(&destination.bytes).iter().all(|&byte| byte == 15));
+    Ok(())
+}
+
+#[test]
 fn local_exchange_pauses_before_network_and_rechecks_after_edit() -> Result<()> {
     let seed = Session::new(true)?;
     let source = Arc::new(Memory::new(15));

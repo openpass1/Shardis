@@ -14,9 +14,11 @@ import tempfile
 import time
 import tomllib
 from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 
 from fixture_peer import PIECE, FixturePeer
+from loopback_tracker import LoopbackTracker
 from process_usage import sample
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -124,7 +126,9 @@ def wait_signal(process, marker, seconds):
 
 def client(executable, root, idle_ms):
     cmd = [executable, "--exact", TEST, "--ignored", "--nocapture"]
-    with subprocess.Popen(cmd, env={**os.environ, "SHARDIS_LAB_CASE": str(root)}) as proc:
+    env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+    env.update(SHARDIS_LAB_CASE=str(root), NO_PROXY="*", no_proxy="*")
+    with subprocess.Popen(cmd, env=env) as proc:
         try:
             wait_signal(proc, root / "ready", 45)
             ready = time.perf_counter()
@@ -173,15 +177,28 @@ def finish_breakdown(usage):
                 other_finish_us=total - usn - usage["initial_sync_us"])
 
 
-def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0):
+def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0, *, resume_first=None, tracker=False):
+    if tracker and resume_first is None:
+        raise ValueError("tracker requires a start probe")
+    if resume_first is not None and (engine != "Libtorrent" or mode != "full" or type(resume_first) is not bool):
+        raise ValueError("start probe requires a full libtorrent transfer")
     with tempfile.TemporaryDirectory(dir=work_dir, prefix="shardis-bench-") as temp:
         root = Path(temp).resolve()
-        with FixturePeer(root, jobs, mib, mode) as seed:
-            case = dict(jobs=jobs, mib=mib, mode=mode, engine=engine, port=seed.port)
+        with (LoopbackTracker() if tracker else nullcontext()) as discovery, FixturePeer(root, jobs, mib, mode) as seed:
+            if tracker:
+                discovery.configure(seed.port, seed.info_hashes)
+            case = dict(jobs=jobs, mib=mib, mode=mode, engine=engine, port=0 if tracker else seed.port)
+            if resume_first is not None:
+                case["start_probe"] = dict(resume_first=resume_first, tracker_port=discovery.port if tracker else 0)
             (root / "case.json").write_text(json.dumps(case), encoding="utf-8")
             usage, begin, done = client(executable, root, idle_ms)
         traffic = seed.verify(root / "files")
         clocks = seed.phases(begin, done)
+        if resume_first is not None:
+            clocks.update(discovery.phases(begin, done) if tracker else
+                          dict(announce_ms=None, all_announce_ms=None, announce_count=0))
+            if tracker and clocks["announce_ms"] > clocks["hello_ms"]:
+                raise ValueError("peer reached before local discovery")
         if mode == "full":
             span = clocks["first_request_ms"] + clocks["send_span_ms"] + clocks["tail_ms"]
             if (not 0 <= clocks["hello_ms"] <= clocks["first_request_ms"] <= clocks["all_request_ms"]

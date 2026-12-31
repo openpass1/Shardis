@@ -133,6 +133,13 @@ unsafe extern "C" {
     pub fn shardis_lt_version() -> *const c_char;
     pub fn shardis_lt_validate(metadata: *const Metadata<'_>, error: *mut Error) -> c_int;
     pub fn shardis_lt_open(local: c_int, session: *mut *mut c_void, error: *mut Error) -> c_int;
+    #[cfg(feature = "engine-lab")]
+    pub fn shardis_lt_open_probe(
+        resume_first: c_int,
+        tracker_port: u16,
+        session: *mut *mut c_void,
+        error: *mut Error,
+    ) -> c_int;
     pub fn shardis_lt_close(session: *mut c_void);
     pub fn shardis_lt_port(session: *mut c_void) -> u16;
     pub fn shardis_lt_limits(

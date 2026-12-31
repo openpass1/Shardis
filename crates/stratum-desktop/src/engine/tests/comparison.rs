@@ -25,6 +25,15 @@ struct Case {
     jobs: usize,
     mib: u64,
     port: u16,
+    #[serde(default)]
+    start_probe: Option<StartProbe>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartProbe {
+    resume_first: bool,
+    tracker_port: u16,
 }
 
 #[derive(Default, Serialize)]
@@ -74,7 +83,8 @@ async fn wait_signal(root: &Path, name: &str) -> Result<()> {
 async fn setup(root: &Path, case: &Case) -> Result<Engine> {
     ensure!(matches!(case.jobs, 1 | 5));
     ensure!((1..=128).contains(&case.mib) && case.mib * case.jobs as u64 <= 256);
-    ensure!(case.port != 0);
+    let tracker_only = matches!(&case.start_probe, Some(p) if p.tracker_port != 0);
+    ensure!((case.port == 0) == tracker_only);
     let profile = root.join("profile");
     let target = root.join("files");
     fs::create_dir(&profile)?;
@@ -90,15 +100,28 @@ async fn setup(root: &Path, case: &Case) -> Result<Engine> {
     queue.apply(now(), Input::Configure(prefs))?;
     // Creating an idle librqbit session for the other engines would inflate
     // their working sets. Never use the public discovery configuration here.
-    let backend = match case.engine {
-        EngineKind::Rqbit => Backend::Rqbit(local(&target).await?),
-        other => Backend::open(other, &profile, true).await?,
+    let peers = if tracker_only {
+        Vec::new()
+    } else {
+        vec![SocketAddr::from(([127, 0, 0, 1], case.port))]
+    };
+    let backend = if let Some(probe) = &case.start_probe {
+        ensure!(case.engine == EngineKind::Libtorrent && case.mode == Mode::Full);
+        ensure!(!tracker_only || probe.tracker_port >= 1024);
+        Backend::Libtorrent(shardis_libtorrent::Session::start_probe(
+            probe.resume_first,
+            probe.tracker_port,
+        )?)
+    } else {
+        match case.engine {
+            EngineKind::Rqbit => Backend::Rqbit(local(&target).await?),
+            other => Backend::open(other, &profile, true).await?,
+        }
     };
     let mut engine = Engine::with_backend(queue, backend, profile.join("torrents"))?;
-    let addr = ([127, 0, 0, 1], case.port).into();
     for id in 0..case.jobs {
         let data = fs::read(root.join(format!("case-{id}.torrent")))?;
-        let preview = crate::metainfo::preview(data, vec![addr], None)?;
+        let preview = crate::metainfo::preview(data, peers.clone(), None)?;
         ensure!(!preview.meta.multi && preview.meta.trackers.is_empty());
         ensure!(preview.meta.name == format!("case-{id}.bin"));
         ensure!(preview.meta.files[0].size == case.mib * 1024 * 1024);

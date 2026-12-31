@@ -8,6 +8,9 @@ fn main() {
         .cpp(true)
         .std("c++17")
         .files(["src/native.cpp", "src/disk.cpp"]);
+    if cfg!(feature = "engine-lab") {
+        build.define("SHARDIS_ENGINE_LAB", None);
+    }
     let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let prefix = env::var_os("LT_PREFIX").map(PathBuf::from);
     if let Some(prefix) = &prefix {
