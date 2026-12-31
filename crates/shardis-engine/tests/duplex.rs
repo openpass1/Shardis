@@ -39,6 +39,7 @@ struct Host {
     protected: AtomicBool,
     sent: AtomicU32,
     waiting: Notify,
+    checked: Notify,
     release: AtomicBool,
     cancelled: AtomicBool,
     failed: AtomicBool,
@@ -181,7 +182,7 @@ fn block(id: u8, index: u8) -> Vec<u8> {
     data
 }
 
-async fn open(peer: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
+async fn open(peer: &mut (impl AsyncRead + AsyncWrite + Unpin), mask: u8) -> io::Result<()> {
     let mut hello = [0; 68];
     peer.read_exact(&mut hello).await?;
     assert_eq!(hello[25], 0x10);
@@ -190,7 +191,7 @@ async fn open(peer: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()
     assert_eq!(frame(peer).await?, [5, 0x80]);
     assert_eq!(frame(peer).await?, b"\x14\0d1:mde4:reqqi2048ee");
     assert_eq!(frame(peer).await?, [2]);
-    send(peer, &[5, 0x60]).await?;
+    send(peer, &[5, mask]).await?;
     Ok(())
 }
 
@@ -199,19 +200,22 @@ async fn exchange(
     host: Arc<Host>,
     task: JoinHandle<io::Result<SwarmStats>>,
 ) -> io::Result<()> {
-    open(&mut peer).await?;
+    open(&mut peer, 0x40).await?;
     send(&mut peer, &[2]).await?;
     assert_eq!(frame(&mut peer).await?, [1]);
     send(&mut peer, &block(6, 0)).await?;
     host.waiting.notified().await;
-    // The upload is now blocked on bandwidth. Both the writer (requests)
-    // and reader (blocks) must still progress. HAVE proves disk verification.
+    // The only offered piece must pass verification while our upload is
+    // blocked. Expect NOT_INTERESTED directly, with no redundant HAVE(1).
     send(&mut peer, &[1]).await?;
-    let mut requests = [frame(&mut peer).await?, frame(&mut peer).await?];
-    requests.sort();
-    assert_eq!(requests, [block(6, 1), block(6, 2)]);
+    assert_eq!(frame(&mut peer).await?, block(6, 1));
     send(&mut peer, &block(7, 1)).await?;
-    assert_eq!(frame(&mut peer).await?, [4, 0, 0, 0, 1]);
+    assert_eq!(frame(&mut peer).await?, [3]);
+    // A later HAVE must restore interest and issue a new request on this
+    // same socket before the upload can make progress.
+    send(&mut peer, &[4, 0, 0, 0, 2]).await?;
+    assert_eq!(frame(&mut peer).await?, [2]);
+    assert_eq!(frame(&mut peer).await?, block(6, 2));
     assert_eq!(host.sent.load(Ordering::Acquire), 0);
     host.release.store(true, Ordering::Release);
     assert_eq!(frame(&mut peer).await?, block(7, 0));
@@ -298,7 +302,7 @@ async fn v2_proofs_cancel_reject_and_stop_release_the_worker() -> io::Result<()>
         let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, true);
         let (mut peer, _) = listener.accept().await?;
         peer.set_nodelay(true)?;
-        open(&mut peer).await?;
+        open(&mut peer, 0x60).await?;
         // Choked and missing requests have exactly one response each.
         send(&mut peer, &block(6, 0)).await?;
         assert_eq!(frame(&mut peer).await?, block(16, 0));
@@ -344,7 +348,7 @@ async fn v2_full_return_window_keeps_receiving_and_settles_every_request() -> io
         let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, true);
         let (mut peer, _) = listener.accept().await?;
         peer.set_nodelay(true)?;
-        open(&mut peer).await?;
+        open(&mut peer, 0x40).await?;
         send(&mut peer, &[2]).await?;
         assert_eq!(frame(&mut peer).await?, [1]);
         // Fill a whole window while the first reply is being paced. Each
@@ -353,11 +357,9 @@ async fn v2_full_return_window_keeps_receiving_and_settles_every_request() -> io
         peer.write_all(&request.repeat(WINDOW)).await?;
         host.waiting.notified().await;
         send(&mut peer, &[1]).await?;
-        let request = frame(&mut peer).await?;
-        assert_eq!(request[0], 6);
-        assert_eq!(frame(&mut peer).await?[0], 6);
-        send(&mut peer, &block(7, request[4])).await?;
-        assert_eq!(frame(&mut peer).await?, [4, 0, 0, 0, request[4]]);
+        assert_eq!(frame(&mut peer).await?, block(6, 1));
+        send(&mut peer, &block(7, 1)).await?;
+        assert_eq!(frame(&mut peer).await?, [3]);
         send(&mut peer, &block(8, 0)).await?;
         send(&mut peer, &[3]).await?;
         for _ in 0..WINDOW {
@@ -379,7 +381,7 @@ async fn changed_source_stops_both_directions_before_any_payload() -> io::Result
         let listener = TcpListener::bind(LOCAL).await?;
         let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, false);
         let (mut peer, _) = listener.accept().await?;
-        open(&mut peer).await?;
+        open(&mut peer, 0x60).await?;
         send(&mut peer, &[2]).await?;
         assert_eq!(frame(&mut peer).await?, [1]);
         host.disk.lock().unwrap()[0] ^= 0x80;
@@ -507,17 +509,15 @@ async fn two_shardis_clients_finish_on_one_v2_utp_socket() -> io::Result<()> {
 }
 
 #[tokio::test]
-async fn queued_proofs_do_not_block_incoming_piece_or_have() -> io::Result<()> {
+async fn queued_proofs_do_not_block_verification_or_disinterest() -> io::Result<()> {
     timeout(WAIT, async {
         let listener = TcpListener::bind(LOCAL).await?;
         let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, true);
         let (mut peer, _) = listener.accept().await?;
         peer.set_nodelay(true)?;
-        open(&mut peer).await?;
+        open(&mut peer, 0x40).await?;
         send(&mut peer, &[1]).await?;
-        let req = frame(&mut peer).await?;
-        assert_eq!(req[0], 6);
-        assert_eq!(frame(&mut peer).await?[0], 6);
+        assert_eq!(frame(&mut peer).await?, block(6, 1));
         // 41 proofs need five rate windows. The following block must be
         // accepted and made available without waiting for the proof queue.
         let mut question = [0; 49];
@@ -525,12 +525,11 @@ async fn queued_proofs_do_not_block_incoming_piece_or_have() -> io::Result<()> {
         for _ in 0..41 {
             send(&mut peer, &question).await?;
         }
-        send(&mut peer, &block(7, req[4])).await?;
+        send(&mut peer, &block(7, 1)).await?;
         timeout(Duration::from_secs(3), async {
             loop {
                 let reply = frame(&mut peer).await?;
-                if reply[0] == 4 {
-                    assert_eq!(reply[4], req[4]);
+                if reply == [3] {
                     break;
                 }
                 assert_eq!(reply[0], 23);
@@ -551,7 +550,7 @@ async fn disconnect_during_pacing_releases_the_worker_without_stop() -> io::Resu
         let listener = TcpListener::bind(LOCAL).await?;
         let (host, task) = start(listener.local_addr()?, PeerTransport::Tcp, false);
         let (mut peer, _) = listener.accept().await?;
-        open(&mut peer).await?;
+        open(&mut peer, 0x60).await?;
         send(&mut peer, &[2]).await?;
         assert_eq!(frame(&mut peer).await?, [1]);
         send(&mut peer, &block(6, 0)).await?;
@@ -599,6 +598,9 @@ async fn accepted_socket_receives_blocks_during_return_pacing_and_retires_intere
                 });
                 let mut initial = true;
                 let result = live.download(&[], |progress| {
+                    if matches!(progress.change, Some((1, _))) {
+                        data.checked.notify_one();
+                    }
                     if !progress.checking && initial {
                         initial = false;
                         ready.send(()).unwrap();
@@ -643,15 +645,15 @@ async fn accepted_socket_receives_blocks_during_return_pacing_and_retires_intere
         send(&mut peer, &block(6, 0)).await?;
         host.waiting.notified().await;
         send(&mut peer, &block(7, 1)).await?;
-        // A synchronous upload here would wait forever for release.
-        assert_eq!(frame(&mut peer).await?, [4, 0, 0, 0, 1]);
+        // Verification must progress even with the upload blocked. The
+        // remote already declared both pieces, so it gets no HAVE for them.
+        host.checked.notified().await;
         host.release.store(true, Ordering::Release);
         assert_eq!(frame(&mut peer).await?, block(7, 0));
         send(&mut peer, &block(7, 2)).await?;
-        let mut end = [frame(&mut peer).await?, frame(&mut peer).await?];
-        end.sort();
-        assert_eq!(end, [vec![3], vec![4, 0, 0, 0, 2]]);
-        // The socket has switched to seeding. A new copy remains available.
+        assert_eq!(frame(&mut peer).await?, [3]);
+        // Request immediately, even if the listener last scanned the log
+        // just before sending NOT_INTERESTED. No extra frame is necessary.
         send(&mut peer, &block(6, 2)).await?;
         assert_eq!(frame(&mut peer).await?, block(7, 2));
         peer.shutdown().await?;

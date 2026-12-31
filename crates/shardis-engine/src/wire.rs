@@ -530,12 +530,12 @@ impl WireTorrent<'_> {
                 }
                 Event::Request(b)
                     if peer.is_v2()
-                        && (!interested || !unchoked || !advertised.have[b.index as usize]) =>
+                        && (!interested || !unchoked || !advertised.available(b.index)) =>
                 {
                     peer.write_all(&codec::reject(b))?;
                 }
                 Event::Request(b) if interested && unchoked => {
-                    if !advertised.have[b.index as usize] {
+                    if !advertised.available(b.index) {
                         return Err(invalid("request for an unavailable piece"));
                     }
                     if let Some(link) = &mut incoming

@@ -30,13 +30,13 @@ fn prefix(peer: &mut Peer, id: usize) -> io::Result<()> {
     peer.expect_range(6, id as u32 + 1, SIZE, SIZE)
 }
 
-// No other pieces can complete yet. Peek only for readiness and use
-// blocking reads with a deadline for frames split over multiple packets.
-fn next(peers: &mut [Peer]) -> io::Result<Option<(usize, usize)>> {
+// No other pieces can complete yet. The fourth connection lacks piece 0
+// and is the only one that should receive its HAVE.
+fn next(peers: &mut [Peer; 4]) -> io::Result<Option<(usize, usize)>> {
     let until = Instant::now() + LIMIT;
     while Instant::now() < until {
-        for id in 0..peers.len() {
-            let socket = &mut peers[id].socket;
+        for (id, peer) in peers.iter_mut().enumerate() {
+            let socket = &mut peer.socket;
             socket.set_nonblocking(true)?;
             let result = socket.peek(&mut [0]);
             socket.set_nonblocking(false)?;
@@ -48,13 +48,8 @@ fn next(peers: &mut [Peer]) -> io::Result<Option<(usize, usize)>> {
             }
             let mut header = [0; 9];
             socket.read_exact(&mut header)?;
-            if header == VERIFIED {
-                for (other, peer) in peers.iter_mut().enumerate() {
-                    if id != other {
-                        peer.socket.read_exact(&mut header)?;
-                        assert_eq!(header, VERIFIED);
-                    }
-                }
+            if id == 3 {
+                assert_eq!(header, VERIFIED);
                 return Ok(None);
             }
             assert_eq!(header, [0, 0, 0, 13, 6, 0, 0, 0, 0]);
@@ -70,8 +65,13 @@ fn next(peers: &mut [Peer]) -> io::Result<Option<(usize, usize)>> {
     Err(ErrorKind::TimedOut.into())
 }
 
-fn exchange(mut peers: [Peer; 3]) -> io::Result<()> {
-    let [a, b, c] = &mut peers;
+fn exchange(mut peers: [Peer; 4]) -> io::Result<()> {
+    let [a, b, c, observer] = &mut peers;
+    // Confirm the empty map was processed before the first block arrives.
+    observer.advertise(0)?;
+    let mut interest = [0; 5];
+    observer.socket.read_exact(&mut interest)?;
+    assert_eq!(interest, [0, 0, 0, 1, 3]);
     c.advertise(0x10)?;
     b.advertise(0x80)?;
     a.advertise(0x80)?;
@@ -124,10 +124,10 @@ fn exchange(mut peers: [Peer; 3]) -> io::Result<()> {
     peers[0].block_at(1, SIZE, GOOD)?;
     peers[1].block_at(2, SIZE, GOOD)?;
     peers[2].block(3, &[3])?;
-    for peer in &mut peers {
-        peer.wait_closed()?;
+    for (id, peer) in peers[..3].iter_mut().enumerate() {
+        peer.wait_closed_excluding(&[0, id as u32 + 1])?;
     }
-    Ok(())
+    peers[3].wait_closed()
 }
 
 #[test]
@@ -138,12 +138,14 @@ fn alternating_chokes_do_not_starve_a_third_source_after_mixed_corruption() -> i
     config.network.monitor = Some(Arc::new(Mixed));
     let (send_b, recv_b) = mpsc::channel();
     let (send_c, recv_c) = mpsc::channel();
+    let (send_observer, recv_observer) = mpsc::channel();
     let stats = run(
         vec![
             Box::new(move |a| {
                 let b = recv_b.recv_timeout(LIMIT).unwrap();
                 let c = recv_c.recv_timeout(LIMIT).unwrap();
-                exchange([a, b, c])
+                let observer = recv_observer.recv_timeout(LIMIT).unwrap();
+                exchange([a, b, c, observer])
             }),
             Box::new(move |b| {
                 send_b.send(b).unwrap();
@@ -153,10 +155,15 @@ fn alternating_chokes_do_not_starve_a_third_source_after_mixed_corruption() -> i
                 send_c.send(c).unwrap();
                 Ok(())
             }),
+            Box::new(move |observer| {
+                send_observer.send(observer).unwrap();
+                Ok(())
+            }),
         ],
         |addresses| download_with_piece_size(addresses, &data, &output, &config, 2 * SIZE),
     )?;
     assert!(stats.hash_failures > 0);
     assert!(stats.by_peer[2] > 1, "C only served its one-byte marker");
+    assert_eq!(stats.by_peer[3], 0);
     Ok(())
 }

@@ -190,6 +190,10 @@ impl Peer {
     }
 
     fn wait_closed(&mut self) -> io::Result<()> {
+        self.wait_closed_excluding(&[])
+    }
+
+    fn wait_closed_excluding(&mut self, known: &[u32]) -> io::Result<()> {
         // A stray request could time out and make a broken retry strategy
         // look successful. Only HAVE and NOT_INTERESTED can precede EOF.
         for _ in 0..8 {
@@ -205,7 +209,10 @@ impl Peer {
                 continue;
             }
             assert_eq!(prefix, [0, 0, 0, 5, 4]);
-            self.socket.read_exact(&mut [0; 4])?;
+            let mut piece = [0; 4];
+            self.socket.read_exact(&mut piece)?;
+            let index = u32::from_be_bytes(piece);
+            assert!(!known.contains(&index), "redundant HAVE for {index}");
         }
         Err(io::Error::other("peer connection stayed open"))
     }
@@ -515,6 +522,7 @@ fn mixed_failure(choke_during_retry: bool) -> io::Result<()> {
     let (release, choked) = mpsc::channel();
     let (next, assigned) = mpsc::channel();
     let (ready, unchoked) = mpsc::channel();
+    let (verified, wait_verified) = mpsc::channel();
     let stats = run(
         vec![
             Box::new(move |mut bad| {
@@ -545,12 +553,9 @@ fn mixed_failure(choke_during_retry: bool) -> io::Result<()> {
                     ready.send(()).unwrap();
                 }
                 if choke_during_retry {
-                    // Keep the transfer alive until the replacement's piece
-                    // is verified. Neither another REQUEST nor a premature
-                    // disconnect of a mixed contributor is acceptable.
-                    let mut have = [0; 9];
-                    bad.socket.read_exact(&mut have)?;
-                    assert_eq!(have, [0, 0, 0, 5, 4, 0, 0, 0, 0]);
+                    // Keep the one-byte request alive until the replacement
+                    // proves piece 0 passed. Both peers already have piece 0.
+                    wait_verified.recv_timeout(LIMIT).unwrap();
                     bad.block(1, &[3])?;
                 } else {
                     // Peer 0 fails the isolated retry on its own.
@@ -559,7 +564,7 @@ fn mixed_failure(choke_during_retry: bool) -> io::Result<()> {
                     bad.block(0, &[9; SIZE])?;
                     bad.block_at(0, SIZE, &[3; SIZE])?;
                 }
-                bad.wait_closed()
+                bad.wait_closed_excluding(&[0, 1])
             }),
             Box::new(move |mut good| {
                 good.advertise(0x80)?;
@@ -580,9 +585,15 @@ fn mixed_failure(choke_during_retry: bool) -> io::Result<()> {
                 good.expect_range(6, 0, SIZE, SIZE)?;
                 good.block(0, &[3; SIZE])?;
                 good.block_at(0, SIZE, &[3; SIZE])?;
-                // Drain HAVE messages. Closing with unread data can reset the
-                // connection before the downloader receives the final block.
-                good.wait_closed()
+                if choke_during_retry {
+                    // This peer offered only piece 0. NOT_INTERESTED is a
+                    // wire barrier after verification, before the final byte.
+                    let mut frame = [0; 5];
+                    good.socket.read_exact(&mut frame)?;
+                    assert_eq!(frame, [0, 0, 0, 1, 3]);
+                    verified.send(()).unwrap();
+                }
+                good.wait_closed_excluding(&[0])
             }),
         ],
         |peers| download_with_piece_size(peers, &data, &output, &options(), 2 * SIZE),

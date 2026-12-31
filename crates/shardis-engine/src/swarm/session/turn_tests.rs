@@ -67,6 +67,7 @@ impl<'a> Pair<'a> {
                 wanted: map.len(),
                 interested: true,
                 missed_have: None,
+                upload_idle: None,
                 unchoked: true,
                 refusals: 0,
                 retry_after: 0,
@@ -217,6 +218,7 @@ async fn full_command_queue_retries_interest_and_only_confirmed_log_entries() {
     let (log, _requests) = super::net::Duplex::channel(pieces, 3, Default::default());
     peer.commands.try_send(Command::Have(2)).unwrap();
     peer.missed_have = Some(1);
+    peer.have = vec![false; 3];
     peer.wanted = 0;
     peer.unchoked = false;
     peer.sync_interest();
@@ -234,6 +236,69 @@ async fn full_command_queue_retries_interest_and_only_confirmed_log_entries() {
     peer.wanted = 1;
     peer.sync_interest();
     assert!(matches!(rx.try_recv(), Ok(Command::Interest(true))));
+}
+
+#[tokio::test]
+async fn only_confirmed_pieces_skip_have_and_interest_still_changes() {
+    let mut have = [false; 2];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 1);
+    let peers = &mut pair.session.peers;
+    for p in peers.iter_mut() {
+        p.upload_idle = Some(Default::default());
+    }
+    peers[1].have[1] = false;
+    peers[1].wanted = 1;
+    for p in peers.iter_mut() {
+        p.verified(0, 0, true);
+        p.verified(1, 1, true);
+        assert_eq!(p.wanted, 0);
+        assert!(!p.interested);
+        assert_eq!(p.missed_have, None);
+    }
+    for rx in &mut pair.wires {
+        assert!(matches!(rx.try_recv(), Ok(Command::Interest(false))));
+    }
+    assert!(peers[0].upload_idle.is_some());
+    assert!(peers[1].upload_idle.is_none());
+    assert!(pair.wires[0].is_empty());
+    assert!(matches!(pair.wires[1].try_recv(), Ok(Command::Have(1))));
+    assert!(pair.wires[1].is_empty());
+
+    // Reusing a slot must not reuse a seed's old map or its catch-up cursor.
+    let (send, mut rx) = mpsc::channel(2);
+    peers[0] = Peer::new(super::super::MAX_PEERS, send, tokio::spawn(async {}), false);
+    peers[0].verified(0, 0, true);
+    peers[0].verified(1, 1, true);
+    assert!(matches!(rx.try_recv(), Ok(Command::Have(0))));
+    assert!(matches!(rx.try_recv(), Ok(Command::Have(1))));
+}
+
+#[tokio::test]
+async fn catch_up_rechecks_remote_have_without_losing_the_tail() {
+    let (send, mut rx) = mpsc::channel(1);
+    let mut peer = Peer::new(0, send, tokio::spawn(async {}), false);
+    let pieces = crate::wire::PieceLog::default();
+    peer.commands.try_send(Command::Interest(true)).unwrap();
+    for index in 0..6 {
+        pieces.push(index);
+        peer.verified(index, index as usize, true);
+    }
+    assert_eq!(peer.missed_have, Some(0));
+    let (log, _requests) = super::net::Duplex::channel(pieces, 6, Default::default());
+    peer.have = vec![true, true, true, true, false, false];
+    peer.catch_up(&log, 6);
+    assert_eq!(peer.missed_have, Some(4));
+    peer.catch_up(&log, 6);
+    assert_eq!(peer.missed_have, Some(4));
+    assert!(matches!(rx.try_recv(), Ok(Command::Interest(true))));
+    peer.catch_up(&log, 6);
+    assert!(matches!(rx.try_recv(), Ok(Command::Have(4))));
+    assert_eq!(peer.missed_have, Some(5));
+    peer.have[5] = true;
+    peer.catch_up(&log, 6);
+    assert_eq!(peer.missed_have, None);
+    assert!(rx.is_empty());
 }
 
 #[tokio::test]
@@ -677,6 +742,7 @@ async fn a_full_group_waits_for_maps_flights_and_choked_isolated_sources() {
             wanted: 0,
             interested: true,
             missed_have: None,
+            upload_idle: None,
             unchoked: false,
             refusals: 0,
             retry_after: 0,

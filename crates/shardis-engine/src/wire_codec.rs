@@ -684,7 +684,10 @@ impl Connection {
     }
 
     pub(super) fn announce(&mut self, index: u32) -> io::Result<()> {
-        self.write_all(&have(index))
+        if self.have.get(index as usize) != Some(&true) {
+            self.write_all(&have(index))?;
+        }
+        Ok(())
     }
 
     pub(super) fn advertise(&mut self, have: &[bool], duplex: bool) -> io::Result<()> {

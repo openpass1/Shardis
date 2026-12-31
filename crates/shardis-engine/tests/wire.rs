@@ -169,9 +169,9 @@ fn reissues_after_choke_and_discards_late_duplicate() -> io::Result<()> {
             stream.write_all(&block(16384, &[3]))?;
             stream.write_all(&block(16384, &[8]))?;
             stream.write_all(&block(0, &bytes[..16384]))?;
-            let mut have = [0; 9];
-            stream.read_exact(&mut have)?;
-            assert_eq!(have, [0, 0, 0, 5, 4, 0, 0, 0, 0]);
+            // This peer announced the piece before unchoking. There must
+            // be no echo even after the retry and a late duplicate.
+            assert_eq!(stream.read(&mut [0])?, 0);
             Ok(())
         },
         |addr| spec.download(addr, &mut file).map(drop),
