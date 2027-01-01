@@ -688,7 +688,7 @@ export component App inherits Window {
                 if root.modal == 5: VerticalLayout {
                     spacing: 10px;
                     HorizontalLayout { height: 37px;
-                        Label { text: logo.product + " " + root.version; font-weight: 600; horizontal-stretch: 1; }
+                        Label { text: "Установлена версия " + root.version; font-weight: 600; horizontal-stretch: 1; }
                         for channel[i] in ["Stable", "Pre-release"]: Action {
                             width: 111px; label: channel; has-icon: false;
                             selected: root.prefs.preview == (i == 1); enabled: !root.updating;

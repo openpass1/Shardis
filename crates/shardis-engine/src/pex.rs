@@ -35,6 +35,7 @@ pub(crate) fn handshake(pex: bool, duplex: bool) -> String {
     if duplex {
         hello.push_str(&format!("4:reqqi{UPLOAD_REQUESTS}e"));
     }
+    crate::identify(&mut hello);
     hello.push('e');
     hello
 }

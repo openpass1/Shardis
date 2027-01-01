@@ -73,6 +73,7 @@ impl Responder {
         if duplex {
             hello.push_str(&format!("4:reqqi{}e", pex::UPLOAD_REQUESTS));
         }
+        crate::identify(&mut hello);
         hello.push('e');
         hello
     }

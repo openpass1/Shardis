@@ -130,6 +130,12 @@ fn desktop_views() -> Result<()> {
     app.invoke_cancel();
     assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
     assert!(!app.get_waiting_documents());
+    let link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+    assert!(app.invoke_open_document(link.as_str().into()));
+    app.invoke_next_document();
+    assert_eq!(app.get_modal(), 1);
+    assert_eq!(app.get_magnet().as_str(), link);
+    app.invoke_cancel();
     assert!(rx.try_recv().is_err());
     let data = [
         (

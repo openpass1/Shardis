@@ -404,6 +404,15 @@ fn restore(app: &App) {
     });
 }
 
+fn open_document(app: &App, tx: &Sender, path: std::path::PathBuf) {
+    if let Some(uri) = path.to_str().and_then(pasted_magnet) {
+        app.set_magnet(uri.into());
+        app.set_modal(1);
+    } else {
+        inspect(app, tx, Source::File(path));
+    }
+}
+
 fn bind_documents(app: &App, tx: Sender) {
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
     let waiting = Rc::new(RefCell::new(VecDeque::<std::path::PathBuf>::new()));
@@ -437,7 +446,7 @@ fn bind_documents(app: &App, tx: Sender) {
         app.set_waiting_documents(!waiting.borrow().is_empty());
         if let Some(path) = path {
             app.set_menu(0);
-            inspect(&app, &tx, Source::File(path));
+            open_document(&app, &tx, path);
         }
     });
 }
@@ -535,7 +544,7 @@ fn run() -> Result<()> {
     let _tray = tray::setup(&app)?;
     app.show()?;
     if let Some(path) = document {
-        inspect(&app, &tx, Source::File(path));
+        open_document(&app, &tx, path);
     }
     let ui = app.as_weak();
     let worker = std::thread::spawn(move || {

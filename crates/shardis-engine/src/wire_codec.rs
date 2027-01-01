@@ -442,7 +442,7 @@ impl Geometry {
         if let Some(id) = peer_id {
             hello[48..].copy_from_slice(&id);
         } else {
-            hello[48..56].copy_from_slice(b"-SH0001-");
+            hello[48..56].copy_from_slice(crate::PEER_PREFIX);
             SystemRandom::new()
                 .fill(&mut hello[56..])
                 .map_err(|_| io::Error::other("peer ID generation failed"))?;

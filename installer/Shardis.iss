@@ -34,7 +34,7 @@ WizardInfoBefore=Лицензия Shardis
 InfoBeforeLabel=GNU General Public License, только версия 3 (GPL-3.0-only).
 
 [Tasks]
-Name: "torrent"; Description: "Добавить Shardis в список программ для открытия файлов .torrent"
+Name: "torrent"; Description: "Добавить Shardis в список программ для открытия .torrent и magnet-ссылок"
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: unchecked
 
 [Files]
@@ -48,6 +48,12 @@ Name: "{userprograms}\Shardis"; Filename: "{app}\shardis.exe"
 Name: "{userdesktop}\Shardis"; Filename: "{app}\shardis.exe"; Tasks: desktopicon
 
 [Registry]
+Root: HKCU; Subkey: "Software\Classes\Shardis.Magnet.1"; ValueType: string; ValueData: "URL:Magnet"; Flags: uninsdeletekey; Tasks: torrent
+Root: HKCU; Subkey: "Software\Classes\Shardis.Magnet.1"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: torrent
+Root: HKCU; Subkey: "Software\Classes\Shardis.Magnet.1\DefaultIcon"; ValueType: string; ValueData: """{app}\shardis.exe"",0"; Tasks: torrent
+Root: HKCU; Subkey: "Software\Classes\Shardis.Magnet.1\shell\open\command"; ValueType: string; ValueData: """{app}\shardis.exe"" ""%1"""; Tasks: torrent
+Root: HKCU; Subkey: "Software\Shardis\Capabilities\URLAssociations"; ValueType: string; ValueName: "magnet"; ValueData: "Shardis.Magnet.1"; Tasks: torrent
+Root: HKCU; Subkey: "Software\Classes\Shardis.Magnet.1"; Flags: deletekey dontcreatekey; Tasks: not torrent
 ; Register a candidate for Default Apps without overriding another client or Windows UserChoice.
 Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1"; ValueType: string; ValueData: "Файл BitTorrent"; Flags: uninsdeletekey; Tasks: torrent
 Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1\DefaultIcon"; ValueType: string; ValueData: """{app}\shardis.exe"",0"; Tasks: torrent
@@ -67,7 +73,7 @@ Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1"; Flags: deletekey dontc
 
 [Run]
 Filename: "{app}\shardis.exe"; Description: "Запустить Shardis"; Flags: nowait postinstall skipifsilent
-Filename: "ms-settings:defaultapps"; Description: "Открыть параметры Windows, чтобы выбрать Shardis для .torrent"; Flags: shellexec nowait postinstall skipifsilent; Tasks: torrent
+Filename: "ms-settings:defaultapps"; Description: "Открыть параметры Windows, чтобы выбрать Shardis для .torrent и magnet"; Flags: shellexec nowait postinstall skipifsilent; Tasks: torrent
 
 [Code]
 function OpenEvent(Access: Cardinal; Inherit: BOOL; Name: String): THandle;

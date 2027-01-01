@@ -45,7 +45,7 @@ impl Announce {
             .fill(&mut random)
             .map_err(|_| io::Error::other("could not initialize tracker session"))?;
         let mut peer_id = [0; 20];
-        peer_id[..8].copy_from_slice(b"-SH0001-");
+        peer_id[..8].copy_from_slice(crate::PEER_PREFIX);
         peer_id[8..].copy_from_slice(&random[..12]);
         Ok(Self {
             info_hash,

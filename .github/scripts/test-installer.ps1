@@ -56,16 +56,19 @@ function Assert-InstalledNotices {
 }
 
 function Assert-Registration([bool]$Enabled) {
+    $magnet = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\URLAssociations", 'magnet', $null)
+    $magnetCommand = [Microsoft.Win32.Registry]::GetValue("$classes\Shardis.Magnet.1\shell\open\command", '', $null)
     $command = [Microsoft.Win32.Registry]::GetValue("$classes\$progId\shell\open\command", '', $null)
     $handler = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\FileAssociations", '.torrent', $null)
     $registeredApp = [Microsoft.Win32.Registry]::GetValue($registered, 'Shardis', $null)
     $entry = [Microsoft.Win32.Registry]::GetValue($openWith, $progId, $null)
     if ($Enabled) {
         if ($command -ne ('"' + $exe + '" "%1"')) { throw 'Incorrect Open command' }
+        if ($magnet -ne 'Shardis.Magnet.1' -or $magnetCommand -ne ('"' + $exe + '" "%1"')) { throw 'Incorrect magnet registration' }
         if ($handler -ne $progId) { throw 'Missing Capabilities association' }
         if ($registeredApp -ne $capabilities) { throw 'Missing RegisteredApplications entry' }
         if ($null -eq $entry) { throw 'Missing OpenWithProgids registration' }
-    } elseif ($command -or $handler -or $registeredApp -or $null -ne $entry) {
+    } elseif ($magnet -or $magnetCommand -or $command -or $handler -or $registeredApp -or $null -ne $entry) {
         throw 'Unexpected Shardis registration'
     }
     if ([Microsoft.Win32.Registry]::GetValue($choice, 'ProgId', $null) -ne $initialChoice -or
