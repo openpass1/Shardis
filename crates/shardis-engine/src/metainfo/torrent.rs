@@ -1,7 +1,7 @@
 //! Parse tracker lists without re-encoding the info dictionary.
 use std::{io, str};
 
-use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use url::Url;
 
 use super::{Info, invalid, v2};
@@ -130,6 +130,41 @@ impl TorrentFile {
         })
     }
 
+    /// Read optional BEP 19 hints from this torrent's original envelope.
+    /// URLs are outside the info hash and may contain private query strings.
+    /// Validate without DNS and never expose hints from a private session.
+    pub fn web_seeds(&self, bytes: &[u8], scope: Scope) -> io::Result<Vec<String>> {
+        if self.info.is_private() {
+            return Ok(Vec::new());
+        }
+        let (fields, raw, sorted) = bencode::torrent(bytes)?;
+        let algorithm = if self.info.is_v2() {
+            if !sorted {
+                return Err(invalid("unsorted v2 dictionary keys"));
+            }
+            &SHA256
+        } else {
+            &SHA1_FOR_LEGACY_USE_ONLY
+        };
+        if digest(algorithm, raw).as_ref() != self.info.full_hash() {
+            return Err(invalid("web seeds belong to another torrent"));
+        }
+        let values = match fields.get(b"url-list") {
+            Some(Value::List(list)) => list.as_slice(),
+            Some(value) => std::slice::from_ref(value),
+            None => return Ok(Vec::new()),
+        };
+        // Invalid optional hints cannot prevent normal peer discovery.
+        let candidates = values.iter().take(32).filter_map(|value| {
+            let bytes = value.bytes().filter(|s| s.len() <= 2048)?;
+            str::from_utf8(bytes).ok()
+        });
+        Ok(crate::network::http::web_seeds(scope, candidates)
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
     /// Cache an authenticated BEP 9 response and any verified BEP 52 layers.
     /// Never serialize the magnet's display name, peer hints or web seeds.
     pub fn from_magnet(resolved: &crate::magnet::Resolved) -> io::Result<Vec<u8>> {
@@ -228,6 +263,59 @@ fn private_trackers(fields: &Value<'_>, scope: Scope) -> io::Result<Vec<Url>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn string(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend(format!("{}:", bytes.len()).bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    #[test]
+    fn web_seed_strings_and_lists_are_filtered_and_bound_to_the_public_info() -> io::Result<()> {
+        let header = b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890e8:url-list";
+        let url = "https://cdn.example.org/path?key=secret";
+        let mut single = header.to_vec();
+        string(&mut single, url.as_bytes());
+        single.push(b'e');
+        let torrent = TorrentFile::parse(&single)?;
+        assert_eq!(torrent.web_seeds(&single, Scope::Public)?, [url]);
+        assert!(torrent.web_seeds(&single, Scope::Loopback)?.is_empty());
+
+        let mut mixed = header.to_vec();
+        mixed.extend(b"li1e0:1:\xff");
+        for raw in [
+            "http://127.0.0.1/local",
+            "https://user@cdn.example.org/",
+            "ftp://cdn.example.org/file",
+            url,
+            url,
+        ] {
+            string(&mut mixed, raw.as_bytes());
+        }
+        for i in 0..10 {
+            string(&mut mixed, format!("https://cdn.example.org/{i}").as_bytes());
+        }
+        mixed.extend(b"ee");
+        let filtered = torrent.web_seeds(&mixed, Scope::Public)?;
+        assert_eq!(filtered.len(), 8);
+        assert_eq!(filtered[0], url);
+        assert_eq!(filtered[1], "https://cdn.example.org/0");
+        assert_eq!(
+            torrent.web_seeds(&mixed, Scope::Loopback)?,
+            ["http://127.0.0.1/local"]
+        );
+
+        let name = mixed.windows(7).position(|w| w == b"name1:x").unwrap();
+        mixed[name + 6] = b'y';
+        assert!(torrent.web_seeds(&mixed, Scope::Public).is_err());
+        let mut private = b"d8:announce17:http://127.0.0.1/4:infod6:lengthi1e4:name1:x\
+            12:piece lengthi16384e6:pieces20:123456789012345678907:privatei1ee8:url-list"
+            .to_vec();
+        string(&mut private, b"http://127.0.0.1/file");
+        private.push(b'e');
+        let private_file = TorrentFile::parse_for_session(&private, Scope::Loopback)?;
+        assert!(private_file.web_seeds(&private, Scope::Loopback)?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn hashes_original_bytes_and_rejects_ambiguous_info() {
         let raw = b"d4:name1:x6:lengthi1e12:piece lengthi16384e6:pieces20:12345678901234567890e";

@@ -381,3 +381,39 @@ fn scope_validation_and_private_torrents_prevent_network_disclosure() -> io::Res
     assert_eq!(source.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     Ok(())
 }
+
+#[test]
+fn public_v2_and_hybrid_web_seeds_use_verified_file_paths_and_hashes() -> io::Result<()> {
+    for hybrid in [false, true] {
+        let source = listen()?;
+        let url = format!("http://{}/dir/", source.local_addr()?);
+        let mut bytes = b"d4:infod9:file treed1:xd0:d6:lengthi3e11:pieces root32:".to_vec();
+        bytes.extend(digest(&ring::digest::SHA256, b"abc").as_ref());
+        bytes.extend(b"eee");
+        if hybrid {
+            bytes.extend(b"6:lengthi3e");
+        }
+        bytes.extend(b"12:meta versioni2e4:name1:x12:piece lengthi16384e");
+        if hybrid {
+            bytes.extend(b"6:pieces20:");
+            bytes.extend(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
+        }
+        bytes.extend(format!("e12:piece layersde8:url-list{}:{url}e", url.len()).bytes());
+        let torrent = TorrentFile::parse_for_session(&bytes, Scope::Loopback)?;
+        assert_eq!(torrent.info.is_hybrid(), hybrid);
+        let mut urls = torrent.web_seeds(&bytes, Scope::Loopback)?;
+        assert_eq!(urls, [url]);
+        let host = Host::new(urls.pop().unwrap(), vec![vec![0; 3]]);
+        let options = host.options();
+        thread::scope(|scope| -> io::Result<()> {
+            let worker = scope.spawn(|| host.download(&torrent, &options, &[], &[]));
+            let (socket, range) = request(&source, "/dir/x")?;
+            assert_eq!(range, "0-2");
+            reply(socket, &range, 3, b"abc")?;
+            assert_eq!(worker.join().unwrap()?.network_bytes, 3);
+            assert_eq!(host.files.lock().unwrap()[0], b"abc");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
