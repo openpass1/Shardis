@@ -516,7 +516,12 @@ impl Slot {
             active_options(write).open(&self.path)?
         };
         let stamp = read_stamp(&self.path, &file.metadata()?, Some(&file))?;
-        if write && self.trim.as_ref().is_some_and(|p| !p.matches(&file, &stamp)) {
+        if write
+            && self
+                .trim
+                .as_ref()
+                .is_some_and(|p| !p.matches(&file, &stamp))
+        {
             log("trim_unconfirmed");
             anyhow::bail!(crate::i18n::text("Файл изменился после проверки"));
         }
