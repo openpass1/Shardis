@@ -1,0 +1,104 @@
+name: Compare Windows allocation and byte-accurate writes on isolated test images
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/volume-clusters.yml]
+permissions: {}
+jobs:
+  allocation:
+    runs-on: windows-2025
+    timeout-minutes: 9
+    steps:
+      - name: Check target files and gaps on two NTFS geometries and exFAT
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+              throw 'Only on a disposable GitHub-hosted Windows runner'
+          }
+          $scriptFile = Join-Path $env:RUNNER_TEMP 'volume-probe.py'
+          @'
+          import os, sys, ctypes, msvcrt
+          from pathlib import Path
+          from ctypes import wintypes as W
+          K = ctypes.WinDLL("kernel32",use_last_error=True)
+          class Info(ctypes.Structure):
+              _fields_ = [('AllocationSize',ctypes.c_longlong),('EndOfFile',ctypes.c_longlong),('Links',W.DWORD),('DeletePending',ctypes.c_ubyte),('Directory',ctypes.c_ubyte)]
+          K.GetFileInformationByHandleEx.argtypes = [W.HANDLE, W.DWORD, ctypes.POINTER(Info), W.DWORD]
+          K.GetCompressedFileSizeW.argtypes = [W.LPCWSTR,ctypes.POINTER(W.DWORD)]
+          K.GetCompressedFileSizeW.restype = W.DWORD
+          K.DeviceIoControl.argtypes = [W.HANDLE,W.DWORD,W.LPVOID,W.DWORD,W.LPVOID,W.DWORD,ctypes.POINTER(W.DWORD),W.LPVOID]
+          root,fs,unit=Path(sys.argv[1]),sys.argv[2],int(sys.argv[3])
+          spc,bps,left,total = [W.DWORD() for _ in range(4)]
+          assert K.GetDiskFreeSpaceW(root.anchor,*map(ctypes.byref,[spc,bps,left,total]))
+          assert spc.value*bps.value==unit
+          print("VOLUME",fs,unit,"logical",bps.value)
+          buf = bytes(range(256))*64
+          for mode in ['one_block','small_update','far_end']:
+              path = root / (mode+'.bin')
+              with path.open('xb+',buffering=0) as f:
+                  handle = msvcrt.get_osfhandle(f.fileno())
+                  n=W.DWORD()
+                  sparse = K.DeviceIoControl(handle,0x000900C4,None,0,None,0,ctypes.byref(n),None) if mode=='far_end' else 0
+                  err=ctypes.get_last_error() if mode=='far_end' and not sparse else 0
+                  if mode=='small_update':
+                      initial=b'X'*(256*1024+53)
+                      assert f.write(initial)==len(initial)
+                      f.seek(1027)
+                  if mode=='far_end':
+                      f.seek(64*1024*1024-len(buf))
+                  assert f.write(buf)==len(buf)
+                  os.fsync(f.fileno())
+              with path.open('rb',buffering=0) as f:
+                  info=Info()
+                  assert K.GetFileInformationByHandleEx(msvcrt.get_osfhandle(f.fileno()),1,ctypes.byref(info),ctypes.sizeof(info))
+                  if mode=='small_update':
+                      assert f.read()==initial[:1027]+buf+initial[1027+len(buf):]
+                  if mode=='one_block':
+                      assert f.read()==buf
+                  if mode=='far_end':
+                      assert f.read(1024)==bytes(1024)
+                      f.seek(-len(buf),os.SEEK_END)
+                      assert f.read()==buf
+              size=K.GetCompressedFileSizeW(str(path),None)
+              assert size != 0xFFFFFFFF
+              print('RESULT',fs,unit,mode,'length',info.EndOfFile,'allocation',info.AllocationSize,'compressedSize',size,'sparse',sparse,'error',err,'verified')
+          '@ | Set-Content -Encoding utf8 -LiteralPath $scriptFile
+          foreach ($pair in @('NTFS 4096','NTFS 524288','exFAT 131072')) {
+              $fs, $requested = $pair.Split(' ')
+              $unit = [int]$requested
+              $mounted = $false
+          try {
+              $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+              $null = New-Item -ItemType Directory -Path $root
+              $image = Join-Path $root 'test.vhdx'
+              $create = Join-Path $root 'create.txt'
+              Set-Content -LiteralPath $create -Encoding ascii -Value "create vdisk file=`"$image`" maximum=4096 type=expandable"
+              diskpart.exe /s $create
+              if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $image -PathType Leaf)) {
+                  throw 'Could not create the empty test image'
+              }
+              $attached = Mount-DiskImage -ImagePath $image -PassThru
+              $mounted = $true
+              $disk = @($attached | Get-Disk)
+              if ($disk.Count -ne 1 -or $disk[0].IsBoot -or $disk[0].IsSystem -or
+                  $disk[0].PartitionStyle -ne 'RAW' -or $disk[0].Size -ne 4096MB -or
+                  $attached.ImagePath -ne $image -or $disk[0].BusType -ne 'File Backed Virtual') {
+                  throw 'Unexpected test image identity or geometry'
+              }
+              $partition = $disk[0] | Initialize-Disk -PartitionStyle GPT -PassThru |
+                  New-Partition -UseMaximumSize -AssignDriveLetter
+              if (!$partition.DriveLetter -or $partition.DiskNumber -ne $disk[0].Number) {
+                  throw 'Expected a fresh partition on the new image'
+              }
+              $volume = $partition | Format-Volume -FileSystem $fs -AllocationUnitSize $unit -NewFileSystemLabel 'ShardisTest' -Confirm:$false
+              if ($volume.DriveLetter -ne $partition.DriveLetter -or $volume.FileSystemLabel -ne 'ShardisTest' -or $volume.FileSystem -ne $fs) {
+                  throw 'Unexpected test volume'
+              }
+              $folder = (New-Item -ItemType Directory -Path "$($partition.DriveLetter):\new").FullName
+              python $scriptFile $folder $fs $unit
+          } finally {
+              if ($mounted) { Dismount-DiskImage -ImagePath $image }
+          }
+          }
