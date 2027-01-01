@@ -73,7 +73,10 @@ impl Capture {
 
 impl Sink {
     fn alias(&self, key: &str) -> u64 {
-        let value = Sha256::new().chain_update(self.salt).chain_update(key).finalize();
+        let value = Sha256::new()
+            .chain_update(self.salt)
+            .chain_update(key)
+            .finalize();
         // Keep numbers exactly representable in JSON readers using doubles.
         u64::from_le_bytes(value[..8].try_into().unwrap()) >> 11
     }
@@ -93,7 +96,16 @@ pub fn event(
     let Ok(mut buffer) = sink.buffer.lock() else {
         return;
     };
-    if buffer.rows.len() >= LIMIT {
+    // Reserve room for task outcomes, queue save and shutdown even if
+    // thousands of individual files are on a volume without a journal.
+    let ceiling = if stage.ends_with("_file") {
+        LIMIT - 2048
+    } else if matches!(stage, "shutdown" | "save") {
+        LIMIT
+    } else {
+        LIMIT - 16
+    };
+    if buffer.rows.len() >= ceiling {
         buffer.lost += 1;
         return;
     }

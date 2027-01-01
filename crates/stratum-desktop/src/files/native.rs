@@ -77,6 +77,7 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
         hash: meta.key.clone(),
         layout,
         files: Mutex::new(Some(Files {
+            read_only: false,
             slots,
             guard: plan.guard,
         })),
@@ -92,6 +93,7 @@ pub(crate) struct Native {
 }
 
 struct Files {
+    read_only: bool,
     slots: BTreeMap<u32, Slot>,
     guard: Option<Arc<WriteLog>>,
 }
@@ -171,6 +173,7 @@ impl Storage for Native {
     }
     fn write(&self, file: u32, offset: u64, data: &[u8]) -> Result<()> {
         self.with_files(|files| {
+            ensure!(!files.read_only, "Запись во время проверки запрещена");
             let guard = files.guard.clone();
             let slot = files.slot(file, offset, data.len())?;
             ensure!(
@@ -203,6 +206,14 @@ fn record(guard: Option<&WriteLog>, id: u32) -> Result<()> {
 }
 
 impl HandleControl for Native {
+    fn guard_seed(&self, read_only: bool) -> Result<()> {
+        self.protect_seed()?;
+        self.with_files(|files| {
+            files.read_only = read_only;
+            Ok(())
+        })
+    }
+
     fn validate_released(&self) -> Result<()> {
         let mut guard = self
             .files

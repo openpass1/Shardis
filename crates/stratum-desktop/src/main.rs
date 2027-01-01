@@ -35,7 +35,6 @@ fn pasted_magnet(text: &str) -> Option<&str> {
 }
 
 fn inspect(app: &App, tx: &Sender, source: Source) {
-    app.invoke_clear_lookup();
     app.set_error_message("".into());
     app.set_lookup_status("".into());
     app.set_lookup_progress(0.);
@@ -190,17 +189,10 @@ fn action(app: &App, tx: &Sender, name: &str) {
             app.set_magnet(uri.as_str().into());
             return inspect(app, tx, Source::Magnet(uri));
         }
-        "allow-lookup" if app.get_modal() == 12 => {
-            let request = app.get_lookup_request();
-            if app.get_preview_request() != request || app.get_lookup_hash().is_empty() {
-                return;
-            }
-            // Leave the confirmation dialog before another click can fire.
+        "continue-lookup" if app.get_modal() == 2 => {
             app.set_lookup_status("Публичный поиск в DHT…".into());
             app.set_lookup_progress(0.);
-            app.set_modal(2);
-            app.invoke_clear_lookup();
-            Command::AllowLookup(request, app.get_magnet().to_string())
+            Command::ContinueLookup(app.get_preview_request(), app.get_magnet().to_string())
         }
         "folder" => {
             let initial = if app.get_modal() == 4 {
@@ -391,8 +383,7 @@ fn bind(app: &App, tx: Sender) {
                 event,
                 is_synthetic,
                 ..
-            } if event.state == ElementState::Pressed && !event.repeat =>
-            {
+            } if event.state == ElementState::Pressed && !event.repeat => {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) if app.get_menu() != 0 => app.set_menu(0),
                     Key::Named(NamedKey::Escape) if app.get_modal() != 0 => app.invoke_cancel(),

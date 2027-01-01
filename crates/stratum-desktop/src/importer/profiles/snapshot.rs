@@ -51,11 +51,21 @@ fn stamp(meta: &Metadata, directory: bool) -> Result<Stamp> {
     {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        ensure!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, UNSAFE);
+        ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            UNSAFE
+        );
     }
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    ensure!(if directory { meta.is_dir() } else { meta.is_file() }, UNSAFE);
+    ensure!(
+        if directory {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        },
+        UNSAFE
+    );
     Ok(Stamp {
         len: meta.len(),
         modified: meta.modified().context(READ)?,
@@ -136,16 +146,24 @@ impl<'a> Snapshot<'a> {
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
             };
-            options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            options
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut input = options.open(path).context(READ)?;
-        ensure!(stamp(&input.metadata().context(READ)?, false)? == expected, CHANGED);
+        ensure!(
+            stamp(&input.metadata().context(READ)?, false)? == expected,
+            CHANGED
+        );
         let mut copy = vec![0; len as usize];
         for chunk in copy.chunks_mut(128 * 1024) {
             self.running()?;
             input.read_exact(chunk).context(CHANGED)?;
         }
-        ensure!(stamp(&input.metadata().context(READ)?, false)? == expected, CHANGED);
+        ensure!(
+            stamp(&input.metadata().context(READ)?, false)? == expected,
+            CHANGED
+        );
         self.watched.push((path.to_owned(), false, Some(expected)));
         Ok(copy)
     }

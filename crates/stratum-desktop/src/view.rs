@@ -325,7 +325,7 @@ impl View {
             let total = meta.map_or(0, |m| m.selected_size(&t.files));
             let stats = entry.run_id().and_then(|id| engine.snapshot(id));
             let auditing = engine.checking(&t.key);
-            let suspect = engine.needs_recheck(&t.key);
+            let suspect = engine.entry_needs_recheck(entry);
             let audit = engine.audit(&t.key);
             let missing = audit.is_some_and(|a| !a.missing.is_empty());
             let mismatch = audit.is_some_and(|a| !a.mismatched.is_empty());
@@ -412,12 +412,11 @@ impl View {
                 _ if entry.repair_file().is_some() => label.into(),
                 _ => format!("Папка загрузки   ·   {path}"),
             };
+            if let Some(last) = entry.last_known_downloaded() {
+                note = format!("Ранее подтверждено {}. {note}", bytes(last));
+            }
             if suspect {
-                note = if let Some(last) = entry.last_known_downloaded() {
-                    format!("Требуется проверка. Ранее подтверждено {}. {note}", bytes(last))
-                } else {
-                    format!("Требуется проверка. {note}")
-                };
+                note = format!("Требуется проверка. {note}");
             }
             if let (Some(n), Some(size)) = (entry.repair_downloaded(), repair_size) {
                 note.push_str(&format!(
@@ -469,14 +468,18 @@ impl View {
                     } else {
                         progress as f32
                     },
-                    percent: if suspect && stored == 0 { "—".to_owned() } else { format!(
-                        "{}%",
-                        if entry.complete() && !verifying {
-                            100
-                        } else {
-                            (progress * 100.).floor().min(99.) as u32
-                        }
-                    ) }
+                    percent: if suspect && stored == 0 {
+                        "—".to_owned()
+                    } else {
+                        format!(
+                            "{}%",
+                            if entry.complete() && !verifying {
+                                100
+                            } else {
+                                (progress * 100.).floor().min(99.) as u32
+                            }
+                        )
+                    }
                     .into(),
                     state: state as i32,
                     status: label.into(),

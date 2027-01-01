@@ -122,13 +122,13 @@ impl Engine {
         self.integrity.checks.contains_key(key) || self.integrity.pending.iter().any(|k| k == key)
     }
 
-    pub fn needs_recheck(&self, key: &str) -> bool {
-        self.integrity.protected.contains(key) || self.queue.entries().iter().any(|e| {
-            e.torrent().key == key && (e.needs_verification() || Self::legacy_error(e))
-        })
+    pub fn entry_needs_recheck(&self, entry: &stratum_core::Entry) -> bool {
+        self.integrity.protected.contains(&entry.torrent().key)
+            || entry.needs_verification()
+            || Self::legacy_error(entry)
     }
 
-    fn legacy_error(entry: &stratum_core::Entry) -> bool {
+    pub(super) fn legacy_error(entry: &stratum_core::Entry) -> bool {
         entry.torrent().original.is_none() && entry.repair_file().is_none() && matches!(entry.status(),
             Status::Failed(reason) if reason.starts_with("Не удалось подтвердить готовый файл — ")
                 && reason.ends_with("Файл изменился после проверки"))
@@ -148,6 +148,20 @@ impl Engine {
                 crate::recheck::event(key, "startup", "active_seed", None, 0, None);
             }
         }
+    }
+
+    pub(super) fn check_legacy_request(&mut self, key: &str) -> Result<bool> {
+        let Some(entry) = self.queue.entries().iter().find(|e| e.torrent().key == key) else {
+            return Ok(false);
+        };
+        if Self::legacy_error(entry) {
+            self.integrity.pending.push_back(key.to_owned());
+            self.start_suspects()?;
+            return Ok(true);
+        }
+        ensure!(entry.complete() || entry.last_known_downloaded().is_none() || entry.needs_verification(),
+            "Сначала проверьте файлы или выберите «Восстановить»");
+        Ok(false)
     }
 
     pub fn suspect_count(&self) -> usize {

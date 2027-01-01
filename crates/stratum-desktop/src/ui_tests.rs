@@ -872,48 +872,37 @@ fn magnet_without_sources(
         assert!(lookup.matches(&uri));
         (request, lookup)
     };
-    let offer = |request| app.invoke_offer_lookup(request, uri.as_str().into(), HASH.into());
-    let (first, _) = submit(rx);
-    offer(first);
-    assert_eq!(app.get_modal(), 12);
-    assert_eq!(app.get_lookup_hash().as_str(), HASH);
+    let proceed = |request| app.invoke_continue_lookup(request, uri.as_str().into());
+    app.set_modal(1);
+    app.set_magnet(uri.as_str().into());
     capture(app, "add-shardis-public-lookup")?;
     assert!(rx.try_recv().is_err());
-    click(app, 495., 441.);
+    let (first, _) = submit(rx);
+    app.invoke_cancel();
     assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+    proceed(first);
     assert_eq!(app.get_modal(), 0);
     assert!(app.get_magnet().is_empty());
-    assert!(app.get_lookup_hash().is_empty());
+    assert!(rx.try_recv().is_err());
 
     let (second, lookup) = submit(rx);
-    offer(first);
-    assert_eq!(app.get_modal(), 2);
-    offer(second);
-    assert_eq!(app.get_modal(), 12);
+    proceed(first);
+    assert!(rx.try_recv().is_err());
     let changed = format!("{uri}&dn=other");
     app.set_magnet(changed.as_str().into());
-    slint::platform::update_timers_and_animations();
+    proceed(second);
     assert_eq!(app.get_modal(), 1);
-    assert!(app.get_lookup_hash().is_empty());
     assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
     let mut pending = Some((second, lookup));
     assert!(service::take_lookup(&mut pending, second, &changed).is_err());
     assert!(service::take_lookup(&mut pending, second, &uri)?.is_none());
 
-    // A changed URI also invalidates a delayed prompt, before it is shown.
-    let (delayed, _) = submit(rx);
-    app.set_magnet(changed.as_str().into());
-    offer(delayed);
-    assert_eq!(app.get_modal(), 1);
-    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
-
+    // No second click. DHT is still bound to this request and consumed once.
     let (current, lookup) = submit(rx);
-    offer(current);
-    click(app, 650., 441.);
+    proceed(current);
     assert_eq!(app.get_modal(), 2);
-    assert!(app.get_lookup_hash().is_empty());
-    let Ok(Command::AllowLookup(request, link)) = rx.try_recv() else {
-        panic!("missing explicit lookup approval");
+    let Ok(Command::ContinueLookup(request, link)) = rx.try_recv() else {
+        panic!("one click should start the public lookup");
     };
     assert_eq!(request, current);
     assert_eq!(link, uri);
@@ -921,7 +910,6 @@ fn magnet_without_sources(
     assert!(service::take_lookup(&mut pending, first, &link)?.is_none());
     assert!(service::take_lookup(&mut pending, request, &link)?.is_some());
     assert!(service::take_lookup(&mut pending, request, &link)?.is_none());
-    app.invoke_action("allow-lookup".into());
     assert!(rx.try_recv().is_err());
     app.invoke_cancel();
     assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));

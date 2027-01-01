@@ -4,7 +4,8 @@ use rusqlite::{Connection, params};
 
 use super::*;
 
-const SINGLE: &[u8] = b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890ee";
+const SINGLE: &[u8] =
+    b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890ee";
 const MULTI: &[u8] = b"d4:infod5:filesld6:lengthi1e4:pathl1:aeed6:lengthi1e4:pathl1:beee\
     4:name4:root12:piece lengthi16384e6:pieces20:12345678901234567890ee";
 
@@ -41,7 +42,11 @@ fn classic_resume(key: &str, path: Vec<u8>, priority: u8) -> Result<Vec<u8>> {
         ("started", b"i0e".to_vec()),
         ("downloaded", b"i999999e".to_vec()),
     ]);
-    Ok(dict(&[(".fileguard", blob(b"ignored")), ("rec", b"i4e".to_vec()), (key, entry)]))
+    Ok(dict(&[
+        (".fileguard", blob(b"ignored")),
+        ("rec", b"i4e".to_vec()),
+        (key, entry),
+    ]))
 }
 
 #[test]
@@ -55,7 +60,12 @@ fn classic_external_folder_renamed_source_and_stopped_job() -> Result<()> {
     fs::write(&torrent, SINGLE)?;
     for client in [Client::Utorrent, Client::Bittorrent] {
         assert!(scan(client, profile.path())?[0].issue.is_some());
-        let rows = scan_with_torrents(client, profile.path(), Some(external.path()), &AtomicBool::new(false))?;
+        let rows = scan_with_torrents(
+            client,
+            profile.path(),
+            Some(external.path()),
+            &AtomicBool::new(false),
+        )?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].issue, None);
         assert_eq!(rows[0].source, source);
@@ -139,7 +149,10 @@ fn backup(root: &Path, metadata: &[u8], extra: &[(&str, Vec<u8>)]) -> Result<Can
     let hash = TorrentFile::parse(metadata)?.hash;
     let id = data_encoding::HEXLOWER.encode(&hash);
     fs::write(backup.join(format!("{id}.torrent")), metadata)?;
-    fs::write(backup.join(format!("{id}.fastresume")), resume(root, &hash, extra))?;
+    fs::write(
+        backup.join(format!("{id}.fastresume")),
+        resume(root, &hash, extra),
+    )?;
     let mut rows = scan(Client::Qbittorrent, root)?;
     assert_eq!(rows.len(), 1);
     Ok(rows.remove(0))
@@ -149,7 +162,11 @@ fn backup(root: &Path, metadata: &[u8], extra: &[(&str, Vec<u8>)]) -> Result<Can
 fn fastresume_honors_mapping_layout_and_selection() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let root = profile.path();
-    let row = backup(root, MULTI, &[("mapped_files", b"l5:new/a5:new/be".to_vec())])?;
+    let row = backup(
+        root,
+        MULTI,
+        &[("mapped_files", b"l5:new/a5:new/be".to_vec())],
+    )?;
     assert_eq!(row.issue, None);
     assert_eq!(row.source, root.join("new"));
     assert!(row.paused);
@@ -179,9 +196,15 @@ fn fastresume_requires_id_resume_and_torrent_to_agree() -> Result<()> {
     let backup = root.join("BT_backup");
     let metadata = backup.join(format!("{id}.torrent"));
     fs::write(&metadata, MULTI)?;
-    assert_eq!(scan(Client::Qbittorrent, &backup)?[0].issue.as_deref(), Some(HASH));
+    assert_eq!(
+        scan(Client::Qbittorrent, &backup)?[0].issue.as_deref(),
+        Some(HASH)
+    );
     fs::remove_file(metadata)?;
-    assert_eq!(scan(Client::Qbittorrent, &backup)?[0].issue.as_deref(), Some(MAGNET));
+    assert_eq!(
+        scan(Client::Qbittorrent, &backup)?[0].issue.as_deref(),
+        Some(MAGNET)
+    );
     Ok(())
 }
 
@@ -227,7 +250,11 @@ fn database(root: &Path, version: i64) -> Result<()> {
     let hash = TorrentFile::parse(SINGLE)?.hash;
     db.execute(
         "INSERT INTO torrents VALUES (?1, ?2, ?3, 0, 'Original', NULL, NULL)",
-        params![data_encoding::HEXLOWER.encode(&hash), SINGLE, resume(root, &hash, &[])],
+        params![
+            data_encoding::HEXLOWER.encode(&hash),
+            SINGLE,
+            resume(root, &hash, &[])
+        ],
     )?;
     Ok(())
 }

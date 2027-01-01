@@ -270,6 +270,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         invalidated_sources: 0,
         error: false,
         missed: 1,
+        missed_rechecks: 0,
         process: process::read(),
         download_limit_kib_s: None,
         upload_limit_bytes_per_s: Some(125000),
@@ -511,7 +512,9 @@ async fn restart_links_decisions_once_without_exporting_identifiers() -> Result<
     let mut engine = Engine::open(queue, tmp.path()).await?;
     let kind = engine.running_engine();
     let key = "SECRET-test-queue-key";
-    engine.queue.apply(0, Input::Add(Torrent::new(key, "SECRET-site")))?;
+    engine
+        .queue
+        .apply(0, Input::Add(Torrent::new(key, "SECRET-site")))?;
     assert!(Recorder::resume(&folder, kind).await?.is_none());
     let (mut before, first) = Recorder::start(folder.clone(), kind).await?;
     before.enable_checks(&folder, true)?;
@@ -538,6 +541,7 @@ async fn restart_links_decisions_once_without_exporting_identifiers() -> Result<
     assert!(ok["task"].is_u64());
     assert!(Recorder::resume(&folder, kind).await?.is_none());
     restart::arm(&folder)?;
+    Recorder::disarm(&folder)?;
     Recorder::disarm(&folder)?;
     assert!(Recorder::resume(&folder, kind).await?.is_none());
     Ok(())

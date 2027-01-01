@@ -66,7 +66,10 @@ mod tests {
         assert!(!app.get_error_message().is_empty());
         assert_eq!(app.get_modal(), 0);
         assert!(app.get_magnet().is_empty());
-        let uri = format!("MAGNET:?xt=urn:btih:{}&dn=A%20B&tr=example", "ab".repeat(20));
+        let uri = format!(
+            "MAGNET:?xt=urn:btih:{}&dn=A%20B&tr=example",
+            "ab".repeat(20)
+        );
         open(&app, Ok(format!(" {uri}\r\n")));
         assert_eq!(app.get_magnet().as_str(), uri);
         assert!(app.get_error_message().is_empty());

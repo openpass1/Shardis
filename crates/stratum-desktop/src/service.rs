@@ -44,8 +44,13 @@ pub enum Command {
     Inspect(Source, i32),
     OriginalContext(std::sync::mpsc::Sender<Result<OriginalContext>>),
     SeedOriginal(Box<CheckedOriginal>, std::sync::mpsc::Sender<Result<()>>),
-    ImportOriginal(Box<CheckedOriginal>, bool, bool, std::sync::mpsc::Sender<Result<()>>),
-    AllowLookup(i32, String),
+    ImportOriginal(
+        Box<CheckedOriginal>,
+        bool,
+        bool,
+        std::sync::mpsc::Sender<Result<()>>,
+    ),
+    ContinueLookup(i32, String),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
     EditFiles(String),
@@ -115,8 +120,8 @@ struct Worker {
     closing_logs: JoinSet<Result<End>>,
 }
 
-// A delayed click must not consume a newer prompt. A changed link for the
-// current request invalidates that prompt even if the old URL is restored.
+// A delayed callback must not consume a newer search. Only one public
+// lookup may follow an explicit submission of this exact magnet.
 pub(super) fn take_lookup(
     pending: &mut Option<(i32, PublicLookup)>,
     request: i32,
@@ -148,10 +153,13 @@ impl Worker {
     }
 
     fn stop_recording(&mut self, exiting: bool) {
-        if self.before_restart && !exiting
+        if self.before_restart
+            && !exiting
             && let Err(e) = Recorder::disarm(&self.log_dir)
         {
+            self.monitor_status("Не удалось отменить запись следующего запуска. Повторите остановку.");
             error(&self.ui, e.into());
+            return;
         }
         self.before_restart = false;
         self.after_restart = false;
@@ -207,14 +215,10 @@ impl Worker {
         });
     }
 
-    fn offer_lookup(&mut self, request: i32, uri: String, lookup: PublicLookup, retry: bool) {
-        let hash = lookup.hash().to_owned();
+    fn continue_lookup(&mut self, request: i32, uri: String, lookup: PublicLookup) {
         self.lookup = Some((request, lookup));
         let _ = self.ui.upgrade_in_event_loop(move |app| {
-            if app.get_preview_request() == request && app.get_modal() == 2 {
-                app.set_lookup_retry(retry);
-                app.invoke_offer_lookup(request, uri.into(), hash.into());
-            }
+            app.invoke_continue_lookup(request, uri.into());
         });
     }
 
@@ -223,7 +227,7 @@ impl Worker {
         if let Some(recorder) = &mut self.recorder {
             recorder.end_lookup(&self.engine, "magnet_cancelled", false);
             if self.lookup.is_some() {
-                recorder.record(&self.engine, "magnet_declined", Duration::ZERO, false, None);
+                recorder.record(&self.engine, "magnet_cancelled", Duration::ZERO, false, None);
             }
         }
         self.lookup = None;
@@ -309,9 +313,9 @@ impl Worker {
             Err(e) => {
                 if let Some((uri, lookup)) = self.engine.retry_lookup(&e) {
                     if let Some(recorder) = &mut self.recorder {
-                        recorder.end_lookup(&self.engine, "magnet_retry_prompt", true);
+                        recorder.end_lookup(&self.engine, "magnet_fallback", true);
                     }
-                    self.offer_lookup(request, uri, lookup, true);
+                    self.continue_lookup(request, uri, lookup);
                     return;
                 }
                 if let Some(recorder) = &mut self.recorder {
@@ -492,16 +496,7 @@ impl Worker {
                 let check = self.engine.public_lookup(&source);
                 match (source, check) {
                     (Source::Magnet(uri), Ok(Some(lookup))) => {
-                        if let Some(recorder) = &mut self.recorder {
-                            recorder.record(
-                                &self.engine,
-                                "magnet_prompt",
-                                Duration::ZERO,
-                                false,
-                                None,
-                            );
-                        }
-                        self.offer_lookup(request, uri, lookup, false);
+                        self.continue_lookup(request, uri, lookup);
                     }
                     (source, Ok(None)) => {
                         let magnet = matches!(source, Source::Magnet(_));
@@ -528,7 +523,7 @@ impl Worker {
                     }
                 }
             }
-            Command::AllowLookup(request, uri) => {
+            Command::ContinueLookup(request, uri) => {
                 let consent = take_lookup(&mut self.lookup, request, &uri);
                 match consent {
                     Ok(Some(lookup)) => {
@@ -702,7 +697,6 @@ impl Worker {
         if close {
             self.lookup = None;
             let _ = self.ui.upgrade_in_event_loop(move |app| {
-                app.invoke_clear_lookup();
                 // End the live preview and publish the saved colors in a single frame.
                 if let Some(prefs) = saved_prefs {
                     app.set_prefs(prefs);
@@ -813,7 +807,7 @@ impl Worker {
                         let key = &entry.torrent().key;
                         self.engine.checking(key)
                             || entry.run_id().is_some_and(|id| {
-                                self.engine.needs_recheck(key)
+                                self.engine.entry_needs_recheck(entry)
                                     || self.engine.snapshot(id).is_some_and(|s| {
                                         s.phase == shardis::engine::Phase::Checking
                                     })
@@ -906,7 +900,18 @@ pub async fn start(
     } else {
         worker.engine.shutdown_after_error().await
     };
-    shardis::recheck::event("", "shutdown", if saved.is_ok() { "queue_saved" } else { "save_failed" }, None, 0, None);
+    shardis::recheck::event(
+        "",
+        "shutdown",
+        if saved.is_ok() {
+            "queue_saved"
+        } else {
+            "save_failed"
+        },
+        None,
+        0,
+        None,
+    );
     worker.stop_recording(true);
     // Saving a diagnostic file must never delay stopping transfers or saving the queue.
     while let Some(log) = worker.closing_logs.join_next().await {

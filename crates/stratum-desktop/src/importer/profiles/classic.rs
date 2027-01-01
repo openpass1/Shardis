@@ -8,8 +8,8 @@ use shardis_engine::{
 };
 
 use super::{
-    Candidate, INVALID, LIMIT, MAGNET, MAX_JOBS, PARTIAL, RENAMED, SELECTED, Snapshot, UNSAFE, list,
-    local, string, unfinished,
+    Candidate, INVALID, LIMIT, MAGNET, MAX_JOBS, PARTIAL, RENAMED, SELECTED, Snapshot, UNSAFE,
+    list, local, string, unfinished,
 };
 
 const EXTERNAL: &str = "Выберите дополнительную папку с файлами .torrent";
@@ -20,7 +20,8 @@ pub(super) fn scan(
     torrents: Option<&Path>,
 ) -> Result<Vec<Candidate>> {
     let bytes = snapshot.read(&profile.join("resume.dat"), 32 * 1024 * 1024)?;
-    let Value::Dict(records) = parse_resume(&bytes).context("Не удалось прочитать resume.dat")? else {
+    let Value::Dict(records) = parse_resume(&bytes).context("Не удалось прочитать resume.dat")?
+    else {
         unreachable!();
     };
     let mut result = Vec::new();
@@ -34,16 +35,25 @@ pub(super) fn scan(
             item.paused = !matches!(resume.get(b"started").and_then(Value::int), Some(1 | 2));
             let key = string(key, true)?;
             ensure!(!key.to_ascii_lowercase().starts_with("magnet:"), MAGNET);
-            let path = resume.get(b"path").and_then(Value::bytes).context(INVALID)?;
+            let path = resume
+                .get(b"path")
+                .and_then(Value::bytes)
+                .context(INVALID)?;
             item.set_source(PathBuf::from(string(path, true)?))?;
-            let hash = resume.get(b"info").and_then(Value::bytes).context(INVALID)?;
+            let hash = resume
+                .get(b"info")
+                .and_then(Value::bytes)
+                .context(INVALID)?;
             ensure!(hash.len() == 20, INVALID);
             let metadata = find_torrent(snapshot, profile, torrents, Path::new(&key))?;
             item.metadata = snapshot.read(&metadata, TorrentFile::MAX_BYTES)?;
             let info = item.validate(hash)?;
             if let Some(priority) = resume.get(b"prio") {
                 let bytes = priority.bytes().context(INVALID)?;
-                ensure!(bytes.is_empty() || bytes.len() == info.files().len(), INVALID);
+                ensure!(
+                    bytes.is_empty() || bytes.len() == info.files().len(),
+                    INVALID
+                );
                 for (file, priority) in info.files().iter().zip(bytes) {
                     ensure!(file.padding || (1..=15).contains(priority), SELECTED);
                 }

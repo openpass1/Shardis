@@ -24,8 +24,24 @@ pub(super) fn arm(folder: &Path) -> io::Result<[u8; 32]> {
     temp.write_all(MAGIC)?;
     temp.write_all(&salt)?;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(folder.join(MARKER)).map_err(|e| e.error)?;
+    temp.persist_noclobber(folder.join(MARKER))
+        .map_err(|e| e.error)?;
     Ok(salt)
+}
+
+pub(super) fn disarm(folder: &Path) -> io::Result<()> {
+    match folder.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) if !ordinary_path(folder, true) => {
+            return Err(io::Error::other("Папка журналов недоступна"));
+        }
+        Ok(_) => (),
+    }
+    match std::fs::remove_file(folder.join(MARKER)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub(super) fn consume(folder: &Path) -> io::Result<Option<[u8; 32]>> {

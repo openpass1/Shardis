@@ -488,7 +488,7 @@ impl Engine {
             .peers()
     }
 
-    async fn start(&mut self, t: &Torrent, repair: Option<u32>) -> Result<Active> {
+    async fn start(&mut self, t: &Torrent, repair: Option<u32>, seed: bool) -> Result<Active> {
         // Consume before opening or changing any file. Failed launches and
         // alternate repair scopes must never leave an old map for a retry.
         let checkpoint = self
@@ -537,9 +537,9 @@ impl Engine {
         }
         let (handle, handles) = self
             .backend
-            .start(t, &meta, bytes, &peers, checkpoint)
+            .start(t, &meta, bytes, &peers, checkpoint, seed.then(|| self.integrity.protected.contains(&t.key)))
             .await?;
-        if self.integrity.protected.contains(&t.key) && let Running::Shardis(task) = &handle {
+        if seed && let Running::Shardis(task) = &handle {
             task.protect_seed()?;
         }
         if let Running::Shardis(task) = &handle
@@ -659,8 +659,13 @@ impl Engine {
             },
         };
         let lost_seed_proof = changed.is_some() && entry.is_some_and(|e| e.complete() && e.torrent().original.is_none());
-        if let Some(entry) = entry {
-            self.integrity.protected.remove(&entry.torrent().key);
+        if let Some(entry) = entry
+            && self.integrity.protected.remove(&entry.torrent().key)
+            && let Some(Failure::Transfer(reason)) = &last.failure
+        {
+            // An unreadable seed was never confirmed, even if shutdown
+            // preempted the scheduler before it observed the failure.
+            last.failure = Some(Failure::Invalidated(reason.clone()));
         }
         let invalidated = self.active.remove(&run).and_then(|a| a.invalidated);
         // The upload worker can report a source failure before the final
@@ -701,10 +706,14 @@ impl Engine {
 
     async fn end_run(&mut self, run: RunId, failure: Option<String>) -> Result<()> {
         self.release_event(run, if failure.is_some() { "failure" } else { "stop" });
+        let checking_seed = self.queue.entries().iter().any(|entry| {
+            entry.run_id() == Some(run) && self.integrity.protected.contains(&entry.torrent().key)
+        });
         let last = self.release(run, failure.is_none()).await?;
-        let report = match last.failure {
-            Some(Failure::Invalidated(reason)) => self.released_error(run, reason, last.lost_seed_proof),
-            _ => terminal(last.verified, failure),
+        let report = match (last.failure, failure) {
+            (Some(Failure::Invalidated(reason)), _) => self.released_error(run, reason, last.lost_seed_proof),
+            (_, Some(reason)) if checking_seed => Report::Invalidated(reason),
+            (_, failure) => terminal(last.verified, failure),
         };
         self.pending.push_back(Input::Report(run, report));
         Ok(())
@@ -730,6 +739,31 @@ impl Engine {
         }
         self.drain().await?;
         self.integrity.before_command(&input).await?;
+        // A cancelled batch must not erase the only marker of a legacy failure.
+        if let Input::Stop(key) = &input
+            && self
+                .queue
+                .entries()
+                .iter()
+                .any(|e| e.torrent().key == *key && Self::legacy_error(e))
+        {
+            return Ok(());
+        }
+        if let Input::Resume(key) | Input::SetForced { key, enabled: true } = &input
+            && self.check_legacy_request(key)? {
+            return Ok(());
+        }
+        // Only this explicit Resume may repair a previously stopped,
+        // known-complete download. A restart, retry or unrelated command
+        // never confers consent to write over an incomplete seed.
+        let resume = if let Input::Resume(key) = &input
+            && self.queue.entries().iter().any(|e| e.torrent().key == *key
+                && e.status() == Status::Stopped && e.complete() && !e.needs_verification())
+        {
+            Some(key.clone())
+        } else {
+            None
+        };
         let changed_folder = matches!(&input, Input::Configure(s)
             if s.default_directory != self.queue.settings().default_directory)
             || matches!(&input, Input::AddAt { .. });
@@ -805,7 +839,7 @@ impl Engine {
             }
             files::forget(&self.cache, &t, meta.as_deref());
         }
-        self.effects(effects).await?;
+        self.effects_with_resume(effects, resume.as_deref()).await?;
         self.drain().await
     }
 
@@ -833,6 +867,10 @@ impl Engine {
     }
 
     async fn effects(&mut self, effects: Vec<Effect>) -> Result<()> {
+        self.effects_with_resume(effects, None).await
+    }
+
+    async fn effects_with_resume(&mut self, effects: Vec<Effect>, resume: Option<&str>) -> Result<()> {
         for effect in effects {
             match effect {
                 Effect::Start {
@@ -851,14 +889,13 @@ impl Engine {
                         .iter()
                         .find(|e| e.run_id() == Some(run))
                         .and_then(|e| e.repair_file());
-                    if self.queue.entries().iter().any(|e| e.run_id() == Some(run) && e.needs_verification()) {
+                    let seed = transfer == Transfer::Seed && torrent.original.is_none();
+                    if seed && resume != Some(torrent.key.as_str()) {
                         self.integrity.protected.insert(torrent.key.clone());
-                    }
-                    if self.integrity.protected.contains(&torrent.key) {
                         crate::recheck::event(&torrent.key, "check", "automatic", None, 0, None);
                     }
                     let start = self.measuring.as_ref().map(|_| Instant::now());
-                    let result = self.start(&torrent, repair).await;
+                    let result = self.start(&torrent, repair, seed).await;
                     if let (Some(t), Some(start)) = (&mut self.measuring, start) {
                         t.start_transfer += start.elapsed().as_micros();
                     }
@@ -877,7 +914,6 @@ impl Engine {
                             crate::recheck::event(&torrent.key, "start", "access_or_metadata", None, 0, None);
                             self.record(format!("{name} · {e:#}"));
                             let failure = if transfer == Transfer::Seed
-                                && matches!(self.backend, Backend::Shardis(_))
                             {
                                 // A saved seed that no longer opens cannot
                                 // certify completion of its current files.
@@ -1006,7 +1042,6 @@ impl Engine {
             }
             if protected && stats.phase != Phase::Checking {
                 let key = &entry.torrent().key;
-                self.integrity.protected.remove(key);
                 if !stats.finished {
                     crate::recheck::event(key, "check_end", "repair_required", None, 0, None);
                     let _ = self.release(run, false).await?;
@@ -1014,9 +1049,11 @@ impl Engine {
                     self.drain().await?;
                     continue;
                 }
+                self.integrity.protected.remove(key);
                 crate::recheck::event(key, "check_end", "verified", None, 0, None);
             }
             let already_complete = entry.complete();
+            let rechecking = entry.needs_verification();
             if stats.uploaded_bytes > prior_upload {
                 self.queue.note_uploaded(run, stats.uploaded_bytes);
             }
@@ -1028,7 +1065,7 @@ impl Engine {
                 Phase::Ready
                     if stats.finished
                         && !already_complete
-                        && !entry.needs_verification()
+                        && !rechecking
                         && !self.queue.settings().seed_after_completion =>
                 {
                     Report::Completed { downloaded }
@@ -1649,11 +1686,12 @@ mod tests {
         loop {
             engine.tick().await?;
             let e = &engine.queue.entries()[0];
-            if let Status::Failed(reason) = e.status() {
-                anyhow::bail!("reverse handoff failed: {reason}");
-            }
-            if e.status() == Status::Downloading && !e.complete() {
+            assert_ne!(e.status(), Status::Downloading);
+            if matches!(e.status(), Status::Failed(_)) {
+                assert!(!e.complete());
                 assert_eq!(e.downloaded(), 32768);
+                assert_eq!(e.last_known_downloaded(), Some(bytes.len() as u64));
+                assert!(engine.active.is_empty());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(40)).await;

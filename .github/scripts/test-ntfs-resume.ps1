@@ -63,7 +63,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or $listed -notcontains "${required}: test") {
         throw 'Missing the positive NTFS resume test'
     }
-    & $tests[0].executable --nocapture --test-threads=1 fast_resume:: native::proof::
+    & $tests[0].executable --nocapture --test-threads=1 fast_resume:: native::proof:: changed_seed_rechecks_locally legacy_batch_checks_only_eligible
     if ($LASTEXITCODE -ne 0) { throw 'Verified pieces were not safely reused on NTFS' }
 } finally {
     $env:TEMP = $originalTemp

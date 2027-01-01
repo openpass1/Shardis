@@ -434,7 +434,8 @@ impl Entry {
     }
 
     pub fn needs_verification(&self) -> bool {
-        self.job.rechecking && !matches!(&self.job.intent, Intent::Failed(reason) if reason != RECHECK_PENDING)
+        self.job.rechecking
+            && !matches!(&self.job.intent, Intent::Failed(reason) if reason != RECHECK_PENDING)
     }
 
     pub fn repair_file(&self) -> Option<u32> {

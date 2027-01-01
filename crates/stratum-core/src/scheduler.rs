@@ -359,8 +359,12 @@ impl State {
                         entry.finish_run();
                     }
                     Report::Invalidated(reason) => {
-                        if !original && entry.job.repair_file.is_none() && entry.job.downloaded > 0 {
-                            entry.job.last_known_downloaded.get_or_insert(entry.job.downloaded);
+                        if !original && entry.job.repair_file.is_none() && entry.job.downloaded > 0
+                        {
+                            entry
+                                .job
+                                .last_known_downloaded
+                                .get_or_insert(entry.job.downloaded);
                         }
                         entry.job.complete = false;
                         *entry.job.transfer_counter() = 0;
@@ -406,8 +410,11 @@ impl State {
             }
             Input::Tick => {
                 for entry in &mut self.entries {
-                    if !entry.is_original() && entry.job.rechecking && entry.run.is_none()
-                        && matches!(&entry.job.intent, Intent::Failed(s) if s == crate::RECHECK_PENDING) {
+                    if !entry.is_original()
+                        && entry.job.rechecking
+                        && entry.run.is_none()
+                        && matches!(&entry.job.intent, Intent::Failed(s) if s == crate::RECHECK_PENDING)
+                    {
                         entry.job.intent = Intent::Enabled;
                     }
                 }
@@ -486,7 +493,9 @@ impl State {
             // transitions that leave a worker draining or switch to seeding.
             entry.forced &= entry.job.intent == Intent::Enabled && !entry.job.complete;
             let wanted = match entry.job.intent {
-                Intent::Enabled if original || entry.job.complete || entry.job.rechecking => Some(Transfer::Seed),
+                Intent::Enabled if original || entry.job.complete || entry.job.rechecking => {
+                    Some(Transfer::Seed)
+                }
                 Intent::Enabled if entry.forced => Some(Transfer::Download),
                 Intent::Enabled if remaining > 0 => {
                     remaining -= 1;

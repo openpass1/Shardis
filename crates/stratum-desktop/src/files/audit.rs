@@ -23,6 +23,7 @@ pub struct Audit {
     pub verified: u64,
     pub bytes_read: u64,
     pub mismatched_pieces: u64,
+    pub(crate) current_file: Option<u32>,
     pub(crate) resume: Option<([u8; 32], Vec<bool>, FileProof)>,
 }
 
@@ -73,7 +74,9 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
         Ok(()) if !result.mismatched.is_empty() => "size_or_short_read",
         Ok(()) => "verified",
     };
-    let id = result.mismatched.first().or_else(|| result.missing.first()).copied();
+    let id = if outcome.is_err() { result.current_file } else {
+        result.mismatched.first().or_else(|| result.missing.first()).copied()
+    };
     crate::recheck::event(&t.key, "audit_result", reason, id, result.bytes_read, Some(result.mismatched_pieces));
     outcome?;
     Ok(result)
@@ -111,6 +114,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
     for (i, f) in info.iter_file_details_ext().enumerate() {
         check_cancel()?;
         let id = i as u32;
+        result.current_file = Some(id);
         let padding = f.details.attrs().padding;
         let chosen = !padding && selected(&t.files, id);
         let path = if padding {
@@ -246,6 +250,7 @@ fn verify_v2(
         if !chosen {
             continue;
         }
+        result.current_file = Some(file.id);
         let path = root.join(&file.name);
         let Some(expected) = inspect_file(&path)? else {
             result.missing.insert(file.id);

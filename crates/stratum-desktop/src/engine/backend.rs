@@ -204,6 +204,7 @@ impl Backend {
         bytes: Vec<u8>,
         peers: &[SocketAddr],
         checkpoint: Option<Vec<u8>>,
+        read_only_seed: Option<bool>,
     ) -> Result<(Running, Handles)> {
         self.check_format(meta)?;
         if t.original.is_some() && !matches!(self, Self::Shardis(_)) {
@@ -218,11 +219,17 @@ impl Backend {
             }
             Self::Libtorrent(session) => {
                 let (storage, handles) = files::before_native_start(t, meta)?;
+                if let Some(read_only) = read_only_seed {
+                    handles.guard_seed(read_only)?;
+                }
                 let handle = session.add(&bytes, &t.files, peers, storage)?;
                 Ok((Running::Libtorrent(handle), handles))
             }
             Self::Rqbit(session) => {
                 let (storage, handles) = files::before_start(t, meta)?;
+                if let Some(read_only) = read_only_seed {
+                    handles.guard_seed(read_only)?;
+                }
                 let options = AddTorrentOptions {
                     // The queue authorizes network activity after local verification.
                     paused: true,

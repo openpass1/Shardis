@@ -214,7 +214,9 @@ fn expired_revision_revokes_only_its_file_and_never_grants_write_consent() -> Re
     let source = start()?;
     source.write(0, 0, b"ok")?;
     source.write(1, 0, b"data")?;
-    let Some(mut proof) = seal(&source) else { return Ok(()) };
+    let Some(mut proof) = seal(&source) else {
+        return Ok(());
+    };
     proof.entries[0].backing.as_mut().unwrap().1.journal ^= 1;
     let target = start()?;
     let confirmed = target.confirm(&proof, true)?;
@@ -224,7 +226,13 @@ fn expired_revision_revokes_only_its_file_and_never_grants_write_consent() -> Re
     let first = home.path().join("first.dat");
     edit_preserving_time(&first)?;
     let target = start()?;
-    assert_eq!(target.confirm(&proof, true)?.into_iter().collect::<Vec<_>>(), [1]);
+    assert_eq!(
+        target
+            .confirm(&proof, true)?
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [1]
+    );
     target.close();
     fs::rename(&first, home.path().join("moved"))?;
     fs::write(&first, b"ok")?;

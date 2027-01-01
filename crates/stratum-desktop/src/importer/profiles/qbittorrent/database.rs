@@ -25,27 +25,38 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ).context(DATABASE)?;
+    )
+    .context(DATABASE)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")
         .context(DATABASE)?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 12 * 1024 * 1024).context(DATABASE)?;
-    let tables: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE name IN ('meta','torrents')
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 12 * 1024 * 1024)
+        .context(DATABASE)?;
+    let tables: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('meta','torrents')
          AND type='table' AND upper(sql) LIKE 'CREATE TABLE %'",
-        [],
-        |row| row.get(0),
-    ).context(DATABASE)?;
+            [],
+            |row| row.get(0),
+        )
+        .context(DATABASE)?;
     ensure!(tables == 2, DATABASE);
-    let version: i64 = db.query_row(
-        "SELECT value FROM meta WHERE name = 'version'", [], |row| row.get(0)
-    ).context(DATABASE)?;
+    let version: i64 = db
+        .query_row("SELECT value FROM meta WHERE name = 'version'", [], |row| {
+            row.get(0)
+        })
+        .context(DATABASE)?;
     // v2 (qBittorrent 4.4.5) through v11 keep all selected columns.
     // v1 predates download_path. Never upgrade or guess an unknown schema.
-    ensure!((2..=11).contains(&version), "Неподдерживаемая версия базы qBittorrent");
-    let mut statement = db.prepare(
-        "SELECT torrent_id, metadata, libtorrent_resume_data, stopped,
-                content_layout, target_save_path, download_path FROM torrents"
-    ).context(DATABASE)?;
+    ensure!(
+        (2..=11).contains(&version),
+        "Неподдерживаемая версия базы qBittorrent"
+    );
+    let mut statement = db
+        .prepare(
+            "SELECT torrent_id, metadata, libtorrent_resume_data, stopped,
+                content_layout, target_save_path, download_path FROM torrents",
+        )
+        .context(DATABASE)?;
     let mut rows = statement.query([]).context(DATABASE)?;
     let mut results = Vec::new();
     while let Some(row) = rows.next().context(DATABASE)? {
@@ -57,13 +68,21 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
 }
 
 fn load(item: &mut Candidate, row: &Row<'_>) -> Result<()> {
-    let id = row.get_ref(0).context(INVALID)?.as_bytes().map_err(|_| anyhow!(INVALID))?;
+    let id = row
+        .get_ref(0)
+        .context(INVALID)?
+        .as_bytes()
+        .map_err(|_| anyhow!(INVALID))?;
     item.metadata = match row.get_ref(1).context(INVALID)? {
         ValueRef::Blob(bytes) if !bytes.is_empty() => bytes.to_vec(),
         ValueRef::Null | ValueRef::Blob(_) => anyhow::bail!(MAGNET),
         _ => anyhow::bail!(INVALID),
     };
-    let resume = row.get_ref(2).context(INVALID)?.as_blob().map_err(|_| anyhow!(INVALID))?;
+    let resume = row
+        .get_ref(2)
+        .context(INVALID)?
+        .as_blob()
+        .map_err(|_| anyhow!(INVALID))?;
     let stopped: i64 = row.get(3).context(INVALID)?;
     ensure!(matches!(stopped, 0 | 1), INVALID);
     let layout: String = row.get(4).context(INVALID)?;

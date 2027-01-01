@@ -287,10 +287,10 @@ async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() ->
     engine.shutdown().await?;
     drop(engine);
     let mut engine = open(home)?;
-    assert!(engine.needs_recheck(&job.key));
+    assert!(engine.entry_needs_recheck(&engine.queue.entries()[0]));
     assert_eq!(engine.queue.entries()[0].last_known_downloaded(), Some(job.data.len() as u64));
     assert_restored(offline_ready(&mut engine).await?, 1);
-    assert!(!engine.needs_recheck(&job.key));
+    assert!(!engine.entry_needs_recheck(&engine.queue.entries()[0]));
     assert_eq!(fs::read(&job.path)?, job.data[..BLOCK]);
     engine.shutdown().await?;
     drop(engine);
@@ -361,5 +361,23 @@ async fn legacy_batch_checks_only_eligible_failures_and_leaves_the_result_paused
     assert!(engine.active.is_empty());
     engine.apply(Input::Resume(job.key)).await?;
     assert_restored(offline_ready(&mut engine).await?, 2);
+    engine.shutdown().await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_resume_never_discards_a_new_trailing_range() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut engine, job) = offline_pair(dir.path()).await?;
+    engine.apply(Input::Stop(job.key.clone())).await?;
+    let mut extended = job.data[..BLOCK].to_vec();
+    extended.extend_from_slice(b"keep");
+    fs::write(&job.path, &extended)?;
+    engine.apply(Input::Resume(job.key.clone())).await?;
+    let entry = &engine.queue.entries()[0];
+    assert!(matches!(entry.status(), Status::Failed(_)));
+    assert_eq!(entry.last_known_downloaded(), Some(job.data.len() as u64));
+    assert!(!entry.complete());
+    assert!(engine.active.is_empty());
+    assert_eq!(fs::read(&job.path)?, extended);
+    assert!(engine.apply(Input::Resume(job.key)).await.is_err());
     engine.shutdown().await
 }

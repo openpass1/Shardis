@@ -17,10 +17,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use shardis::{engine::{CheckedOriginal, OriginalContext}, metainfo::Preview};
+use shardis::{
+    engine::{CheckedOriginal, OriginalContext},
+    metainfo::Preview,
+};
 use slint::{ComponentHandle, Timer};
 
-use crate::{App, ImportRow, service::{Command, Sender}, view};
+use crate::{
+    App, ImportRow,
+    service::{Command, Sender},
+    view,
+};
 use profiles::{Candidate, Client};
 
 const MODAL: i32 = 16;
@@ -68,17 +75,34 @@ impl Row {
     }
 
     fn size(&self) -> u64 {
-        self.preview.as_ref().map_or(0, |p| p.meta.selected_size(&[]))
+        self.preview
+            .as_ref()
+            .map_or(0, |p| p.meta.selected_size(&[]))
     }
 
     fn display(&self) -> ImportRow {
         let mut detail = self.message.clone();
         let size = if let Some(p) = &self.preview {
             if detail.is_empty() {
-                let state = if self.paused { "На паузе" } else { "Активна" };
-                let kind = if p.meta.private { "Приватная" } else { "Публичная" };
-                let verified = if self.checked.is_some() { "Проверено" } else { "Ожидает проверки" };
-                detail = format!("{verified}  ·  {state}  ·  {kind}  ·  файлов {}", p.meta.files.len());
+                let state = if self.paused {
+                    "На паузе"
+                } else {
+                    "Активна"
+                };
+                let kind = if p.meta.private {
+                    "Приватная"
+                } else {
+                    "Публичная"
+                };
+                let verified = if self.checked.is_some() {
+                    "Проверено"
+                } else {
+                    "Ожидает проверки"
+                };
+                detail = format!(
+                    "{verified}  ·  {state}  ·  {kind}  ·  файлов {}",
+                    p.meta.files.len()
+                );
             }
             view::bytes(self.size())
         } else {
@@ -116,13 +140,17 @@ impl Progress {
 
 fn context(tx: &Sender) -> Result<OriginalContext> {
     let (reply, result) = mpsc::channel();
-    tx.send(Command::OriginalContext(reply)).map_err(|_| anyhow::anyhow!(OFFLINE))?;
+    tx.send(Command::OriginalContext(reply))
+        .map_err(|_| anyhow::anyhow!(OFFLINE))?;
     result.recv().context(OFFLINE)?
 }
 
 fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
     let context = context(tx)?;
-    let total = rows.iter().filter(|r| r.selected).fold(0u64, |n, r| n.saturating_add(r.size()));
+    let total = rows
+        .iter()
+        .filter(|r| r.selected)
+        .fold(0u64, |n, r| n.saturating_add(r.size()));
     p.total.store(total, Ordering::Release);
     let mut previous = 0u64;
     let mut paths = HashSet::new();
@@ -135,8 +163,16 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
         row.checked = None;
         row.message.clear();
         let targets = preview.meta.files.iter().map(|file| {
-            let target = if preview.meta.multi { row.path.join(&file.name) } else { row.path.clone() };
-            target.components().collect::<PathBuf>().to_string_lossy().to_uppercase()
+            let target = if preview.meta.multi {
+                row.path.join(&file.name)
+            } else {
+                row.path.clone()
+            };
+            target
+                .components()
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .to_uppercase()
         });
         if targets.clone().any(|name| paths.contains(&name)) {
             row.selected = false;
@@ -144,7 +180,8 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
             continue;
         }
         let checked = context.check(preview.clone(), &row.path, &p.cancel, |bytes| {
-            p.done.store(previous.saturating_add(bytes), Ordering::Release);
+            p.done
+                .store(previous.saturating_add(bytes), Ordering::Release);
             p.wait();
         });
         if p.cancel.load(Ordering::Acquire) {
@@ -166,7 +203,10 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
 }
 
 fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) -> Result<String> {
-    ensure!(rows.iter().all(|r| !r.selected || r.checked.is_some()), "Проверьте выбранные файлы");
+    ensure!(
+        rows.iter().all(|r| !r.selected || r.checked.is_some()),
+        "Проверьте выбранные файлы"
+    );
     let mut added = 0;
     let mut failed = 0;
     for (i, row) in rows.iter_mut().enumerate().filter(|(_, row)| row.selected) {
@@ -177,13 +217,19 @@ fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) 
         let checked = row.checked.take().context("Нет результата проверки")?;
         let (reply, result) = mpsc::channel();
         let active = start && !row.paused;
-        tx.send(Command::ImportOriginal(checked, active, fast, reply)).map_err(|_| anyhow::anyhow!(OFFLINE))?;
+        tx.send(Command::ImportOriginal(checked, active, fast, reply))
+            .map_err(|_| anyhow::anyhow!(OFFLINE))?;
         row.selected = false;
         match result.recv().context(OFFLINE)? {
             Ok(()) => {
                 added += 1;
                 row.preview = None;
-                row.message = if active { "Добавлено в очередь" } else { "Добавлено на паузе" }.into();
+                row.message = if active {
+                    "Добавлено в очередь"
+                } else {
+                    "Добавлено на паузе"
+                }
+                .into();
             }
             Err(e) => {
                 failed += 1;
@@ -191,7 +237,9 @@ fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) 
             }
         }
     }
-    Ok(format!("Добавлено {added}. Ошибок {failed}. Исходные файлы и профиль сохранены."))
+    Ok(format!(
+        "Добавлено {added}. Ошибок {failed}. Исходные файлы и профиль сохранены."
+    ))
 }
 
 type Work = (Vec<Row>, Result<String>);
@@ -235,8 +283,18 @@ impl Dialog {
     fn reset(&mut self, app: &App) {
         self.rows.clear();
         app.set_import_progress(0.);
-        app.set_import_profile(self.profile.as_ref().map(|p| p.to_string_lossy().as_ref().into()).unwrap_or_default());
-        app.set_import_torrents(self.torrents.as_ref().map(|p| p.to_string_lossy().as_ref().into()).unwrap_or_default());
+        app.set_import_profile(
+            self.profile
+                .as_ref()
+                .map(|p| p.to_string_lossy().as_ref().into())
+                .unwrap_or_default(),
+        );
+        app.set_import_torrents(
+            self.torrents
+                .as_ref()
+                .map(|p| p.to_string_lossy().as_ref().into())
+                .unwrap_or_default(),
+        );
         self.show(app);
         app.set_import_status("Закройте исходный клиент. Для импорта включите движок Shardis и раздачу после завершения.".into());
     }
@@ -264,7 +322,9 @@ impl Dialog {
             app.set_import_start(false);
             app.set_import_proof(true);
             app.set_modal(MODAL);
-            let default = (0..3).find(|i| profiles::default_dir(client(*i)).is_some_and(|p| p.is_dir())).unwrap_or(0);
+            let default = (0..3)
+                .find(|i| profiles::default_dir(client(*i)).is_some_and(|p| p.is_dir()))
+                .unwrap_or(0);
             return self.command(app, service, "client", default);
         }
         if app.get_modal() != MODAL {
@@ -283,11 +343,13 @@ impl Dialog {
                 self.reset(app);
             }
             "profile" | "torrents" => {
-                let folder = rfd::FileDialog::new().set_title(if cmd == "profile" {
-                    "Папка профиля торрент-клиента"
-                } else {
-                    "Папка с файлами .torrent"
-                }).pick_folder();
+                let folder = rfd::FileDialog::new()
+                    .set_title(if cmd == "profile" {
+                        "Папка профиля торрент-клиента"
+                    } else {
+                        "Папка с файлами .torrent"
+                    })
+                    .pick_folder();
                 if let Some(folder) = folder {
                     if cmd == "profile" {
                         self.profile = Some(folder);
@@ -299,7 +361,12 @@ impl Dialog {
                 }
             }
             "toggle" | "all" | "none" => {
-                for (i, row) in self.rows.iter_mut().enumerate().filter(|(_, row)| row.preview.is_some()) {
+                for (i, row) in self
+                    .rows
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, row)| row.preview.is_some())
+                {
                     if cmd == "toggle" && i as i32 != index {
                         continue;
                     }
@@ -321,7 +388,11 @@ impl Dialog {
                     _ => 3,
                 };
                 if operation == 3 {
-                    ensure!(app.get_import_count() > 0 && app.get_import_ready() == app.get_import_count(), "Проверьте выбранные файлы");
+                    ensure!(
+                        app.get_import_count() > 0
+                            && app.get_import_ready() == app.get_import_count(),
+                        "Проверьте выбранные файлы"
+                    );
                 }
                 let progress = Arc::new(Progress::default());
                 let p = progress.clone();
@@ -352,14 +423,20 @@ impl Dialog {
                     })();
                     (rows, result)
                 })?;
-                self.job = Some(Job { thread: worker, progress });
+                self.job = Some(Job {
+                    thread: worker,
+                    progress,
+                });
                 app.set_import_work(operation);
                 app.set_import_progress(0.);
-                app.set_import_status(match operation {
-                    1 => "Читаем профиль без подключения к сети…",
-                    2 => "Проверяем файлы на диске…",
-                    _ => "Сохраняем проверенные раздачи…",
-                }.into());
+                app.set_import_status(
+                    match operation {
+                        1 => "Читаем профиль без подключения к сети…",
+                        2 => "Проверяем файлы на диске…",
+                        _ => "Сохраняем проверенные раздачи…",
+                    }
+                    .into(),
+                );
             }
             _ => (),
         }
@@ -374,15 +451,29 @@ impl Dialog {
             if total > 0 && !p.cancel.load(Ordering::Acquire) {
                 let done = p.done.load(Ordering::Acquire);
                 let item = p.index.load(Ordering::Acquire);
-                let label = if app.get_import_paused() { "Пауза" } else { "Сверка" };
+                let label = if app.get_import_paused() {
+                    "Пауза"
+                } else {
+                    "Сверка"
+                };
                 app.set_import_progress(done as f32 / total as f32);
-                app.set_import_status(format!("{label}  ·  № {item}  ·  {} из {}", view::bytes(done), view::bytes(total)).into());
+                app.set_import_status(
+                    format!(
+                        "{label}  ·  № {item}  ·  {} из {}",
+                        view::bytes(done),
+                        view::bytes(total)
+                    )
+                    .into(),
+                );
             }
             return true;
         }
         let job = self.job.take().unwrap();
         let cancelled = job.progress.cancel.load(Ordering::Acquire);
-        let (mut rows, result) = job.thread.join().unwrap_or_else(|_| (vec![], Err(anyhow::anyhow!("Поток импорта остановлен"))));
+        let (mut rows, result) = job
+            .thread
+            .join()
+            .unwrap_or_else(|_| (vec![], Err(anyhow::anyhow!("Поток импорта остановлен"))));
         let status = if cancelled {
             for row in &mut rows {
                 row.checked = None;
@@ -407,7 +498,9 @@ fn tick(ui: slint::Weak<App>, state: Rc<RefCell<Dialog>>) {
     Timer::single_shot(Duration::from_millis(100), move || {
         let Some(app) = ui.upgrade() else { return };
         let repeat = state.borrow_mut().poll(&app);
-        if repeat { tick(ui, state); }
+        if repeat {
+            tick(ui, state);
+        }
     });
 }
 
@@ -416,7 +509,9 @@ pub fn bind(app: &App, service: Sender) {
     let ui = app.as_weak();
     app.on_import_command(move |cmd, index| {
         let Some(app) = ui.upgrade() else { return };
-        let Ok(mut dialog) = state.try_borrow_mut() else { return };
+        let Ok(mut dialog) = state.try_borrow_mut() else {
+            return;
+        };
         let idle = dialog.job.is_none();
         if let Err(e) = dialog.command(&app, &service, cmd.as_str(), index) {
             app.set_import_status(e.to_string().into());

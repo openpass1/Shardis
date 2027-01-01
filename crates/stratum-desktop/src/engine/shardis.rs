@@ -406,12 +406,22 @@ impl Session {
             (Some(data), Some(storage)) => binding.restore(data, &layout, storage, &t.key),
             (_, None) if !verified_import.is_empty() => {
                 let map = layout.verified_import(|id, _| verified_import.contains(&id));
-                let reason = if map.is_none() { "unconfirmed" } else if verified_import.len() == meta.files.len() { "accepted" } else { "partial" };
+                let reason = if map.is_none() {
+                    "unconfirmed"
+                } else if verified_import.len() == meta.files.len() {
+                    "accepted"
+                } else {
+                    "partial"
+                };
                 crate::recheck::event(&t.key, "restore", reason, None, 0, None);
                 map
             }
             (_, storage) => {
-                let reason = if storage.is_none() { "original" } else { "no_map" };
+                let reason = if storage.is_none() {
+                    "original"
+                } else {
+                    "no_map"
+                };
                 crate::recheck::event(&t.key, "restore", reason, None, 0, None);
                 None
             }
@@ -453,15 +463,7 @@ impl Session {
             .name("shardis-transfer".into())
             .spawn(move || {
                 let disk = Disk(disk, shared.stop.clone(), resume, scan);
-                let result = run(
-                    scope,
-                    &torrent,
-                    listener,
-                    &layout,
-                    &disk,
-                    &shared,
-                    rx,
-                );
+                let result = run(scope, &torrent, listener, &layout, &disk, &shared, rx);
                 disk.3.interrupted(requested.load(Ordering::Acquire));
                 if let Err(e) = result
                     && !(e.kind() == io::ErrorKind::Interrupted

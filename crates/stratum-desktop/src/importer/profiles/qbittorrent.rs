@@ -34,7 +34,10 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
     // Allow selection of BT_backup itself, including when both stores
     // are present during a migration. Never merge stale and current jobs.
     let mut backup = profile.to_owned();
-    if !profile.file_name().is_some_and(|s| s.eq_ignore_ascii_case("BT_backup")) {
+    if !profile
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("BT_backup"))
+    {
         backup.push("BT_backup");
         snapshot.directory(&backup)?;
     }
@@ -43,15 +46,24 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
         snapshot.running()?;
         ensure!(index < MAX_JOBS * 4, LIMIT);
         let path = entry.context(READ)?.path();
-        let Some(ext) = path.extension() else { continue };
+        let Some(ext) = path.extension() else {
+            continue;
+        };
         let resume = ext.eq_ignore_ascii_case("fastresume");
         if !resume && !ext.eq_ignore_ascii_case("torrent") {
             continue;
         }
         let id = path.file_stem().and_then(|v| v.to_str()).context(INVALID)?;
         let pair = pairs.entry(id.to_ascii_lowercase()).or_default();
-        let slot = if resume { &mut pair.resume } else { &mut pair.torrent };
-        ensure!(slot.replace(path).is_none(), "Неоднозначная пара в BT_backup");
+        let slot = if resume {
+            &mut pair.resume
+        } else {
+            &mut pair.torrent
+        };
+        ensure!(
+            slot.replace(path).is_none(),
+            "Неоднозначная пара в BT_backup"
+        );
         ensure!(pairs.len() <= MAX_JOBS, LIMIT);
     }
 
@@ -89,7 +101,10 @@ fn decode(
     bytes: &[u8],
     settings: Option<Settings<'_>>,
 ) -> Result<()> {
-    ensure!(bytes.len() <= RESUME_LIMIT && item.metadata.len() <= TorrentFile::MAX_BYTES, LIMIT);
+    ensure!(
+        bytes.len() <= RESUME_LIMIT && item.metadata.len() <= TorrentFile::MAX_BYTES,
+        LIMIT
+    );
     let resume = parse_resume(bytes).context(INVALID)?;
     let version = match resume.get(b"file-version") {
         Some(value) => value.int().context(INVALID)?,
@@ -100,10 +115,14 @@ fn decode(
             && text(&resume, b"file-format")? == Some("libtorrent resume file"),
         "Неподдерживаемый формат .fastresume"
     );
-    let hash = resume.get(b"info-hash").and_then(Value::bytes).context(HASH)?;
+    let hash = resume
+        .get(b"info-hash")
+        .and_then(Value::bytes)
+        .context(HASH)?;
     ensure!(
         hash.len() == 20
-            && (id == hash || id.eq_ignore_ascii_case(data_encoding::HEXLOWER.encode(hash).as_bytes())),
+            && (id == hash
+                || id.eq_ignore_ascii_case(data_encoding::HEXLOWER.encode(hash).as_bytes())),
         HASH
     );
     restore_trackers(&mut item.metadata, &resume)?;
@@ -141,16 +160,29 @@ fn decode(
 }
 
 fn source(base: &Path, info: &Info, resume: &Value<'_>, layout: &str) -> Result<PathBuf> {
-    ensure!(matches!(layout, "Original" | "NoSubfolder" | "Subfolder"), INVALID);
+    ensure!(
+        matches!(layout, "Original" | "NoSubfolder" | "Subfolder"),
+        INVALID
+    );
     let mapped = list(resume, b"mapped_files")?;
     ensure!(mapped.len() <= info.files().len(), INVALID);
     let mut root = None;
-    for (id, file) in info.files().iter().enumerate().filter(|(_, file)| !file.padding) {
-        let path = mapped.get(id).map(|v| v.bytes().context(INVALID)).transpose()?;
+    for (id, file) in info
+        .files()
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| !file.padding)
+    {
+        let path = mapped
+            .get(id)
+            .map(|v| v.bytes().context(INVALID))
+            .transpose()?;
         let relative = PathBuf::from(file.path.join("/"));
         let mut path = match path.filter(|path| !path.is_empty()) {
             Some(path) => base.join(string(path, false)?),
-            None if info.is_multi() && layout != "NoSubfolder" => base.join(info.name()).join(&relative),
+            None if info.is_multi() && layout != "NoSubfolder" => {
+                base.join(info.name()).join(&relative)
+            }
             None if !info.is_multi() && layout == "Subfolder" => {
                 let folder = Path::new(info.name()).file_stem().context(INVALID)?;
                 base.join(folder).join(&relative)
@@ -180,7 +212,10 @@ fn selection(resume: &Value<'_>, info: &Info, version: i64) -> Result<()> {
     let priorities = list(resume, b"file_priority")?;
     ensure!(priorities.len() <= info.files().len(), INVALID);
     for (file, priority) in info.files().iter().zip(priorities) {
-        ensure!(file.padding || matches!(priority.int(), Some(1..=7)), SELECTED);
+        ensure!(
+            file.padding || matches!(priority.int(), Some(1..=7)),
+            SELECTED
+        );
     }
     if let Some(value) = resume.get(b"piece_priority") {
         ensure!(!value.bytes().context(INVALID)?.contains(&0), SELECTED);
@@ -192,10 +227,16 @@ fn selection(resume: &Value<'_>, info: &Info, version: i64) -> Result<()> {
         let pieces = value.bytes().context(INVALID)?;
         let count = info.length().div_ceil(u64::from(info.piece_size())) as usize;
         if version == 1 {
-            ensure!(pieces.len() == count && pieces.iter().all(|p| p & 1 != 0), PARTIAL);
+            ensure!(
+                pieces.len() == count && pieces.iter().all(|p| p & 1 != 0),
+                PARTIAL
+            );
         } else {
             ensure!(pieces.len() == count.div_ceil(8), PARTIAL);
-            ensure!((0..count).all(|n| pieces[n / 8] & (0x80 >> (n % 8)) != 0), PARTIAL);
+            ensure!(
+                (0..count).all(|n| pieces[n / 8] & (0x80 >> (n % 8)) != 0),
+                PARTIAL
+            );
         }
     }
     Ok(())
@@ -224,14 +265,20 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>) -> Result<()> {
         for value in urls {
             count += 1;
             let bytes = value.bytes().context(INVALID)?;
-            ensure!(count <= 32 && !bytes.is_empty() && bytes.len() <= 2048, INVALID);
+            ensure!(
+                count <= 32 && !bytes.is_empty() && bytes.len() <= 2048,
+                INVALID
+            );
             prefix.extend(format!("{}:", bytes.len()).bytes());
             prefix.extend_from_slice(bytes);
         }
         prefix.push(b'e');
     }
     prefix.push(b'e');
-    ensure!(metadata.len() + prefix.len() - 1 <= TorrentFile::MAX_BYTES, LIMIT);
+    ensure!(
+        metadata.len() + prefix.len() - 1 <= TorrentFile::MAX_BYTES,
+        LIMIT
+    );
     prefix.extend_from_slice(&metadata[1..]);
     *metadata = prefix;
     Ok(())

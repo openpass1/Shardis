@@ -279,7 +279,9 @@ fn skipped_piece_is_published_only_after_scan_and_rehashed_for_upload() -> io::R
 #[test]
 fn revoked_scratch_rereads_only_the_crossing_piece() -> io::Result<()> {
     let (torrent, layout) = fixture()?;
-    let map = layout.resume_subset(COMPLETE.to_vec(), |id, _| id == 2).unwrap();
+    let map = layout
+        .resume_subset(COMPLETE.to_vec(), |id, _| id == 2)
+        .unwrap();
     assert_eq!(map.verified_count(), 1);
     let host = Host::new(Some(map));
     let options = SwarmOptions::default();
@@ -290,7 +292,11 @@ fn revoked_scratch_rereads_only_the_crossing_piece() -> io::Result<()> {
     assert_eq!(host.take_reads(), (2, P - 1));
     assert_eq!(stats.network_bytes, 0);
     assert_eq!(stats.selected_bytes, stats.reused_bytes);
-    assert!(layout.resume_subset(COMPLETE.to_vec(), |id, _| id == 0).is_none());
+    assert!(
+        layout
+            .resume_subset(COMPLETE.to_vec(), |id, _| id == 0)
+            .is_none()
+    );
     assert!(layout.resume_subset(vec![true; 3], |_, _| true).is_none());
     Ok(())
 }

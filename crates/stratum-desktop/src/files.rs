@@ -744,10 +744,20 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
             ownership.files.insert(f.id, current.clone());
         } else {
             ownership.verify(f.id, &current, &path).inspect_err(|_| {
-                note(ownership.files.get(&f.id).and_then(|s| s.difference(&current)).unwrap_or("unknown"));
+                note(
+                    ownership
+                        .files
+                        .get(&f.id)
+                        .and_then(|s| s.difference(&current))
+                        .unwrap_or("unknown"),
+                );
             })?;
             if ownership.reused.contains(&f.id) {
-                if let Some(reason) = ownership.files.get(&f.id).and_then(|s| s.difference(&current)) {
+                if let Some(reason) = ownership
+                    .files
+                    .get(&f.id)
+                    .and_then(|s| s.difference(&current))
+                {
                     note(reason);
                 }
                 ensure!(

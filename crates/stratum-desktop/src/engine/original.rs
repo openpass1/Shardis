@@ -31,8 +31,15 @@ impl OriginalContext {
     pub fn preview_import(&self, preview: &Preview, path: &Path) -> Result<()> {
         ensure!(!self.contains(&preview.meta.key), "Уже есть в Shardis");
         for file in &preview.meta.files {
-            let target = if preview.meta.multi { path.join(&file.name) } else { path.to_owned() };
-            ensure!(!self.busy.contains(&files::normalized(&target)), "Путь занят другой раздачей");
+            let target = if preview.meta.multi {
+                path.join(&file.name)
+            } else {
+                path.to_owned()
+            };
+            ensure!(
+                !self.busy.contains(&files::normalized(&target)),
+                "Путь занят другой раздачей"
+            );
         }
         Ok(())
     }
@@ -100,7 +107,12 @@ impl Engine {
             files::mark_busy(&mut busy, t, self.meta.get(&t.key).map(Arc::as_ref))?;
         }
         Ok(OriginalContext {
-            keys: self.queue.entries().iter().map(|e| e.torrent().key.clone()).collect(),
+            keys: self
+                .queue
+                .entries()
+                .iter()
+                .map(|e| e.torrent().key.clone())
+                .collect(),
             cache: self.cache.clone(),
             busy,
         })
@@ -113,7 +125,12 @@ impl Engine {
         self.commit_original(checked, true).await
     }
 
-    pub async fn import_original(&mut self, mut checked: CheckedOriginal, start: bool, fast: bool) -> Result<()> {
+    pub async fn import_original(
+        &mut self,
+        mut checked: CheckedOriginal,
+        start: bool,
+        fast: bool,
+    ) -> Result<()> {
         if fast {
             checked.plan.keep_proof()?;
         }

@@ -29,15 +29,35 @@ struct Entry {
 
 impl FileProof {
     /// Build a read-only audit proof without touching overwrite authorizations.
-    pub(crate) fn for_audit(t: &stratum_core::Torrent, meta: &crate::metainfo::Meta) -> Result<Self> {
+    pub(crate) fn for_audit(
+        t: &stratum_core::Torrent,
+        meta: &crate::metainfo::Meta,
+    ) -> Result<Self> {
         let root = super::super::output(t)?;
         let scratch = std::path::Path::new(&t.source).with_extension("parts");
-        let entries = meta.files.iter().map(|f| {
-            let selected = super::super::selected(&t.files, f.id);
-            let path = if selected { root.join(&f.name) } else { scratch.join(f.id.to_string()) };
-            Entry { id: f.id, path, selected, size: f.size, backing: None }
-        }).collect();
-        Ok(Self { hash: t.key.clone(), entries })
+        let entries = meta
+            .files
+            .iter()
+            .map(|f| {
+                let selected = super::super::selected(&t.files, f.id);
+                let path = if selected {
+                    root.join(&f.name)
+                } else {
+                    scratch.join(f.id.to_string())
+                };
+                Entry {
+                    id: f.id,
+                    path,
+                    selected,
+                    size: f.size,
+                    backing: None,
+                }
+            })
+            .collect();
+        Ok(Self {
+            hash: t.key.clone(),
+            entries,
+        })
     }
 
     /// The caller holds a reader denying writes across the complete audit
@@ -397,9 +417,17 @@ impl Native {
             .slots
             .into_iter()
             .map(|(id, slot)| {
-                let reason = if slot.tracking.enabled() { "unconfirmed" } else { "journal_unavailable" };
+                let reason = if slot.tracking.enabled() {
+                    "unconfirmed"
+                } else {
+                    "journal_unavailable"
+                };
                 let expired = partial.then(|| Entry {
-                    id, path: slot.path.clone(), selected: slot.selected, size: slot.size, backing: None,
+                    id,
+                    path: slot.path.clone(),
+                    selected: slot.selected,
+                    size: slot.size,
+                    backing: None,
                 });
                 slot.seal(id).or_else(|| {
                     crate::recheck::event(&self.hash, "checkpoint_file", reason, Some(id), 0, None);
@@ -423,7 +451,11 @@ impl Native {
         self.confirm(proof, false).is_ok()
     }
 
-    pub(crate) fn confirm(&self, proof: &FileProof, partial: bool) -> Result<std::collections::BTreeSet<u32>> {
+    pub(crate) fn confirm(
+        &self,
+        proof: &FileProof,
+        partial: bool,
+    ) -> Result<std::collections::BTreeSet<u32>> {
         let mut confirmed = std::collections::BTreeSet::new();
         self.with_files(|files| {
             ensure!(
@@ -448,7 +480,14 @@ impl Native {
                     }
                     Ok(None) => opened.push(None),
                     Err(reason) => {
-                        crate::recheck::event(&self.hash, "restore_file", reason, Some(id), 0, None);
+                        crate::recheck::event(
+                            &self.hash,
+                            "restore_file",
+                            reason,
+                            Some(id),
+                            0,
+                            None,
+                        );
                         ensure!(partial, "Файл изменился во время остановки");
                         opened.push(None);
                     }
@@ -483,8 +522,10 @@ impl Native {
 impl Entry {
     fn confirm(&self, slot: &Slot) -> std::result::Result<Option<(File, Marker)>, &'static str> {
         let Some((stamp, marker)) = &self.backing else {
-            if !slot.selected && slot.expected.is_none()
-                && inspect_file(&slot.path).map_err(|_| "access")?.is_none() {
+            if !slot.selected
+                && slot.expected.is_none()
+                && inspect_file(&slot.path).map_err(|_| "access")?.is_none()
+            {
                 return Ok(None);
             }
             return Err("unconfirmed");

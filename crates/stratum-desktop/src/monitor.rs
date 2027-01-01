@@ -57,6 +57,7 @@ struct Sample {
     invalidated_sources: u32,
     error: bool,
     missed: u64,
+    missed_rechecks: u64,
     process: process::Process,
     download_limit_kib_s: Option<u32>,
     upload_limit_bytes_per_s: Option<u32>,
@@ -567,14 +568,25 @@ fn create_log(folder: &Path) -> io::Result<(File, PathBuf)> {
 
 impl Recorder {
     pub fn enable_checks(&mut self, folder: &Path, across: bool) -> io::Result<()> {
-        let salt = if across { restart::arm(folder)? } else { restart::random()? };
+        let salt = if across {
+            restart::arm(folder)?
+        } else {
+            restart::random()?
+        };
         self.ids.capture = Some(Capture::begin(salt, self.started));
-        recheck::event("", "capture", if across { "before_restart" } else { "current" }, None, 0, None);
+        recheck::event(
+            "",
+            "capture",
+            if across { "before_restart" } else { "current" },
+            None,
+            0,
+            None,
+        );
         Ok(())
     }
 
     pub fn disarm(folder: &Path) -> io::Result<()> {
-        restart::consume(folder).map(|_| ())
+        restart::disarm(folder)
     }
 
     pub async fn resume(folder: &Path, engine: EngineKind) -> Result<Option<(Self, PathBuf)>> {
@@ -691,9 +703,14 @@ impl Recorder {
             return;
         }
         self.last = Some((Instant::now(), idle));
-        let (decisions, lost) = self.ids.capture.as_ref().map(Capture::take).unwrap_or_default();
-        self.missed += lost;
+        let (decisions, lost) = self
+            .ids
+            .capture
+            .as_ref()
+            .map(Capture::take)
+            .unwrap_or_default();
         slot.send(Sample {
+            missed_rechecks: lost,
             decisions,
             event,
             elapsed_ms: self.started.elapsed().as_millis(),
