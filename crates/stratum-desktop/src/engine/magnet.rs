@@ -93,6 +93,12 @@ impl Drop for Lookups {
 // produce a DHT prompt. Never format the source URI into an error.
 pub(super) struct Exhausted(pub String);
 
+impl std::fmt::Debug for Exhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 impl std::fmt::Display for Exhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Не удалось получить метаданные от указанных источников")

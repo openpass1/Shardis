@@ -106,7 +106,7 @@ impl Engine {
         // pause() transfers storage ownership under librqbit's write barrier.
         // Old peer tasks can no longer touch even partially written blocks.
         self.queue.note_uploaded(run, live.get_uploaded_bytes());
-        let (Some(bytes), _) = self.integrated_checkpoint(run, &active.handle) else {
+        let Some(bytes) = self.integrated_checkpoint(run, &active.handle).verified else {
             return false;
         };
         // The warm path skips release(). Apply the same invalidation

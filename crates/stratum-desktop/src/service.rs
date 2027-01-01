@@ -593,6 +593,7 @@ impl Worker {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let finished = self.engine.finish_signal();
         loop {
+            let mut install_requested = false;
             let mut sample = false;
             let mut event = None;
             let mut started = None;
@@ -600,6 +601,7 @@ impl Worker {
             let result = tokio::select! {
                 cmd=rx.recv()=>{
                     let cmd = cmd.unwrap_or(Command::Quit);
+                    install_requested = matches!(cmd, Command::Install(_));
                     event = cmd.event();
                     started = Some(Instant::now());
                     self.command(cmd).await
@@ -673,10 +675,12 @@ impl Worker {
                 Ok(Some(reason)) => return Ok(reason),
                 Ok(None) => (),
                 Err(e) => {
-                    let idle = self.downloads.is_empty();
+                    // An earlier command may finish after the UI has already
+                    // locked the install button. Only its own failure releases it.
+                    let install_failed = install_requested && self.downloads.is_empty();
                     let _ = self.ui.upgrade_in_event_loop(move |app| {
                         app.set_pending_action(false);
-                        if idle {
+                        if install_failed {
                             app.set_updating(false);
                         }
                     });

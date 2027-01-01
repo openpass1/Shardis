@@ -81,6 +81,7 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     let mut paused = Recorder {
         started: Instant::now(),
         last: None,
+        last_probe: None,
         ids: Ids::default(),
         missed: 0,
         tx,

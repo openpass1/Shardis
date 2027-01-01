@@ -3,12 +3,19 @@
 use super::{Engine, Meta, Phase, RunId, Running, Snapshot, files};
 use stratum_core::Entry;
 
+#[derive(Default)]
+pub(super) struct Counters {
+    pub verified: Option<u64>,
+    pub uploaded: u64,
+    pub incomplete: bool,
+}
+
 impl Engine {
     /// A failed snapshot must never prevent Stop. Even a complete seed
     /// still needs its last upload count before the handle is destroyed.
-    pub(super) fn integrated_checkpoint(&self, run: RunId, handle: &Running) -> (Option<u64>, u64) {
+    pub(super) fn integrated_checkpoint(&self, run: RunId, handle: &Running) -> Counters {
         let Ok(stats) = handle.snapshot() else {
-            return (None, 0);
+            return Counters::default();
         };
         let verified = self
             .queue
@@ -19,7 +26,11 @@ impl Engine {
                 let meta = self.meta.get(&entry.torrent().key)?;
                 selected_bytes(meta, entry, &stats)
             });
-        (verified, stats.uploaded_bytes)
+        Counters {
+            verified,
+            uploaded: stats.uploaded_bytes,
+            incomplete: stats.phase == Phase::Ready && !stats.finished,
+        }
     }
 }
 

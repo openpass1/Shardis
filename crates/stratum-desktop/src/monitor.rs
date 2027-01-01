@@ -276,6 +276,7 @@ impl Idle {
 pub struct Recorder {
     started: Instant,
     last: Option<(Instant, Option<Idle>)>,
+    last_probe: Option<Instant>,
     ids: Ids,
     missed: u64,
     tx: mpsc::Sender<Sample>,
@@ -334,6 +335,7 @@ impl Recorder {
             Self {
                 started: Instant::now(),
                 last: None,
+                last_probe: None,
                 ids: Ids::default(),
                 missed: 0,
                 tx,
@@ -352,12 +354,7 @@ impl Recorder {
         tick_us: Option<TickMicros>,
     ) {
         let periodic = event == "tick" && !error && duration < Duration::from_secs(1);
-        if periodic
-            && self
-                .last
-                .as_ref()
-                .is_some_and(|(t, _)| t.elapsed() < PERIOD)
-        {
+        if periodic && self.last_probe.is_some_and(|t| t.elapsed() < PERIOD) {
             return;
         }
         // The worker is the sole producer. Reserve the last slot for the final
@@ -376,6 +373,9 @@ impl Recorder {
             |entry| entry.run_id().and_then(|run| engine.snapshot(run)),
             |key| engine.checking(key),
         );
+        // Idle stretches still probe at the ordinary sampling interval,
+        // never on every scheduler tick or file completion.
+        self.last_probe = Some(Instant::now());
         let idle = Idle::observe(&counts, &tasks);
         if periodic
             && idle.is_some()

@@ -543,14 +543,13 @@ impl Engine {
         // The integrated backends remove the torrent on stop. Their last
         // available verified counters must be sampled before that boundary.
         let rqbit_live = self.handle(run).and_then(|handle| handle.live());
-        let verified = match &active.handle {
-            Running::Shardis(_) => None,
-            handle => {
-                let (verified, uploaded) = self.integrated_checkpoint(run, handle);
-                self.queue.note_uploaded(run, uploaded);
-                verified
-            }
+        let counters = match &active.handle {
+            Running::Shardis(_) => checkpoint::Counters::default(),
+            handle => self.integrated_checkpoint(run, handle),
         };
+        if counters.uploaded != 0 {
+            self.queue.note_uploaded(run, counters.uploaded);
+        }
         active.handle.stop().await?;
         if let Some(live) = rqbit_live {
             self.queue.note_uploaded(run, live.get_uploaded_bytes());
@@ -581,12 +580,13 @@ impl Engine {
             .find(|e| e.run_id() == Some(run));
         // A former seed can finish its local scan just before Stop or exit,
         // before a scheduler tick publishes VerifiedIncomplete.
-        let changed = if entry.is_some_and(|e| e.complete())
-            && let Running::Shardis(task) = &active.handle
-            && task
+        let incomplete = match &active.handle {
+            Running::Shardis(task) => task
                 .snapshot()
-                .is_ok_and(|s| s.phase == Phase::Ready && !s.finished)
-        {
+                .is_ok_and(|s| s.phase == Phase::Ready && !s.finished),
+            _ => counters.incomplete,
+        };
+        let changed = if incomplete && entry.is_some_and(|e| e.complete()) {
             Some(anyhow::anyhow!(
                 "Повторная проверка обнаружила неполную раздачу"
             ))
@@ -612,7 +612,7 @@ impl Engine {
                 failure: task.failure(),
             },
             _ => FinalState {
-                verified,
+                verified: counters.verified,
                 failure: None,
             },
         };
