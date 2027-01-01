@@ -1,0 +1,125 @@
+name: Apple Silicon loopback and native temporary directory controls
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/mac-path-check.yml]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - name: Record unchanged engine results on a local test swarm
+        shell: bash
+        run: |
+          uname -m
+          sw_vers
+          rustc -vV
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/probe-target"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          status=0
+          cargo test --locked -p shardis-engine --lib > "$RUNNER_TEMP/baseline.log" 2>&1 || status=$?
+          echo "Stock v1.0.1 test exit status $status"
+          tail -58 "$RUNNER_TEMP/baseline.log"
+          grep '^test result:' "$RUNNER_TEMP/baseline.log"
+      - name: Compare with connected sends in a temporary test copy
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/compare"
+          git archive HEAD | tar xf - -C "$RUNNER_TEMP/compare"
+          cd "$RUNNER_TEMP/compare"
+          python3 - <<'PY'
+          from pathlib import Path
+          traits = Path("vendor/librqbit-utp/src/traits.rs")
+          socket = Path("vendor/librqbit-utp/src/socket.rs")
+          source = traits.read_text()
+          code = socket.read_text()
+          old = 'let res = UdpSocket::poll_send_to(self, cx, buf, target);'
+          assert source.count(old) == 1
+          source = source.replace(old, '''let res = match self.socket().peer_addr() {
+                      Ok(peer) if peer == target => self.socket().poll_send(cx, buf),
+                      Ok(_) => return Poll::Ready(Err(std::io::ErrorKind::InvalidInput.into())),
+                      Err(_) => UdpSocket::poll_send_to(self, cx, buf, target),
+                  };''')
+          # Comparison only. Preserve datagram boundaries and the original destination checks.
+          fn = '''fn probe_vectored(&self, cx: &mut Context<'_>, bufs: &[std::io::IoSlice<'_>], target: SocketAddr)
+                  -> Poll<std::io::Result<usize>>'''
+          source = source.replace('fn bind_addr(&self) -> SocketAddr;',
+              fn + ' { self.poll_send_to_vectored(cx, bufs, target) }\n    fn bind_addr(&self) -> SocketAddr;')
+          source = source.replace('fn bind_addr(&self) -> SocketAddr {',
+              fn + ''' {
+                  if self.socket().peer_addr().is_ok() {
+                      let data: Vec<u8> = bufs.iter().flat_map(|b| b.iter().copied()).collect();
+                      <Self as Transport>::poll_send_to(self, cx, &data, target)
+                  } else {
+                      self.poll_send_to_vectored(cx, bufs, target)
+                  }
+              }
+              fn bind_addr(&self) -> SocketAddr {''')
+          assert code.count('self.transport.poll_send_to_vectored(') == 1
+          socket.write_text(code.replace('self.transport.poll_send_to_vectored(', 'self.transport.probe_vectored('))
+          traits.write_text(source)
+          PY
+          cargo test --locked -p shardis-engine --lib
+          cargo test --locked -p shardis-engine --lib -- utp --test-threads=1
+
+      - name: Prepare the pkg-config development route with upstream libtorrent 2.0.16
+        if: success() || failure()
+        run: |
+          cd "$RUNNER_TEMP"
+          brew list --versions openssl@3 || brew install openssl@3
+          ssl=$(brew --prefix openssl@3)
+          curl -fLsS --retry 3 https://github.com/boostorg/boost/releases/download/boost-1.89.0/boost-1.89.0-b2-nodocs.tar.xz -o boost.tar.xz
+          curl -fLsS --retry 3 https://github.com/arvidn/libtorrent/releases/download/v2.0.16/libtorrent-rasterbar-2.0.16.tar.gz -o libtorrent.tar.gz
+          echo '875cc413afa6b86922b6df3b2ad23dec4511c8a741753e57c1129e7fa753d700  boost.tar.xz' | shasum -a 256 -c -
+          echo '8463b8d786141c3923dbf54ab34e5c3312af9913b591239cb0e30f66ead34b9b  libtorrent.tar.gz' | shasum -a 256 -c -
+          mkdir headers upstream
+          tar xf boost.tar.xz -C headers --strip-components=1
+          tar xf libtorrent.tar.gz -C upstream --strip-components=1
+          test -f headers/boost/version.hpp
+          cmake -S upstream -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" \
+            -DCMAKE_POLICY_DEFAULT_CMP0167=OLD -DBoost_NO_BOOST_CMAKE=ON -DBoost_INCLUDE_DIR="$PWD/headers" \
+            -DOPENSSL_ROOT_DIR="$ssl" -DCMAKE_INSTALL_PREFIX="$PWD/prefix" -DCMAKE_INSTALL_LIBDIR=lib -Dbuild_examples=OFF
+          cmake --build build --parallel 3 --target install
+          export PKG_CONFIG_PATH="$PWD/prefix/lib/pkgconfig:$ssl/lib/pkgconfig"
+          pkg-config --modversion libtorrent-rasterbar openssl
+          pkg-config --cflags --libs libtorrent-rasterbar openssl
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          echo "CPLUS_INCLUDE_PATH=$PWD/headers:$ssl/include" >> "$GITHUB_ENV"
+          echo "OPENSSL_DIR=$ssl" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$ssl/lib -C link-arg=-Wl,-rpath,$PWD/prefix/lib" >> "$GITHUB_ENV"
+      - name: Check stock restart against default and resolved temp roots
+        if: (success() || failure()) && env.PKG_CONFIG_PATH != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          git diff --exit-code 920b64cf1025e10d256f4c7931d69a20b8074b42 -- crates vendor
+          root="$(python3 -c 'import tempfile; print(tempfile.gettempdir())')"
+          physical="$(cd "$root" && pwd -P)"
+          if [ "$root" = "$physical" ]; then echo "Default root is physical"; else echo "Default root contains a symbolic alias"; fi
+          ls -ld /var /tmp
+          run_restart() {
+            cargo test --locked -p shardis --lib --features engine-lab stop_then_clean_restart_reuses_only_confirmed_pieces -- --nocapture
+          }
+          echo "Default macOS temp root"
+          status=0
+          run_restart || status=$?
+          echo "Stock default test exit status $status"
+          echo "Same directory via physical path"
+          export TMPDIR="$physical"
+          run_restart
+          echo "Explicit temporary folder under the runner workspace"
+          export TMPDIR="$(mktemp -d "$RUNNER_TEMP/fixture.XXXXXX")"
+          run_restart
