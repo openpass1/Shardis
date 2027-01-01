@@ -65,6 +65,15 @@ impl PieceLog {
         published.notify();
     }
 
+    // Never infer completion from a byte count or a single selected file.
+    // Once finished, the checked map cannot gain or lose any pieces.
+    pub(super) fn complete(&self, count: usize) -> bool {
+        let published = self.0.lock().unwrap();
+        published.finished
+            && published.indices.len() == count
+            && published.bits.iter().map(|b| b.count_ones() as usize).sum::<usize>() == count
+    }
+
     pub(super) fn verified_at(&self, pos: usize) -> Option<u32> {
         self.0.lock().unwrap().indices.get(pos).copied()
     }

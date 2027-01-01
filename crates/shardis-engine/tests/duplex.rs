@@ -182,14 +182,20 @@ fn block(id: u8, index: u8) -> Vec<u8> {
     data
 }
 
+fn extended_handshake() -> Vec<u8> {
+    let v = concat!("Shardis ", env!("CARGO_PKG_VERSION"));
+    format!("\x14\0d1:mde4:reqqi2048e1:v{}:{v}e", v.len()).into_bytes()
+}
+
 async fn open(peer: &mut (impl AsyncRead + AsyncWrite + Unpin), mask: u8) -> io::Result<()> {
     let mut hello = [0; 68];
     peer.read_exact(&mut hello).await?;
     assert_eq!(hello[25], 0x10);
+    hello[27] = 0; // BEP 10 only.
     hello[48..].fill(42);
     peer.write_all(&hello).await?;
     assert_eq!(frame(peer).await?, [5, 0x80]);
-    assert_eq!(frame(peer).await?, b"\x14\0d1:mde4:reqqi2048ee");
+    assert_eq!(frame(peer).await?, extended_handshake());
     assert_eq!(frame(peer).await?, [2]);
     send(peer, &[5, mask]).await?;
     Ok(())
@@ -628,7 +634,7 @@ async fn accepted_socket_receives_blocks_during_return_pacing_and_retires_intere
         peer.read_exact(&mut hello).await?;
         assert_eq!(hello[25], 0x10);
         assert_eq!(frame(&mut peer).await?, [5, 0x80]);
-        assert_eq!(frame(&mut peer).await?, b"\x14\0d1:mde4:reqqi2048ee");
+        assert_eq!(frame(&mut peer).await?, extended_handshake());
         send(&mut peer, b"\x14\0d1:mde4:reqqi1ee").await?;
         send(&mut peer, &[5, 0x60]).await?;
         assert_eq!(frame(&mut peer).await?, [2]);

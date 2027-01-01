@@ -38,6 +38,7 @@ use super::{
     invalid,
 };
 use crate::{
+    metadata::Responder,
     network::{Network, Scope},
     pex,
 };
@@ -153,6 +154,7 @@ impl Receipts {
 
 struct Policy {
     seeding: bool,
+    metadata: Option<Responder>,
     duplex: Option<Duplex>,
     upload_idle: Option<UploadIdle>,
     // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
@@ -177,6 +179,7 @@ impl Policy {
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
         Self {
             seeding: false,
+            metadata: None,
             duplex: None,
             upload_idle: None,
             pending: Default::default(),
@@ -276,6 +279,9 @@ pub(super) fn spawn_seed(
     source: Duplex,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let mut policy = Policy::new(network, addr, meta.private_scope);
+    // Only new dials after host admission negotiate an outgoing metadata
+    // service. A retained downloading socket keeps its original extensions.
+    policy.metadata = meta.seed_info(&source.pieces).map(Responder::new);
     policy.duplex = Some(source);
     policy.seeding = true;
     spawn_peer(id, meta, events, policy)
@@ -347,7 +353,10 @@ async fn handshake(
         policy.write(socket, &frame).await?;
     }
     let exchange = if hello[25] & remote[25] & pex::EXTENDED != 0 {
-        let hello = pex::handshake(policy.network.pex, policy.duplex.is_some());
+        let hello = match &policy.metadata {
+            Some(server) => server.handshake_with_pex(policy.network.pex, true),
+            None => pex::handshake(policy.network.pex, policy.duplex.is_some()),
+        };
         policy
             .write(socket, &codec::extension(0, hello.as_bytes()))
             .await?;
@@ -373,9 +382,10 @@ async fn session(
     events: &Events,
     commands: mpsc::Receiver<Command>,
     exchange: Option<Exchange>,
-    policy: Policy,
+    mut policy: Policy,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
+    let receiver = receiver.map(|receiver| (receiver, policy.metadata.take()));
     let publisher = publisher.flatten();
     let inbox = duplex::Inbox::new(geometry.is_v2());
     let (ready, replies) = mpsc::channel(1);
@@ -415,7 +425,7 @@ async fn receive(
     geometry: Geometry,
     id: usize,
     events: &Events,
-    mut pex: Option<pex::Receiver>,
+    mut pex: Option<(pex::Receiver, Option<Responder>)>,
     policy: &Policy,
     inbox: &duplex::Inbox,
 ) -> io::Result<()> {
@@ -444,9 +454,14 @@ async fn receive(
         // An extended handshake may precede the initial bitfield. It must
         // not consume the optional first BEP 3 message slot.
         if let [20, data @ ..] = &buffer[..len]
-            && let Some(receiver) = &mut pex
+            && let Some((receiver, metadata)) = &mut pex
         {
             let peers = receiver.receive(data, Instant::now())?;
+            if let Some(server) = metadata
+                && let Some(request) = server.prepare(data)?
+            {
+                inbox.metadata(request)?;
+            }
             if let Some(limit) = receiver.take_request_limit()
                 && events.send((id, Event::RequestLimit(limit))).await.is_err()
             {

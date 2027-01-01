@@ -346,3 +346,125 @@ fn second_socket_reads_while_first_is_waiting_for_credit() -> io::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn outgoing_seed_serves_exact_public_metadata_without_file_credit() -> io::Result<()> {
+    use crate::network::Scope;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct Account {
+        reservations: AtomicUsize,
+        leases: AtomicUsize,
+    }
+
+    impl Monitor for Account {
+        fn duplex(&self) -> bool {
+            true
+        }
+
+        fn try_upload(&self) -> Option<Box<dyn Send>> {
+            self.leases.fetch_add(1, Ordering::Relaxed);
+            Some(Box::new(()))
+        }
+
+        fn reserve_upload(&self, n: u32, _: &dyn Fn() -> bool) -> io::Result<()> {
+            assert!(n > 0 && n <= BLOCK as u32);
+            self.reservations.fetch_add(n as usize, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn uploaded(&self, _: SocketAddr, _: u32) {
+            panic!("metadata is not file payload");
+        }
+    }
+
+    async fn frame(peer: &mut tokio::net::TcpStream) -> io::Result<Vec<u8>> {
+        let len = peer.read_u32().await? as usize;
+        assert!(len <= 2 * BLOCK);
+        let mut bytes = vec![0; len];
+        peer.read_exact(&mut bytes).await?;
+        Ok(bytes)
+    }
+
+    let mut raw =
+        format!("d6:lengthi{SIZE}e4:name1:x12:piece lengthi{SIZE}e6:pieces20:").into_bytes();
+    raw.extend([42; 20]);
+    raw.extend(format!("5:extra{BLOCK}:").bytes());
+    raw.extend([7; BLOCK]);
+    raw.push(b'e');
+    let bytes = [b"d4:info", raw.as_slice(), b"e"].concat();
+    let torrent = TorrentFile::parse_for_session(&bytes, Scope::Loopback)?;
+    let meta = torrent.info.torrent_with_metadata()?;
+    let layout = Layout::new(&torrent.info, &[(0, SIZE as u64)], &[])?;
+    let account = Arc::new(Account::default());
+    let mut options = SwarmOptions::default();
+    options.network.monitor = Some(account.clone());
+    options.network.pex = true;
+    let file = File::new(false);
+    let live = LiveStorage::new(meta, &layout, &file, &options, TIMEOUT)?;
+    let partial = PieceLog::default();
+    partial.finish();
+    assert!(meta.seed_info(&partial).is_none());
+    live.pieces.push(0);
+    assert!(meta.seed_info(&live.pieces).is_none());
+    live.pieces.finish();
+    assert!(meta.seed_info(&live.pieces).is_some());
+    let mut private = meta;
+    private.private_scope = Some(Scope::Loopback);
+    assert!(private.seed_info(&live.pieces).is_none());
+
+    live.with_duplex(|source| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                let (events, _rx) = tokio::sync::mpsc::channel(8);
+                let (_commands, peer) = net::spawn_seed(
+                    1,
+                    listener.local_addr()?,
+                    &meta,
+                    events,
+                    &options.network,
+                    source.unwrap(),
+                );
+                let (mut client, _) = listener.accept().await?;
+                let mut hello = [0; 68];
+                client.read_exact(&mut hello).await?;
+                hello[27] = 0;
+                hello[48..].fill(42);
+                client.write_all(&hello).await?;
+                assert_eq!(frame(&mut client).await?, [5, 0x80]);
+                let hello = frame(&mut client).await?;
+                assert_eq!(&hello[..2], &[20, 0]);
+                let fields = crate::bencode::parse(&hello[2..])?;
+                let map = fields.get(b"m").unwrap();
+                assert_eq!(map.get(b"ut_metadata").unwrap().int(), Some(1));
+                assert_eq!(map.get(b"ut_pex").unwrap().int(), Some(3));
+                assert_eq!(fields.get(b"reqq").unwrap().int(), Some(2048));
+                let mapping = codec::extension(0, b"d1:md11:ut_metadatai42eee");
+                client.write_all(&mapping).await?;
+                let mut total = 0;
+                for (i, chunk) in raw.chunks(BLOCK).enumerate() {
+                    let request = format!("d8:msg_typei0e5:piecei{i}ee");
+                    let frame_out = codec::extension(1, request.as_bytes());
+                    client.write_all(&frame_out).await?;
+                    let reply = frame(&mut client).await?;
+                    total += 4 + reply.len();
+                    assert_eq!(&reply[..2], &[20, 42]);
+                    let (_, used) = crate::bencode::prefix(&reply[2..])?;
+                    assert_eq!(&reply[2 + used..], chunk);
+                }
+                assert_eq!(account.reservations.load(Ordering::Relaxed), total);
+                assert_eq!(account.leases.load(Ordering::Relaxed), 2);
+                assert_eq!(file.reads.load(Ordering::Relaxed), 0);
+                client.shutdown().await?;
+                peer.await?;
+                Ok(())
+            })
+            .await?
+        })
+    })
+}

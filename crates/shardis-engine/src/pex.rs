@@ -27,11 +27,25 @@ const LOCAL_ID: u8 = 3;
 pub(crate) const UPLOAD_REQUESTS: usize = 2048;
 
 pub(crate) fn handshake(pex: bool, duplex: bool) -> String {
+    handshake_with_metadata(pex, duplex, None)
+}
+
+pub(crate) fn handshake_with_metadata(
+    pex: bool,
+    duplex: bool,
+    metadata: Option<(u8, usize)>,
+) -> String {
     let mut hello = String::from("d1:md");
+    if let Some((id, _)) = metadata {
+        hello.push_str(&format!("11:ut_metadatai{id}e"));
+    }
     if pex {
         hello.push_str(&format!("6:ut_pexi{LOCAL_ID}e"));
     }
     hello.push('e');
+    if let Some((_, size)) = metadata {
+        hello.push_str(&format!("13:metadata_sizei{size}e"));
+    }
     if duplex {
         hello.push_str(&format!("4:reqqi{UPLOAD_REQUESTS}e"));
     }

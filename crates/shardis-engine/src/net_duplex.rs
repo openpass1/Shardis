@@ -1,6 +1,7 @@
 //! Return traffic on a downloading connection. The socket reader and writer
 //! must stay runnable even when the host throttles a disk read or an upload.
 use super::{Block, Policy, codec, invalid};
+use crate::metadata::MetadataRequest;
 use crate::wire::{PieceLog, hashes, memory::PieceCache};
 use std::{
     collections::VecDeque,
@@ -43,7 +44,7 @@ impl UploadIdle {
 #[derive(Clone)]
 pub(in crate::wire) struct Duplex {
     pub(in crate::wire) offers: super::Offers,
-    pieces: PieceLog,
+    pub(super) pieces: PieceLog,
     count: usize,
     pub(in crate::wire) work: mpsc::Sender<Work>,
 }
@@ -78,6 +79,7 @@ impl Duplex {
 #[derive(Clone, Copy)]
 pub(in crate::wire) enum Query {
     Piece(Block),
+    Metadata(MetadataRequest),
     Hashes(hashes::Request),
 }
 
@@ -137,6 +139,7 @@ enum Queued {
     Piece(Block),
     Cancelled(Block),
     Hashes(Box<hashes::Request>),
+    Metadata(Box<MetadataRequest>),
 }
 
 enum Input {
@@ -209,6 +212,10 @@ impl Waiting {
                 }
                 Input::Interest(yes)
             }
+            Queued::Metadata(request) => {
+                self.controls -= 1;
+                Input::Query(Query::Metadata(*request), Arc::new(AtomicBool::new(false)))
+            }
             Queued::Hashes(request) => {
                 self.controls -= 1;
                 Input::Query(Query::Hashes(*request), Arc::new(AtomicBool::new(false)))
@@ -254,6 +261,15 @@ impl Inbox {
             codec::Event::HashRequest(request) => Queued::Hashes(Box::new(**request)),
             _ => return Ok(false),
         };
+        self.enqueue(item)?;
+        Ok(true)
+    }
+
+    pub(super) fn metadata(&self, request: MetadataRequest) -> io::Result<()> {
+        self.enqueue(Queued::Metadata(Box::new(request)))
+    }
+
+    fn enqueue(&self, item: Queued) -> io::Result<()> {
         let mut waiting = self.waiting.lock().unwrap();
         if matches!(item, Queued::Interest(false)) {
             waiting.disinterest(self.v2);
@@ -266,7 +282,10 @@ impl Inbox {
         if waiting.queue.len() >= limit {
             return Err(invalid("upload queue full"));
         }
-        if matches!(item, Queued::Interest(_) | Queued::Hashes(_)) {
+        if matches!(
+            item,
+            Queued::Interest(_) | Queued::Hashes(_) | Queued::Metadata(_)
+        ) {
             if waiting.controls >= super::CONTROL_QUEUE {
                 return Err(invalid("upload control queue full"));
             }
@@ -278,7 +297,7 @@ impl Inbox {
         waiting.queue.push_back(item);
         drop(waiting);
         self.ready.notify_one();
-        Ok(true)
+        Ok(())
     }
 
     fn unchoked(&self, yes: bool) {
@@ -370,6 +389,14 @@ pub(super) async fn serve(
                             send(&ready, Packet::control(codec::reject(b))).await?;
                         }
                         continue;
+                    }
+                    Query::Metadata(_) if slot.is_none() => {
+                        // Metadata requests are independent of file interest.
+                        // A saturated seed must not create an extra sender.
+                        let Some(lease) = monitor.try_upload() else {
+                            continue;
+                        };
+                        Some(lease)
                     }
                     Query::Hashes(req) if slot.is_none() => {
                         let Some(lease) = monitor.try_upload() else {

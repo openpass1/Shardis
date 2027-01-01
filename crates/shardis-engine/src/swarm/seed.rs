@@ -429,6 +429,11 @@ impl<'a, 's> LiveStorage<'a, 's> {
         }
         layout.validate(meta.full_hash(), meta.length, io)?;
         let mut upload = Uploader::new(meta, options);
+        // All pieces can be present even when some bytes are in scratch
+        // inside a shared boundary piece. Respect the user's selection.
+        if !layout.full_selection() {
+            upload.meta.public_v1 = None;
+        }
         upload.network = options.network.clone();
         if options.network.monitor.as_ref().is_some_and(|m| m.duplex()) {
             upload.offers = Some(net::Offers::default());
@@ -621,18 +626,23 @@ impl<'a, 's> LiveStorage<'a, 's> {
                     meta.piece_len(b.index)?.saturating_sub(b.begin).min(b.len),
                 )
             }
+            net::Query::Metadata(request) => {
+                let info = meta
+                    .seed_info(&self.pieces)
+                    .ok_or_else(|| invalid("metadata unavailable"))?;
+                let (id, body, _) = request.reply(info);
+                (Upload::Metadata(codec::extension(id, &body)), 0)
+            }
             net::Query::Hashes(req) => {
                 snapshot = Availability::Live(&self.pieces).start(meta.hashes.len())?;
                 (Upload::Hashes(req, &snapshot.have), 0)
             }
         };
-        let (bytes, charge) = self.upload.response(
-            cache,
-            Some(self),
-            upload,
-            &check,
-            &mut |offset, piece| self.layout.read(self.io, offset, piece),
-        )?;
+        let (bytes, charge) =
+            self.upload
+                .response(cache, Some(self), upload, &check, &mut |offset, piece| {
+                    self.layout.read(self.io, offset, piece)
+                })?;
         check()?;
         Ok((net::Packet { bytes, credit }, charge))
     }
@@ -641,7 +651,9 @@ impl<'a, 's> LiveStorage<'a, 's> {
         let network = &self.options.network;
         let monitor = network.monitor.as_ref().unwrap();
         let check = || {
-            if work.reply.is_closed() || work.cancelled() || self.options.stop.load(Ordering::Acquire)
+            if work.reply.is_closed()
+                || work.cancelled()
+                || self.options.stop.load(Ordering::Acquire)
             {
                 return Err(io::ErrorKind::Interrupted.into());
             }

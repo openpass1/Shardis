@@ -186,6 +186,14 @@ impl<'a> WireTorrent<'a> {
         })
     }
 
+    fn seed_info(&self, log: &PieceLog) -> Option<&crate::metadata::PublicInfo> {
+        self.public_v1.filter(|_| {
+            self.private_scope.is_none()
+                && matches!(self.hashes, Hashes::V1(_))
+                && log.complete(self.hashes.len())
+        })
+    }
+
     pub(crate) fn full_hash(&self) -> &[u8] {
         match &self.hashes {
             Hashes::V1(_) => &self.info_hash,
@@ -505,6 +513,9 @@ impl WireTorrent<'_> {
                         Some(net::Output::Local(net::Query::Hashes(req))) => {
                             send(p, Upload::Hashes(&req, &advertised.have))?;
                             0
+                        }
+                        Some(net::Output::Local(net::Query::Metadata(_))) => {
+                            return Err(invalid("unexpected local metadata request"));
                         }
                         None => 0,
                     };
