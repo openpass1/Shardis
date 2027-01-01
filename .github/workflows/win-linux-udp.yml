@@ -73,9 +73,9 @@ jobs:
       - name: Compare with connected sends in a temporary test copy
         shell: bash
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/compare"
-          git archive HEAD | tar xf - -C "$GITHUB_WORKSPACE/compare"
-          cd "$GITHUB_WORKSPACE/compare"
+          mkdir -p "./compare"
+          git archive HEAD | tar xf - -C "./compare"
+          cd "./compare"
           python - <<'PY'
           from pathlib import Path
           traits = Path("vendor/librqbit-utp/src/traits.rs")
