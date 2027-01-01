@@ -14,7 +14,18 @@ $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Shardis.lnk'
 $progId = 'Shardis.Torrent.1'
 $magnetId = 'Shardis.Magnet.1'
 $uri = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=A%20B'
-$addTitle = 'Добавить торрент — Shardis'
+$locales = @{
+    English = @{
+        AddTitle = 'Add torrent — Shardis'
+        FileType = 'BitTorrent file'
+        Description = 'BitTorrent client for downloading and seeding files'
+    }
+    Russian = @{
+        AddTitle = 'Добавить торрент — Shardis'
+        FileType = 'Файл BitTorrent'
+        Description = 'Торрент-клиент для загрузки и раздачи файлов'
+    }
+}
 $classes = 'HKEY_CURRENT_USER\Software\Classes'
 $registered = 'HKEY_CURRENT_USER\Software\RegisteredApplications'
 $capabilities = 'Software\Shardis\Capabilities'
@@ -62,11 +73,13 @@ function Assert-InstalledNotices {
     }
 }
 
-function Assert-Registration([bool]$Enabled) {
+function Assert-Registration([bool]$Enabled, [string]$Language) {
     $magnet = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\URLAssociations", 'magnet', $null)
     $magnetCommand = [Microsoft.Win32.Registry]::GetValue("$classes\$magnetId\shell\open\command", '', $null)
     $urlMarker = [Microsoft.Win32.Registry]::GetValue("$classes\$magnetId", 'URL Protocol', $null)
     $appName = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities", 'ApplicationName', $null)
+    $description = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities", 'ApplicationDescription', $null)
+    $fileType = [Microsoft.Win32.Registry]::GetValue("$classes\$progId", '', $null)
     $command = [Microsoft.Win32.Registry]::GetValue("$classes\$progId\shell\open\command", '', $null)
     $handler = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\FileAssociations", '.torrent', $null)
     $registeredApp = [Microsoft.Win32.Registry]::GetValue($registered, 'Shardis', $null)
@@ -77,11 +90,14 @@ function Assert-Registration([bool]$Enabled) {
             throw 'Incorrect magnet registration'
         }
         if ($appName -cne 'Shardis') { throw 'Missing app name in Default Apps' }
+        if ($description -cne $locales[$Language].Description -or $fileType -cne $locales[$Language].FileType) {
+            throw "Incorrect $Language descriptions in Default Apps or the .torrent file type"
+        }
         if ($handler -ne $progId) { throw 'Missing Capabilities association' }
         if ($registeredApp -ne $capabilities) { throw 'Missing RegisteredApplications entry' }
         if ($null -eq $entry) { throw 'Missing OpenWithProgids registration' }
     } elseif ($magnet -or $magnetCommand -or $null -ne $urlMarker -or $appName -or
-              $command -or $handler -or $registeredApp -or $null -ne $entry) {
+              $description -or $fileType -or $command -or $handler -or $registeredApp -or $null -ne $entry) {
         throw 'Unexpected Shardis registration'
     }
     if ([Microsoft.Win32.Registry]::GetValue($choice, 'ProgId', $null) -ne $initialChoice -or
@@ -115,6 +131,7 @@ public static class ShardisShell {
     }
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool ShellExecuteEx(ref ExecuteInfo info);
+    [DllImport("kernel32.dll")] public static extern ushort GetUserDefaultUILanguage();
     [DllImport("kernel32.dll")] static extern int GetProcessId(IntPtr handle);
     [DllImport("kernel32.dll")] static extern int WaitForSingleObject(IntPtr handle, int ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr handle, out int code);
@@ -194,6 +211,18 @@ public static class ShardisShell {
 }
 '@
 
+# Match Setup's UI language detection, independent of the keyboard layout or region.
+if (([ShardisShell]::GetUserDefaultUILanguage() -band 0x3ff) -eq 0x19) {
+    $windowsLanguage = 'Russian'
+    $otherLanguage = 'English'
+} else {
+    $windowsLanguage = 'English'
+    $otherLanguage = 'Russian'
+}
+$addTitle = $locales[$windowsLanguage].AddTitle
+Write-Output "Testing Windows default $windowsLanguage and explicit $otherLanguage"
+
+
 function Wait-ShardisTitle($Process, $Expected) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalSeconds -lt 30) {
@@ -263,11 +292,12 @@ Assert-Registration $false
 $destination = '/DIR="' + $appDir + '" '
 Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
 Assert-InstalledNotices
-Assert-Registration $true
+Assert-Registration $true $windowsLanguage
 Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"')
 Assert-Registration $false
-Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
-Assert-Registration $true
+# Select the opposite Setup language. The app must still use Windows by default.
+Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent /LANG=' + $otherLanguage.ToLowerInvariant())
+Assert-Registration $true $otherLanguage
 foreach ($file in $link, "$appDir\msvcp140.dll", "$appDir\vcruntime140.dll", "$appDir\vcruntime140_1.dll") {
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file $file" }
 }
@@ -275,13 +305,13 @@ if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/shardis.exe).Hash)
 
 $app = Get-Process -Id ([ShardisShell]::Open($first, $progId, $false))
 $null = $app.Handle # Keep a process handle for the exit status after closing.
-Wait-ShardisTitle $app 'Добавить торрент — Shardis'
+Wait-ShardisTitle $app $addTitle
 if ($app.Path -ne $exe) { throw 'Shell opened the wrong binary' }
 [ShardisShell]::Escape($app.MainWindowHandle)
 Wait-ShardisTitle $app $mainTitle
 $forwarder = [ShardisShell]::Open($second, $progId, $true)
 if ($forwarder -eq $app.Id) { throw 'Expected a separate forwarding process' }
-Wait-ShardisTitle $app 'Добавить торрент — Shardis'
+Wait-ShardisTitle $app $addTitle
 [ShardisShell]::Escape($app.MainWindowHandle)
 Wait-ShardisTitle $app $mainTitle
 $forwarder = [ShardisShell]::Open($uri, $magnetId, $true)
@@ -315,7 +345,7 @@ try {
 } finally {
     $locked.Dispose()
 }
-Assert-Registration $true
+Assert-Registration $true $otherLanguage
 if ($app.HasExited) { throw 'Setup closed a different installation' }
 
 # Model a legacy client without a matching exit event, while the actual tray
@@ -340,13 +370,13 @@ try {
 }
 Write-Output 'Legacy session refused replacement. Testing /NOCLOSEAPPLICATIONS'
 Invoke-Installer $setup[0].FullName ($destination + '/NOCLOSEAPPLICATIONS /MERGETASKS="!torrent"') 7
-Assert-Registration $true
+Assert-Registration $true $otherLanguage
 if ($app.HasExited) { throw 'Setup closed a client without a matching session or permission' }
 
 Write-Output 'Requesting normal exit and upgrade of the hidden client'
 # Verify that the upgrade replaces stale notices, even when the app version is unchanged.
 Set-Content -LiteralPath $licenseFile, $thirdParty -Value 'Old notice fixture'
-Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent"')
+Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent" /LANG=' + $otherLanguage.ToLowerInvariant())
 if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Tray client did not exit cleanly for setup' }
 Assert-InstalledNotices
 Assert-Registration $false
@@ -355,15 +385,21 @@ Write-Output 'Upgrade gracefully closed the installed tray client and respected 
 
 # Reuse the two offline fixtures as already completed, paused legacy jobs.
 # No transfer or external discovery is permitted during this smoke test.
+# Switch the client language in the saved profile while Shardis is closed.
 @'
 import hashlib, json, sqlite3, sys
 from pathlib import Path
-db, folder, *samples = sys.argv[1:]
+db, folder, language, *samples = sys.argv[1:]
 cache = Path(db).parent / "torrents"
 cache.mkdir(exist_ok=True)
 with sqlite3.connect(db) as con:
     if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(1, 0)]:
         raise SystemExit("Preview unexpectedly changed the empty profile")
+    settings = json.loads(con.execute("SELECT settings FROM profile").fetchone()[0])
+    if settings.get("language", "System") != "System":
+        raise SystemExit("A legacy profile must follow the Windows display language")
+    settings["language"] = language
+    con.execute("UPDATE profile SET settings = ? WHERE id = 1", (json.dumps(settings),))
     for pos, sample in enumerate(samples):
         raw = Path(sample).read_bytes()
         key = hashlib.sha1(raw[7:-1]).hexdigest()
@@ -373,23 +409,24 @@ with sqlite3.connect(db) as con:
         torrent = dict(key=key, source=str(source), directory=folder, files=[])
         job = dict(torrent=torrent, intent="Stopped", complete=True, downloaded=1)
         con.execute("INSERT INTO queue VALUES(?, ?)", (pos, json.dumps(job)))
-'@ | python - $database $temp $first $second
+'@ | python - $database $temp $otherLanguage $first $second
 if ($LASTEXITCODE) { throw 'Could not prepare completed paused jobs' }
 
 # An EXE-only update cannot register a missing protocol. Repair with Setup.
 Copy-Item -LiteralPath 'target/release/shardis.exe' -Destination $exe -Force
 Assert-Registration $false
+# Without /LANG, Setup must return to the Windows display language on repair.
 Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
-Assert-Registration $true
+Assert-Registration $true $windowsLanguage
 $app = Get-Process -Id ([ShardisShell]::Open($uri, $magnetId, $false))
 $null = $app.Handle
-Wait-ShardisTitle $app $addTitle
+Wait-ShardisTitle $app ($locales[$otherLanguage].AddTitle)
 if ($app.Path -ne $exe) { throw 'Magnet protocol activated the wrong binary' }
 [ShardisShell]::Escape($app.MainWindowHandle)
 Wait-ShardisTitle $app $mainTitle
-Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
+Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent /LANG=' + $windowsLanguage.ToLowerInvariant())
 if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Magnet client did not exit cleanly for setup' }
-Assert-Registration $true
+Assert-Registration $true $windowsLanguage
 Write-Output 'Setup repaired registration and cold protocol activation opened Add'
 $before = (Get-FileHash $database).Hash
 Invoke-Installer "$appDir\unins000.exe" ''
@@ -401,10 +438,12 @@ if ((Test-Path $exe) -or (Test-Path $link) -or (Test-Path $licenseFile) -or (Tes
 @'
 import hashlib, json, sqlite3, sys
 from pathlib import Path
-db, folder, *samples = sys.argv[1:]
+db, folder, language, *samples = sys.argv[1:]
 with sqlite3.connect(db) as con:
-    settings, = con.execute("SELECT settings FROM profile").fetchone()
-    if json.loads(settings).get("engine") != "Shardis":
+    settings = json.loads(con.execute("SELECT settings FROM profile").fetchone()[0])
+    if settings.get("language") != language:
+        raise SystemExit("Setup must preserve the selected client language")
+    if settings.get("engine") != "Shardis":
         raise SystemExit("Upgrade must preserve the engine selected by the offline test profile")
     if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(2, 2)]:
         raise SystemExit("Expected two profile sessions and two retained jobs")
@@ -421,6 +460,6 @@ with sqlite3.connect(db) as con:
         if Path(torrent["directory"]) != Path(folder) or (Path(folder) / f"{pos}.bin").read_bytes() != bytes([pos]):
             raise SystemExit("Upgrade changed a paused job's content")
 print("Both paused jobs retained their metadata, paths, progress and content")
-'@ | python - $database $temp $first $second
+'@ | python - $database $temp $otherLanguage $first $second
 if ($LASTEXITCODE) { throw 'Profile check failed' }
 Write-Output 'Uninstall preserved the profile, user choice and other handlers'

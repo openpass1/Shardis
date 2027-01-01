@@ -75,16 +75,16 @@ impl Row {
             return row;
         }
         let Ok(preview) = Preview::import_original(item.metadata) else {
-            row.message = "Нужны полные и совместимые метаданные v1".into();
+            row.message = crate::i18n::text("Нужны полные и совместимые метаданные v1").into();
             return row;
         };
         row.label.clone_from(&preview.meta.name);
         if !allowed(&row.path, roots) {
-            row.message = "Вне выбранных папок. Укажите папку через «Данные…»".into();
+            row.message = crate::i18n::text("Вне выбранных папок. Укажите папку через «Данные…»").into();
         } else if let Err(e) = context.preview_import(&preview, &row.path) {
             row.message = e.to_string();
         } else if !seen.insert(preview.meta.key.clone()) {
-            row.message = "Повтор в профиле".into();
+            row.message = crate::i18n::text("Повтор в профиле").into();
         } else {
             row.preview = Some(preview);
         }
@@ -102,22 +102,21 @@ impl Row {
         let size = if let Some(p) = &self.preview {
             if detail.is_empty() {
                 let state = if self.paused {
-                    "На паузе"
+                    crate::i18n::text("На паузе")
                 } else {
-                    "Активна"
+                    crate::i18n::text("Активна")
                 };
                 let kind = if p.meta.private {
-                    "Приватная"
+                    crate::i18n::text("Приватная")
                 } else {
-                    "Публичная"
+                    crate::i18n::text("Публичная")
                 };
                 let verified = if self.checked.is_some() {
-                    "Проверено"
+                    crate::i18n::text("Проверено")
                 } else {
-                    "Ожидает проверки"
+                    crate::i18n::text("Ожидает проверки")
                 };
-                detail = format!(
-                    "{verified}  ·  {state}  ·  {kind}  ·  файлов {}",
+                detail = crate::tr_format!("{verified}  ·  {state}  ·  {kind}  ·  файлов {}", "{verified}  ·  {state}  ·  {kind}  ·  {} files",
                     p.meta.files.len()
                 );
             }
@@ -158,8 +157,8 @@ impl Progress {
 fn context(tx: &Sender) -> Result<OriginalContext> {
     let (reply, result) = mpsc::channel();
     tx.send(Command::OriginalContext(reply))
-        .map_err(|_| anyhow::anyhow!(OFFLINE))?;
-    result.recv().context(OFFLINE)?
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text(OFFLINE)))?;
+    result.recv().context(crate::i18n::text(OFFLINE))?
 }
 
 fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
@@ -175,7 +174,7 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
         if !p.wait() {
             break;
         }
-        let preview = row.preview.as_ref().context("Нет метаданных")?;
+        let preview = row.preview.as_ref().context(crate::i18n::text("Нет метаданных"))?;
         p.index.store(i + 1, Ordering::Release);
         row.checked = None;
         row.message.clear();
@@ -193,7 +192,7 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
         });
         if targets.clone().any(|name| paths.contains(&name)) {
             row.selected = false;
-            row.message = "Путь выбран в другой задаче".into();
+            row.message = crate::i18n::text("Путь выбран в другой задаче").into();
             continue;
         }
         let checked = context.check(preview.clone(), &row.path, &p.cancel, |bytes| {
@@ -222,7 +221,7 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
 fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) -> Result<String> {
     ensure!(
         rows.iter().all(|r| !r.selected || r.checked.is_some()),
-        "Проверьте выбранные файлы"
+        crate::i18n::text("Проверьте выбранные файлы")
     );
     let mut added = 0;
     let mut failed = 0;
@@ -231,20 +230,20 @@ fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) 
             break;
         }
         p.index.store(i + 1, Ordering::Release);
-        let checked = row.checked.take().context("Нет результата проверки")?;
+        let checked = row.checked.take().context(crate::i18n::text("Нет результата проверки"))?;
         let (reply, result) = mpsc::channel();
         let active = start && !row.paused;
         tx.send(Command::ImportOriginal(checked, active, fast, reply))
-            .map_err(|_| anyhow::anyhow!(OFFLINE))?;
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text(OFFLINE)))?;
         row.selected = false;
-        match result.recv().context(OFFLINE)? {
+        match result.recv().context(crate::i18n::text(OFFLINE))? {
             Ok(()) => {
                 added += 1;
                 row.preview = None;
                 row.message = if active {
-                    "Добавлено в очередь"
+                    crate::i18n::text("Добавлено в очередь")
                 } else {
-                    "Добавлено на паузе"
+                    crate::i18n::text("Добавлено на паузе")
                 }
                 .into();
             }
@@ -254,8 +253,7 @@ fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) 
             }
         }
     }
-    Ok(format!(
-        "Добавлено {added}. Ошибок {failed}. Исходные файлы и профиль сохранены."
+    Ok(crate::tr_format!("Добавлено {added}. Ошибок {failed}. Исходные файлы и профиль сохранены.", "Added {added}. Failed {failed}. Original files and profile preserved."
     ))
 }
 
@@ -321,7 +319,7 @@ impl Dialog {
                 .unwrap_or_default(),
         );
         self.show(app);
-        app.set_import_status("Закройте исходный клиент. Для импорта включите движок Shardis и раздачу после завершения.".into());
+        app.set_import_status(crate::i18n::text("Закройте исходный клиент. Для импорта включите движок Shardis и раздачу после завершения.").into());
     }
 
     fn command(&mut self, app: &App, service: &Sender, cmd: &str, index: i32) -> Result<()> {
@@ -329,7 +327,7 @@ impl Dialog {
             match cmd {
                 "cancel" if app.get_import_work() != 3 => {
                     job.progress.cancel.store(true, Ordering::Release);
-                    app.set_import_status("Останавливаем проверку…".into());
+                    app.set_import_status(crate::i18n::text("Останавливаем проверку…").into());
                 }
                 "pause" if app.get_import_work() == 2 => {
                     let pause = !app.get_import_paused();
@@ -370,7 +368,7 @@ impl Dialog {
             }
             "roots" => {
                 if let Some(roots) = rfd::FileDialog::new()
-                    .set_title("Папки с готовыми раздачами")
+                    .set_title(crate::i18n::text("Папки с готовыми раздачами"))
                     .pick_folders()
                 {
                     let scanned = !self.rows.is_empty();
@@ -384,9 +382,9 @@ impl Dialog {
             "profile" | "torrents" => {
                 let folder = rfd::FileDialog::new()
                     .set_title(if cmd == "profile" {
-                        "Папка профиля торрент-клиента"
+                        crate::i18n::text("Папка профиля торрент-клиента")
                     } else {
-                        "Папка с файлами .torrent"
+                        crate::i18n::text("Папка с файлами .torrent")
                     })
                     .pick_folder();
                 if let Some(folder) = folder {
@@ -413,11 +411,11 @@ impl Dialog {
                     row.selected = cmd == "all" || (cmd == "toggle" && !row.selected);
                 }
                 self.show(app);
-                app.set_import_status(HINT.into());
+                app.set_import_status(crate::i18n::text(HINT).into());
             }
             "scan" | "verify" | "commit" => {
                 let source = client(app.get_import_client());
-                let profile = self.profile.clone().context("Выберите профиль")?;
+                let profile = self.profile.clone().context(crate::i18n::text("Выберите профиль"))?;
                 let torrents = self.torrents.clone();
                 let roots = self.roots.clone();
                 let tx = service.clone();
@@ -432,7 +430,7 @@ impl Dialog {
                     ensure!(
                         app.get_import_count() > 0
                             && app.get_import_ready() == app.get_import_count(),
-                        "Проверьте выбранные файлы"
+                        crate::i18n::text("Проверьте выбранные файлы")
                     );
                 }
                 let progress = Arc::new(Progress::default());
@@ -453,17 +451,17 @@ impl Dialog {
                                     rows.push(Row::new(item, &queue, &roots, &mut seen));
                                 }
                                 Ok(if rows.is_empty() {
-                                    "Раздач в этой папке нет."
+                                    crate::i18n::text("Раздач в этой папке нет.")
                                 } else if roots.is_empty() {
-                                    "Проверьте пути. Выберите папки с файлами через «Данные…»."
+                                    crate::i18n::text("Проверьте пути. Выберите папки с файлами через «Данные…».")
                                 } else {
-                                    HINT
+                                    crate::i18n::text(HINT)
                                 }.into())
                             }
                             2 => {
                                 verify(&mut rows, &tx, &p)?;
                                 let ready = rows.iter().filter(|r| r.selected && r.checked.is_some()).count();
-                                Ok(format!("Проверено и готово к импорту {ready}. После импорта остановленные задачи останутся на паузе."))
+                                Ok(crate::tr_format!("Проверено и готово к импорту {ready}. После импорта остановленные задачи останутся на паузе.", "Verified and ready to import {ready}. Paused torrents will stay paused."))
                             }
                             _ => commit(&mut rows, &tx, start, fast, &p),
                         }
@@ -478,9 +476,9 @@ impl Dialog {
                 app.set_import_progress(0.);
                 app.set_import_status(
                     match operation {
-                        1 => "Читаем профиль без подключения к сети…",
-                        2 => "Проверяем файлы на диске…",
-                        _ => "Сохраняем проверенные раздачи…",
+                        1 => crate::i18n::text("Читаем профиль без подключения к сети…"),
+                        2 => crate::i18n::text("Проверяем файлы на диске…"),
+                        _ => crate::i18n::text("Сохраняем проверенные раздачи…"),
                     }
                     .into(),
                 );
@@ -499,14 +497,13 @@ impl Dialog {
                 let done = p.done.load(Ordering::Acquire);
                 let item = p.index.load(Ordering::Acquire);
                 let label = if app.get_import_paused() {
-                    "Пауза"
+                    crate::i18n::text("Пауза")
                 } else {
-                    "Сверка"
+                    crate::i18n::text("Сверка")
                 };
                 app.set_import_progress(done as f32 / total as f32);
                 app.set_import_status(
-                    format!(
-                        "{label}  ·  № {item}  ·  {} из {}",
+                    crate::tr_format!("{label}  ·  № {item}  ·  {} из {}", "{label}  ·  #{item}  ·  {} of {}",
                         view::bytes(done),
                         view::bytes(total)
                     )
@@ -520,12 +517,12 @@ impl Dialog {
         let (mut rows, result) = job
             .thread
             .join()
-            .unwrap_or_else(|_| (vec![], Err(anyhow::anyhow!("Поток импорта остановлен"))));
+            .unwrap_or_else(|_| (vec![], Err(anyhow::anyhow!(crate::i18n::text("Поток импорта остановлен")))));
         let status = if cancelled {
             for row in &mut rows {
                 row.checked = None;
             }
-            "Отменено. Раздачи не добавлены.".into()
+            crate::i18n::text("Отменено. Раздачи не добавлены.").into()
         } else {
             if result.is_ok() && app.get_import_work() == 2 {
                 app.set_import_progress(1.);

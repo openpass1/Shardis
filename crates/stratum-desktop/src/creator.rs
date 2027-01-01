@@ -83,7 +83,7 @@ fn scan(path: PathBuf, progress: &Progress) -> Result<Finished> {
             size: item.size(),
         })
         .collect::<Vec<_>>();
-    ensure!(!progress.stop.load(Ordering::Acquire), "Просмотр отменён");
+    ensure!(!progress.stop.load(Ordering::Acquire), crate::i18n::text("Просмотр отменён"));
     let tree = selection::Tree::new(&files, None);
     Ok(Finished::Scanned(Arc::new(source), tree))
 }
@@ -92,14 +92,14 @@ fn options(app: &App) -> Result<Options> {
     let piece_size = match app.get_create_piece() {
         0 => None,
         i @ 1..=11 => Some((16 * 1024) << (i - 1)),
-        _ => anyhow::bail!("Выберите размер части"),
+        _ => anyhow::bail!(crate::i18n::text("Выберите размер части")),
     };
     let url = app.get_create_tracker();
     let tracker = if url.trim().is_empty() {
         String::new()
     } else {
         PublicTracker::parse(url.trim())
-            .context("Нужен публичный HTTP(S) или UDP с путём / или /announce без параметров")?
+            .context(crate::i18n::text("Нужен публичный HTTP(S) или UDP с путём / или /announce без параметров"))?
             .as_str()
             .to_owned()
     };
@@ -112,18 +112,16 @@ fn options(app: &App) -> Result<Options> {
 
 fn confirm(options: &Options) -> bool {
     let note = if options.tracker.is_empty() {
-        "Без трекера получатель может не найти первого сида.".to_owned()
+        crate::i18n::text("Без трекера получатель может не найти первого сида.").to_owned()
     } else {
-        format!(
-            "Всем получателям будет виден полный адрес трекера.\n{}\n\nУбедитесь, что домен и порт не персональные.",
+        crate::tr_format!("Всем получателям будет виден полный адрес трекера.\n{}\n\nУбедитесь, что домен и порт не персональные.", "Everyone who receives the torrent can see the full tracker URL.\n{}\n\nCheck that the domain and port contain no personal information.",
             options.tracker
         )
     };
-    let message = format!(
-        "{note}\n\nИмена и комментарий также будут доступны получателям. Сохранить публичный .torrent без запуска раздачи?"
+    let message = crate::tr_format!("{note}\n\nИмена и комментарий также будут доступны получателям. Сохранить публичный .torrent без запуска раздачи?", "{note}\n\nFile names and the comment will also be visible. Save a public .torrent file without starting to seed?"
     );
     rfd::MessageDialog::new()
-        .set_title("Создать раздачу")
+        .set_title(crate::i18n::text("Создать раздачу"))
         .set_description(message)
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
@@ -137,7 +135,7 @@ impl Dialog {
         label: &str,
         work: impl FnOnce(&Progress) -> Result<Finished> + Send + 'static,
     ) -> Result<()> {
-        ensure!(self.job.is_none(), "Дождитесь завершения операции");
+        ensure!(self.job.is_none(), crate::i18n::text("Дождитесь завершения операции"));
         let progress = Arc::new(Progress::default());
         let shared = progress.clone();
         let worker = thread::Builder::new()
@@ -151,19 +149,19 @@ impl Dialog {
     }
 
     fn save(&mut self, app: &App) -> Result<()> {
-        let source = self.source.clone().context("Выберите файл или папку")?;
+        let source = self.source.clone().context(crate::i18n::text("Выберите файл или папку"))?;
         let ids = selection::ids(app);
-        ensure!(app.get_has_data(), "Выберите хотя бы один непустой файл");
+        ensure!(app.get_has_data(), crate::i18n::text("Выберите хотя бы один непустой файл"));
         ensure!(
             ids.len() <= shardis_engine::create::MAX_FILES,
-            "Слишком много файлов для .torrent. Исключите часть файлов."
+            crate::i18n::text("Слишком много файлов для .torrent. Исключите часть файлов.")
         );
         let options = options(app)?;
         if !confirm(&options) {
             return Ok(());
         }
         let Some(output) = rfd::FileDialog::new()
-            .set_title("Сохранить новый .torrent вне исходной папки")
+            .set_title(crate::i18n::text("Сохранить новый .torrent вне исходной папки"))
             .set_file_name(format!("{}.torrent", source.name()))
             .add_filter("BitTorrent", &["torrent"])
             .save_file()
@@ -183,7 +181,7 @@ impl Dialog {
     ) -> Result<()> {
         self.start(
             app,
-            "Проверяем выбранные файлы…",
+            crate::i18n::text("Проверяем выбранные файлы…"),
             move |progress| {
                 let plan = source.prepare(&ids, &options)?;
                 progress.total.store(plan.total(), Ordering::Release);
@@ -252,7 +250,7 @@ impl Dialog {
         if name == "cancel" {
             if let Some(job) = &self.job {
                 job.progress.stop.store(true, Ordering::Release);
-                app.set_create_status("Завершаем операцию…".into());
+                app.set_create_status(crate::i18n::text("Завершаем операцию…").into());
             } else {
                 self.reset(app);
                 app.set_modal(0);
@@ -281,7 +279,7 @@ impl Dialog {
                     app.set_has_data(false);
                     self.start(
                         app,
-                        "Проверяем имена и размеры…",
+                        crate::i18n::text("Проверяем имена и размеры…"),
                         move |progress| scan(path, progress),
                     )?;
                 }
@@ -304,7 +302,7 @@ impl Dialog {
                 app.set_create_done(true);
                 app.set_create_progress(1.);
                 let piece = view::bytes(u64::from(size));
-                let label = format!("Сохранено • часть {piece}\n{}", path.display());
+                let label = crate::tr_format!("Сохранено • часть {piece}\n{}", "Saved • piece size {piece}\n{}", path.display());
                 app.set_create_status(label.into());
                 app.set_choices(Default::default());
                 self.source = None;
@@ -321,7 +319,7 @@ impl Dialog {
                 self.original.checked = Some(checked);
                 app.set_origin_ready(true);
                 app.set_create_progress(1.);
-                app.set_create_status("Файлы совпадают. Можно начать раздачу.".into());
+                app.set_create_status(crate::i18n::text("Файлы совпадают. Можно начать раздачу.").into());
             }
             Ok(Finished::Scanned(source, tree)) => {
                 app.set_create_name(source.name().into());
@@ -343,10 +341,10 @@ impl Dialog {
                 let done = p.done.load(Ordering::Acquire);
                 app.set_create_progress(done as f32 / total as f32);
                 let status = if done == total {
-                    "Проверяем файл .torrent…".to_owned()
+                    crate::i18n::text("Проверяем файл .torrent…").to_owned()
                 } else {
                     let size = view::bytes(total);
-                    format!("Хеширование   {} из {size}", view::bytes(done))
+                    crate::tr_format!("Хеширование   {} из {size}", "Hashing   {} of {size}", view::bytes(done))
                 };
                 app.set_create_status(status.into());
             }
@@ -357,7 +355,7 @@ impl Dialog {
         let outcome = job
             .worker
             .join()
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Ошибка потока создания раздачи")));
+            .unwrap_or_else(|_| Err(anyhow::anyhow!(crate::i18n::text("Ошибка потока создания раздачи"))));
         self.finish(app, outcome, cancelled);
         false
     }

@@ -23,11 +23,11 @@ impl Selection {
         }
         let root = output(t)?;
         check_directory(root)?;
-        let reserved = normalized(cache.parent().context("Нет папки профиля")?) + "/";
+        let reserved = normalized(cache.parent().context(crate::i18n::text("Нет папки профиля"))?) + "/";
         let ownership = Ownership::load(t)?;
         ensure!(
             !ownership.files.is_empty(),
-            "Сначала возобновите раздачу старой версии для проверки файлов"
+            crate::i18n::text("Сначала возобновите раздачу старой версии для проверки файлов")
         );
         let mut added = BTreeMap::new();
         for f in meta.files.iter().filter(|f| selected(&ids, f.id)) {
@@ -35,22 +35,22 @@ impl Selection {
             let name = normalized(&path);
             ensure!(
                 !name.starts_with(&reserved),
-                "Нельзя загружать файлы в папку профиля"
+                crate::i18n::text("Нельзя загружать файлы в папку профиля")
             );
             ensure!(
                 super::available(&path, busy)?,
-                "Этот файл уже принадлежит другой раздаче — {}",
+                crate::tr_format!("Этот файл уже принадлежит другой раздаче — {}", "This file already belongs to another torrent — {}",
                 f.name
-            );
+            ));
             if selected(&t.files, f.id) {
                 continue;
             }
             let stamp = inspect_file(&path)?;
             ensure!(
                 stamp.is_none() || ownership.files.get(&f.id) == stamp.as_ref(),
-                "На диске уже есть другой файл «{}». Переместите его и повторите выбор",
+                crate::tr_format!("На диске уже есть другой файл «{}». Переместите его и повторите выбор", "A different file named “{}” already exists on disk. Move it and select the file again",
                 f.name
-            );
+            ));
             added.insert(f.id, stamp);
         }
         Ok(Self { files: ids, added })
@@ -69,12 +69,12 @@ impl Selection {
             if let Some(expected) = self.added.get(&f.id) {
                 ensure!(
                     inspect_file(&path)?.as_ref() == expected.as_ref(),
-                    "Файлы изменились. Повторите выбор"
+                    crate::i18n::text("Файлы изменились. Повторите выбор")
                 );
                 if let Some(current) = expected {
                     ensure!(
                         ownership.files.get(&f.id) == Some(current),
-                        "Файл изменился после исключения из загрузки"
+                        crate::i18n::text("Файл изменился после исключения из загрузки")
                     );
                 } else {
                     created.insert(f.id, guard.created.len());
@@ -111,7 +111,7 @@ impl Selection {
                     *stamp = after.clone();
                     ownership.files.insert(f.id, after);
                 } else {
-                    bail!("Новый файл был заменён");
+                    bail!(crate::i18n::text("Новый файл был заменён"));
                 }
                 copied?;
             } else if selected(&t.files, f.id)
@@ -210,7 +210,7 @@ impl Edges {
         let mut source = active_options(false).open(from)?;
         ensure!(
             read_stamp(from, &source.metadata()?, Some(&source))? == current,
-            "Изменился исходный файл"
+            crate::i18n::text("Изменился исходный файл")
         );
         let mut target = active_options(true)
             .create_new(target_stamp.is_none())
@@ -218,7 +218,7 @@ impl Edges {
         let actual = read_stamp(to, &target.metadata()?, Some(&target))?;
         ensure!(
             target_stamp.is_none_or(|old| old == actual),
-            "Изменился файл назначения"
+            crate::i18n::text("Изменился файл назначения")
         );
         let sparse = mark_sparse(&target);
         for span in ranges {
@@ -231,7 +231,7 @@ impl Edges {
             let count = span.end.min(current.size) - offset;
             ensure!(
                 std::io::copy(&mut Read::by_ref(&mut source).take(count), &mut target)? == count,
-                "Изменился размер файла"
+                crate::i18n::text("Изменился размер файла")
             );
         }
         Ok(())

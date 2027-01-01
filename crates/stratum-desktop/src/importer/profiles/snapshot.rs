@@ -19,13 +19,13 @@ pub(super) fn local(path: &Path) -> Result<()> {
         path.is_absolute()
             && path.as_os_str().len() <= 32_767 * 4
             && path.components().take(257).count() <= 256,
-        UNSAFE
+        crate::i18n::text(UNSAFE)
     );
     for part in path.components() {
         match part {
             Component::Prefix(prefix) => {
                 let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
-                    bail!(UNSAFE);
+                    bail!(crate::i18n::text(UNSAFE));
                 };
                 #[cfg(windows)]
                 {
@@ -36,16 +36,16 @@ pub(super) fn local(path: &Path) -> Result<()> {
                     // SAFETY: root is a NUL-terminated drive root, live until return.
                     #[allow(unsafe_code)]
                     let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-                    ensure!(matches!(kind, 2 | 3 | 5 | 6), UNSAFE);
+                    ensure!(matches!(kind, 2 | 3 | 5 | 6), crate::i18n::text(UNSAFE));
                 }
                 #[cfg(not(windows))]
                 let _ = drive;
             }
             Component::Normal(name) => {
-                check_name(name.to_str().context(UNSAFE)?).map_err(|_| anyhow!(UNSAFE))?;
+                check_name(name.to_str().context(crate::i18n::text(UNSAFE))?).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
             }
             Component::RootDir => (),
-            _ => bail!(UNSAFE),
+            _ => bail!(crate::i18n::text(UNSAFE)),
         }
     }
     Ok(())
@@ -67,7 +67,7 @@ fn stamp(meta: &Metadata, directory: bool) -> Result<Stamp> {
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         ensure!(
             meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-            UNSAFE
+            crate::i18n::text(UNSAFE)
         );
     }
     #[cfg(unix)]
@@ -78,11 +78,11 @@ fn stamp(meta: &Metadata, directory: bool) -> Result<Stamp> {
         } else {
             meta.is_file()
         },
-        UNSAFE
+        crate::i18n::text(UNSAFE)
     );
     Ok(Stamp {
         len: meta.len(),
-        modified: meta.modified().context(READ)?,
+        modified: meta.modified().context(crate::i18n::text(READ))?,
         created: meta.created().ok(),
         #[cfg(unix)]
         identity: (meta.dev(), meta.ino()),
@@ -100,7 +100,7 @@ fn inspect(path: &Path, directory: bool) -> Result<Option<Stamp>> {
         let meta = match fs::symlink_metadata(&at) {
             Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => bail!(READ),
+            Err(_) => bail!(crate::i18n::text(READ)),
         };
         let last = at == path;
         let version = stamp(&meta, !last || directory)?;
@@ -108,7 +108,7 @@ fn inspect(path: &Path, directory: bool) -> Result<Option<Stamp>> {
             return Ok(Some(version));
         }
     }
-    bail!(UNSAFE)
+    bail!(crate::i18n::text(UNSAFE))
 }
 
 // Read bounded copies into memory. Revalidate the whole set (including
@@ -129,12 +129,12 @@ impl<'a> Snapshot<'a> {
     }
 
     pub(super) fn running(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Ordering::Acquire), "Поиск отменён");
+        ensure!(!self.cancel.load(Ordering::Acquire), crate::i18n::text("Поиск отменён"));
         Ok(())
     }
 
     pub(super) fn directory(&mut self, path: &Path) -> Result<()> {
-        let version = inspect(path, true)?.context("Папка профиля не найдена")?;
+        let version = inspect(path, true)?.context(crate::i18n::text("Папка профиля не найдена"))?;
         self.watched.push((path.to_owned(), true, Some(version)));
         Ok(())
     }
@@ -148,9 +148,9 @@ impl<'a> Snapshot<'a> {
 
     pub(super) fn read(&mut self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         self.running()?;
-        let expected = inspect(path, false)?.context(READ)?;
+        let expected = inspect(path, false)?.context(crate::i18n::text(READ))?;
         let len = expected.len;
-        ensure!(len <= limit as u64 && len <= self.remaining, LIMIT);
+        ensure!(len <= limit as u64 && len <= self.remaining, crate::i18n::text(LIMIT));
         self.remaining -= len;
         let mut options = File::options();
         options.read(true);
@@ -164,19 +164,19 @@ impl<'a> Snapshot<'a> {
                 .share_mode(FILE_SHARE_READ)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let mut input = options.open(path).context(READ)?;
+        let mut input = options.open(path).context(crate::i18n::text(READ))?;
         ensure!(
-            stamp(&input.metadata().context(READ)?, false)? == expected,
-            CHANGED
+            stamp(&input.metadata().context(crate::i18n::text(READ))?, false)? == expected,
+            crate::i18n::text(CHANGED)
         );
         let mut copy = vec![0; len as usize];
         for chunk in copy.chunks_mut(128 * 1024) {
             self.running()?;
-            input.read_exact(chunk).context(CHANGED)?;
+            input.read_exact(chunk).context(crate::i18n::text(CHANGED))?;
         }
         ensure!(
-            stamp(&input.metadata().context(READ)?, false)? == expected,
-            CHANGED
+            stamp(&input.metadata().context(crate::i18n::text(READ))?, false)? == expected,
+            crate::i18n::text(CHANGED)
         );
         self.watched.push((path.to_owned(), false, Some(expected)));
         Ok(copy)
@@ -186,7 +186,7 @@ impl<'a> Snapshot<'a> {
         self.running()?;
         for (path, directory, version) in &self.watched {
             self.running()?;
-            ensure!(inspect(path, *directory)? == *version, CHANGED);
+            ensure!(inspect(path, *directory)? == *version, crate::i18n::text(CHANGED));
         }
         Ok(())
     }

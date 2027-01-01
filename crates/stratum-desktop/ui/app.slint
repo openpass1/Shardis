@@ -20,7 +20,7 @@ export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
     shardis-port: int, shardis-port-mapping: bool,
     engine: EngineChoice, shardis-dht: bool, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
-    folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
+    folder: string, theme: int, language: int, accent: int, motion: bool, map: bool, tray: bool,
     card: bool, preview: bool, automatic: bool,
 }
 
@@ -52,10 +52,11 @@ component RemovalAction inherits Action {
 }
 
 export component App inherits Window {
-    title: root.modal == 1 ? "Добавить торрент — Shardis"
+    out property <string> add-title: @tr("Add torrent — Shardis");
+    title: root.modal == 1 ? root.add-title
         : root.modal == 3 ? root.choice-title + " — Shardis"
-        : root.modal == 13 ? "Создать раздачу — Shardis"
-        : root.modal == 14 ? "Раздавать имеющиеся файлы — Shardis" : logo.product + " " + root.version;
+        : root.modal == 13 ? @tr("Create torrent — Shardis")
+        : root.modal == 14 ? @tr("Seed existing files — Shardis") : logo.product + " " + root.version;
     icon: logo.mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
@@ -146,7 +147,7 @@ export component App inherits Window {
     in-out property <bool> import-start;
     in-out property <bool> import-proof;
     callback import-command(string, int);
-    in property <string> monitor-note: "Запись выключена.";
+    in property <string> monitor-note: @tr("Recording is off.");
     in property <string> licenses;
     in property <EngineChoice> running-engine;
     in property <string> active-upload;
@@ -155,7 +156,7 @@ export component App inherits Window {
         return choice == EngineChoice.shardis ? "Shardis" : choice == EngineChoice.rqbit ? "librqbit" : "libtorrent";
     }
     private property <bool> show-shardis-info: draft.engine == EngineChoice.shardis || running-engine == EngineChoice.shardis;
-    private property <string> magnet-hint: "Без ответа от источников поиск продолжится в DHT.";
+    private property <string> magnet-hint: @tr("If no sources respond, the search will continue via DHT.");
     in-out property <int> modal;
     in-out property <string> error-message;
     in-out property <string> magnet;
@@ -184,7 +185,7 @@ export component App inherits Window {
     in property <bool> has-data;
     in property <int> marked;
     private property <bool> editing: edit-key != "";
-    private property <string> choice-title: editing ? "Выбрать файлы" : "Добавить торрент";
+    private property <string> choice-title: editing ? @tr("Select files") : @tr("Add torrent");
     in property <string> selection;
     callback creator(string);
     in property <string> create-name;
@@ -211,6 +212,7 @@ export component App inherits Window {
     private property <bool> return-to-settings;
     private property <Options> appearance: modal == 4 || return-to-settings ? draft : prefs;
     private property <bool> change-engine: draft.engine != running-engine;
+    private property <bool> needs-restart: change-engine || draft.language != prefs.language;
     private property <length> details-height: 196px;
     private property <length> card-width: 248px;
     private property <bool> wide: root.width >= 1110px;
@@ -268,28 +270,28 @@ export component App inherits Window {
                 horizontal-stretch: 1;
                 HorizontalLayout {
                     padding: 7px; spacing: 3px;
-                    Tool { primary: true; width: 88px; label: "Добавить"; glyph: @image-url("icons/plus.svg"); clicked => { root.modal = 1; } }
-                    Tool { width: 94px; label: "Продолжить"; glyph: @image-url("icons/play.svg"); enabled: root.current.resume; clicked => { root.action("resume"); } }
-                    Tool { width: 58px; label: "Стоп"; danger: true; glyph: @image-url("icons/stop.svg"); enabled: root.current.stop; clicked => { root.action("stop"); } }
+                    Tool { primary: true; width: 88px; label: @tr("Add"); glyph: @image-url("icons/plus.svg"); clicked => { root.modal = 1; } }
+                    Tool { width: 94px; label: @tr("Resume"); glyph: @image-url("icons/play.svg"); enabled: root.current.resume; clicked => { root.action("resume"); } }
+                    Tool { width: 58px; label: @tr("Stop"); danger: true; glyph: @image-url("icons/stop.svg"); enabled: root.current.stop; clicked => { root.action("stop"); } }
                     VRule { cross-axis-self-alignment: center; height: 35px; }
-                    Tool { width: 59px; label: "Выше"; glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
-                    Tool { width: 59px; label: "Ниже"; glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
-                    Tool { width: 78px; label: "Проверить"; glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing && !root.current.original; clicked => { root.action("verify"); } }
-                    Tool { width: 69px; label: "Удалить"; glyph: @image-url("icons/bin.svg"); enabled: root.current.key != ""; clicked => { root.request-remove(root.current,false); } }
+                    Tool { width: 59px; label: @tr("Up"); glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
+                    Tool { width: 59px; label: @tr("Down"); glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
+                    Tool { width: 78px; label: @tr("Check"); glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing && !root.current.original; clicked => { root.action("verify"); } }
+                    Tool { width: 69px; label: @tr("Remove"); glyph: @image-url("icons/bin.svg"); enabled: root.current.key != ""; clicked => { root.request-remove(root.current,false); } }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
                         width: 95px; spacing: 3px; alignment: center;
-                        Hint { text: "Одновременно"; font-size: 11px; horizontal-alignment: center; }
+                        Hint { text: @tr("Max active"); font-size: 11px; horizontal-alignment: center; }
                         ComboBox {
                             min-width: 80px; preferred-width: 91px;
-                            model: ["∞", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", root.prefs.limit > 10 ? root.prefs.limit : "Ещё…"];
+                            model: ["∞", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", root.prefs.limit > 10 ? root.prefs.limit : @tr("More…")];
                             current-index: min(root.prefs.limit, 11);
                             selected(value) => { if self.current-index == 11 { root.show-settings(); self.current-index = min(root.prefs.limit, 11); } else { root.set-limit(self.current-index); } }
                         }
                     }
                     VRule { cross-axis-self-alignment: center; height: 35px; }
-                    if root.wide: Tool { label: "Карточка"; glyph: @image-url("icons/card.svg"); selected: root.prefs.card; clicked => { root.action("card"); } }
-                    Tool { width: 84px; label: "Настройки"; glyph: @image-url("icons/settings.svg"); clicked => { root.show-settings(); } }
+                    if root.wide: Tool { label: @tr("Details"); glyph: @image-url("icons/card.svg"); selected: root.prefs.card; clicked => { root.action("card"); } }
+                    Tool { width: 84px; label: @tr("Settings"); glyph: @image-url("icons/settings.svg"); clicked => { root.show-settings(); } }
                 }
             }
         }
@@ -302,13 +304,13 @@ export component App inherits Window {
                 }
                 if root.suspect-count > 0: Action {
                     height: 33px; width: 177px; glyph: @image-url("icons/verify.svg");
-                    label: "Сверить ошибки (" + root.suspect-count + ")";
+                    label: @tr("Recheck errors (") + root.suspect-count + ")";
                     clicked => { root.action("suspect"); }
                 }
-                Action { height: 33px; width: 177px; glyph: @image-url("icons/pulse.svg"); label: root.recording ? "Идёт запись" : "Мониторинг"; selected: root.recording; clicked => { root.modal = 11; } }
+                Action { height: 33px; width: 177px; glyph: @image-url("icons/pulse.svg"); label: root.recording ? @tr("Recording") : @tr("Monitoring"); selected: root.recording; clicked => { root.modal = 11; } }
                 Action {
                     height: 33px; width: 177px; glyph: @image-url("icons/refresh.svg");
-                    label: "Обновления"; primary: root.update-ready;
+                    label: @tr("Updates"); primary: root.update-ready;
                     clicked => { root.modal = 5; }
                 }
             }
@@ -352,7 +354,7 @@ export component App inherits Window {
     }
     TouchArea {
         x: 11px; y: 11px; width: 177px; height: 70px;
-        accessible-role: button; accessible-label: "О программе";
+        accessible-role: button; accessible-label: @tr("About");
         mouse-cursor: pointer; clicked => { root.modal = 7; }
     }
     if root.menu != 0 && root.modal == 0: Rectangle {
@@ -377,7 +379,7 @@ export component App inherits Window {
         }
     }
     if root.modal != 0: Rectangle {
-        background: (Colors.dark ? #000000 : Colors.text).transparentize(root.modal == 4 && root.settings-tab == 3 ? 0.8 : 0.56);
+        background: (Colors.dark ? #000000 : Colors.text).transparentize(0.8);
         TouchArea { clicked => { root.cancel(); } }
         Panel {
             width: root.modal == 13 || root.modal == 14 || root.modal == 16 ? min(900px, root.width - 80px)
@@ -392,8 +394,8 @@ export component App inherits Window {
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 16 ? "Импорт раздач" : root.modal == 15 ? "Правила передачи" : root.modal == 14 ? "Раздавать имеющиеся файлы"
-                            : root.modal == 13 ? "Создать раздачу" : root.modal == 11 ? "Мониторинг" : root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
+                        text: root.modal == 16 ? @tr("Import torrents") : root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
+                            : root.modal == 13 ? @tr("Create torrent") : root.modal == 11 ? @tr("Monitoring") : root.modal == 3 ? root.choice-title : root.modal == 10 ? @tr("Component licenses") : root.modal == 9 ? @tr("Who’s using this file?") : root.modal == 7 ? @tr("About") : root.modal == 4 ? @tr("Settings") : root.modal == 5 ? @tr("Updates") : root.modal == 6 ? (root.with-files ? @tr("Remove torrent and delete its files?") : @tr("Remove torrent from the list?")) : root.modal == 8 ? @tr("Files already exist") : @tr("Add torrent");
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
                     Action {
@@ -407,7 +409,7 @@ export component App inherits Window {
                     Label { text: root.rules.name; overflow: elide; font-weight: 600; }
                     HorizontalLayout {
                         spacing: 6px; height: 34px;
-                        for title[i] in ["Остановка", "Передача", "Файлы"]: Action {
+                        for title[i] in [@tr("Stopping"), @tr("Transfer"), @tr("Files")]: Action {
                             label: title; has-icon: false; horizontal-stretch: 1;
                             selected: root.rule-tab == i;
                             enabled: i == 0 || root.running-engine == EngineChoice.shardis;
@@ -416,32 +418,32 @@ export component App inherits Window {
                     }
                     if root.rule-tab == 0: VerticalLayout {
                         alignment: start; spacing: 13px; vertical-stretch: 1;
-                        Hint { text: "Раздача остановится при первом выполненном условии. Ноль отключает условие. Файлы останутся на диске."; wrap: word-wrap; }
+                        Hint { text: @tr("Seeding stops when any condition is met. Set a value to zero to disable that condition. Files stay on disk."); wrap: word-wrap; }
                         HorizontalLayout {
-                            Label { text: "Отдано от размера загрузки, %"; horizontal-stretch: 1; }
+                            Label { text: @tr("Uploaded (% of download size)"); horizontal-stretch: 1; }
                             SpinBox { minimum: 0; maximum: 100000; width: 140px; value: root.rules.ratio; edited(v) => { root.rules.ratio = v; } }
                         }
                         HorizontalLayout {
-                            Label { text: "Время раздачи за сеанс, мин"; horizontal-stretch: 1; }
+                            Label { text: @tr("Seeding time per session (min)"); horizontal-stretch: 1; }
                             SpinBox { minimum: 0; maximum: 525600; width: 140px; value: root.rules.seed; edited(v) => { root.rules.seed = v; } }
                         }
                         HorizontalLayout {
-                            Label { text: "Без отдачи, мин"; horizontal-stretch: 1; }
+                            Label { text: @tr("Time without uploads (min)"); horizontal-stretch: 1; }
                             SpinBox { minimum: 0; maximum: 525600; width: 140px; value: root.rules.idle; edited(v) => { root.rules.idle = v; } }
                         }
-                        Hint { text: "100 % соответствует коэффициенту 1,0. Учитывается вся отдача с момента добавления торрента."; wrap: word-wrap; }
+                        Hint { text: @tr("100% is a ratio of 1.0. All data uploaded since you added the torrent counts toward the ratio."); wrap: word-wrap; }
                     }
                     if root.rule-tab == 1: VerticalLayout {
                         alignment: start; spacing: 10px; vertical-stretch: 1;
-                        Toggle { text: "Сначала начало и конец файла для просмотра"; checked: root.rules.video; toggled(v) => { root.rules.video = v; } }
-                        Toggle { text: "Повысить приоритет отдачи при нехватке сидов"; checked: root.rules.rare; toggled(v) => { root.rules.rare = v; } }
-                        if !root.rules.restricted: Toggle { text: "Суперсид для первичной раздачи полной копии"; checked: root.rules.super-seed; toggled(v) => { root.rules.super-seed = v; } }
-                        if !root.rules.restricted: Toggle { text: "Запоминать полезных пиров на сутки"; checked: root.rules.remember; toggled(v) => { root.rules.remember = v; } }
-                        Hint { text: root.rules.restricted ? "Для приватной раздачи адреса выдаёт только трекер." : "Адреса хранятся локально. Отключите запоминание, чтобы удалить список полезных пиров."; wrap: word-wrap; }
+                        Toggle { text: @tr("Prioritize the first and last pieces for previews"); checked: root.rules.video; toggled(v) => { root.rules.video = v; } }
+                        Toggle { text: @tr("Give uploads priority when seeds are scarce"); checked: root.rules.rare; toggled(v) => { root.rules.rare = v; } }
+                        if !root.rules.restricted: Toggle { text: @tr("Use super seeding for the first full copy"); checked: root.rules.super-seed; toggled(v) => { root.rules.super-seed = v; } }
+                        if !root.rules.restricted: Toggle { text: @tr("Remember helpful peers for 24 hours"); checked: root.rules.remember; toggled(v) => { root.rules.remember = v; } }
+                        Hint { text: root.rules.restricted ? @tr("Private torrents get peer addresses only from the tracker.") : @tr("Peer addresses are stored locally. Turn off this option to clear the list of helpful peers."); wrap: word-wrap; }
                     }
                     if root.rule-tab == 2: VerticalLayout {
                         spacing: 9px; vertical-stretch: 1;
-                        Hint { text: "Отметьте файлы с высоким приоритетом. Исключённые файлы по-прежнему пропускаются."; wrap: word-wrap; }
+                        Hint { text: @tr("Select files to give them high priority. Excluded files will still be skipped."); wrap: word-wrap; }
                         ListView {
                             vertical-stretch: 1;
                             for file[i] in root.rule-files: HorizontalLayout {
@@ -451,25 +453,25 @@ export component App inherits Window {
                             }
                         }
                     }
-                    if root.rule-tab != 0: Hint { text: "Изменения вступят в силу при следующем запуске задачи."; wrap: word-wrap; }
+                    if root.rule-tab != 0: Hint { text: @tr("Changes take effect the next time this torrent starts."); wrap: word-wrap; }
                     HorizontalLayout {
                         spacing: 8px; height: 37px;
                         Rectangle { horizontal-stretch: 1; }
-                        Action { label: "Отмена"; has-icon: false; width: 114px; clicked => { root.cancel(); } }
-                        Action { label: "Сохранить"; has-icon: false; primary: true; width: 138px; enabled: !root.pending-action; clicked => { root.action("save-rules"); } }
+                        Action { label: @tr("Cancel"); has-icon: false; width: 114px; clicked => { root.cancel(); } }
+                        Action { label: @tr("Save"); has-icon: false; primary: true; width: 138px; enabled: !root.pending-action; clicked => { root.action("save-rules"); } }
                     }
                 }
                 if root.modal == 1: VerticalLayout {
                     spacing: 12px;
                     HorizontalLayout {
                         alignment: start; spacing: 14px;
-                        Action { label: "Открыть файл .torrent"; glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
-                        Action { label: "Импорт из других клиентов…"; glyph: @image-url("icons/upload.svg"); width: 242px; clicked => { root.import-command("open", 0); } }
-                        if root.running-engine == EngineChoice.shardis: Hint { text: "v1, v2 и гибриды"; }
+                        Action { label: @tr("Open .torrent file"); glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
+                        Action { label: @tr("Import from other clients…"); glyph: @image-url("icons/upload.svg"); width: 242px; clicked => { root.import-command("open", 0); } }
+                        if root.running-engine == EngineChoice.shardis: Hint { text: @tr("v1, v2 and hybrids"); }
                     }
                     Hint {
-                        text: root.prefs.shardis-dht ? "Пиры и узлы DHT могут увидеть ваш IP и хеш. Для приватных раздач используйте .torrent."
-                            : "Поиск DHT выключен. Для magnet нужен трекер (tr) или адрес пира (x.pe).";
+                        text: root.prefs.shardis-dht ? @tr("Peers and DHT nodes may see your IP and the info hash. Use a .torrent file for private torrents.")
+                            : @tr("DHT lookup is off. Magnet links need a tracker (tr) or a peer address (x.pe).");
                     }
                     LineEdit {
                         text <=> root.magnet;
@@ -488,10 +490,10 @@ export component App inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 6px;
-                        Action { width: 227px; label: "Создать раздачу…  Ctrl+N"; glyph: @image-url("icons/torrent.svg"); clicked => { root.creator("open"); } }
-                        Action { width: 248px; label: "Раздавать имеющиеся файлы…"; glyph: @image-url("icons/upload.svg"); clicked => { root.creator("site"); } }
+                        Action { width: 227px; label: @tr("Create torrent…  Ctrl+N"); glyph: @image-url("icons/torrent.svg"); clicked => { root.creator("open"); } }
+                        Action { width: 248px; label: @tr("Seed existing files…"); glyph: @image-url("icons/upload.svg"); clicked => { root.creator("site"); } }
                         Rectangle { horizontal-stretch: 1; }
-                        Action { primary: true; width: 140px; label: "Искать"; glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
+                        Action { primary: true; width: 140px; label: @tr("Search"); glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
                     }
                 }
                 if root.modal == 16: Importer {
@@ -541,12 +543,12 @@ export component App inherits Window {
                 }
                 if root.modal == 2: VerticalLayout {
                     spacing: 14px; alignment: center;
-                    Label { text: "Получаем метаданные…"; horizontal-alignment: center; }
+                    Label { text: @tr("Fetching metadata…"); horizontal-alignment: center; }
                     if root.lookup-status != "": Hint { text: root.lookup-status; horizontal-alignment: center; }
                     if root.lookup-progress > 0: Meter { progress: root.lookup-progress; tone: Colors.ink; live: true; }
-                    Hint { text: "Поиск пиров может занять до 60 секунд."; horizontal-alignment: center; }
+                    Hint { text: @tr("Finding peers may take up to 60 seconds."); horizontal-alignment: center; }
                     HorizontalLayout { alignment: center;
-                        Action { label: "Отмена"; has-icon: false; selected: true; clicked => { root.cancel(); } }
+                        Action { label: @tr("Cancel"); has-icon: false; selected: true; clicked => { root.cancel(); } }
                     }
                 }
                 if root.modal == 3: VerticalLayout {
@@ -554,12 +556,12 @@ export component App inherits Window {
                     Label { text: root.incoming; font-weight: 600; font-size: 15px; }
                     if !root.editing: HorizontalLayout {
                         spacing: 8px;
-                        LineEdit { text <=> root.folder; placeholder-text: "Папка загрузки"; horizontal-stretch: 1; }
-                        Action { glyph: @image-url("icons/folder.svg"); label: "Обзор"; width: 108px; selected: true; clicked => { root.action("folder"); } }
+                        LineEdit { text <=> root.folder; placeholder-text: @tr("Download folder"); horizontal-stretch: 1; }
+                        Action { glyph: @image-url("icons/folder.svg"); label: @tr("Browse"); width: 108px; selected: true; clicked => { root.action("folder"); } }
                     }
                     if !root.editing: HorizontalLayout {
                         spacing: 10px;
-                        CheckBox { text: "Создать подпапку"; checked <=> root.subfolder; }
+                        CheckBox { text: @tr("Create subfolder"); checked <=> root.subfolder; }
                         Hint { text: root.subfolder ? root.subfolder-name : ""; horizontal-stretch: 1; color: Colors.ink; }
                     }
                     FileSelection {
@@ -571,14 +573,14 @@ export component App inherits Window {
                     HorizontalLayout { height: 37px;
                         Hint {
                             horizontal-stretch: 1; wrap: word-wrap;
-                            text: !root.has-data ? "Выберите хотя бы один непустой файл"
-                                : root.editing ? "Снятые с загрузки файлы останутся на диске"
-                                : "Перед перезаписью клиент запросит подтверждение";
+                            text: !root.has-data ? @tr("Select at least one non-empty file")
+                                : root.editing ? @tr("Deselected files will stay on disk")
+                                : @tr("Shardis will ask before overwriting files");
                         }
-                        Action { has-icon: false; label: "Отмена"; enabled: !root.pending-action; clicked => { root.cancel(); } }
+                        Action { has-icon: false; label: @tr("Cancel"); enabled: !root.pending-action; clicked => { root.cancel(); } }
                         Action {
                             primary: true; width: 126px;
-                            label: root.editing ? "Применить" : "Добавить";
+                            label: root.editing ? @tr("Apply") : @tr("Add");
                             has-icon: !root.editing; glyph: @image-url("icons/plus.svg");
                             enabled: !root.pending-action && root.has-data;
                             clicked => { root.action("confirm"); }
@@ -589,7 +591,7 @@ export component App inherits Window {
                     spacing: 14px;
                     HorizontalLayout {
                         spacing: 5px; height: 35px;
-                        for title[i] in ["Очередь","Загрузки","Сеть","Оформление"]: Action {
+                        for title[i] in [@tr("Queue"),@tr("Downloads"),@tr("Network"),@tr("Appearance")]: Action {
                             label: title; has-icon: false; selected: root.settings-tab == i || (root.settings-tab == 4 && i == 2);
                             clicked => { root.settings-tab = i; }
                         }
@@ -598,37 +600,37 @@ export component App inherits Window {
                     if root.settings-tab == 0: VerticalLayout {
                         spacing: 14px; alignment: start;
                         HorizontalLayout {
-                            Label { text: "Одновременные загрузки   ·   0 без ограничений"; horizontal-stretch: 1; }
+                            Label { text: @tr("Concurrent downloads   ·   0 for unlimited"); horizontal-stretch: 1; }
                             SpinBox { width: 158px; minimum: 0; maximum: 999; value: root.draft.limit; edited(v) => { root.draft.limit = v; } }
                         }
-                        Toggle { text: "Умная очередь"; checked: root.draft.smart; toggled(v) => { root.draft.smart = v; } }
-                        Hint { text: "Если данные перестали поступать, место временно займёт следующая загрузка."; wrap: word-wrap; }
+                        Toggle { text: @tr("Smart queue"); checked: root.draft.smart; toggled(v) => { root.draft.smart = v; } }
+                        Hint { text: @tr("If a download stalls, the next one temporarily takes its slot."); wrap: word-wrap; }
                         HorizontalLayout {
-                            Label { text: "Передать место через, с"; horizontal-stretch: 1; }
+                            Label { text: @tr("Free up the slot after (s)"); horizontal-stretch: 1; }
                             SpinBox { width: 158px; minimum: 1; maximum: 86400; enabled: root.draft.smart; value: root.draft.idle; edited(v) => { root.draft.idle = v; } }
                         }
                         HorizontalLayout {
-                            Label { text: "Вернуть в конец очереди через, с"; horizontal-stretch: 1; }
+                            Label { text: @tr("Move to the back of the queue after (s)"); horizontal-stretch: 1; }
                             SpinBox { width: 158px; minimum: 1; maximum: 86400; enabled: root.draft.smart; value: root.draft.retry; edited(v) => { root.draft.retry = v; } }
                         }
                     }
                     if root.settings-tab == 1: VerticalLayout {
                         spacing: 12px; alignment: start;
-                        Hint { text: "Папка по умолчанию"; }
+                        Hint { text: @tr("Default folder"); }
                         HorizontalLayout {
                             spacing: 6px;
                             LineEdit { text: root.draft.folder; edited(v) => { root.draft.folder = v; } horizontal-stretch: 1; }
-                            Action { glyph: @image-url("icons/folder.svg"); label: "Обзор"; width: 108px; selected: true; clicked => { root.action("folder"); } }
+                            Action { glyph: @image-url("icons/folder.svg"); label: @tr("Browse"); width: 108px; selected: true; clicked => { root.action("folder"); } }
                         }
-                        Toggle { text: "Запускать новые загрузки автоматически"; checked: root.draft.start; toggled(v) => { root.draft.start = v; } }
-                        Toggle { text: "Раздавать после завершения загрузки"; checked: root.draft.seed; toggled(v) => { root.draft.seed = v; } }
+                        Toggle { text: @tr("Start new downloads automatically"); checked: root.draft.start; toggled(v) => { root.draft.start = v; } }
+                        Toggle { text: @tr("Seed completed downloads"); checked: root.draft.seed; toggled(v) => { root.draft.seed = v; } }
                     }
                     if root.settings-tab == 2: VerticalLayout {
                         spacing: root.show-shardis-info ? 4px : 8px;
                         alignment: start; vertical-stretch: 1;
                         HorizontalLayout {
                             spacing: 4px; height: 35px;
-                            Label { text: "Движок BitTorrent"; font-weight: 600; horizontal-stretch: 1; }
+                            Label { text: @tr("BitTorrent engine"); font-weight: 600; horizontal-stretch: 1; }
                             for choice in [EngineChoice.libtorrent, EngineChoice.rqbit, EngineChoice.shardis]: Action {
                                 width: 116px; label: root.engine-name(choice); has-icon: false;
                                 selected: root.draft.engine == choice;
@@ -638,9 +640,9 @@ export component App inherits Window {
                             }
                         }
                         Hint {
-                            text: "Сейчас работает " + root.engine-name(root.running-engine) + (root.change-engine
-                                ? ". После сохранения клиент перезапустится с " + root.engine-name(root.draft.engine) + "."
-                                : ". При смене движка клиент перезапустится.");
+                            text: @tr("Currently using ") + root.engine-name(root.running-engine) + (root.change-engine
+                                ? @tr(". Saving will restart Shardis with ") + root.engine-name(root.draft.engine) + "."
+                                : @tr(". Changing engines will restart Shardis."));
                             color: root.change-engine ? Colors.ink : Colors.muted;
                             wrap: word-wrap;
                         }
@@ -652,10 +654,10 @@ export component App inherits Window {
                                 VerticalLayout {
                                     horizontal-stretch: 1;
                                     HorizontalLayout {
-                                        Hint { text: "Экспериментальный движок Shardis"; font-weight: 600; color: Colors.text; horizontal-stretch: 1; }
+                                        Hint { text: @tr("Experimental Shardis engine"); font-weight: 600; color: Colors.text; horizontal-stretch: 1; }
                                         Hint { text: "TCP  ·  µTP"; color: Colors.ink; }
                                     }
-                                    Hint { text: "Для v2, гибридов и приватных раздач нужен .torrent. В приватных нет DHT и PEX."; }
+                                    Hint { text: @tr("v2, hybrid and private torrents need a .torrent file. No DHT or PEX for private torrents."); }
                                     Hint { text: root.magnet-hint; }
                                 }
                             }
@@ -664,104 +666,108 @@ export component App inherits Window {
                             spacing: 12px; cross-axis-alignment: center;
                             height: root.show-shardis-info ? 20px : 22px;
                             Toggle {
-                                text: root.draft.engine == EngineChoice.shardis ? "DHT Shardis" : "DHT для magnet";
+                                text: root.draft.engine == EngineChoice.shardis ? "DHT Shardis" : @tr("DHT for magnet links");
                                 checked: root.draft.shardis-dht;
                                 toggled(v) => { root.draft.shardis-dht = v; }
                             }
                             if root.draft.engine == EngineChoice.shardis: Action {
-                                height: 23px; width: 110px; has-icon: false; label: "Порты…"; selected: true;
+                                height: 23px; width: 110px; has-icon: false; label: @tr("Ports…"); selected: true;
                                 clicked => { root.settings-tab = 4; }
                             }
                             Hint {
                                 text: root.draft.engine == EngineChoice.shardis
-                                    ? "DHT только для публичных раздач."
-                                    : "По кнопке «Искать». Фоновая DHT движка не меняется.";
+                                    ? @tr("DHT is for public torrents only.")
+                                    : @tr("For Search only. Background DHT stays unchanged.");
                                 horizontal-stretch: 1; wrap: word-wrap;
                             }
                         }
                         HorizontalLayout {
                             VerticalLayout {
                                 spacing: 3px; horizontal-stretch: 1;
-                                Label { text: "Лимит приёма, КиБ/с"; font-weight: 600; }
-                                Hint { text: "0 — без ограничений, минимум 16 КиБ/с"; }
+                                Label { text: @tr("Download limit (KiB/s)"); font-weight: 600; }
+                                Hint { text: @tr("0 for unlimited, minimum 16 KiB/s"); }
                             }
-                            SpinBox { accessible-label: "Лимит приёма в КиБ/с"; width: 158px; minimum: 0; maximum: 4194303; step-size: 16; value: root.draft.download; edited(v) => { root.draft.download = v; } }
+                            SpinBox { accessible-label: @tr("Download limit in KiB/s"); width: 158px; minimum: 0; maximum: 4194303; step-size: 16; value: root.draft.download; edited(v) => { root.draft.download = v; } }
                         }
                         Rule {}
                         HorizontalLayout {
-                            Label { text: "Общий лимит отдачи"; font-weight: 600; horizontal-stretch: 1; }
-                            Hint { text: "Сейчас   " + root.active-upload; color: Colors.ink; horizontal-alignment: right; }
+                            Label { text: @tr("Global upload limit"); font-weight: 600; horizontal-stretch: 1; }
+                            Hint { text: @tr("Current   ") + root.active-upload; color: Colors.ink; horizontal-alignment: right; }
                         }
                         HorizontalLayout {
                             spacing: 4px; height: 35px;
-                            Action { label: "Авто"; has-icon: false; selected: root.draft.upload-mode == UploadMode.auto; clicked => { root.draft.upload-mode = UploadMode.auto; } }
-                            Action { label: "Вручную"; has-icon: false; selected: root.draft.upload-mode == UploadMode.manual; clicked => { root.draft.upload-mode = UploadMode.manual; } }
-                            Action { label: "Без ограничений"; has-icon: false; selected: root.draft.upload-mode == UploadMode.unlimited; clicked => { root.draft.upload-mode = UploadMode.unlimited; } }
-                            if root.draft.legacy-kib != "": Action { label: "Прежний лимит"; has-icon: false; selected: root.draft.upload-mode == UploadMode.legacy; clicked => { root.draft.upload-mode = UploadMode.legacy; } }
+                            Action { label: @tr("Auto"); has-icon: false; selected: root.draft.upload-mode == UploadMode.auto; clicked => { root.draft.upload-mode = UploadMode.auto; } }
+                            Action { label: @tr("Manual"); has-icon: false; selected: root.draft.upload-mode == UploadMode.manual; clicked => { root.draft.upload-mode = UploadMode.manual; } }
+                            Action { label: @tr("Unlimited"); has-icon: false; selected: root.draft.upload-mode == UploadMode.unlimited; clicked => { root.draft.upload-mode = UploadMode.unlimited; } }
+                            if root.draft.legacy-kib != "": Action { label: @tr("Previous limit"); has-icon: false; selected: root.draft.upload-mode == UploadMode.legacy; clicked => { root.draft.upload-mode = UploadMode.legacy; } }
                         }
                         if root.draft.upload-mode == UploadMode.auto: Hint {
-                            text: "50 Мбит/с, если все активные торренты на SSD.\n10 Мбит/с, если есть HDD или тип диска неизвестен.";
+                            text: @tr("50 Mbps if all active torrents are on SSDs.\n10 Mbps if any drive is an HDD or its type is unknown.");
                             wrap: word-wrap;
                         }
                         if root.draft.upload-mode == UploadMode.manual: HorizontalLayout {
-                            Label { text: "Скорость отдачи, Мбит/с"; horizontal-stretch: 1; }
+                            Label { text: @tr("Upload speed (Mbps)"); horizontal-stretch: 1; }
                             SpinBox {
-                                accessible-label: "Лимит отдачи в Мбит/с";
+                                accessible-label: @tr("Upload limit in Mbps");
                                 width: 158px; minimum: 1; maximum: root.max-upload-mbps;
                                 value: root.draft.upload-mbps;
                                 edited(v) => { root.draft.upload-mbps = v; }
                             }
                         }
                         if root.draft.upload-mode == UploadMode.unlimited: Hint {
-                            text: "Shardis не будет ограничивать скорость отдачи.";
+                            text: @tr("Shardis won’t limit your upload speed.");
                         }
                         if root.draft.upload-mode == UploadMode.legacy: Hint {
-                            text: "Сохранён лимит " + root.draft.legacy-kib + " КиБ/с. Для новой скорости выберите «Вручную».";
+                            text: @tr("Saved limit of ") + root.draft.legacy-kib + @tr(" KiB/s. Select Manual to set a new speed.");
                             wrap: word-wrap;
                         }
                     }
                     if root.settings-tab == 4: VerticalLayout {
                         spacing: 12px; alignment: start;
                         HorizontalLayout {
-                            Label { text: "Входящие подключения Shardis"; font-weight: 600; horizontal-stretch: 1; }
-                            Action { label: "Назад к сети"; has-icon: false; width: 135px; clicked => { root.settings-tab = 2; } }
+                            Label { text: @tr("Incoming connections in Shardis"); font-weight: 600; horizontal-stretch: 1; }
+                            Action { label: @tr("Back to Network"); has-icon: false; width: 135px; clicked => { root.settings-tab = 2; } }
                         }
                         HorizontalLayout {
-                            Label { text: "Начальный порт TCP и µTP"; horizontal-stretch: 1; }
-                            SpinBox { accessible-label: "Начальный порт"; width: 158px; minimum: 0; maximum: 65535; value: root.draft.shardis-port; edited(v) => { root.draft.shardis-port = v; } }
+                            Label { text: @tr("First TCP and µTP port"); horizontal-stretch: 1; }
+                            SpinBox { accessible-label: @tr("First port"); width: 158px; minimum: 0; maximum: 65535; value: root.draft.shardis-port; edited(v) => { root.draft.shardis-port = v; } }
                         }
-                        Hint { text: "От 1024 до 65535. Каждая задача занимает отдельный порт. Если он занят, Shardis ищет следующий. При значении 0 порт выбирает система."; wrap: word-wrap; }
-                        Hint { text: "Номер применяется при следующем запуске задачи. Текущий порт виден на вкладке «Пиры»."; wrap: word-wrap; }
+                        Hint { text: @tr("Choose a port from 1024 to 65535. Each torrent uses a separate port. If a port is busy, Shardis tries the next one. Use 0 to let the system choose."); wrap: word-wrap; }
+                        Hint { text: @tr("This setting applies the next time a torrent starts. See the Peers tab for the current port."); wrap: word-wrap; }
                         Rule {}
-                        Toggle { text: "Открывать порты на роутере через UPnP или NAT-PMP"; checked: root.draft.shardis-port-mapping; toggled(v) => { root.draft.shardis-port-mapping = v; } }
-                        Hint { text: "Разрешайте только в доверенной сети. Роутер сможет направлять входящие подключения к вашему компьютеру. Для работы за NAT провайдера этого может быть недостаточно."; wrap: word-wrap; }
+                        Toggle { text: @tr("Open router ports via UPnP or NAT-PMP"); checked: root.draft.shardis-port-mapping; toggled(v) => { root.draft.shardis-port-mapping = v; } }
+                        Hint { text: @tr("Use only on a trusted network. Your router can forward incoming connections to your computer. This may fail if your ISP uses carrier-grade NAT."); wrap: word-wrap; }
                     }
                     if root.settings-tab == 3: VerticalLayout {
                         spacing: 13px; alignment: start;
                         HorizontalLayout {
-                            Label { text: "Тема"; horizontal-stretch: 1; }
-                            ComboBox { width: 180px; model: ["Как в Windows", "Светлая", "Тёмная"]; current-index: root.draft.theme; selected(_) => { root.draft.theme = self.current-index; } }
+                            Label { text: @tr("Theme"); horizontal-stretch: 1; }
+                            ComboBox { width: 180px; model: [@tr("Match Windows"), @tr("Light"), @tr("Dark")]; current-index: root.draft.theme; selected(_) => { root.draft.theme = self.current-index; } }
                         }
                         HorizontalLayout {
-                            Label { text: "Палитра"; horizontal-stretch: 1; }
-                            Hint { text: root.draft.accent == 1 ? "Холодные серо-синие тона" : root.draft.accent == 4 ? "Оттенки серого" : ""; }
+                            Label { text: @tr("Palette"); horizontal-stretch: 1; }
+                            Hint { text: root.draft.accent == 1 ? @tr("Cool blue-gray tones") : root.draft.accent == 4 ? @tr("Grayscale") : ""; }
                             Rectangle { width: 12px; }
-                            ComboBox { width: 180px; model: ["Океан", "Графит", "Изумруд", "Индиго", "Нейтральная"]; current-index: root.draft.accent; selected(_) => { root.draft.accent = self.current-index; } }
+                            ComboBox { width: 180px; model: [@tr("Ocean"), @tr("Graphite"), @tr("Emerald"), @tr("Indigo"), @tr("Neutral")]; current-index: root.draft.accent; selected(_) => { root.draft.accent = self.current-index; } }
                         }
-                        Toggle { text: "Плавные переходы и живой индикатор загрузки"; checked: root.draft.motion; toggled(v) => { root.draft.motion = v; } }
-                        Toggle { text: "Показывать карту частей"; checked: root.draft.map; toggled(v) => { root.draft.map = v; } }
-                        Toggle { text: "Сворачивать в трей при закрытии окна"; checked: root.draft.tray; toggled(v) => { root.draft.tray = v; } }
-                        Action { label: "О программе"; has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
+                        Toggle { text: @tr("Smooth transitions and animated download progress"); checked: root.draft.motion; toggled(v) => { root.draft.motion = v; } }
+                        Toggle { text: @tr("Show piece map"); checked: root.draft.map; toggled(v) => { root.draft.map = v; } }
+                        Toggle { text: @tr("Minimize to the system tray on close"); checked: root.draft.tray; toggled(v) => { root.draft.tray = v; } }
+                        HorizontalLayout {
+                            Label { text: @tr("Language"); horizontal-stretch: 1; }
+                            ComboBox { width: 180px; model: [@tr("Match Windows"), "Русский", "English"]; current-index: root.draft.language; selected(_) => { root.draft.language = self.current-index; } }
+                        }
+                        Action { label: @tr("About"); has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
                     }
                     if root.settings-tab != 2: Rectangle { vertical-stretch: 1; }
                     Rule {}
                     HorizontalLayout { height: 37px;
-                        Action { label: "Обновления"; primary: root.update-ready; width: 140px; glyph: @image-url("icons/refresh.svg"); clicked => { root.return-to-settings = true; root.modal = 5; } }
+                        Action { label: @tr("Updates"); primary: root.update-ready; width: 140px; glyph: @image-url("icons/refresh.svg"); clicked => { root.return-to-settings = true; root.modal = 5; } }
                         Rectangle { horizontal-stretch: 1; }
-                        Action { has-icon: false; label: "Отмена"; enabled: !root.pending-action; clicked => { root.cancel(); } }
+                        Action { has-icon: false; label: @tr("Cancel"); enabled: !root.pending-action; clicked => { root.cancel(); } }
                         Action {
-                            has-icon: false; width: root.change-engine ? 226px : 120px; primary: true;
-                            label: root.change-engine ? "Сохранить и перезапустить" : "Сохранить";
+                            has-icon: false; width: root.needs-restart ? 226px : 120px; primary: true;
+                            label: root.needs-restart ? @tr("Save and restart") : @tr("Save");
                             enabled: !root.pending-action; clicked => { root.save(root.draft); }
                         }
                     }
@@ -771,43 +777,43 @@ export component App inherits Window {
                     HorizontalLayout {
                         height: 32px; spacing: 10px;
                         Glyph { cross-axis-self-alignment: center; source: @image-url("icons/pulse.svg"); colorize: root.recording ? Colors.green : Colors.ink; }
-                        Label { text: root.engine-name(root.running-engine) + "   ·   " + (root.recording ? "Идёт запись" : "Запись выключена"); font-weight: 600; horizontal-stretch: 1; }
-                        Hint { text: "JSONL   ·   до 64 МиБ"; }
+                        Label { text: root.engine-name(root.running-engine) + "   ·   " + (root.recording ? @tr("Recording") : @tr("Recording off")); font-weight: 600; horizontal-stretch: 1; }
+                        Hint { text: @tr("JSONL   ·   up to 64 MiB"); }
                     }
-                    Toggle { text: "Записать до следующего запуска включительно"; checked: root.monitor-restart; enabled: !root.recording && !root.monitor-busy; toggled(value) => { root.monitor-restart = value; } }
-                    Label { text: root.monitor-restart ? "Будут созданы два журнала. Во втором сохранится результат проверки раздач после перезапуска." : "Снимки каждые 5 секунд при передаче и раз в минуту в простое. Причины перепроверки записываются отдельно."; wrap: word-wrap; }
-                    Hint { text: "Имена, пути, ссылки, адреса и тексты ошибок в журнал не попадают. Файл остаётся на компьютере. Поделиться им можно вручную."; wrap: word-wrap; }
+                    Toggle { text: @tr("Include the next startup in the recording"); checked: root.monitor-restart; enabled: !root.recording && !root.monitor-busy; toggled(value) => { root.monitor-restart = value; } }
+                    Label { text: root.monitor-restart ? @tr("Shardis will create two logs. The second will show the results of torrent checks after restart.") : @tr("Shardis records snapshots every 5 seconds during transfers and once a minute when idle. Reasons for rechecks are logged separately."); wrap: word-wrap; }
+                    Hint { text: @tr("The log excludes names, paths, links, addresses and error messages. It stays on this computer unless you share it manually."); wrap: word-wrap; }
                     Rule {}
-                    Label { text: root.monitor-busy ? "Подождите…" : root.monitor-note; wrap: word-wrap; vertical-stretch: 1; color: root.recording ? Colors.green : Colors.text; }
-                    Hint { text: root.monitor-restart ? "Остановка вручную отменяет запись следующего запуска." : "Запись завершится при выходе или достижении лимита."; }
+                    Label { text: root.monitor-busy ? @tr("Please wait…") : root.monitor-note; wrap: word-wrap; vertical-stretch: 1; color: root.recording ? Colors.green : Colors.text; }
+                    Hint { text: root.monitor-restart ? @tr("Stopping manually also cancels recording at the next startup.") : @tr("Recording stops when you exit or reach the size limit."); }
                     HorizontalLayout {
                         height: 37px;
-                        Action { label: "Показать в папке"; width: 181px; glyph: @image-url("icons/folder.svg"); enabled: root.has-logs && !root.monitor-busy; clicked => { root.action("show-log"); } }
+                        Action { label: @tr("Show in folder"); width: 181px; glyph: @image-url("icons/folder.svg"); enabled: root.has-logs && !root.monitor-busy; clicked => { root.action("show-log"); } }
                         Rectangle { horizontal-stretch: 1; }
-                        Action { label: root.recording ? "Остановить запись" : "Начать запись"; width: 195px; glyph: root.recording ? @image-url("icons/stop.svg") : @image-url("icons/play.svg"); primary: true; enabled: !root.monitor-busy; clicked => { root.action("monitor"); } }
+                        Action { label: root.recording ? @tr("Stop recording") : @tr("Start recording"); width: 195px; glyph: root.recording ? @image-url("icons/stop.svg") : @image-url("icons/play.svg"); primary: true; enabled: !root.monitor-busy; clicked => { root.action("monitor"); } }
                     }
                 }
                 if root.modal == 5: VerticalLayout {
                     spacing: 10px;
                     HorizontalLayout { height: 37px;
-                        Label { text: "Установлена версия " + root.version; font-weight: 600; horizontal-stretch: 1; }
+                        Label { text: @tr("Installed version ") + root.version; font-weight: 600; horizontal-stretch: 1; }
                         for channel[i] in ["Stable", "Pre-release"]: Action {
                             width: 111px; label: channel; has-icon: false;
                             selected: root.prefs.preview == (i == 1); enabled: !root.updating;
                             clicked => { root.action(i == 1 ? "preview" : "stable"); }
                         }
                     }
-                    Hint { text: root.prefs.preview ? "Включены предварительные сборки. В них возможны ошибки." : "Только стабильные выпуски. Смена канала не понизит версию."; }
-                    Toggle { text: "Проверять при запуске и каждые 6 часов"; enabled: !root.updating; checked: root.prefs.automatic; toggled(_) => { root.action("auto"); } }
+                    Hint { text: root.prefs.preview ? @tr("Preview builds are enabled. They may contain bugs.") : @tr("Stable releases only. Switching channels won’t downgrade Shardis."); }
+                    Toggle { text: @tr("Check at startup and every 6 hours"); enabled: !root.updating; checked: root.prefs.automatic; toggled(_) => { root.action("auto"); } }
                     Rule {}
                     Label { text: root.installed-engines; font-weight: 600; }
-                    Hint { text: "Оба движка обновляются вместе с Shardis. Отдельная установка не требуется."; }
+                    Hint { text: @tr("Both engines update with Shardis. No separate installation is needed."); }
                     Label { text: root.update-text; vertical-stretch: 1; wrap: word-wrap; }
                     if root.updating: Meter { progress: root.update-progress; tone: Colors.ink; live: true; }
                     HorizontalLayout { height: 37px;
-                        Action { width: 153px; glyph: @image-url("icons/refresh.svg"); label: "Проверить"; enabled: !root.checking && !root.updating; selected: true; clicked => { root.action("check"); } }
+                        Action { width: 153px; glyph: @image-url("icons/refresh.svg"); label: @tr("Check"); enabled: !root.checking && !root.updating; selected: true; clicked => { root.action("check"); } }
                         Rectangle { horizontal-stretch: 1; }
-                        if root.update-ready: Action { width: 247px; glyph: @image-url("icons/download.svg"); label: "Обновить и перезапустить"; enabled: !root.updating && !root.checking; primary: true; clicked => { root.action("install"); } }
+                        if root.update-ready: Action { width: 247px; glyph: @image-url("icons/download.svg"); label: @tr("Update and restart"); enabled: !root.updating && !root.checking; primary: true; clicked => { root.action("install"); } }
                     }
                 }
                 if root.modal == 7: VerticalLayout {
@@ -827,52 +833,52 @@ export component App inherits Window {
                     AboutSlint { height: 110px; }
                     HorizontalLayout {
                         height: 35px; alignment: center;
-                        Action { label: "Лицензии компонентов"; width: 216px; has-icon: false; selected: true; clicked => { root.modal = 10; } }
+                        Action { label: @tr("Component licenses"); width: 216px; has-icon: false; selected: true; clicked => { root.modal = 10; } }
                     }
                 }
                 if root.modal == 10: VerticalLayout {
                     spacing: 15px;
                     TextEdit {
-                        accessible-label: "Тексты лицензий";
+                        accessible-label: @tr("License texts");
                         text: root.licenses; read-only: true;
                         wrap: word-wrap; vertical-stretch: 1;
                     }
                     HorizontalLayout {
                         height: 35px; alignment: end;
-                        Action { label: "Назад"; has-icon: false; primary: true; clicked => { root.cancel(); } }
+                        Action { label: @tr("Back"); has-icon: false; primary: true; clicked => { root.cancel(); } }
                     }
                 }
                 if root.modal == 9: VerticalLayout {
                     spacing: 12px;
                     Label { text: root.lock-path; wrap: char-wrap; font-weight: 600; max-height: 56px; }
                     Rule {}
-                    Hint { text: root.scanning ? "Проверяем открытые файлы…" : "По данным Windows Restart Manager"; }
+                    Hint { text: root.scanning ? @tr("Checking open files…") : @tr("Reported by Windows Restart Manager"); }
                     ListView {
                         vertical-stretch: 1;
                         for owner in root.lock-users: Label { text: owner; height: 32px; }
                     }
-                    Hint { text: "Если в списке есть Shardis, нажмите «Стоп» у раздачи. Если файл по-прежнему занят, проверьте его имя в «Мониторе ресурсов» на вкладке «ЦП»."; wrap: word-wrap; }
+                    Hint { text: @tr("If Shardis is listed, click Stop for the torrent. If the file is still in use, search for its name on the CPU tab in Resource Monitor."); wrap: word-wrap; }
                     Rule {}
                     HorizontalLayout {
                         alignment: end; spacing: 8px; height: 37px;
-                        Action { label: "Проверить снова"; glyph: @image-url("icons/refresh.svg"); width: 168px; enabled: !root.scanning; clicked => { root.action("locks"); } }
-                        Action { label: "Закрыть"; has-icon: false; primary: true; clicked => { root.cancel(); } }
+                        Action { label: @tr("Check again"); glyph: @image-url("icons/refresh.svg"); width: 168px; enabled: !root.scanning; clicked => { root.action("locks"); } }
+                        Action { label: @tr("Close"); has-icon: false; primary: true; clicked => { root.cancel(); } }
                     }
                 }
                 if root.modal == 8: VerticalLayout {
                     spacing: 10px;
                     Label { text: root.conflict-root; font-weight: 600; wrap: char-wrap; max-height: 48px; }
-                    Hint { text: "Совпадений   " + root.conflicts.length; }
+                    Hint { text: @tr("Matches   ") + root.conflicts.length; }
                     ListView {
                         vertical-stretch: 1;
                         for filename in root.conflicts: Label { text: filename; height: 25px; }
                     }
                     Rule {}
-                    Label { text: "Клиент проверит данные и сможет перезаписать несовпадающие части. При отказе файлы останутся без изменений."; wrap: word-wrap; }
+                    Label { text: @tr("Shardis will check the data and may overwrite pieces that don’t match. If you decline, the files will stay unchanged."); wrap: word-wrap; }
                     HorizontalLayout {
                         height: 38px; alignment: end; spacing: 10px;
-                        Action { label: "Не перезаписывать"; width: 175px; has-icon: false; selected: true; enabled: !root.pending-action; clicked => { root.cancel(); } }
-                        Action { label: "Перезаписать"; width: 148px; primary: true; has-icon: false; enabled: !root.pending-action; clicked => { root.action("overwrite"); } }
+                        Action { label: @tr("Don’t overwrite"); width: 175px; has-icon: false; selected: true; enabled: !root.pending-action; clicked => { root.cancel(); } }
+                        Action { label: @tr("Overwrite"); width: 148px; primary: true; has-icon: false; enabled: !root.pending-action; clicked => { root.action("overwrite"); } }
                     }
                 }
                 if root.modal == 6: VerticalLayout {
@@ -880,20 +886,20 @@ export component App inherits Window {
                     Label { text: root.remove-row.name; font-size: 15px; font-weight: 600; wrap: word-wrap; max-height: 42px; }
                     Hint { text: root.remove-row.path; wrap: char-wrap; max-height: 42px; }
                     Label {
-                        text: root.with-files ? "Клиент безвозвратно удалит созданные и перезаписанные файлы, включая недокачанные. Пропущенные файлы и неизменённые оригиналы останутся на диске. Выбрано файлов — " + root.remove-row.file-count + "." : "Клиент остановит раздачу и уберёт её из списка. Все файлы останутся на диске.";
+                        text: root.with-files ? @tr("Shardis will permanently delete files it created or overwrote, including partial downloads. Skipped files and unchanged originals will stay on disk. Files selected — ") + root.remove-row.file-count + "." : @tr("Shardis will stop the torrent and remove it from the list. All files will stay on disk.");
                         wrap: word-wrap; color: root.with-files ? Colors.red : Colors.text; vertical-stretch: 1;
                     }
                     HorizontalLayout {
                         height: 37px; alignment: end; spacing: 8px;
                         cancel-remove := RemovalAction {
-                            label: "Отмена"; has-icon: false; enabled: !root.pending-action;
+                            label: @tr("Cancel"); has-icon: false; enabled: !root.pending-action;
                             focus-other => { confirm-remove.focus(); }
                             clicked => { root.cancel(); }
                         }
                         confirm-remove := RemovalAction {
                             init => { self.focus(); }
                             focus-other => { cancel-remove.focus(); }
-                            label: root.with-files ? "Удалить с файлами" : "Удалить из списка";
+                            label: root.with-files ? @tr("Remove and delete files") : @tr("Remove from list");
                             width: 177px; primary: true; has-icon: false; enabled: !root.pending-action;
                             destructive: root.with-files; clicked => { root.action("remove"); }
                         }

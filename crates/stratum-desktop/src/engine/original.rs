@@ -29,7 +29,7 @@ impl OriginalContext {
 
     /// Check queue reservations without opening any data from a foreign profile.
     pub fn preview_import(&self, preview: &Preview, path: &Path) -> Result<()> {
-        ensure!(!self.contains(&preview.meta.key), "Уже есть в Shardis");
+        ensure!(!self.contains(&preview.meta.key), crate::i18n::text("Уже есть в Shardis"));
         for file in &preview.meta.files {
             let target = if preview.meta.multi {
                 path.join(&file.name)
@@ -38,7 +38,7 @@ impl OriginalContext {
             };
             ensure!(
                 !self.busy.contains(&files::normalized(&target)),
-                "Путь занят другой раздачей"
+                crate::i18n::text("Путь занят другой раздачей")
             );
         }
         Ok(())
@@ -54,7 +54,7 @@ impl OriginalContext {
     ) -> Result<CheckedOriginal> {
         ensure!(
             !preview.meta.is_v2() && preview.hybrid_btih.is_none(),
-            "Для раздачи оригиналов нужен файл .torrent v1"
+            crate::i18n::text("Для раздачи оригиналов нужен файл .torrent v1")
         );
         let plan = OriginalPlan::new(&preview, path, &self.cache, &self.busy, stop, progress)?;
         Ok(CheckedOriginal { preview, plan })
@@ -66,11 +66,11 @@ impl Engine {
         ensure!(
             self.running_engine() == EngineKind::Shardis
                 && self.queue.settings().engine == EngineKind::Shardis,
-            "Для раздачи исходных файлов выберите движок Shardis"
+            crate::i18n::text("Для раздачи исходных файлов выберите движок Shardis")
         );
         ensure!(
             self.queue.settings().seed_after_completion,
-            "Включите раздачу после завершения в настройках"
+            crate::i18n::text("Включите раздачу после завершения в настройках")
         );
         Ok(())
     }
@@ -91,7 +91,7 @@ impl Engine {
                 if files::selected(&torrent.files, file.id) {
                     ensure!(
                         files::available(&root.join(&file.name), &busy)?,
-                        "Путь занят исходной раздачей"
+                        crate::i18n::text("Путь занят исходной раздачей")
                     );
                 }
             }
@@ -151,7 +151,7 @@ impl Engine {
         let torrent = plan.torrent();
         ensure!(
             torrent.key == key && torrent.original.is_some() && torrent.files.is_empty(),
-            "Проверьте исходные файлы повторно"
+            crate::i18n::text("Проверьте исходные файлы повторно")
         );
         let mut guard = plan.reserve(&preview, &context.cache, &context.busy)?;
         self.checkpoints.take(&key);

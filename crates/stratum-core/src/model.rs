@@ -13,6 +13,14 @@ pub enum Theme {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    System,
+    Russian,
+    English,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateChannel {
     #[default]
     Stable,
@@ -121,6 +129,7 @@ pub struct Settings {
     /// None preserves the initial single-file / folder default.
     pub create_subfolder: Option<bool>,
     pub theme: Theme,
+    pub language: Language,
     pub palette: Palette,
     pub columns: [bool; 9],
     pub show_card: bool,
@@ -149,6 +158,7 @@ impl Default for Settings {
             default_directory: None,
             create_subfolder: None,
             theme: Theme::System,
+            language: Language::System,
             palette: Palette::Ocean,
             columns: DEFAULT_COLUMNS,
             show_card: false,

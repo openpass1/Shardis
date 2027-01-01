@@ -69,7 +69,7 @@ impl Pool {
                 })
             })
             .await
-            .context("Сбой фоновой записи файлов")
+            .context(crate::i18n::text("Сбой фоновой записи файлов"))
             .and_then(|result| result);
             // Publish first. A single wakeup can drain multiple finished jobs.
             let _ = send.send(result);
@@ -96,7 +96,7 @@ impl Active {
             Ok(result) => result,
             Err(oneshot::error::TryRecvError::Empty) => return None,
             Err(oneshot::error::TryRecvError::Closed) => {
-                Err(anyhow::anyhow!("Потерян результат записи файлов"))
+                Err(anyhow::anyhow!(crate::i18n::text("Потерян результат записи файлов")))
             }
         };
         self.finishing = None;
@@ -135,7 +135,7 @@ impl Active {
             // Stop or shutdown still owns the barrier and its diagnostic.
             let result = (&mut job.0)
                 .await
-                .context("Потерян результат записи файлов");
+                .context(crate::i18n::text("Потерян результат записи файлов"));
             if let Err(error) = result.and_then(|result| result) {
                 self.invalidated = Some(format!("{error:#}"));
             }

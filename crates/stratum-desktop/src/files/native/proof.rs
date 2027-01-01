@@ -287,7 +287,7 @@ impl Tracking {
         if let Self::Known(expected) = self {
             ensure!(
                 Marker::read(file) == Some(expected),
-                "Файл изменился после проверки"
+                crate::i18n::text("Файл изменился после проверки")
             );
         }
         Ok(())
@@ -300,7 +300,7 @@ impl Tracking {
             if let Some(current) = Marker::read(file)
                 && current.journal == expected.journal
             {
-                ensure!(current == expected, "Файл изменился после проверки");
+                ensure!(current == expected, crate::i18n::text("Файл изменился после проверки"));
             } else {
                 *self = Self::Off;
             }
@@ -460,7 +460,7 @@ impl Native {
         self.with_files(|files| {
             ensure!(
                 self.hash == proof.hash && files.slots.len() == proof.entries.len(),
-                "Изменился состав раздачи"
+                crate::i18n::text("Изменился состав раздачи")
             );
             let mut opened = Vec::with_capacity(files.slots.len());
             for ((&id, slot), entry) in files.slots.iter().zip(&proof.entries) {
@@ -471,7 +471,7 @@ impl Native {
                         && slot.size == entry.size
                         && slot.selected == entry.selected
                         && slot.path == entry.path,
-                    "Изменился состав раздачи"
+                    crate::i18n::text("Изменился состав раздачи")
                 );
                 match entry.confirm(slot) {
                     Ok(Some(pair)) => {
@@ -488,7 +488,7 @@ impl Native {
                             0,
                             None,
                         );
-                        ensure!(partial, "Файл изменился во время остановки");
+                        ensure!(partial, crate::i18n::text("Файл изменился во время остановки"));
                         opened.push(None);
                     }
                 }
@@ -511,7 +511,7 @@ impl Native {
             for (&id, slot) in &files.slots {
                 if slot.selected && slot.expected.as_ref().is_some_and(|s| s.size > slot.size) {
                     crate::recheck::event(&self.hash, "restore_file", "size", Some(id), 0, None);
-                    anyhow::bail!("Размер файла больше ожидаемого. Проверьте файлы");
+                    anyhow::bail!(crate::i18n::text("Размер файла больше ожидаемого. Проверьте файлы"));
                 }
             }
             Ok(())

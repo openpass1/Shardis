@@ -18,7 +18,7 @@ pub(super) async fn requeue_unverified(
     let stats = handle.stats();
     ensure!(
         matches!(stats.state, librqbit::TorrentStatsState::Paused),
-        "Ожидалась пауза"
+        crate::i18n::text("Ожидалась пауза")
     );
     // A second race can leave per-file byte counts behind the piece map.
     // In that case only a fresh check may release the file handles.
@@ -38,11 +38,11 @@ pub(super) async fn requeue_unverified(
                 .sum::<u64>();
             ensure!(
                 stats.file_progress.get(i) == Some(&bytes),
-                "Неполные счётчики файлов"
+                crate::i18n::text("Неполные счётчики файлов")
             );
             selected.insert(i);
         }
-        ensure!(!selected.is_empty(), "Нет выбранных файлов");
+        ensure!(!selected.is_empty(), crate::i18n::text("Нет выбранных файлов"));
         Ok(selected)
     })??;
     session.update_only_files(handle, &HashSet::new()).await?;
@@ -52,10 +52,10 @@ pub(super) async fn requeue_unverified(
 impl Paused {
     async fn restore(&self, t: &Torrent, meta: &Meta) -> Result<()> {
         let Running::Rqbit(session, handle) = &self.active.handle else {
-            anyhow::bail!("Пауза другого движка")
+            anyhow::bail!(crate::i18n::text("Пауза другого движка"))
         };
         files::check_resume(t, meta)?;
-        ensure!(self.active.handles.reopen(), "Изменились файлы");
+        ensure!(self.active.handles.reopen(), crate::i18n::text("Изменились файлы"));
         requeue_unverified(session, handle, &t.files).await
     }
 }
@@ -139,11 +139,11 @@ impl Engine {
         if repair.is_none() && paused.torrent == *t && paused.restore(t, meta).await.is_ok() {
             // Leave it paused until tick grants the download slot, just like
             // an ordinary start that has completed its initial verification.
-            self.record(format!("Продолжение без повторного чтения · {}", meta.name));
+            self.record(crate::tr_format!("Продолжение без повторного чтения · {}", "Resuming without rereading files · {}", meta.name));
             return Ok(self.paused.take().map(|p| p.active));
         }
         self.discard_paused(Some(&t.key)).await?;
-        self.record(format!("Повторная проверка файлов · {}", meta.name));
+        self.record(crate::tr_format!("Повторная проверка файлов · {}", "Rechecking files · {}", meta.name));
         Ok(None)
     }
 

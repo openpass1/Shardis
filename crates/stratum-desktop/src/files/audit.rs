@@ -30,13 +30,11 @@ pub struct Audit {
 impl Audit {
     pub fn problem(&self) -> Option<String> {
         if !self.missing.is_empty() {
-            Some(format!(
-                "Отсутствует файлов · {}. Откройте вкладку «Файлы» или выберите «Восстановить».",
+            Some(crate::tr_format!("Отсутствует файлов · {}. Откройте вкладку «Файлы» или выберите «Восстановить».", "Missing files · {}. Open the “Files” tab or select “Repair”.",
                 self.missing.len()
             ))
         } else if !self.mismatched.is_empty() {
-            Some(format!(
-                "Не прошли проверку · {}. Выберите «Восстановить» для докачки.",
+            Some(crate::tr_format!("Не прошли проверку · {}. Выберите «Восстановить» для докачки.", "Files that failed verification · {}. Select “Repair” to download the affected pieces again.",
                 self.mismatched.len()
             ))
         } else {
@@ -97,7 +95,7 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
 
 fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audit) -> Result<()> {
     let check_cancel = || -> Result<()> {
-        ensure!(!cancel.load(Ordering::Relaxed), "Проверка отменена");
+        ensure!(!cancel.load(Ordering::Relaxed), crate::i18n::text("Проверка отменена"));
         Ok(())
     };
     check_cancel()?;
@@ -114,7 +112,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
         if !f.details.attrs().padding && selected(&t.files, i as u32) && f.details.len > 0 {
             wanted
                 .get_mut(f.pieces_usize())
-                .context("Неверные границы сегментов")?
+                .context(crate::i18n::text("Неверные границы сегментов"))?
                 .fill(true);
         }
     }
@@ -133,7 +131,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
         let path = if padding {
             None
         } else {
-            let item = files.next().context("Нет метаданных файла")?;
+            let item = files.next().context(crate::i18n::text("Нет метаданных файла"))?;
             Some(if chosen {
                 root.join(&item.name)
             } else {
@@ -147,7 +145,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
                 && (f.details.len == 0
                     || !wanted
                         .get(f.pieces_usize())
-                        .context("Неверные границы сегментов")?
+                        .context(crate::i18n::text("Неверные границы сегментов"))?
                         .iter()
                         .any(|b| *b))
             {
@@ -157,7 +155,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
                 let (file, _) = super::open_released(path)?;
                 ensure!(
                     stamp == read_stamp(path, &file.metadata()?, Some(&file))?,
-                    "Файл изменился во время проверки"
+                    crate::i18n::text("Файл изменился во время проверки")
                 );
                 if chosen && stamp.size != f.details.len {
                     result.mismatched.insert(id);
@@ -173,7 +171,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
             let n = (pos / size) as usize;
             let boundary = (n as u64 + 1) * size;
             let next = boundary.min(end);
-            if *wanted.get(n).context("Не хватает хешей сегментов")? {
+            if *wanted.get(n).context(crate::i18n::text("Не хватает хешей сегментов"))? {
                 if chosen {
                     piece.selected.push(id);
                     piece.bytes += next - pos;
@@ -218,7 +216,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
             ensure!(
                 stamp == read_stamp(&path, &file.metadata()?, Some(&file))?
                     && inspect_file(&path)?.as_ref() == Some(&stamp),
-                "Файл изменился во время проверки"
+                crate::i18n::text("Файл изменился во время проверки")
             );
             proof.audited(id, &file, stamp);
         }
@@ -227,7 +225,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
         !result.missing.is_empty()
             || !result.mismatched.is_empty()
             || result.verified == meta.selected_size(&t.files),
-        "Не удалось проверить все сегменты"
+        crate::i18n::text("Не удалось проверить все сегменты")
     );
     if result.problem().is_none() && proof.reusable() {
         result.resume = Some((Sha256::digest(&bytes).into(), wanted, proof));
@@ -257,7 +255,7 @@ fn verify_v2(
         let start = first;
         first = first
             .checked_add(pieces)
-            .context("Слишком много сегментов")?;
+            .context(crate::i18n::text("Слишком много сегментов"))?;
         let chosen = selected(&t.files, file.id);
         wanted.resize(first as usize, chosen);
         if !chosen {
@@ -270,7 +268,7 @@ fn verify_v2(
             continue;
         };
         let (mut reader, stamp) = super::open_released(&path)?;
-        ensure!(stamp == expected, "Файл изменился во время проверки");
+        ensure!(stamp == expected, crate::i18n::text("Файл изменился во время проверки"));
         if stamp.size != file.size {
             result.mismatched.insert(file.id);
         }
@@ -297,7 +295,7 @@ fn verify_v2(
         ensure!(
             stamp == read_stamp(&path, &reader.metadata()?, Some(&reader))?
                 && inspect_file(&path)?.as_ref() == Some(&stamp),
-            "Файл изменился во время проверки"
+            crate::i18n::text("Файл изменился во время проверки")
         );
         proof.audited(file.id, &reader, stamp);
     }
@@ -305,7 +303,7 @@ fn verify_v2(
         !result.missing.is_empty()
             || !result.mismatched.is_empty()
             || result.verified == meta.selected_size(&t.files),
-        "Не удалось проверить все сегменты"
+        crate::i18n::text("Не удалось проверить все сегменты")
     );
     if result.problem().is_none() && proof.reusable() {
         result.resume = Some((Sha256::digest(bytes).into(), wanted, proof));

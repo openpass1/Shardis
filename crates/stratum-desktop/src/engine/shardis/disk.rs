@@ -110,7 +110,7 @@ impl FileIo for Disk {
         if !self.0.info_hash().eq_ignore_ascii_case(hash) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Хранилище принадлежит другой раздаче",
+                crate::i18n::text("Хранилище принадлежит другой раздаче"),
             ));
         }
         Ok(())

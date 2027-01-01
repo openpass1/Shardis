@@ -40,27 +40,27 @@ pub struct Item {
 // File helpers also serve the download UI, where errors can contain paths.
 // Do not forward those diagnostics or their cause chains to the creator.
 fn unavailable<E>(_: E) -> anyhow::Error {
-    anyhow!("Нет доступа к данным. Проверьте права, ссылки и занятость файлов.")
+    anyhow!(crate::i18n::text("Нет доступа к данным. Проверьте права, ссылки и занятость файлов."))
 }
 
 fn cancelled(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Acquire) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "Просмотр отменён").into());
+        return Err(io::Error::new(io::ErrorKind::Interrupted, crate::i18n::text("Просмотр отменён")).into());
     }
     Ok(())
 }
 
 fn component(name: &OsStr) -> Result<String> {
-    let name = name.to_str().context("Имя не представимо в UTF-8")?;
-    check_name(name).map_err(|_| anyhow!("Недопустимое имя для Windows"))?;
+    let name = name.to_str().context(crate::i18n::text("Имя не представимо в UTF-8"))?;
+    check_name(name).map_err(|_| anyhow!(crate::i18n::text("Недопустимое имя для Windows")))?;
     Ok(name.to_owned())
 }
 
 fn existing(path: &Path) -> Result<fs::Metadata> {
-    let parent = path.parent().context("Выберите файл или папку")?;
+    let parent = path.parent().context(crate::i18n::text("Выберите файл или папку"))?;
     files::check_directory(parent).map_err(unavailable)?;
     let attr = files::attributes(path).map_err(unavailable)?;
-    attr.context(CHANGED)
+    attr.context(crate::i18n::text(CHANGED))
 }
 
 impl Item {
@@ -75,7 +75,7 @@ impl Item {
     fn scan(path: &Path, relative: Vec<String>) -> Result<Self> {
         let (file, stamp) = files::open_released(path).map_err(unavailable)?;
         let current = files::inspect_file(path).map_err(unavailable)?;
-        ensure!(current.as_ref() == Some(&stamp), CHANGED);
+        ensure!(current.as_ref() == Some(&stamp), crate::i18n::text(CHANGED));
         Ok(Self {
             path: relative,
             stamp,
@@ -86,10 +86,10 @@ impl Item {
     fn check(&self, path: &Path, file: &File, stamp: &Stamp) -> Result<()> {
         // Check both the open object and its current name. A matching size
         // and mtime alone are insufficient after a rename or replacement.
-        ensure!(stamp == &self.stamp, CHANGED);
-        ensure!(self.revision == revision(file), CHANGED);
+        ensure!(stamp == &self.stamp, crate::i18n::text(CHANGED));
+        ensure!(self.revision == revision(file), crate::i18n::text(CHANGED));
         let current = files::inspect_file(path).map_err(unavailable)?;
-        ensure!(current.as_ref() == Some(stamp), CHANGED);
+        ensure!(current.as_ref() == Some(stamp), crate::i18n::text(CHANGED));
         Ok(())
     }
 }
@@ -114,16 +114,16 @@ impl Scan<'_> {
             cancelled(self.stop)?;
             ensure!(
                 relative.len() < MAX_V1_PATH_COMPONENTS,
-                "Слишком глубокий путь. Выберите подпапку."
+                crate::i18n::text("Слишком глубокий путь. Выберите подпапку.")
             );
             let name = component(&entry.map_err(unavailable)?.file_name())?;
-            self.remaining_entries = self.remaining_entries.checked_sub(1).context(TOO_LARGE)?;
+            self.remaining_entries = self.remaining_entries.checked_sub(1).context(crate::i18n::text(TOO_LARGE))?;
             let cost = prefix + size_of::<String>() + name.len();
-            self.remaining_bytes = self.remaining_bytes.checked_sub(cost).context(TOO_LARGE)?;
+            self.remaining_bytes = self.remaining_bytes.checked_sub(cost).context(crate::i18n::text(TOO_LARGE))?;
             // A file and a directory also compete for the same Windows name.
             ensure!(
                 keys.insert(name.to_uppercase()),
-                "Имена файлов или папок совпадают в Windows"
+                crate::i18n::text("Имена файлов или папок совпадают в Windows")
             );
             names.push(name);
         }
@@ -139,7 +139,7 @@ impl Scan<'_> {
             if attr.is_dir() {
                 self.walk(&path, relative)?;
             } else {
-                ensure!(attr.is_file(), "Можно выбрать только обычные файлы");
+                ensure!(attr.is_file(), crate::i18n::text("Можно выбрать только обычные файлы"));
                 self.items.push(Item::scan(&path, relative.clone())?);
             }
             relative.pop();
@@ -151,7 +151,7 @@ impl Scan<'_> {
 impl Source {
     pub fn scan(path: &Path, stop: &AtomicBool) -> Result<Self> {
         cancelled(stop)?;
-        let name = component(path.file_name().context("Выберите файл или папку")?)?;
+        let name = component(path.file_name().context(crate::i18n::text("Выберите файл или папку"))?)?;
         let attr = existing(path)?;
         let items = if attr.is_dir() {
             let mut scan = Scan {
@@ -161,10 +161,10 @@ impl Source {
                 items: Vec::new(),
             };
             scan.walk(path, &mut Vec::new())?;
-            ensure!(!scan.items.is_empty(), "В папке нет файлов");
+            ensure!(!scan.items.is_empty(), crate::i18n::text("В папке нет файлов"));
             scan.items
         } else {
-            ensure!(attr.is_file(), "Выберите обычный файл или папку");
+            ensure!(attr.is_file(), crate::i18n::text("Выберите обычный файл или папку"));
             vec![Item::scan(path, vec![name.clone()])?]
         };
         cancelled(stop)?;
@@ -193,7 +193,7 @@ impl Source {
     }
 
     fn locate(&self, index: usize) -> Result<(&Item, PathBuf)> {
-        let item = self.items.get(index).context("Неверный номер файла")?;
+        let item = self.items.get(index).context(crate::i18n::text("Неверный номер файла"))?;
         let mut path = self.root.clone();
         if self.multi {
             path.extend(&item.path);
@@ -216,16 +216,16 @@ impl Source {
     }
 
     pub(super) fn check_output(&self, path: &Path) -> Result<()> {
-        let name = component(path.file_name().context("Укажите имя нового файла")?)?;
-        let parent = path.parent().context("Укажите папку сохранения")?;
+        let name = component(path.file_name().context(crate::i18n::text("Укажите имя нового файла"))?)?;
+        let parent = path.parent().context(crate::i18n::text("Укажите папку сохранения"))?;
         files::check_directory(parent).map_err(unavailable)?;
         ensure!(
             files::attributes(path).map_err(unavailable)?.is_none(),
-            "Укажите новое имя. Перезапись запрещена."
+            crate::i18n::text("Укажите новое имя. Перезапись запрещена.")
         );
         let attr = existing(&self.root)?;
         let valid = (self.multi && attr.is_dir()) || (!self.multi && attr.is_file());
-        ensure!(valid, CHANGED);
+        ensure!(valid, crate::i18n::text(CHANGED));
         // Resolve aliases such as Windows short names only after rejecting
         // symlinks, junctions and parent traversals in both paths.
         let root = files::normalized(&self.root.canonicalize().map_err(unavailable)?);
@@ -233,7 +233,7 @@ impl Source {
         for part in target.ancestors() {
             ensure!(
                 files::normalized(part) != root,
-                "Сохраните .torrent вне исходной папки"
+                crate::i18n::text("Сохраните .torrent вне исходной папки")
             );
         }
         Ok(())

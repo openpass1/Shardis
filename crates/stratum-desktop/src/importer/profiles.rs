@@ -54,7 +54,7 @@ impl Candidate {
         // Do not display raw resume keys: they may be magnet links with
         // private tracker URLs. A validated torrent supplies the visible name.
         let mut item = Self {
-            name: format!("Раздача № {}", index + 1),
+            name: crate::tr_format!("Раздача № {}", "Torrent #{}", index + 1),
             source: PathBuf::new(),
             metadata: Vec::new(),
             paused: true,
@@ -70,19 +70,19 @@ impl Candidate {
     fn validate(&mut self, hash: &[u8]) -> Result<Info> {
         let file = TorrentFile::parse_for_session(&self.metadata, Scope::Public)
             .or_else(|_| TorrentFile::parse_for_session(&self.metadata, Scope::Loopback))
-            .map_err(|_| anyhow!("Проверьте .torrent, кодировку имён и список трекеров"))?;
+            .map_err(|_| anyhow!(crate::i18n::text("Проверьте .torrent, кодировку имён и список трекеров")))?;
         let info = file.info;
-        ensure!(!info.is_v2(), "Поддерживаются только раздачи v1");
-        ensure!(info.full_hash() == hash, HASH);
+        ensure!(!info.is_v2(), crate::i18n::text("Поддерживаются только раздачи v1"));
+        ensure!(info.full_hash() == hash, crate::i18n::text(HASH));
         self.name = info.name().to_owned();
         Ok(info)
     }
 
     fn set_source(&mut self, path: PathBuf) -> Result<()> {
         local(&path)?;
-        ensure!(path.file_name().is_some(), UNSAFE);
+        ensure!(path.file_name().is_some(), crate::i18n::text(UNSAFE));
         self.source = path;
-        ensure!(!unfinished(&self.source), PARTIAL);
+        ensure!(!unfinished(&self.source), crate::i18n::text(PARTIAL));
         Ok(())
     }
 }
@@ -98,13 +98,13 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     let mut count = 0;
     let mut add = |tier: &mut Vec<u8>, bytes: &[u8]| -> Result<()> {
         count += 1;
-        ensure!(count <= 32 && bytes.len() <= 2048, TRACKERS);
-        let text = std::str::from_utf8(bytes).context(TRACKERS)?;
-        ensure!(!text.contains(char::is_whitespace), TRACKERS);
-        let url = reqwest::Url::parse(text).context(TRACKERS)?;
+        ensure!(count <= 32 && bytes.len() <= 2048, crate::i18n::text(TRACKERS));
+        let text = std::str::from_utf8(bytes).context(crate::i18n::text(TRACKERS))?;
+        ensure!(!text.contains(char::is_whitespace), crate::i18n::text(TRACKERS));
+        let url = reqwest::Url::parse(text).context(crate::i18n::text(TRACKERS))?;
         tracker::validate_in(Scope::Public, &url)
             .or_else(|_| tracker::validate_in(Scope::Loopback, &url))
-            .context(TRACKERS)?;
+            .context(crate::i18n::text(TRACKERS))?;
         tier.extend(format!("{}:", bytes.len()).bytes());
         tier.extend_from_slice(bytes);
         Ok(())
@@ -114,14 +114,14 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     let entries = if classic && source.bytes().is_some() {
         std::slice::from_ref(source)
     } else {
-        source.list().context(TRACKERS)?
+        source.list().context(crate::i18n::text(TRACKERS))?
     };
     let flat = classic && entries.first().is_some_and(|v| v.bytes().is_some());
     for entry in entries {
         let start = tiers.len();
         tiers.push(b'l');
         if flat {
-            let text = std::str::from_utf8(entry.bytes().context(TRACKERS)?).context(TRACKERS)?;
+            let text = std::str::from_utf8(entry.bytes().context(crate::i18n::text(TRACKERS))?).context(crate::i18n::text(TRACKERS))?;
             let mut separator = false;
             for line in text.lines() {
                 if line.trim().is_empty() {
@@ -137,8 +137,8 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
                 }
             }
         } else {
-            for value in entry.list().context(TRACKERS)? {
-                add(&mut tiers, value.bytes().context(TRACKERS)?)?;
+            for value in entry.list().context(crate::i18n::text(TRACKERS))? {
+                add(&mut tiers, value.bytes().context(crate::i18n::text(TRACKERS))?)?;
             }
         }
         if tiers.len() == start + 1 {
@@ -149,9 +149,9 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     }
 
     // Reject malformed dictionaries and v2 layers before discarding fields.
-    let fields = parse_resume(metadata).context(INVALID)?;
-    ensure!(fields.get(b"piece layers").is_none(), INVALID);
-    let torrent = librqbit::torrent_from_bytes(metadata).map_err(|_| anyhow!(INVALID))?;
+    let fields = parse_resume(metadata).context(crate::i18n::text(INVALID))?;
+    ensure!(fields.get(b"piece layers").is_none(), crate::i18n::text(INVALID));
+    let torrent = librqbit::torrent_from_bytes(metadata).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
     let mut result = vec![b'd'];
     if !tiers.is_empty() {
         result.extend_from_slice(b"13:announce-listl");
@@ -161,7 +161,7 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     result.extend_from_slice(b"4:info");
     result.extend_from_slice(torrent.info.raw_bytes.as_ref());
     result.push(b'e');
-    ensure!(result.len() <= TorrentFile::MAX_BYTES, LIMIT);
+    ensure!(result.len() <= TorrentFile::MAX_BYTES, crate::i18n::text(LIMIT));
     *metadata = result;
     Ok(())
 }
@@ -179,20 +179,20 @@ fn unfinished(path: &Path) -> bool {
 // UTF-8 is used by libtorrent. Older Classic profiles can store local
 // Windows-1251 paths. Never transcode the actual info dictionary.
 fn string(bytes: &[u8], classic: bool) -> Result<String> {
-    ensure!(bytes.len() <= 32_767 * 4, INVALID);
+    ensure!(bytes.len() <= 32_767 * 4, crate::i18n::text(INVALID));
     if let Ok(value) = std::str::from_utf8(bytes) {
         return Ok(value.to_owned());
     }
-    ensure!(classic, INVALID);
+    ensure!(classic, crate::i18n::text(INVALID));
     encoding_rs::WINDOWS_1251
         .decode_without_bom_handling_and_without_replacement(bytes)
         .map(|s| s.into_owned())
-        .context(INVALID)
+        .context(crate::i18n::text(INVALID))
 }
 
 fn list<'a, 'b>(dict: &'b Value<'a>, key: &[u8]) -> Result<&'b [Value<'a>]> {
     match dict.get(key) {
-        Some(value) => value.list().context(INVALID),
+        Some(value) => value.list().context(crate::i18n::text(INVALID)),
         None => Ok(&[]),
     }
 }

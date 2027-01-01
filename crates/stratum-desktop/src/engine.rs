@@ -311,8 +311,7 @@ impl Engine {
         self.queue.flush_uploads()?;
         // Optional cache only. Failure leaves the next session with a full scan.
         if let Err(error) = self.checkpoints.save(&mut self.queue) {
-            self.record(format!(
-                "Не удалось сохранить карту проверенных частей · {error}"
+            self.record(crate::tr_format!("Не удалось сохранить карту проверенных частей · {error}", "Could not save the verified piece map · {error}"
             ));
         }
         Ok(())
@@ -356,7 +355,7 @@ impl Engine {
             };
             ensure!(
                 !conflict(wire) && !btih.is_some_and(conflict),
-                "Торрент уже в списке"
+                crate::i18n::text("Торрент уже в списке")
             );
         }
         Ok(())
@@ -393,7 +392,7 @@ impl Engine {
         self.ensure_new(preview)?;
         ensure!(
             &plan.torrent.key == key,
-            "Список изменился, повторите добавление"
+            crate::i18n::text("Список изменился, повторите добавление")
         );
         ensure!(
             self.backend.validate(
@@ -401,7 +400,7 @@ impl Engine {
                 &preview.bytes,
                 crate::metainfo::Admission::New
             )? == preview.hybrid_btih,
-            "Изменился хеш v1 гибридной раздачи"
+            crate::i18n::text("Изменился хеш v1 гибридной раздачи")
         );
         self.checkpoints.take(key);
         self.protect_originals(&plan.torrent, &preview.meta)?;
@@ -431,7 +430,7 @@ impl Engine {
         let plan = self.plan(preview, parent, ids, preview.meta.multi)?;
         ensure!(
             plan.conflicts(&preview.meta).is_empty(),
-            "Требуется подтверждение"
+            crate::i18n::text("Требуется подтверждение")
         );
         self.commit(preview, plan).await
     }
@@ -449,13 +448,13 @@ impl Engine {
             .entries()
             .iter()
             .find(|e| e.torrent().key == key)
-            .context("Торрент уже удалён")?;
-        ensure!(entry.run_id().is_none(), "Сначала дождитесь остановки");
+            .context(crate::i18n::text("Торрент уже удалён"))?;
+        ensure!(entry.run_id().is_none(), crate::i18n::text("Сначала дождитесь остановки"));
         if with_files {
             let t = entry.torrent();
             files::check_source(t, &self.cache)?;
             let (meta, _) =
-                Meta::load(t).context("Не удалось проверить список файлов. Данные сохранены")?;
+                Meta::load(t).context(crate::i18n::text("Не удалось проверить список файлов. Данные сохранены"))?;
             files::remove_selected(t, &meta, &self.occupied(&key)?)?;
         }
         self.apply(Input::Forget(key)).await
@@ -475,7 +474,7 @@ impl Engine {
     pub fn pieces(&self, run: RunId) -> Result<Vec<bool>> {
         self.active
             .get(&run)
-            .context("Передача остановлена")?
+            .context(crate::i18n::text("Передача остановлена"))?
             .handle
             .pieces()
     }
@@ -483,7 +482,7 @@ impl Engine {
     pub fn connected_peers(&self, run: RunId) -> Result<Vec<Peer>> {
         self.active
             .get(&run)
-            .context("Передача остановлена")?
+            .context(crate::i18n::text("Передача остановлена"))?
             .handle
             .peers()
     }
@@ -494,7 +493,7 @@ impl Engine {
         let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
         if t.original.is_some() {
             self.allow_original()?;
-            ensure!(repair.is_none(), "Восстановление оригинала запрещено");
+            ensure!(repair.is_none(), crate::i18n::text("Восстановление оригинала запрещено"));
         }
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
@@ -515,7 +514,7 @@ impl Engine {
         let t = if let Some(id) = repair {
             ensure!(
                 files::selected(&t.files, id) && meta.files.iter().any(|f| f.id == id),
-                "Неверный файл для восстановления"
+                crate::i18n::text("Неверный файл для восстановления")
             );
             scope = t.clone();
             scope.files = vec![id];
@@ -549,8 +548,7 @@ impl Engine {
         if let Running::Shardis(task) = &handle
             && task.restored > 0
         {
-            self.record(format!(
-                "Быстрое продолжение · {} · подтверждено частей {}",
+            self.record(crate::tr_format!("Быстрое продолжение · {} · подтверждено частей {}", "Fast resume · {} · Verified pieces — {}",
                 meta.name, task.restored
             ));
         }
@@ -627,7 +625,7 @@ impl Engine {
         };
         let changed = if incomplete && entry.is_some_and(|e| e.complete()) {
             Some(anyhow::anyhow!(
-                "Повторная проверка обнаружила неполную раздачу"
+                crate::i18n::text("Повторная проверка обнаружила неполную раздачу")
             ))
         } else if check_released {
             active.handles.validate_released().err()
@@ -929,9 +927,9 @@ impl Engine {
                         Ok(handle) => {
                             self.active.insert(run, handle);
                             let action = if transfer == Transfer::Seed {
-                                "Раздача"
+                                crate::i18n::text("Раздача")
                             } else {
-                                "Загрузка"
+                                crate::i18n::text("Загрузка")
                             };
                             self.record(format!("{action} · {name}"));
                         }
@@ -1018,14 +1016,14 @@ impl Engine {
                 let meta = self
                     .meta
                     .get(&entry.torrent().key)
-                    .context("Нет списка файлов")?;
+                    .context(crate::i18n::text("Нет списка файлов"))?;
                 let bytes = |snapshot: &Snapshot| {
                     if matches!(active.handle, Running::Shardis(_)) {
                         // The Shardis disk worker counts only selected spans.
                         Ok(snapshot.progress_bytes)
                     } else {
                         checkpoint::selected_bytes(meta, entry, snapshot)
-                            .context("Движок вернул неполные сведения о файлах")
+                            .context(crate::i18n::text("Движок вернул неполные сведения о файлах"))
                     }
                 };
                 let downloaded = bytes(&s)?;

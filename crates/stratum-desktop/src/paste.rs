@@ -25,7 +25,7 @@ pub fn open(app: &App, text: Result<String, Error>) {
         }
         Err(Error::ContentNotAvailable) => (),
         Err(_) => {
-            app.set_error_message("Не удалось прочитать буфер обмена. Повторите вставку.".into());
+            app.set_error_message(crate::i18n::text("Не удалось прочитать буфер обмена. Повторите вставку.").into());
         }
     }
 }

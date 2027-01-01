@@ -32,7 +32,7 @@ impl Upload<'_> {
         let connected = self
             .worker
             .join()
-            .map_err(|_| io::Error::other("Ошибка потока раздачи"))?;
+            .map_err(|_| io::Error::other(crate::i18n::text("Ошибка потока раздачи")))?;
         if connected {
             state.disconnect(self.addr);
         }
@@ -268,8 +268,7 @@ pub(super) fn source_failed(state: &State, error: io::Error) {
     if error.kind() == ErrorKind::Interrupted && state.stop.load(Ordering::Acquire) {
         return;
     }
-    state.invalidate_source(format!(
-        "Shardis · Не удалось проверить файлы раздачи. {error}"
+    state.invalidate_source(crate::tr_format!("Shardis · Не удалось проверить файлы раздачи. {error}", "Shardis · Could not verify the torrent files. {error}"
     ));
     state.stop.store(true, Ordering::Release);
 }

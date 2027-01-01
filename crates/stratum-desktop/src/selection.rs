@@ -105,13 +105,12 @@ impl Tree {
             }
         }
         let label = if app.get_modal() == crate::creator::MODAL {
-            "В раздаче"
+            crate::i18n::text("В раздаче")
         } else {
-            "К загрузке"
+            crate::i18n::text("К загрузке")
         };
         app.set_selection(
-            format!(
-                "{label}   {count} из {}   ·   {}",
+            crate::tr_format!("{label}   {count} из {}   ·   {}", "{label}   {count} of {}   ·   {}",
                 self.files.len(),
                 view::bytes(size)
             )

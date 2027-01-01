@@ -17,8 +17,8 @@ export component FileSelection inherits VerticalLayout {
     HorizontalLayout {
         height: 30px; spacing: 4px;
         Label { text: root.summary; font-weight: 600; horizontal-stretch: 1; min-width: 0px; }
-        Action { has-icon: false; label: "Все"; width: 52px; clicked => { root.choose(ChoiceAction.all,0,false,false); } }
-        Action { has-icon: false; label: "Снять все"; width: 91px; clicked => { root.choose(ChoiceAction.none-checked,0,false,false); } }
+        Action { has-icon: false; label: @tr("All"); width: 52px; clicked => { root.choose(ChoiceAction.all,0,false,false); } }
+        Action { has-icon: false; label: @tr("Deselect all"); width: 91px; clicked => { root.choose(ChoiceAction.none-checked,0,false,false); } }
     }
     Rule {}
     ListView {
@@ -50,7 +50,7 @@ export component FileSelection inherits VerticalLayout {
                     if row.folder: TouchArea {
                         mouse-cursor: pointer;
                         accessible-role: button;
-                        accessible-label: row.folded ? "Развернуть папку" : "Свернуть папку";
+                        accessible-label: row.folded ? @tr("Expand folder") : @tr("Collapse folder");
                         accessible-action-default => { root.choose(ChoiceAction.fold,i,false,false); }
                         clicked => { root.choose(ChoiceAction.fold,i,false,false); }
                     }
@@ -84,16 +84,16 @@ export component FileSelection inherits VerticalLayout {
         height: 30px; spacing: 5px;
         Hint {
             horizontal-stretch: 1;
-            text: root.marked > 0 ? "Выделено файлов   " + root.marked : "Ctrl — отдельные строки, Shift — диапазон";
+            text: root.marked > 0 ? @tr("Files selected   ") + root.marked : @tr("Ctrl for individual rows, Shift for a range");
             color: root.marked > 0 ? Colors.ink : Colors.muted;
         }
         Action {
-            has-icon: false; label: root.creating ? "Включить выделенные" : "Скачать выделенные"; width: 170px;
+            has-icon: false; label: root.creating ? @tr("Include selected") : @tr("Download selected"); width: 170px;
             enabled: root.marked > 0; selected: self.enabled;
             clicked => { root.choose(ChoiceAction.include,0,false,false); }
         }
         Action {
-            has-icon: false; label: root.creating ? "Исключить выделенные" : "Пропустить выделенные"; width: 185px;
+            has-icon: false; label: root.creating ? @tr("Exclude selected") : @tr("Skip selected"); width: 185px;
             enabled: root.marked > 0; selected: self.enabled;
             clicked => { root.choose(ChoiceAction.exclude,0,false,false); }
         }

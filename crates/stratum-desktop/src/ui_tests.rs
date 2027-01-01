@@ -64,6 +64,75 @@ fn drag(app: &App, from: f32, to: f32) {
     assert!(!app.get_dragging());
 }
 
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let luminance = |rgb: [u8; 3]| {
+        let [r, g, b] = rgb.map(|channel| {
+            let c = f32::from(channel) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let a = luminance(a);
+    let b = luminance(b);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn progress_tracks(app: &App) -> Result<()> {
+    let prefs = app.get_prefs();
+    let examples = [(0, 1), (59, 1), (100, 1), (50, 2)];
+    let rows = examples.map(|(pct, state)| Row {
+        key: pct.to_string().into(),
+        state,
+        progress: pct as f32 / 100.,
+        percent: format!("{pct}%").into(),
+        ..Default::default()
+    });
+    app.set_current(rows[1].clone());
+    app.set_rows(view::model(rows.into()));
+    for theme in [1, 2] {
+        for accent in 0..5 {
+            app.set_prefs(Options {
+                theme,
+                accent,
+                ..prefs.clone()
+            });
+            slint::platform::update_timers_and_animations();
+            let image = app.window().take_snapshot()?;
+            let pixel = |x: usize, y: usize| {
+                let p = image.as_slice()[y * image.width() as usize + x];
+                [p.r, p.g, p.b]
+            };
+            // Locate the meter in the full row, excluding the icon and inspector.
+            let ink = app.global::<Colors>().get_ink();
+            let fill = [ink.red(), ink.green(), ink.blue()];
+            let meter: Vec<_> = (320..930)
+                .skip_while(|&x| pixel(x, 242) != fill)
+                .take_while(|&x| pixel(x, 242) == fill)
+                .collect();
+            assert!(meter.len() > 35);
+            assert!(meter.iter().all(|&x| pixel(x, 154) != fill));
+            let filled = meter.iter().filter(|&&x| pixel(x, 198) == fill).count();
+            let percent = 100 * filled / meter.len();
+            assert!((55..=63).contains(&percent), "{theme}/{accent}: {percent}%");
+
+            // The unfilled tail needs a visible boundary against selection, too.
+            let x = meter[3 * meter.len() / 4];
+            let track = pixel(x, 198);
+            assert_eq!(track, pixel(x, 154));
+            assert!(contrast(fill, track) >= 3.);
+            assert!((193..198).any(|y| contrast(pixel(x, y), pixel(x, 190)) >= 3.));
+            // Queued transfers use a translucent fill.
+            assert!(contrast(pixel(meter[meter.len() / 4], 286), pixel(x, 286)) >= 3.);
+        }
+    }
+    app.set_prefs(prefs);
+    Ok(())
+}
+
 #[test]
 fn desktop_views() -> Result<()> {
     slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
@@ -73,6 +142,10 @@ fn desktop_views() -> Result<()> {
     })))
     .unwrap();
     let app = App::new()?;
+    slint::select_bundled_translation("en").unwrap();
+    assert_eq!(app.get_add_title(), "Add torrent — Shardis");
+    slint::select_bundled_translation("ru").unwrap();
+    assert_eq!(app.get_add_title(), "Добавить торрент — Shardis");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     bind_documents(&app, tx.clone());
     bind(&app, tx);
@@ -152,6 +225,7 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_magnet().as_str(), link);
     app.invoke_cancel();
     assert!(rx.try_recv().is_err());
+    progress_tracks(&app)?;
     let data = [
         (
             "Ubuntu 24.04.2 LTS",
@@ -724,7 +798,9 @@ fn preview_appearance(app: &App) -> Result<()> {
     let colors = app.global::<Colors>();
     let original = app.get_prefs();
     let before = (colors.get_bg(), colors.get_paper(), colors.get_motion());
+    let settings = app.window().take_snapshot()?.as_slice()[0];
     click(app, 825., 210.);
+    assert_eq!(app.window().take_snapshot()?.as_slice()[0], settings);
     click(app, 362., 355.);
     assert_ne!(colors.get_motion(), original.motion);
     for theme in [1, 2] {
@@ -754,8 +830,13 @@ fn preview_appearance(app: &App) -> Result<()> {
     }
     // Nested dialogs and a worker refresh must leave the preview in place.
     let draft = app.get_draft();
+    // In the dark preview the corner shows the window background under 20% black.
+    let preview = app.window().take_snapshot()?.as_slice()[0];
+    let expected = (f32::from(colors.get_bg().red()) * 0.8).round() as u8;
+    assert!(preview.r.abs_diff(expected) <= 1);
     click(app, 400., 600.);
     assert_eq!(app.get_modal(), 5);
+    assert_eq!(app.window().take_snapshot()?.as_slice()[0], preview);
     let mut refreshed = original;
     refreshed.automatic = !refreshed.automatic;
     app.set_prefs(refreshed.clone());
@@ -999,14 +1080,16 @@ fn restarted_process_can_lock_the_profile() -> Result<()> {
 }
 
 #[tokio::test]
-async fn restart_only_after_saving_a_different_engine() -> Result<()> {
+async fn restart_only_after_saving_a_different_engine_or_language() -> Result<()> {
     use stratum_core::{EngineKind, Queue, Settings, Theme};
 
-    for (choice, invalid) in [
-        (EngineKind::Shardis, false),
-        (EngineKind::Rqbit, true),
-        (EngineKind::Rqbit, false),
-        (EngineKind::Libtorrent, false),
+    for (choice, language, invalid) in [
+        (EngineKind::Shardis, 0, false),
+        (EngineKind::Shardis, 1, false),
+        (EngineKind::Shardis, 2, false),
+        (EngineKind::Rqbit, 2, true),
+        (EngineKind::Rqbit, 0, false),
+        (EngineKind::Libtorrent, 0, false),
     ] {
         let profile = tempfile::tempdir()?;
         let database = profile.path().join("queue.sqlite");
@@ -1019,6 +1102,7 @@ async fn restart_only_after_saving_a_different_engine() -> Result<()> {
         Queue::open(&database)?.apply(0, Input::Configure(settings.clone()))?;
         let mut draft = view::prefs(&settings);
         draft.engine = choice.into();
+        draft.language = language;
         draft.shardis_dht = false;
         draft.theme = 2;
         if invalid {
@@ -1027,8 +1111,8 @@ async fn restart_only_after_saving_a_different_engine() -> Result<()> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(Command::Save(draft)).unwrap();
         tx.send(Command::Quit).unwrap();
-        let exit = service::start(profile.path().into(), slint::Weak::default(), rx).await?;
-        if !invalid && choice != settings.engine {
+        let exit = service::start(profile.path().into(), slint::Weak::default(), rx, Queue::open(&database)?).await?;
+        if !invalid && (choice != settings.engine || language != 0) {
             assert!(matches!(exit, service::Exit::Restart));
         } else {
             assert!(matches!(exit, service::Exit::Quit));
@@ -1038,6 +1122,7 @@ async fn restart_only_after_saving_a_different_engine() -> Result<()> {
             assert_eq!(reopened.settings(), &settings);
         } else {
             assert_eq!(reopened.settings().engine, choice);
+            assert_eq!(view::prefs(reopened.settings()).language, language);
             assert!(!reopened.settings().shardis_dht);
             assert_eq!(reopened.settings().theme, Theme::Dark);
         }

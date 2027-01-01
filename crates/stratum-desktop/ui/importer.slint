@@ -32,18 +32,18 @@ export component Importer inherits VerticalLayout {
         }
         Rectangle { horizontal-stretch: 1; }
         Action {
-            label: "Найти раздачи"; width: 159px; glyph: @image-url("icons/refresh.svg");
+            label: @tr("Find torrents"); width: 159px; glyph: @image-url("icons/refresh.svg");
             enabled: root.idle && root.profile != ""; clicked => { root.request("scan", 0); }
         }
     }
     HorizontalLayout {
         height: 32px; spacing: 9px;
         Action {
-            label: "Профиль…"; width: 138px; glyph: @image-url("icons/folder.svg");
+            label: @tr("Profile…"); width: 138px; glyph: @image-url("icons/folder.svg");
             enabled: root.idle; clicked => { root.request("profile", 0); }
         }
-        Label { text: root.profile == "" ? "Укажите папку профиля клиента" : root.profile; min-width: 0px; horizontal-stretch: 1; }
-        Action { label: "Авто"; has-icon: false; width: 64px; enabled: root.idle; clicked => { root.request("client", root.client); } }
+        Label { text: root.profile == "" ? @tr("Choose the client’s profile folder") : root.profile; min-width: 0px; horizontal-stretch: 1; }
+        Action { label: @tr("Auto"); has-icon: false; width: 64px; enabled: root.idle; clicked => { root.request("client", root.client); } }
     }
     if root.client != 0: HorizontalLayout {
         height: 32px; spacing: 9px;
@@ -51,29 +51,29 @@ export component Importer inherits VerticalLayout {
             label: ".torrent…"; width: 138px; glyph: @image-url("icons/folder.svg");
             enabled: root.idle; clicked => { root.request("torrents", 0); }
         }
-        Hint { text: root.torrents == "" ? "Если файлы .torrent хранятся отдельно, выберите их папку" : root.torrents; horizontal-stretch: 1; min-width: 0px; }
+        Hint { text: root.torrents == "" ? @tr("If your .torrent files are stored separately, select their folder") : root.torrents; horizontal-stretch: 1; min-width: 0px; }
     }
     HorizontalLayout {
         height: 32px; spacing: 9px;
         Action {
-            label: "Данные…"; width: 138px; glyph: @image-url("icons/folder.svg");
+            label: @tr("Data…"); width: 138px; glyph: @image-url("icons/folder.svg");
             enabled: root.idle; clicked => { root.request("roots", 0); }
         }
-        Hint { text: root.roots == "" ? "Выберите папки, в которых разрешено проверять и раздавать файлы" : root.roots; horizontal-stretch: 1; min-width: 0px; }
+        Hint { text: root.roots == "" ? @tr("Choose folders where Shardis may verify and seed files") : root.roots; horizontal-stretch: 1; min-width: 0px; }
     }
     HorizontalLayout {
         height: 30px; spacing: 6px;
-        Label { font-weight: 600; horizontal-stretch: 1; text: "Найдено " + root.rows.length + "    ·    Выбрано " + root.selected-count + "    ·    Проверено " + root.ready-count; }
-        Action { label: "Все"; width: 56px; has-icon: false; enabled: root.idle; clicked => { root.request("all", 0); } }
-        Action { label: "Снять все"; width: 93px; has-icon: false; enabled: root.idle; clicked => { root.request("none", 0); } }
+        Label { font-weight: 600; horizontal-stretch: 1; text: @tr("Found ") + root.rows.length + @tr("    ·    Selected ") + root.selected-count + @tr("    ·    Verified ") + root.ready-count; }
+        Action { label: @tr("All"); width: 56px; has-icon: false; enabled: root.idle; clicked => { root.request("all", 0); } }
+        Action { label: @tr("Deselect all"); width: 93px; has-icon: false; enabled: root.idle; clicked => { root.request("none", 0); } }
     }
     Rule {}
     Rectangle {
         vertical-stretch: 1; min-height: 66px;
         if root.rows.length == 0: VerticalLayout {
             alignment: center; spacing: 7px;
-            Label { horizontal-alignment: center; font-weight: 600; text: "Импорт готовых раздач v1"; }
-            Hint { horizontal-alignment: center; text: "Закройте исходный клиент и нажмите «Найти раздачи». Файлы останутся на месте."; }
+            Label { horizontal-alignment: center; font-weight: 600; text: @tr("Import completed v1 torrents"); }
+            Hint { horizontal-alignment: center; text: @tr("Close the other client and click Find torrents. Your files will stay in place."); }
         }
         ListView {
             for row[i] in root.rows: Rectangle {
@@ -101,16 +101,16 @@ export component Importer inherits VerticalLayout {
     Label { height: 40px; wrap: word-wrap; text: root.status; }
     HorizontalLayout {
         height: 27px; spacing: 24px;
-        Toggle { text: "Запустить активные после импорта"; checked: root.start-active; enabled: root.idle; toggled(value) => { root.start-active = value; } }
-        Toggle { text: "Быстрый повторный запуск на NTFS"; checked: root.keep-proof; enabled: root.idle; toggled(value) => { root.keep-proof = value; } }
+        Toggle { text: @tr("Resume active torrents after import"); checked: root.start-active; enabled: root.idle; toggled(value) => { root.start-active = value; } }
+        Toggle { text: @tr("Fast resume on NTFS"); checked: root.keep-proof; enabled: root.idle; toggled(value) => { root.keep-proof = value; } }
         Rectangle { horizontal-stretch: 1; }
     }
     HorizontalLayout {
         height: 37px; spacing: 8px;
-        if root.work == 2: Action { label: root.paused ? "Продолжить" : "Пауза"; width: 136px; has-icon: false; clicked => { root.request("pause", 0); } }
-        Action { label: root.idle ? "Закрыть" : "Отменить"; enabled: root.work != 3; has-icon: false; width: 114px; clicked => { root.request("cancel", 0); } }
+        if root.work == 2: Action { label: root.paused ? @tr("Resume") : @tr("Pause"); width: 136px; has-icon: false; clicked => { root.request("pause", 0); } }
+        Action { label: root.idle ? @tr("Close") : @tr("import" => "Cancel"); enabled: root.work != 3; has-icon: false; width: 114px; clicked => { root.request("cancel", 0); } }
         Rectangle { horizontal-stretch: 1; }
-        Action { label: "Проверить файлы"; width: 174px; glyph: @image-url("icons/verify.svg"); enabled: root.idle && root.selected-count > 0; clicked => { root.request("verify", 0); } }
-        Action { primary: true; label: "Импортировать"; width: 164px; glyph: @image-url("icons/plus.svg"); enabled: root.idle && root.ready-count > 0 && root.ready-count == root.selected-count; clicked => { root.request("commit", 0); } }
+        Action { label: @tr("Verify files"); width: 174px; glyph: @image-url("icons/verify.svg"); enabled: root.idle && root.selected-count > 0; clicked => { root.request("verify", 0); } }
+        Action { primary: true; label: @tr("Import"); width: 164px; glyph: @image-url("icons/plus.svg"); enabled: root.idle && root.ready-count > 0 && root.ready-count == root.selected-count; clicked => { root.request("commit", 0); } }
     }
 }

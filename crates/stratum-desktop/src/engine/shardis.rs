@@ -189,9 +189,9 @@ pub(super) async fn preview(
         let preview = match source {
             Source::File(path) => metainfo::inspect_shardis_file(&path)?,
             Source::Magnet(uri) => {
-                ensure!(!stop.load(Ordering::Acquire), "Поиск отменён");
+                ensure!(!stop.load(Ordering::Acquire), crate::i18n::text("Поиск отменён"));
                 let magnet = Magnet::parse_in(scope, &uri)
-                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка, BTIH или BTMH"))?;
+                    .map_err(|_| anyhow::anyhow!(crate::i18n::text("Некорректная magnet-ссылка, BTIH или BTMH")))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
                 let timeout = Duration::from_secs(60);
                 let (resolved, direct) = if let Some(search) = search {
@@ -203,10 +203,10 @@ pub(super) async fn preview(
                             &search.enabled,
                             progress,
                         )
-                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?;
+                        .context(crate::i18n::text("Нет проверенных метаданных из DHT. Откройте .torrent"))?;
                     (data, Vec::new())
                 } else {
-                    ensure!(magnet.has_sources(), "Нужен трекер (tr) или пир (x.pe)");
+                    ensure!(magnet.has_sources(), crate::i18n::text("Нужен трекер (tr) или пир (x.pe)"));
                     let listener = listen(scope)?;
                     let port = listener.local_addr()?.port();
                     match magnet.resolve_with_hints(port, timeout, &stop, progress) {
@@ -259,9 +259,9 @@ pub(super) fn validated(
     metainfo::check_metadata_size(bytes, TorrentFile::MAX_BYTES as u64)?;
     let torrent = admission.parse(bytes, scope).map_err(|error| {
         let context = if meta.private {
-            "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
+            crate::i18n::text("Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров")
         } else {
-            "Для Shardis нужен корректный торрент v1, v2 или гибрид v1 и v2"
+            crate::i18n::text("Для Shardis нужен корректный торрент v1, v2 или гибрид v1 и v2")
         };
         metainfo::shardis_parse_error(error, context)
     })?;
@@ -283,7 +283,7 @@ pub(super) fn validated(
                     .files
                     .iter()
                     .map(|f| (f.id as usize, f.name.clone(), f.size))),
-        "Хеш или состав файлов не совпадает с метаданными Shardis"
+        crate::i18n::text("Хеш или состав файлов не совпадает с метаданными Shardis")
     );
     torrent.info.torrent()?;
     Ok(torrent)
@@ -493,7 +493,7 @@ impl Session {
                         && requested.load(Ordering::Acquire))
                 {
                     if shared.original {
-                        shared.invalidate_source(format!("Не удалось раздать исходные файлы. {e}"));
+                        shared.invalidate_source(crate::tr_format!("Не удалось раздать исходные файлы. {e}", "Could not seed the source files. {e}"));
                     } else {
                         shared.fail(format!("Shardis · {e}"));
                     }
@@ -568,7 +568,7 @@ impl Task {
             .as_ref()
             .is_some_and(|j| j.is_finished());
         let snapshot = self.state.snapshot()?;
-        ensure!(!finished, "Передача Shardis прервана");
+        ensure!(!finished, crate::i18n::text("Передача Shardis прервана"));
         Ok(snapshot)
     }
     pub fn pieces(&self) -> Vec<bool> {
@@ -601,7 +601,7 @@ impl Task {
         self.state.resume();
         if self.tx.send(()).is_err() {
             self.state.snapshot()?;
-            anyhow::bail!("Передача уже остановлена");
+            anyhow::bail!(crate::i18n::text("Передача уже остановлена"));
         }
         Ok(())
     }
@@ -628,7 +628,7 @@ impl Task {
         }
         if let Some(join) = self.join.lock().unwrap().take() {
             join.join()
-                .map_err(|_| anyhow::anyhow!("Поток Shardis аварийно завершился"))?;
+                .map_err(|_| anyhow::anyhow!(crate::i18n::text("Поток Shardis аварийно завершился")))?;
         }
         Ok(())
     }
@@ -664,7 +664,7 @@ fn watch_original(disk: &Disk, state: &State) {
     while !state.stopped() {
         if let Err(e) = disk.0.validate_cached(&state.stop) {
             if !state.stopped() {
-                state.invalidate_source(format!("Ошибка проверки исходных файлов. {e}"));
+                state.invalidate_source(crate::tr_format!("Ошибка проверки исходных файлов. {e}", "Could not verify the source files. {e}"));
                 state.stop.store(true, Ordering::Release);
             }
             return;
@@ -733,7 +733,7 @@ fn run(
                 while !state.stopped() {
                     if state.started.load(Ordering::Acquire) {
                         if let Err(e) = seed::serve(&listener, scope, &transfer, state) {
-                            state.fail(format!("Shardis · Ошибка раздачи. {e}"));
+                            state.fail(crate::tr_format!("Shardis · Ошибка раздачи. {e}", "Shardis · Seeding failed. {e}"));
                             state.stop.store(true, Ordering::Release);
                         }
                         return;
@@ -753,7 +753,7 @@ fn run(
                 // No transition into the ordinary download workflow. Neither
                 // discovery nor inbound handlers have been allowed to start.
                 state.invalidate_source(
-                    "Исходные файлы не прошли проверку. Докачка отключена.".into(),
+                    crate::i18n::text("Исходные файлы не прошли проверку. Докачка отключена.").into(),
                 );
                 state.stop.store(true, Ordering::Release);
                 return;
@@ -805,7 +805,7 @@ fn run(
         })?;
         uploads
             .join()
-            .map_err(|_| io::Error::other("Ошибка потока раздачи"))
+            .map_err(|_| io::Error::other(crate::i18n::text("Ошибка потока раздачи")))
     })
 }
 

@@ -11,7 +11,7 @@ mod service;
 mod view;
 
 use anyhow::{Context, Result, ensure};
-use shardis::{metainfo::Source, update};
+use shardis::{i18n, metainfo::Source, tr_format, update};
 use slint::{
     ComponentHandle,
     winit_030::{
@@ -46,14 +46,14 @@ fn inspect(app: &App, tx: &Sender, source: Source) {
 
 fn show_in_explorer(path: &str, select: bool) -> Result<()> {
     let path = std::path::Path::new(path);
-    ensure!(path.is_absolute(), "Папка не указана");
+    ensure!(path.is_absolute(), crate::i18n::text("Папка не указана"));
     ensure!(
         if select {
             path.is_file()
         } else {
             path.is_dir()
         },
-        "Файл или папка недоступны"
+        crate::i18n::text("Файл или папка недоступны")
     );
     let mut command = std::process::Command::new("explorer.exe");
     if select {
@@ -62,7 +62,7 @@ fn show_in_explorer(path: &str, select: bool) -> Result<()> {
     command
         .arg(path)
         .spawn()
-        .context("Не удалось открыть Проводник")?;
+        .context(crate::i18n::text("Не удалось открыть Проводник"))?;
     Ok(())
 }
 
@@ -98,7 +98,7 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
                 "file-path" => file.path,
                 _ => file.name.rsplit('/').next().unwrap_or_default().into(),
             };
-            ensure!(!value.is_empty(), "Нет данных для копирования");
+            ensure!(!value.is_empty(), crate::i18n::text("Нет данных для копирования"));
             arboard::Clipboard::new()?.set_text(value.to_string())?;
             return Ok(());
         }
@@ -190,7 +190,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
             return inspect(app, tx, Source::Magnet(uri));
         }
         "continue-lookup" if app.get_modal() == 2 => {
-            app.set_lookup_status("Публичный поиск в DHT…".into());
+            app.set_lookup_status(crate::i18n::text("Публичный поиск в DHT…").into());
             app.set_lookup_progress(0.);
             Command::ContinueLookup(app.get_preview_request(), app.get_magnet().to_string())
         }
@@ -263,7 +263,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
                 && !app.get_checking() =>
         {
             if app.get_waiting_documents() {
-                app.set_error_message("Сначала просмотрите торренты из Проводника.".into());
+                app.set_error_message(crate::i18n::text("Сначала просмотрите торренты из Проводника.").into());
                 return;
             }
             // Lock the button synchronously, including a possible second click.
@@ -284,7 +284,7 @@ fn bind(app: &App, tx: Sender) {
     app.set_installed_engines(update::installed_engines().into());
     app.set_licenses(include_str!("../../../THIRD_PARTY.txt").into());
     app.set_max_upload_mbps(stratum_core::UploadLimit::MAX_MBPS as i32);
-    app.set_update_text("Нажмите «Проверить», чтобы найти новую версию.".into());
+    app.set_update_text(crate::i18n::text("Нажмите «Проверить», чтобы найти новую версию.").into());
     app.set_counts(view::model(vec![0; 6]));
     app.set_columns(view::model(stratum_core::DEFAULT_COLUMNS.to_vec()));
     let send = tx.clone();
@@ -340,7 +340,7 @@ fn bind(app: &App, tx: Sender) {
         }
         if p.engine != app.get_running_engine() && app.get_waiting_documents() {
             app.set_error_message(
-                "Сначала закройте настройки и просмотрите торренты из Проводника.".into(),
+                crate::i18n::text("Сначала закройте настройки и просмотрите торренты из Проводника.").into(),
             );
             return;
         }
@@ -375,7 +375,7 @@ fn bind(app: &App, tx: Sender) {
                 {
                     inspect(&app, &tx, Source::File(path.clone()));
                 } else {
-                    app.set_error_message("Перетащите файл .torrent".into());
+                    app.set_error_message(crate::i18n::text("Перетащите файл .torrent").into());
                 }
             }
             WindowEvent::ModifiersChanged(m) => modifiers = m.state(),
@@ -485,17 +485,19 @@ mod tray {
         export component Tray inherits SystemTrayIcon {
             icon: @image-url("../ui/icons/shardis.svg");
             tooltip: "Shardis";
+            in property <bool> english;
             callback restore();
             callback quit();
             clicked => { root.restore(); }
             Menu {
-                MenuItem { title: "Открыть Shardis"; activated => { root.restore(); } }
-                MenuItem { title: "Выход"; activated => { root.quit(); } }
+                MenuItem { title: root.english ? "Open Shardis" : "Открыть Shardis"; activated => { root.restore(); } }
+                MenuItem { title: root.english ? "Exit" : "Выход"; activated => { root.quit(); } }
             }
         }
     }
     pub fn setup(app: &App) -> Result<Tray> {
         let tray = Tray::new()?;
+        tray.set_english(shardis::i18n::english());
         let weak = app.as_weak();
         tray.on_restore(move || {
             if let Some(app) = weak.upgrade() {
@@ -538,16 +540,16 @@ fn restart(
     mut command: std::process::Command,
 ) -> Result<std::process::Child> {
     // On Windows a lock released implicitly by closing a handle can linger.
-    fs2::FileExt::unlock(&guard).context("Не удалось освободить профиль для перезапуска")?;
+    fs2::FileExt::unlock(&guard).context(crate::i18n::text("Не удалось освободить профиль для перезапуска"))?;
     drop(guard);
     command
         .spawn()
-        .context("Настройки сохранены. Не удалось перезапустить Shardis. Запустите клиент вручную")
+        .context(crate::i18n::text("Настройки сохранены. Не удалось перезапустить Shardis. Запустите клиент вручную"))
 }
 
 fn run() -> Result<()> {
     let document = launch::argument(std::env::args_os().skip(1))?;
-    let profile = profile_dir(&dirs::data_local_dir().context("Нет папки профиля")?);
+    let profile = profile_dir(&dirs::data_local_dir().context(crate::i18n::text("Нет папки профиля"))?);
     std::fs::create_dir_all(&profile)?;
     let guard = std::fs::File::options()
         .read(true)
@@ -560,9 +562,13 @@ fn run() -> Result<()> {
         if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             return launch::pipe::forward(&profile, document.as_deref());
         }
-        return Err(e).context("Не удалось заблокировать профиль. Проверьте значок Shardis в трее");
+        return Err(e).context(crate::i18n::text("Не удалось заблокировать профиль. Проверьте значок Shardis в трее"));
     }
+    let queue = stratum_core::Queue::open(profile.join("queue.sqlite"))?;
+    i18n::init(queue.settings().language);
     let app = App::new()?;
+    slint::select_bundled_translation(if i18n::english() { "en" } else { "ru" })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx.clone());
     bind_documents(&app, tx.clone());
@@ -576,7 +582,7 @@ fn run() -> Result<()> {
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Runtime::new()
             .map_err(anyhow::Error::from)
-            .and_then(|rt| rt.block_on(service::start(profile, ui.clone(), rx)));
+            .and_then(|rt| rt.block_on(service::start(profile, ui.clone(), rx, queue)));
         if !matches!(result, Ok(service::Exit::Quit)) {
             let _ = ui.upgrade_in_event_loop(|_| {
                 let _ = slint::quit_event_loop();
@@ -590,13 +596,13 @@ fn run() -> Result<()> {
     app.invoke_creator("shutdown".into());
     let exit = worker
         .join()
-        .map_err(|_| anyhow::anyhow!("Поток загрузок завершился с ошибкой"))??;
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("Поток загрузок завершился с ошибкой")))??;
     event_loop?;
     match exit {
         service::Exit::Quit => (),
         service::Exit::Restart => {
             // The engine, SQLite session and pipe are gone. Never replay a .torrent argument.
-            let exe = std::env::current_exe().context("Не найден путь к Shardis")?;
+            let exe = std::env::current_exe().context(crate::i18n::text("Не найден путь к Shardis"))?;
             restart(guard, std::process::Command::new(exe))?;
         }
         service::Exit::Install(package) => {
@@ -607,6 +613,7 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    i18n::init(stratum_core::Language::System);
     if let Err(e) = run() {
         let _ = rfd::MessageDialog::new()
             .set_title("Shardis")

@@ -31,7 +31,7 @@ const UNAVAILABLE: &str = "нет доступа, ссылка или файл �
 const CACHE_ERROR: &str = "Не удалось сохранить метаданные в профиле.";
 
 fn running(stop: &AtomicBool) -> Result<()> {
-    ensure!(!stop.load(Ordering::Acquire), "Проверка отменена");
+    ensure!(!stop.load(Ordering::Acquire), crate::i18n::text("Проверка отменена"));
     Ok(())
 }
 
@@ -40,12 +40,12 @@ fn running(stop: &AtomicBool) -> Result<()> {
 fn validate(preview: &Preview) -> Result<Info> {
     let torrent = TorrentFile::parse_for_session(&preview.bytes, Scope::Public)
         .or_else(|_| TorrentFile::parse_for_session(&preview.bytes, Scope::Loopback))
-        .map_err(|_| anyhow!("Нужен корректный файл .torrent v1"))?;
+        .map_err(|_| anyhow!(crate::i18n::text("Нужен корректный файл .torrent v1")))?;
     let info = torrent.info;
     let meta = &preview.meta;
     ensure!(
         !info.is_v2() && preview.hybrid_btih.is_none(),
-        "Раздача исходных файлов доступна для торрентов v1"
+        crate::i18n::text("Раздача исходных файлов доступна для торрентов v1")
     );
     let files = info.files().iter().enumerate().filter(|(_, f)| !f.padding);
     ensure!(
@@ -59,24 +59,24 @@ fn validate(preview: &Preview) -> Result<Info> {
                     .files
                     .iter()
                     .map(|f| (f.id as usize, f.name.clone(), f.size))),
-        CHANGED
+        crate::i18n::text(CHANGED)
     );
     Ok(info)
 }
 
 fn local(path: &Path) -> Result<()> {
-    ensure!(path.is_absolute(), UNSAFE);
+    ensure!(path.is_absolute(), crate::i18n::text(UNSAFE));
     for part in path.components() {
         match part {
             Component::Prefix(prefix) => ensure!(
                 matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
-                UNSAFE
+                crate::i18n::text(UNSAFE)
             ),
             Component::Normal(name) => {
-                check_name(name.to_str().context(UNSAFE)?).map_err(|_| anyhow!(UNSAFE))?;
+                check_name(name.to_str().context(crate::i18n::text(UNSAFE))?).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
             }
             Component::RootDir => (),
-            _ => bail!(UNSAFE),
+            _ => bail!(crate::i18n::text(UNSAFE)),
         }
     }
     Ok(())
@@ -104,10 +104,10 @@ impl<'a> Paths<'a> {
     fn new(root: &'a Path, cache: &Path, busy: &'a HashSet<String>) -> Result<Self> {
         local(root)?;
         local(cache)?;
-        check_directory(root).map_err(|_| anyhow!(UNSAFE))?;
-        check_directory(cache).map_err(|_| anyhow!(UNSAFE))?;
-        ensure!(root.is_dir(), "Выберите существующую папку с данными");
-        let profile = cache.parent().context("Нет папки профиля")?;
+        check_directory(root).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
+        check_directory(cache).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
+        ensure!(root.is_dir(), crate::i18n::text("Выберите существующую папку с данными"));
+        let profile = cache.parent().context(crate::i18n::text("Нет папки профиля"))?;
         let mut forbidden = vec![normalized(profile)];
         if profile.try_exists()? {
             forbidden.push(normalized(&profile.canonicalize()?));
@@ -124,7 +124,7 @@ impl<'a> Paths<'a> {
         let plain = ordinary(&name);
         ensure!(
             !self.busy.contains(&name) && !self.busy.contains(plain),
-            "файл уже занят другой раздачей"
+            crate::i18n::text("файл уже занят другой раздачей")
         );
         for profile in &self.forbidden {
             let prefix = ordinary(profile).trim_end_matches('/');
@@ -132,7 +132,7 @@ impl<'a> Paths<'a> {
                 !plain
                     .strip_prefix(prefix)
                     .is_some_and(|tail| tail.is_empty() || tail.starts_with('/')),
-                "нельзя раздавать файлы профиля"
+                crate::i18n::text("нельзя раздавать файлы профиля")
             );
         }
         Ok(())
@@ -143,12 +143,12 @@ impl<'a> Paths<'a> {
         self.available(&path)?;
         // Reject links and junctions in the original spelling first.
         let prior = inspect_file(&path)
-            .map_err(|_| anyhow!(UNAVAILABLE))?
-            .context("файл отсутствует")?;
-        self.available(&path.canonicalize().map_err(|_| anyhow!(UNAVAILABLE))?)?;
-        ensure!(prior.size == size, "размер не совпадает");
-        let (file, stamp) = open_released(&path).map_err(|_| anyhow!(UNAVAILABLE))?;
-        ensure!(stamp == prior, CHANGED);
+            .map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?
+            .context(crate::i18n::text("файл отсутствует"))?;
+        self.available(&path.canonicalize().map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?)?;
+        ensure!(prior.size == size, crate::i18n::text("размер не совпадает"));
+        let (file, stamp) = open_released(&path).map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?;
+        ensure!(stamp == prior, crate::i18n::text(CHANGED));
         let revision = revision(&file);
         let marker = super::native::verified_marker(&file);
         Ok((
@@ -180,11 +180,11 @@ impl Problems {
     fn finish(self) -> Result<()> {
         ensure!(
             self.total == 0,
-            "Обнаружено проблем — {}. Показано — {}.\n{}",
+            crate::tr_format!("Обнаружено проблем — {}. Показано — {}.\n{}", "Problems found — {}. Shown — {}.\n{}",
             self.total,
             self.details.len(),
             self.details.join("\n")
-        );
+        ));
         Ok(())
     }
 }
@@ -215,12 +215,12 @@ fn verify(
         let name = if spec.padding {
             None
         } else {
-            Some(names.next().context(CHANGED)?)
+            Some(names.next().context(crate::i18n::text(CHANGED))?)
         };
         let mut reader = name.and_then(|name| match paths.open(name, spec.len) {
             Ok((file, snapshot)) => {
                 if !seen.insert(snapshot.stamp.identity) {
-                    problems.add(format!("{name:.120} — файл указан дважды"));
+                    problems.add(crate::tr_format!("{name:.120} — файл указан дважды", "{name:.120} — file listed twice"));
                     return None;
                 }
                 snapshots.push(snapshot);
@@ -245,7 +245,7 @@ fn verify(
                         checked += n as u64;
                         progress(checked);
                     } else {
-                        problems.add(format!("{name:.120} — ошибка чтения"));
+                        problems.add(crate::tr_format!("{name:.120} — ошибка чтения", "{name:.120} — read error"));
                         reader = None;
                     }
                 }
@@ -262,9 +262,9 @@ fn verify(
                     let files = match (first, last) {
                         (Some(a), Some(b)) if a != b => format!("{a:.80} … {b:.80}"),
                         (Some(a), _) => format!("{a:.120}"),
-                        _ => "заполнение".to_owned(),
+                        _ => crate::i18n::text("заполнение").to_owned(),
                     };
-                    problems.add(format!("Не совпадает хеш части № {part} ({files})"));
+                    problems.add(crate::tr_format!("Не совпадает хеш части № {part} ({files})", "Hash mismatch for piece {part} ({files})"));
                 }
                 index += 1;
                 first = None;
@@ -276,7 +276,7 @@ fn verify(
     }
     running(stop)?;
     problems.finish()?;
-    ensure!(position == info.length() && names.next().is_none(), CHANGED);
+    ensure!(position == info.length() && names.next().is_none(), crate::i18n::text(CHANGED));
     Ok(snapshots)
 }
 
@@ -285,7 +285,7 @@ fn free(path: &Path) -> Result<bool> {
         match path.with_extension(extension).symlink_metadata() {
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(_) => bail!(CACHE_ERROR),
+            Err(_) => bail!(crate::i18n::text(CACHE_ERROR)),
         }
     }
     Ok(true)
@@ -305,7 +305,7 @@ fn cache_path(cache: &Path, key: &str, digest: &str, stop: &AtomicBool) -> Resul
             return Ok(path);
         }
     }
-    bail!(CACHE_ERROR)
+    bail!(crate::i18n::text(CACHE_ERROR))
 }
 
 /// A complete offline check. No file handles survive while awaiting consent.
@@ -333,8 +333,8 @@ impl OriginalPlan {
         let (root, files) = if info.is_multi() {
             (path, meta.files.iter().map(|f| f.name.clone()).collect())
         } else {
-            let name = path.file_name().and_then(|s| s.to_str()).context(UNSAFE)?;
-            (path.parent().context(UNSAFE)?, vec![name.to_owned()])
+            let name = path.file_name().and_then(|s| s.to_str()).context(crate::i18n::text(UNSAFE))?;
+            (path.parent().context(crate::i18n::text(UNSAFE))?, vec![name.to_owned()])
         };
         let paths = Paths::new(root, cache, busy)?;
         let snapshots = verify(&info, &paths, &files, stop, progress)?;
@@ -349,8 +349,8 @@ impl OriginalPlan {
         let plan = Self {
             torrent: Torrent {
                 key: meta.key.clone(),
-                source: source.to_str().context(UNSAFE)?.to_owned(),
-                directory: Some(root.to_str().context(UNSAFE)?.to_owned()),
+                source: source.to_str().context(crate::i18n::text(UNSAFE))?.to_owned(),
+                directory: Some(root.to_str().context(crate::i18n::text(UNSAFE))?.to_owned()),
                 files: vec![],
                 original: Some(OriginalSource {
                     files,
@@ -377,7 +377,7 @@ impl OriginalPlan {
         self.torrent
             .original
             .as_mut()
-            .context(CHANGED)?
+            .context(crate::i18n::text(CHANGED))?
             .manifest_digest = metadata_digest(&self.manifest);
         Ok(())
     }
@@ -387,11 +387,11 @@ impl OriginalPlan {
     }
 
     fn recheck(&self, preview: &Preview, paths: &Paths<'_>, stop: &AtomicBool) -> Result<()> {
-        let original = self.torrent.original.as_ref().context(CHANGED)?;
+        let original = self.torrent.original.as_ref().context(crate::i18n::text(CHANGED))?;
         ensure!(
             original.files.len() == self.snapshots.len()
                 && original.files.len() == preview.meta.files.len(),
-            CHANGED
+            crate::i18n::text(CHANGED)
         );
         for ((name, saved), file) in original
             .files
@@ -401,7 +401,7 @@ impl OriginalPlan {
         {
             running(stop)?;
             let (_, current) = paths.open(name, file.size)?;
-            ensure!(current == *saved, CHANGED);
+            ensure!(current == *saved, crate::i18n::text(CHANGED));
         }
         running(stop)
     }
@@ -412,28 +412,28 @@ impl OriginalPlan {
         cache: &Path,
         busy: &HashSet<String>,
     ) -> Result<Reservations> {
-        let original = self.torrent.original.as_ref().context(CHANGED)?;
+        let original = self.torrent.original.as_ref().context(crate::i18n::text(CHANGED))?;
         let source = Path::new(&self.torrent.source);
         ensure!(
             source.parent() == Some(cache)
                 && self.torrent.key == preview.meta.key
                 && original.digest == metadata_digest(&preview.bytes),
-            CHANGED
+            crate::i18n::text(CHANGED)
         );
         validate(preview)?;
         let paths = Paths::new(output(&self.torrent)?, cache, busy)?;
-        ensure!(free(source)?, CHANGED);
+        ensure!(free(source)?, crate::i18n::text(CHANGED));
         self.recheck(preview, &paths, &AtomicBool::new(false))?;
-        check_directory(cache).map_err(|_| anyhow!(UNSAFE))?;
-        fs::create_dir_all(cache).map_err(|_| anyhow!(CACHE_ERROR))?;
-        check_directory(cache).map_err(|_| anyhow!(UNSAFE))?;
+        check_directory(cache).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
+        fs::create_dir_all(cache).map_err(|_| anyhow!(crate::i18n::text(CACHE_ERROR)))?;
+        check_directory(cache).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
         let mut guard = Reservations::default();
         guard
             .write_new(source, &preview.bytes)
-            .map_err(|_| anyhow!(CACHE_ERROR))?;
+            .map_err(|_| anyhow!(crate::i18n::text(CACHE_ERROR)))?;
         guard
             .write_new(&Ownership::path(&self.torrent), &self.manifest)
-            .map_err(|_| anyhow!(CACHE_ERROR))?;
+            .map_err(|_| anyhow!(crate::i18n::text(CACHE_ERROR)))?;
         Ok(guard)
     }
 }

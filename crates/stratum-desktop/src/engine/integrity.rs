@@ -88,11 +88,11 @@ impl Integrity {
             Input::Resume(key) | Input::SetForced { key, enabled: true } => {
                 ensure!(
                     !self.checks.contains_key(key) && !self.pending.contains(key),
-                    "Дождитесь окончания проверки"
+                    crate::i18n::text("Дождитесь окончания проверки")
                 );
                 ensure!(
                     !self.reports.get(key).is_some_and(|r| r.problem().is_some()),
-                    "Проверьте файлы или выберите «Восстановить»"
+                    crate::i18n::text("Проверьте файлы или выберите «Восстановить»")
                 );
             }
             _ => {}
@@ -115,7 +115,7 @@ impl Engine {
             .iter()
             .find(|e| e.torrent().key == key)
             .map(|e| e.torrent().clone())
-            .context("Торрент уже удалён")
+            .context(crate::i18n::text("Торрент уже удалён"))
     }
 
     pub fn checking(&self, key: &str) -> bool {
@@ -132,8 +132,7 @@ impl Engine {
         entry.torrent().original.is_none()
             && entry.repair_file().is_none()
             && matches!(entry.status(),
-            Status::Failed(reason) if reason.starts_with("Не удалось подтвердить готовый файл — ")
-                && reason.ends_with("Файл изменился после проверки"))
+            Status::Failed(reason) if crate::i18n::unconfirmed_file(reason).is_some())
     }
 
     pub(super) fn restore_checks(&mut self) {
@@ -172,7 +171,7 @@ impl Engine {
                 || entry.complete()
                 || entry.last_known_downloaded().is_none()
                 || entry.needs_verification(),
-            "Сначала проверьте файлы или выберите «Восстановить»"
+            crate::i18n::text("Сначала проверьте файлы или выберите «Восстановить»")
         );
         Ok(false)
     }
@@ -245,14 +244,14 @@ impl Engine {
     /// waiting download doesn't start and immediately get preempted.
     pub async fn change_files(&mut self, key: &str, ids: Vec<u32>) -> Result<()> {
         self.drain().await?;
-        ensure!(!self.checking(key), "Дождитесь окончания проверки");
+        ensure!(!self.checking(key), crate::i18n::text("Дождитесь окончания проверки"));
         let entry = self
             .queue
             .entries()
             .iter()
             .find(|e| e.torrent().key == key)
-            .context("Торрент уже удалён")?;
-        ensure!(entry.status() != Status::Stopping, "Дождитесь остановки");
+            .context(crate::i18n::text("Торрент уже удалён"))?;
+        ensure!(entry.status() != Status::Stopping, crate::i18n::text("Дождитесь остановки"));
         let t = entry.torrent().clone();
         let released = entry.run_id();
         files::check_source(&t, &self.cache)?;
@@ -291,8 +290,7 @@ impl Engine {
                         Some(super::Failure::Invalidated(reason)) => {
                             stratum_core::Report::Invalidated(reason)
                         }
-                        _ => stratum_core::Report::Failed(format!(
-                            "Не удалось изменить выбор файлов — {e:#}"
+                        _ => stratum_core::Report::Failed(crate::tr_format!("Не удалось изменить выбор файлов — {e:#}", "Could not change the file selection — {e:#}"
                         )),
                     };
                     self.pending.push_back(Input::Report(run, report));
@@ -302,7 +300,7 @@ impl Engine {
             }
         };
         self.integrity.clear(key);
-        self.record(format!("Изменён выбор файлов · {}", meta.name));
+        self.record(crate::tr_format!("Изменён выбор файлов · {}", "File selection changed · {}", meta.name));
         self.meta.insert(key.to_owned(), Arc::new(meta));
         self.effects(effects).await?;
         self.drain().await
@@ -319,10 +317,10 @@ impl Engine {
     }
 
     pub(super) async fn begin_check(&mut self, key: String, seed: bool) -> Result<()> {
-        ensure!(!self.checking(&key), "Проверка уже запущена");
+        ensure!(!self.checking(&key), crate::i18n::text("Проверка уже запущена"));
         ensure!(
             self.transfer(&key)?.original.is_none(),
-            "Оригиналы полностью проверяются при каждом запуске раздачи"
+            crate::i18n::text("Оригиналы полностью проверяются при каждом запуске раздачи")
         );
         self.stop_for_edit(&key).await?;
         self.integrity.protected.remove(&key);
@@ -334,7 +332,7 @@ impl Engine {
     }
 
     pub async fn repair(&mut self, key: String, file: Option<u32>) -> Result<()> {
-        ensure!(!self.checking(&key), "Дождитесь окончания проверки");
+        ensure!(!self.checking(&key), crate::i18n::text("Дождитесь окончания проверки"));
         let t = self.transfer(&key)?;
         files::writable(&t)?;
         files::check_source(&t, &self.cache)?;
@@ -344,7 +342,7 @@ impl Engine {
         let file = if let Some(id) = file {
             ensure!(
                 files::selected(&t.files, id) && meta.files.iter().any(|f| f.id == id),
-                "Файл не выбран для загрузки"
+                crate::i18n::text("Файл не выбран для загрузки")
             );
             if meta.files.len() > 1 && t.files.len() != 1 {
                 Some(id)
@@ -388,13 +386,13 @@ impl Engine {
             let t = self.transfer(&key)?;
             self.checkpoints.audited(&t, &mut audit);
         }
-        let name = self.meta.get(&key).map_or("Раздача", |m| m.name.as_str());
+        let name = self.meta.get(&key).map_or(if crate::i18n::english() { "Torrent" } else { "Раздача" }, |m| m.name.as_str());
         if seed && problem.is_none() {
             self.integrity.protected.insert(key.clone());
         }
         self.record(format!(
             "{} · {name}",
-            problem.as_deref().unwrap_or("Проверено, расхождений нет")
+            problem.as_deref().unwrap_or(crate::i18n::text("Проверено, расхождений нет"))
         ));
         let downloaded = audit.verified;
         self.integrity.reports.insert(key.clone(), audit);
@@ -426,10 +424,10 @@ impl Engine {
             if check.scan.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            match outcome.context("Сбой задачи проверки").and_then(|r| r) {
+            match outcome.context(crate::i18n::text("Сбой задачи проверки")).and_then(|r| r) {
                 Ok(result) => self.publish_check(key, result, check.seed).await?,
                 Err(error) => {
-                    let reason = format!("Проверка не удалась · {error:#}");
+                    let reason = crate::tr_format!("Проверка не удалась · {error:#}", "Verification failed · {error:#}");
                     self.record(reason.clone());
                     self.pending.push_back(Input::CheckFailed { key, reason });
                     self.drain().await?;
@@ -488,7 +486,7 @@ impl Engine {
                     .entries()
                     .iter()
                     .find(|e| e.torrent().key == *key)
-                    .context("Торрент уже удалён")?
+                    .context(crate::i18n::text("Торрент уже удалён"))?
                     .downloaded()
                     .min(remaining);
                 let mut report = self.integrity.reports.remove(key).unwrap_or_default();

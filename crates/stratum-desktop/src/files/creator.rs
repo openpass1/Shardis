@@ -35,7 +35,7 @@ pub struct Selection<'a> {
 }
 
 fn running(stop: &AtomicBool) -> Result<()> {
-    ensure!(!stop.load(Ordering::Acquire), "Создание отменено");
+    ensure!(!stop.load(Ordering::Acquire), crate::i18n::text("Создание отменено"));
     Ok(())
 }
 
@@ -44,17 +44,17 @@ impl Source {
     /// An empty selection never silently expands to the entire directory.
     pub fn prepare(&self, ids: &[u32], options: &Options) -> Result<Selection<'_>> {
         let count = self.items().len();
-        ensure!(!ids.is_empty() && ids.len() <= count, "Выберите файлы");
+        ensure!(!ids.is_empty() && ids.len() <= count, crate::i18n::text("Выберите файлы"));
         ensure!(
             ids.len() <= shardis_engine::create::MAX_FILES,
-            "Слишком много файлов для .torrent. Исключите часть файлов."
+            crate::i18n::text("Слишком много файлов для .torrent. Исключите часть файлов.")
         );
         let mut indices: Vec<_> = ids.iter().map(|&id| id as usize).collect();
         indices.sort_unstable();
         ensure!(
             indices.last().is_some_and(|&id| id < count)
                 && indices.windows(2).all(|pair| pair[0] != pair[1]),
-            "Проверьте выбор файлов"
+            crate::i18n::text("Проверьте выбор файлов")
         );
         let files: Vec<_> = indices
             .iter()
@@ -69,7 +69,7 @@ impl Source {
             .collect();
         let tracker = match options.tracker.trim() {
             "" => None,
-            url => Some(PublicTracker::parse(url).context("Нужен публичный адрес трекера")?),
+            url => Some(PublicTracker::parse(url).context(crate::i18n::text("Нужен публичный адрес трекера"))?),
         };
         let plan = Plan::new(
             self.name(),
@@ -79,7 +79,7 @@ impl Source {
             tracker.as_ref(),
             &options.comment,
         )
-        .context("Проверьте размер части и состав раздачи")?;
+        .context(crate::i18n::text("Проверьте размер части и состав раздачи"))?;
         Ok(Selection {
             source: self,
             indices,
@@ -121,7 +121,7 @@ impl Pieces {
 }
 
 fn temporary_error<E>(_: E) -> anyhow::Error {
-    anyhow::anyhow!("Не удалось проверить временный файл .torrent")
+    anyhow::anyhow!(crate::i18n::text("Не удалось проверить временный файл .torrent"))
 }
 
 // Keep a reader on the original object across writer close, by-name read
@@ -129,7 +129,7 @@ fn temporary_error<E>(_: E) -> anyhow::Error {
 fn reopen(temp: &tempfile::TempPath, stamp: &super::Stamp) -> Result<File> {
     ensure!(
         super::inspect_file(temp)?.as_ref() == Some(stamp),
-        "Временный файл изменился"
+        crate::i18n::text("Временный файл изменился")
     );
     let mut options = File::options();
     options.read(true);
@@ -141,7 +141,7 @@ fn reopen(temp: &tempfile::TempPath, stamp: &super::Stamp) -> Result<File> {
     }
     let file = options.open(temp)?;
     let current = super::read_stamp(temp, &file.metadata()?, Some(&file))?;
-    ensure!(&current == stamp, "Временный файл изменился");
+    ensure!(&current == stamp, crate::i18n::text("Временный файл изменился"));
     Ok(file)
 }
 
@@ -178,17 +178,17 @@ impl Selection<'_> {
                 running(stop)?;
                 let size = remaining.min(buffer.len() as u64) as usize;
                 file.read_exact(&mut buffer[..size])
-                    .context("Не удалось прочитать исходный файл")?;
+                    .context(crate::i18n::text("Не удалось прочитать исходный файл"))?;
                 pieces.push(&buffer[..size]);
                 done += size as u64;
                 remaining -= size as u64;
                 progress(done);
             }
-            ensure!(file.read(&mut [0])? == 0, "Исходный файл изменился");
+            ensure!(file.read(&mut [0])? == 0, crate::i18n::text("Исходный файл изменился"));
             self.source.check(index, &file)?;
             readers.push(file);
         }
-        ensure!(done == self.plan.total(), "Размер данных изменился");
+        ensure!(done == self.plan.total(), crate::i18n::text("Размер данных изменился"));
         Ok((pieces.finish(), readers))
     }
 
@@ -217,11 +217,11 @@ impl Selection<'_> {
         let name = output
             .file_name()
             .and_then(|n| n.to_str())
-            .context("Укажите имя файла .torrent")?;
-        shardis_engine::create::check_name(name).context("Недопустимое имя .torrent")?;
+            .context(crate::i18n::text("Укажите имя файла .torrent"))?;
+        shardis_engine::create::check_name(name).context(crate::i18n::text("Недопустимое имя .torrent"))?;
         ensure!(
             name.to_ascii_lowercase().ends_with(".torrent"),
-            "Укажите расширение .torrent"
+            crate::i18n::text("Укажите расширение .torrent")
         );
         let (hashes, readers) = self.hash(stop, progress)?;
         running(stop)?;
@@ -229,10 +229,10 @@ impl Selection<'_> {
         let expected = TorrentFile::parse(&encoded)?;
         self.source.check_output(output)?;
         let path = super::publication_path(output).map_err(temporary_error)?;
-        let parent = path.parent().context("Выберите папку для сохранения")?;
+        let parent = path.parent().context(crate::i18n::text("Выберите папку для сохранения"))?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|e| anyhow::anyhow!("Ошибка временного файла ({})", e.kind()))?;
-        write(temp.as_file_mut(), &encoded).context("Не удалось записать .torrent")?;
+            .map_err(|e| anyhow::anyhow!(crate::tr_format!("Ошибка временного файла ({})", "Temporary file error ({})", e.kind())))?;
+        write(temp.as_file_mut(), &encoded).context(crate::i18n::text("Не удалось записать .torrent"))?;
         running(stop)?;
 
         let handle = temp.as_file();
@@ -244,12 +244,12 @@ impl Selection<'_> {
             super::read_stamp(&temp, &pin.metadata()?, Some(&pin)).map_err(temporary_error)?;
         ensure!(
             written.same_file(&stamp) && stamp.size == encoded.len() as u64,
-            "Временный файл изменился"
+            crate::i18n::text("Временный файл изменился")
         );
         let reader = reopen(&temp, &stamp).map_err(temporary_error)?;
         let mut checked = Vec::with_capacity(encoded.len());
         (&reader).take(stamp.size + 1).read_to_end(&mut checked)?;
-        ensure!(checked == encoded, "Записаны неверные данные .torrent");
+        ensure!(checked == encoded, crate::i18n::text("Записаны неверные данные .torrent"));
         let preview = metainfo::preview(checked, vec![], None)?;
         let hash = data_encoding::HEXLOWER.encode(&expected.hash);
         ensure!(
@@ -257,7 +257,7 @@ impl Selection<'_> {
                 && preview.meta.name == self.source.name()
                 && preview.meta.multi == self.source.is_multi()
                 && preview.meta.files.len() == self.indices.len(),
-            "Не удалось подтвердить сохранённые метаданные"
+            crate::i18n::text("Не удалось подтвердить сохранённые метаданные")
         );
         // libtorrent can interpret a path as legacy padding even if the
         // other parsers accept it. Its offline adapter checks every file ID.
@@ -266,13 +266,13 @@ impl Selection<'_> {
             &preview.meta.key,
             preview.meta.files.iter().map(|f| (f.id, f.size)).collect(),
         )
-        .context("Файл .torrent несовместим с libtorrent")?;
+        .context(crate::i18n::text("Файл .torrent несовместим с libtorrent"))?;
         for ((&index, file), entry) in self.indices.iter().zip(&readers).zip(&preview.meta.files) {
             running(stop)?;
             let item = &self.source.items()[index];
             ensure!(
                 entry.name == item.path().join("/") && entry.size == item.size(),
-                "Состав файлов изменился"
+                crate::i18n::text("Состав файлов изменился")
             );
             self.source.check(index, file)?;
         }
@@ -282,11 +282,11 @@ impl Selection<'_> {
                 .map_err(temporary_error)?
                 .as_ref()
                 == Some(&stamp),
-            "Временный файл изменился"
+            crate::i18n::text("Временный файл изменился")
         );
         running(stop)?;
         temp.persist_noclobber(path.as_ref())
-            .map_err(|e| anyhow::anyhow!("Ошибка сохранения .torrent ({})", e.error.kind()))?;
+            .map_err(|e| anyhow::anyhow!(crate::tr_format!("Ошибка сохранения .torrent ({})", "Could not save the .torrent file ({})", e.error.kind())))?;
         Ok(preview)
     }
 }

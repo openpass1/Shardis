@@ -42,10 +42,10 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
         snapshot.directory(&backup)?;
     }
     let mut pairs = BTreeMap::<String, Pair>::new();
-    for (index, entry) in fs::read_dir(&backup).context(READ)?.enumerate() {
+    for (index, entry) in fs::read_dir(&backup).context(crate::i18n::text(READ))?.enumerate() {
         snapshot.running()?;
-        ensure!(index < MAX_JOBS * 4, LIMIT);
-        let path = entry.context(READ)?.path();
+        ensure!(index < MAX_JOBS * 4, crate::i18n::text(LIMIT));
+        let path = entry.context(crate::i18n::text(READ))?.path();
         let Some(ext) = path.extension() else {
             continue;
         };
@@ -53,7 +53,7 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
         if !resume && !ext.eq_ignore_ascii_case("torrent") {
             continue;
         }
-        let id = path.file_stem().and_then(|v| v.to_str()).context(INVALID)?;
+        let id = path.file_stem().and_then(|v| v.to_str()).context(crate::i18n::text(INVALID))?;
         let pair = pairs.entry(id.to_ascii_lowercase()).or_default();
         let slot = if resume {
             &mut pair.resume
@@ -62,18 +62,18 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
         };
         ensure!(
             slot.replace(path).is_none(),
-            "Неоднозначная пара в BT_backup"
+            crate::i18n::text("Неоднозначная пара в BT_backup")
         );
-        ensure!(pairs.len() <= MAX_JOBS, LIMIT);
+        ensure!(pairs.len() <= MAX_JOBS, crate::i18n::text(LIMIT));
     }
 
     let mut results = Vec::new();
     for (id, pair) in pairs {
         snapshot.running()?;
         results.push(Candidate::read(results.len(), |item| {
-            let resume = pair.resume.context("Нет файла .fastresume")?;
+            let resume = pair.resume.context(crate::i18n::text("Нет файла .fastresume"))?;
             let resume = snapshot.read(&resume, RESUME_LIMIT)?;
-            let torrent = pair.torrent.context(MAGNET)?;
+            let torrent = pair.torrent.context(crate::i18n::text(MAGNET))?;
             item.metadata = snapshot.read(&torrent, TorrentFile::MAX_BYTES)?;
             decode(item, id.as_bytes(), &resume, None)
         }));
@@ -91,7 +91,7 @@ struct Settings<'a> {
 fn text<'a>(resume: &Value<'a>, key: &[u8]) -> Result<Option<&'a str>> {
     resume
         .get(key)
-        .map(|value| std::str::from_utf8(value.bytes().context(INVALID)?).context(INVALID))
+        .map(|value| std::str::from_utf8(value.bytes().context(crate::i18n::text(INVALID))?).context(crate::i18n::text(INVALID)))
         .transpose()
 }
 
@@ -103,27 +103,27 @@ fn decode(
 ) -> Result<()> {
     ensure!(
         bytes.len() <= RESUME_LIMIT && item.metadata.len() <= TorrentFile::MAX_BYTES,
-        LIMIT
+        crate::i18n::text(LIMIT)
     );
-    let resume = parse_resume(bytes).context(INVALID)?;
+    let resume = parse_resume(bytes).context(crate::i18n::text(INVALID))?;
     let version = match resume.get(b"file-version") {
-        Some(value) => value.int().context(INVALID)?,
+        Some(value) => value.int().context(crate::i18n::text(INVALID))?,
         None => 1,
     };
     ensure!(
         matches!(version, 1 | 2)
             && text(&resume, b"file-format")? == Some("libtorrent resume file"),
-        "Неподдерживаемый формат .fastresume"
+        crate::i18n::text("Неподдерживаемый формат .fastresume")
     );
     let hash = resume
         .get(b"info-hash")
         .and_then(Value::bytes)
-        .context(HASH)?;
+        .context(crate::i18n::text(HASH))?;
     ensure!(
         hash.len() == 20
             && (id == hash
                 || id.eq_ignore_ascii_case(data_encoding::HEXLOWER.encode(hash).as_bytes())),
-        HASH
+        crate::i18n::text(HASH)
     );
     super::restore_trackers(&mut item.metadata, &resume, false)?;
     let info = item.validate(hash)?;
@@ -148,13 +148,13 @@ fn decode(
     // The libtorrent path is the current storage location. qBt-savePath
     // can be absent (automatic management), or the final destination.
     let save = text(&resume, b"save_path")?.filter(|s| !s.is_empty());
-    let base = Path::new(save.or(settings.target).context(UNSAFE)?);
+    let base = Path::new(save.or(settings.target).context(crate::i18n::text(UNSAFE))?);
     local(base)?;
     item.set_source(source(base, &info, &resume, settings.layout)?)?;
     if settings.temporary.map(Path::new) == Some(base)
         && settings.target.map(Path::new) != Some(base)
     {
-        anyhow::bail!(PARTIAL);
+        anyhow::bail!(crate::i18n::text(PARTIAL));
     }
     selection(&resume, &info, version)
 }
@@ -162,10 +162,10 @@ fn decode(
 fn source(base: &Path, info: &Info, resume: &Value<'_>, layout: &str) -> Result<PathBuf> {
     ensure!(
         matches!(layout, "Original" | "NoSubfolder" | "Subfolder"),
-        INVALID
+        crate::i18n::text(INVALID)
     );
     let mapped = list(resume, b"mapped_files")?;
-    ensure!(mapped.len() <= info.files().len(), INVALID);
+    ensure!(mapped.len() <= info.files().len(), crate::i18n::text(INVALID));
     let mut root = None;
     for (id, file) in info
         .files()
@@ -175,7 +175,7 @@ fn source(base: &Path, info: &Info, resume: &Value<'_>, layout: &str) -> Result<
     {
         let path = mapped
             .get(id)
-            .map(|v| v.bytes().context(INVALID))
+            .map(|v| v.bytes().context(crate::i18n::text(INVALID)))
             .transpose()?;
         let relative = PathBuf::from(file.path.join("/"));
         let mut path = match path.filter(|path| !path.is_empty()) {
@@ -184,58 +184,58 @@ fn source(base: &Path, info: &Info, resume: &Value<'_>, layout: &str) -> Result<
                 base.join(info.name()).join(&relative)
             }
             None if !info.is_multi() && layout == "Subfolder" => {
-                let folder = Path::new(info.name()).file_stem().context(INVALID)?;
+                let folder = Path::new(info.name()).file_stem().context(crate::i18n::text(INVALID))?;
                 base.join(folder).join(&relative)
             }
             None => base.join(&relative),
         };
-        ensure!(path.starts_with(base), UNSAFE);
+        ensure!(path.starts_with(base), crate::i18n::text(UNSAFE));
         local(&path)?;
-        ensure!(!unfinished(&path), PARTIAL);
+        ensure!(!unfinished(&path), crate::i18n::text(PARTIAL));
         if !info.is_multi() {
             return Ok(path);
         }
         // A renamed root is representable by OriginalPlan. Never silently
         // discard a remap of an individual file or a split across roots.
-        ensure!(path.ends_with(&relative), RENAMED);
+        ensure!(path.ends_with(&relative), crate::i18n::text(RENAMED));
         for _ in &file.path {
             path.pop();
         }
-        ensure!(path.starts_with(base), UNSAFE);
-        ensure!(root.as_ref().is_none_or(|old| old == &path), RENAMED);
+        ensure!(path.starts_with(base), crate::i18n::text(UNSAFE));
+        ensure!(root.as_ref().is_none_or(|old| old == &path), crate::i18n::text(RENAMED));
         root = Some(path);
     }
-    root.context(INVALID)
+    root.context(crate::i18n::text(INVALID))
 }
 
 fn selection(resume: &Value<'_>, info: &Info, version: i64) -> Result<()> {
     let priorities = list(resume, b"file_priority")?;
-    ensure!(priorities.len() <= info.files().len(), INVALID);
+    ensure!(priorities.len() <= info.files().len(), crate::i18n::text(INVALID));
     for (file, priority) in info.files().iter().zip(priorities) {
         ensure!(
             file.padding || matches!(priority.int(), Some(1..=7)),
-            SELECTED
+            crate::i18n::text(SELECTED)
         );
     }
     if let Some(value) = resume.get(b"piece_priority") {
-        ensure!(!value.bytes().context(INVALID)?.contains(&0), SELECTED);
+        ensure!(!value.bytes().context(crate::i18n::text(INVALID))?.contains(&0), crate::i18n::text(SELECTED));
     }
-    ensure!(list(resume, b"unfinished")?.is_empty(), PARTIAL);
+    ensure!(list(resume, b"unfinished")?.is_empty(), crate::i18n::text(PARTIAL));
     // Negative hints let us report partial jobs early. No bitfield or
     // status flag ever replaces verification of the bytes on disk.
     if let Some(value) = resume.get(b"pieces") {
-        let pieces = value.bytes().context(INVALID)?;
+        let pieces = value.bytes().context(crate::i18n::text(INVALID))?;
         let count = info.length().div_ceil(u64::from(info.piece_size())) as usize;
         if version == 1 {
             ensure!(
                 pieces.len() == count && pieces.iter().all(|p| p & 1 != 0),
-                PARTIAL
+                crate::i18n::text(PARTIAL)
             );
         } else {
-            ensure!(pieces.len() == count.div_ceil(8), PARTIAL);
+            ensure!(pieces.len() == count.div_ceil(8), crate::i18n::text(PARTIAL));
             ensure!(
                 (0..count).all(|n| pieces[n / 8] & (0x80 >> (n % 8)) != 0),
-                PARTIAL
+                crate::i18n::text(PARTIAL)
             );
         }
     }

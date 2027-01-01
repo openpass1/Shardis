@@ -556,7 +556,7 @@ fn create_log(folder: &Path) -> io::Result<(File, PathBuf)> {
         return Err(e);
     }
     if !ordinary_path(folder, true) {
-        return Err(io::Error::other("Недопустимая папка журнала"));
+        return Err(io::Error::other(crate::i18n::text("Недопустимая папка журнала")));
     }
     tempfile::Builder::new()
         .prefix("Shardis-")
@@ -745,7 +745,7 @@ impl Recorder {
     pub async fn finish(self) -> Result<End> {
         drop(self.ids);
         drop(self.tx);
-        self.writer.await?.context("Ошибка записи журнала")
+        self.writer.await?.context(crate::i18n::text("Ошибка записи журнала"))
     }
 }
 

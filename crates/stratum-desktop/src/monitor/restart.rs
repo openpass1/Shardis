@@ -9,7 +9,7 @@ const MAGIC: &[u8; 8] = b"SHRD-R1\0";
 pub(super) fn random() -> io::Result<[u8; 32]> {
     let mut salt = [0; 32];
     #[cfg(windows)]
-    getrandom::fill(&mut salt).map_err(|_| io::Error::other("Нет случайных данных"))?;
+    getrandom::fill(&mut salt).map_err(|_| io::Error::other(crate::i18n::text("Нет случайных данных")))?;
     #[cfg(not(windows))]
     File::open("/dev/urandom")?.read_exact(&mut salt)?;
     Ok(salt)
@@ -18,7 +18,7 @@ pub(super) fn random() -> io::Result<[u8; 32]> {
 pub(super) fn arm(folder: &Path) -> io::Result<[u8; 32]> {
     let salt = random()?;
     if !ordinary_path(folder, true) {
-        return Err(io::Error::other("Папка журналов недоступна"));
+        return Err(io::Error::other(crate::i18n::text("Папка журналов недоступна")));
     }
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
     temp.write_all(MAGIC)?;
@@ -34,7 +34,7 @@ pub(super) fn disarm(folder: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
         Ok(_) if !ordinary_path(folder, true) => {
-            return Err(io::Error::other("Папка журналов недоступна"));
+            return Err(io::Error::other(crate::i18n::text("Папка журналов недоступна")));
         }
         Ok(_) => (),
     }
@@ -53,7 +53,7 @@ pub(super) fn consume(folder: &Path) -> io::Result<Option<[u8; 32]>> {
     File::open(&path)?.take(41).read_to_end(&mut buf)?;
     std::fs::remove_file(path)?;
     if buf.len() != 40 || !buf.starts_with(MAGIC) {
-        return Err(io::Error::other("Повреждена отметка мониторинга"));
+        return Err(io::Error::other(crate::i18n::text("Повреждена отметка мониторинга")));
     }
     Ok(Some(buf[8..40].try_into().unwrap()))
 }

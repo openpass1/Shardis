@@ -33,7 +33,7 @@ const CLOSED: &str = "Раздача оригиналов остановлена
 // Neither private cache paths nor local filenames belong in saved failures.
 // In particular an unexpected EOF here is fatal, not an invitation to repair.
 fn unavailable<E>(_: E) -> anyhow::Error {
-    anyhow!(CHANGED)
+    anyhow!(crate::i18n::text(CHANGED))
 }
 
 struct Reader {
@@ -49,7 +49,7 @@ impl Reader {
         let version = revision(&file);
         // Windows holds FILE_SHARE_READ even on volumes without a USN journal.
         #[cfg(unix)]
-        ensure!(version.is_some(), CHANGED);
+        ensure!(version.is_some(), crate::i18n::text(CHANGED));
         Ok(Self {
             path,
             file,
@@ -60,11 +60,11 @@ impl Reader {
 
     fn check(&self) -> Result<()> {
         let current = inspect_file(&self.path).map_err(unavailable)?;
-        ensure!(current.as_ref() == Some(&self.stamp), CHANGED);
+        ensure!(current.as_ref() == Some(&self.stamp), crate::i18n::text(CHANGED));
         let attr = self.file.metadata().map_err(unavailable)?;
         let held = read_stamp(&self.path, &attr, Some(&self.file)).map_err(unavailable)?;
-        ensure!(held == self.stamp, CHANGED);
-        ensure!(revision(&self.file) == self.version, CHANGED);
+        ensure!(held == self.stamp, crate::i18n::text(CHANGED));
+        ensure!(revision(&self.file) == self.version, crate::i18n::text(CHANGED));
         Ok(())
     }
 
@@ -83,19 +83,19 @@ fn manifest(t: &Torrent, count: usize) -> Result<Ownership> {
     // Reject append-only write logs, missing targets and legacy empty lists.
     let reader = Reader::open(Ownership::path(t))?;
     // Each stamp contains only two IDs, a length and two timestamps.
-    ensure!(reader.stamp.size <= 1024 + 512 * count as u64, INVALID);
-    let original = t.original.as_ref().context(INVALID)?;
+    ensure!(reader.stamp.size <= 1024 + 512 * count as u64, crate::i18n::text(INVALID));
+    let original = t.original.as_ref().context(crate::i18n::text(INVALID))?;
     let mut data = vec![0; reader.stamp.size as usize];
     (&reader.file).read_exact(&mut data).map_err(unavailable)?;
     reader.check()?;
     ensure!(
         super::metadata_digest(&data) == original.manifest_digest,
-        INVALID
+        crate::i18n::text(INVALID)
     );
-    let map: Ownership = serde_json::from_slice(&data).map_err(|_| anyhow!(INVALID))?;
-    ensure!(!map.owns_root, INVALID);
-    ensure!(map.files.len() == count, INVALID);
-    ensure!(map.reused.len() == count, INVALID);
+    let map: Ownership = serde_json::from_slice(&data).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
+    ensure!(!map.owns_root, crate::i18n::text(INVALID));
+    ensure!(map.files.len() == count, crate::i18n::text(INVALID));
+    ensure!(map.reused.len() == count, crate::i18n::text(INVALID));
     Ok(map)
 }
 
@@ -132,22 +132,22 @@ impl Original {
         meta: &Meta,
         previous: Option<&ImportProof>,
     ) -> Result<Arc<Self>> {
-        let original = t.original.as_ref().context(INVALID)?;
+        let original = t.original.as_ref().context(crate::i18n::text(INVALID))?;
         let source = Path::new(&t.source);
-        let cache = source.parent().context(INVALID)?;
-        super::check_source(t, cache).map_err(|_| anyhow!(INVALID))?;
+        let cache = source.parent().context(crate::i18n::text(INVALID))?;
+        super::check_source(t, cache).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
         inspect_file(source)
             .map_err(unavailable)?
-            .context(INVALID)?;
+            .context(crate::i18n::text(INVALID))?;
         let count = meta.files.len();
-        ensure!(t.key == meta.key && t.key.len() == 40, INVALID);
-        ensure!(t.files.is_empty() && original.files.len() == count, INVALID);
-        ensure!(meta.files.iter().any(|f| f.size != 0), INVALID);
-        ensure!(meta.files.windows(2).all(|p| p[0].id < p[1].id), INVALID);
-        check_name(&meta.name).map_err(|_| anyhow!(INVALID))?;
+        ensure!(t.key == meta.key && t.key.len() == 40, crate::i18n::text(INVALID));
+        ensure!(t.files.is_empty() && original.files.len() == count, crate::i18n::text(INVALID));
+        ensure!(meta.files.iter().any(|f| f.size != 0), crate::i18n::text(INVALID));
+        ensure!(meta.files.windows(2).all(|p| p[0].id < p[1].id), crate::i18n::text(INVALID));
+        check_name(&meta.name).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
         if !meta.multi {
-            ensure!(count == 1 && meta.files[0].id == 0, INVALID);
-            ensure!(meta.files[0].name == meta.name, INVALID);
+            ensure!(count == 1 && meta.files[0].id == 0, crate::i18n::text(INVALID));
+            ensure!(meta.files[0].name == meta.name, crate::i18n::text(INVALID));
         }
         let root = output(t)?;
         let map = manifest(t, count)?;
@@ -158,27 +158,27 @@ impl Original {
         let mut import_proof = map.imported.as_ref().map(|_| Vec::with_capacity(count));
         for (f, name) in meta.files.iter().zip(&original.files) {
             if meta.multi {
-                ensure!(name == &f.name, INVALID);
+                ensure!(name == &f.name, crate::i18n::text(INVALID));
             } else {
-                ensure!(!name.contains('/'), INVALID);
+                ensure!(!name.contains('/'), crate::i18n::text(INVALID));
             }
-            ensure!(map.reused.contains(&f.id), INVALID);
-            let expected = map.files.get(&f.id).context(INVALID)?;
-            ensure!(expected.size == f.size, INVALID);
+            ensure!(map.reused.contains(&f.id), crate::i18n::text(INVALID));
+            let expected = map.files.get(&f.id).context(crate::i18n::text(INVALID))?;
+            ensure!(expected.size == f.size, crate::i18n::text(INVALID));
             let mut path = root.to_path_buf();
             for (depth, part) in name.split('/').enumerate() {
-                ensure!(depth < MAX_V1_PATH_COMPONENTS, INVALID);
-                check_name(part).map_err(|_| anyhow!(INVALID))?;
+                ensure!(depth < MAX_V1_PATH_COMPONENTS, crate::i18n::text(INVALID));
+                check_name(part).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
                 path.push(part);
             }
-            ensure!(names.insert(name.to_uppercase()), INVALID);
+            ensure!(names.insert(name.to_uppercase()), crate::i18n::text(INVALID));
             let reader = Reader::open(path)?;
             if let (Some(markers), Some(proof)) = (&map.imported, &mut import_proof) {
                 ensure!(
                     reader.stamp.same_file(expected) && reader.stamp.size == expected.size,
-                    CHANGED
+                    crate::i18n::text(CHANGED)
                 );
-                ensure!(markers.len() == count, INVALID);
+                ensure!(markers.len() == count, crate::i18n::text(INVALID));
                 // The digest of this manifest is pinned in the queue. Certify
                 // only the exact file and journal version held by this reader.
                 let (modified, saved) = previous
@@ -201,7 +201,7 @@ impl Original {
                     crate::recheck::event(&t.key, "restore_file", reason, Some(f.id), 0, None);
                 }
             } else {
-                ensure!(&reader.stamp == expected, CHANGED);
+                ensure!(&reader.stamp == expected, crate::i18n::text(CHANGED));
             }
             files.push(reader);
             layout.push((f.id, f.size));
@@ -225,8 +225,8 @@ impl Original {
     // close even after an error, and never resume an invalidated set in place.
     fn with_reader(&self, index: usize, op: impl FnOnce(&Reader) -> Result<()>) -> Result<()> {
         let mut guard = self.readers.lock().map_err(unavailable)?;
-        let readers = guard.as_mut().context(CLOSED)?;
-        ensure!(!readers.invalidated, CHANGED);
+        let readers = guard.as_mut().context(crate::i18n::text(CLOSED))?;
+        ensure!(!readers.invalidated, crate::i18n::text(CHANGED));
         let result = op(&readers.files[index]);
         if result.is_err() {
             readers.invalidated = true;
@@ -272,11 +272,11 @@ impl Storage for Original {
         let index = self
             .layout
             .binary_search_by_key(&id, |entry| entry.0)
-            .map_err(|_| anyhow!(INVALID))?;
+            .map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
         let size = self.layout[index].1;
         ensure!(
             offset <= size && buf.len() as u64 <= size - offset,
-            "Запрос за границей оригинала"
+            crate::i18n::text("Запрос за границей оригинала")
         );
         let result = self.with_reader(index, |reader| reader.read(offset, buf));
         if result.is_err() {
@@ -286,7 +286,7 @@ impl Storage for Original {
     }
 
     fn write(&self, _: u32, _: u64, _: &[u8]) -> Result<()> {
-        bail!("Запись в исходные файлы запрещена")
+        bail!(crate::i18n::text("Запись в исходные файлы запрещена"))
     }
 }
 
