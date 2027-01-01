@@ -1,0 +1,139 @@
+name: Shardis 1.0.1 platform probes
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/platform-probes.yml]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+jobs:
+  installed:
+    runs-on: windows-11-arm
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - name: Identify Windows and verify published x64 files
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          "Windows CPU architecture = $arch"
+          if ($arch -ne 'Arm64') { throw 'Expected Arm64 host' }
+          $base = 'https://github.com/openpass1/Shardis/releases/download/v1.0.1'
+          New-Item target/installer,target/release -Type Directory
+          $setup = 'Shardis-1.0.1-Setup-x64.exe'
+          Invoke-WebRequest "$base/$setup" -OutFile "target/installer/$setup"
+          Invoke-WebRequest "$base/Shardis-1.0.1-windows-x64.exe" -OutFile target/release/shardis.exe
+          if ((Get-FileHash "target/installer/$setup").Hash -ne 'a9ca5baa071224b99d7aea1ba1a8a42774c5ad3d25bdfd7285dcfda112946266') { throw 'Setup checksum mismatch' }
+          if ((Get-FileHash target/release/shardis.exe).Hash -ne 'f21d47a82dc680fb58ff920e1dae81bf5f445f748d4f4c0f21123914f1d801b9') { throw 'Client checksum mismatch' }
+      - name: Run existing installer and GUI smoke checks under emulation
+        env:
+          SHARDIS_RUNNER: ${{ runner.environment }}
+        run: ./.github/scripts/test-installer.ps1
+  linux:
+    runs-on: ubuntu-24.04
+    container: rust:1-trixie
+    timeout-minutes: 28
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - name: Inspect Debian build dependencies
+        run: |
+          cat /etc/os-release
+          uname -m
+          rustc -vV
+          apt-get update -qq
+          apt-cache policy libtorrent-rasterbar-dev
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libtorrent-rasterbar-dev libssl-dev libdbus-1-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-dev libwayland-dev pkg-config fonts-dejavu-core xvfb xauth xdotool
+          pkg-config --modversion libtorrent-rasterbar openssl
+          pkg-config --cflags --libs libtorrent-rasterbar openssl
+      - name: Check core and protocol libraries
+        run: cargo test --locked -p stratum-core -p shardis-engine --lib
+      - name: Link unmodified desktop with Debian libtorrent
+        if: success() || failure()
+        run: cargo build --locked -p shardis
+      - name: Verify the first desktop window under Xvfb
+        if: (success() || failure()) && hashFiles('target/debug/shardis') != ''
+        run: |
+          export HOME=$(mktemp -d)
+          mkdir -p "$HOME/Downloads"
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          xvfb-run -a bash -ec '
+            target/debug/shardis &
+            app=$!
+            win=$(timeout 35 xdotool search --sync --onlyvisible --name "Shardis 1\.0\.1" | head -1)
+            test -n "$win"
+            xdotool getwindowname "$win"
+            xdotool getwindowgeometry "$win"
+            kill -TERM "$app"
+            wait "$app" || true
+          '
+      - name: Exercise restart without a simulated Unix journal
+        if: (success() || failure()) && hashFiles('target/debug/shardis') != ''
+        run: cargo test --locked -p shardis --lib --features engine-lab stop_then_clean_restart_reuses_only_confirmed_pieces -- --nocapture
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - name: Identify native host and check core libraries
+        run: |
+          sw_vers
+          uname -m
+          rustc -vV
+          xcodebuild -version
+          cargo test --locked -p stratum-core -p shardis-engine --lib
+      - name: Prepare the pkg-config development route with upstream libtorrent 2.0.16
+        if: success() || failure()
+        run: |
+          cd "$RUNNER_TEMP"
+          brew list --versions openssl@3 || brew install openssl@3
+          ssl=$(brew --prefix openssl@3)
+          curl -fLsS --retry 3 https://github.com/boostorg/boost/releases/download/boost-1.89.0/boost-1.89.0-b2-nodocs.tar.xz -o boost.tar.xz
+          curl -fLsS --retry 3 https://github.com/arvidn/libtorrent/releases/download/v2.0.16/libtorrent-rasterbar-2.0.16.tar.gz -o libtorrent.tar.gz
+          echo '875cc413afa6b86922b6df3b2ad23dec4511c8a741753e57c1129e7fa753d700  boost.tar.xz' | shasum -a 256 -c -
+          echo '8463b8d786141c3923dbf54ab34e5c3312af9913b591239cb0e30f66ead34b9b  libtorrent.tar.gz' | shasum -a 256 -c -
+          mkdir headers upstream
+          tar xf boost.tar.xz -C headers --strip-components=1
+          tar xf libtorrent.tar.gz -C upstream --strip-components=1
+          test -f headers/boost/version.hpp
+          cmake -S upstream -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" \
+            -DCMAKE_POLICY_DEFAULT_CMP0167=OLD -DBoost_NO_BOOST_CMAKE=ON -DBoost_INCLUDE_DIR="$PWD/headers" \
+            -DOPENSSL_ROOT_DIR="$ssl" -DCMAKE_INSTALL_PREFIX="$PWD/prefix" -DCMAKE_INSTALL_LIBDIR=lib -Dbuild_examples=OFF
+          cmake --build build --parallel 3 --target install
+          export PKG_CONFIG_PATH="$PWD/prefix/lib/pkgconfig:$ssl/lib/pkgconfig"
+          pkg-config --modversion libtorrent-rasterbar openssl
+          pkg-config --cflags --libs libtorrent-rasterbar openssl
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          echo "CPLUS_INCLUDE_PATH=$PWD/headers:$ssl/include" >> "$GITHUB_ENV"
+          echo "OPENSSL_DIR=$ssl" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$ssl/lib" >> "$GITHUB_ENV"
+      - name: Link unmodified desktop on native host
+        if: (success() || failure()) && env.PKG_CONFIG_PATH != ''
+        run: |
+          cargo build --locked -p shardis
+          file target/debug/shardis
+          otool -L target/debug/shardis
+      - name: Exercise restart without a simulated Unix journal
+        if: (success() || failure()) && hashFiles('target/debug/shardis') != ''
+        run: cargo test --locked -p shardis --lib --features engine-lab stop_then_clean_restart_reuses_only_confirmed_pieces -- --nocapture
