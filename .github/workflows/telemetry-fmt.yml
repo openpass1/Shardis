@@ -1,0 +1,15 @@
+name: Check Rust formatting on diagnostics branch
+on:
+  push:
+    branches: [codex/shardis-telemetry]
+permissions:
+  contents: read
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo +stable fmt --all --check
