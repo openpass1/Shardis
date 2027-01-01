@@ -399,9 +399,10 @@ if ((Test-Path $exe) -or (Test-Path $link) -or (Test-Path $licenseFile) -or (Tes
     throw 'Uninstall left the client installed or altered its profile'
 }
 @'
-import json, sqlite3, sys
+import hashlib, json, sqlite3, sys
 from pathlib import Path
-with sqlite3.connect(sys.argv[1]) as con:
+db, folder, *samples = sys.argv[1:]
+with sqlite3.connect(db) as con:
     settings, = con.execute("SELECT settings FROM profile").fetchone()
     if json.loads(settings).get("engine") != "Shardis":
         raise SystemExit("Upgrade must preserve the engine selected by the offline test profile")
@@ -411,8 +412,15 @@ with sqlite3.connect(sys.argv[1]) as con:
         job = json.loads(raw)
         if job["intent"] != "Stopped" or not job["complete"] or job["downloaded"] != 1:
             raise SystemExit("Upgrade changed a verified paused job")
-        if (Path(sys.argv[2]) / f"{pos}.bin").read_bytes() != bytes([pos]):
+        raw_torrent = Path(samples[pos]).read_bytes()
+        key = hashlib.sha1(raw_torrent[7:-1]).hexdigest()
+        source = Path(db).parent / "torrents" / f"{key}.torrent"
+        torrent = job["torrent"]
+        if torrent["key"] != key or Path(torrent["source"]) != source or source.read_bytes() != raw_torrent:
+            raise SystemExit("Upgrade changed a paused job's metadata")
+        if Path(torrent["directory"]) != Path(folder) or (Path(folder) / f"{pos}.bin").read_bytes() != bytes([pos]):
             raise SystemExit("Upgrade changed a paused job's content")
-'@ | python - $database $temp
+print("Both paused jobs retained their metadata, paths, progress and content")
+'@ | python - $database $temp $first $second
 if ($LASTEXITCODE) { throw 'Profile check failed' }
 Write-Output 'Uninstall preserved the profile, user choice and other handlers'

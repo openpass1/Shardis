@@ -72,22 +72,29 @@ fn listen(scope: Scope) -> io::Result<TcpListener> {
     listen_from(scope, 0)
 }
 
-// Windows can exclude different port ranges for TCP and UDP. Ask the OS
-// for an available UDP port, then try TCP while the probe still owns it.
+// Windows can exclude different port ranges for TCP and UDP. A run of
+// adjacent ephemeral ports allocated for one protocol can all be forbidden
+// for the other. Alternate which protocol asks the OS for the candidate.
 #[cfg(test)]
 fn loopback_listener() -> io::Result<TcpListener> {
     use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    use std::net::UdpSocket;
 
-    let bind_pair = || {
-        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let tcp = TcpListener::bind(probe.local_addr()?);
-        // The local check owns only TCP. A test may occupy UDP before seeding.
-        drop(probe);
-        tcp
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let bind_pair = |tcp_first: bool| {
+        if tcp_first {
+            let tcp = TcpListener::bind(local)?;
+            let _probe = UdpSocket::bind(tcp.local_addr()?)?;
+            Ok(tcp)
+        } else {
+            let probe = UdpSocket::bind(local)?;
+            TcpListener::bind(probe.local_addr()?)
+        }
     };
-    let mut retries = 63;
+    // Only keep TCP. A test may occupy UDP before seeding.
+    let mut retries = 511;
     let listener = loop {
-        match bind_pair() {
+        match bind_pair(retries & 1 == 0) {
             Ok(tcp) => break tcp,
             Err(e) if retries > 0 && matches!(e.kind(), AddrInUse | PermissionDenied) => {
                 retries -= 1;
