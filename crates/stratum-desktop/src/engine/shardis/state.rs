@@ -281,7 +281,11 @@ impl Pool {
             if !scope.allows(addr) {
                 continue;
             }
-            if let Some(index) = self.addresses.iter().position(|old| scope.same_peer(*old, addr)) {
+            if let Some(index) = self
+                .addresses
+                .iter()
+                .position(|old| scope.same_peer(*old, addr))
+            {
                 if !refresh || self.addresses[index] == addr {
                     continue;
                 }
@@ -996,8 +1000,7 @@ impl Monitor for State {
     fn allows_candidate(&self, addr: SocketAddr) -> bool {
         let pool = self.pool.lock().unwrap();
         // A shared public IP does not authorize another source port.
-        (!self.private || pool.addresses.contains(&addr))
-            && !pool.blocked(addr, Instant::now())
+        (!self.private || pool.addresses.contains(&addr)) && !pool.blocked(addr, Instant::now())
     }
     fn hash_failed(&self, index: u32) {
         let mut last = self.latest.lock().unwrap();

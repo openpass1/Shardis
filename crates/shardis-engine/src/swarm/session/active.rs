@@ -219,12 +219,15 @@ impl Active {
             .collect()
     }
 
-    fn discover(&mut self, meta: &V1<'_>, network: &Network, offers: Vec<SocketAddr>) {
+    fn discover(&mut self, meta: &V1<'_>, network: &Network, mut offers: Vec<SocketAddr>) {
         if exchange(meta, network) {
             // The common admission gate keeps at most 32 hints, adding up
             // to eight per validated PEX message. Never forward a raw hint.
-            let excluded = self.excluded();
-            super::super::extend_candidates(meta, network, &mut self.hints, offers, 8, &excluded);
+            // A new port can arrive just once. Queue it during IP backoff,
+            // but never spend the limited slots on the same failed endpoint.
+            offers.retain(|a| !self.recent.iter().any(|(old, _)| old == a));
+            let live: Vec<_> = self.receivers.iter().map(|r| r.address).collect();
+            super::super::extend_candidates(meta, network, &mut self.hints, offers, 8, &live);
         }
     }
 
@@ -267,17 +270,21 @@ impl Active {
                 && network.check_peer(meta.private_scope, addr).is_ok()
                 && monitor.allows_candidate(addr)
                 && !self.recent.iter().any(|&(a, _)| a == addr)
-                && !excluded.iter().any(|&a| network.scope.same_peer(a, addr))
         });
+        let ready = self
+            .hints
+            .iter()
+            .copied()
+            .find(|&addr| !excluded.iter().any(|&a| network.scope.same_peer(a, addr)));
         // Alternate discovery sources, with a fallback if either is empty.
         let mut candidates = Vec::new();
-        if !self.prefer_pex || self.hints.is_empty() {
+        if !self.prefer_pex || ready.is_none() {
             let mut offers = monitor.additional_candidates(&excluded, 8);
             offers.retain(|addr| !self.recent.iter().any(|(a, _)| a == addr));
             super::super::extend_candidates(meta, network, &mut candidates, offers, 1, &excluded);
         }
         let via_pex = candidates.is_empty();
-        let Some(address) = candidates.pop().or_else(|| self.hints.first().copied()) else {
+        let Some(address) = candidates.pop().or(ready) else {
             // Discovery may still be starting when permission is granted.
             return if self.receivers.is_empty() && self.recent.is_empty() {
                 Duration::from_millis(250)
@@ -476,6 +483,15 @@ mod tests {
             assert!(active.hints.len() <= before + 8);
         }
         assert_eq!(active.hints.len(), 32);
+
+        network.scope = Scope::Public;
+        let old = SocketAddr::from(([1, 1, 1, 1], 5000));
+        let changed = SocketAddr::new(old.ip(), 6000);
+        active.hints.clear();
+        active.remember(old);
+        active.discover(&meta, &network, vec![old, changed]);
+        assert_eq!(active.hints, [changed]);
+        assert!(active.excluded().contains(&old));
     }
 
     #[test]

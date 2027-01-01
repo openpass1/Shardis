@@ -520,11 +520,7 @@ impl Engine {
         let mut peers = self.peers.get(&t.key).cloned().unwrap_or_default();
         let policy = self.policies.get(&t.key).cloned().unwrap_or_default();
         if !meta.private && self.lookups.scope == shardis_engine::network::Scope::Public {
-            for addr in policy.peers(now()) {
-                if peers.len() < 32 && !peers.iter().any(|a| a.ip() == addr.ip()) {
-                    peers.push(addr);
-                }
-            }
+            peers = policy.initial_peers(now(), &peers);
         }
         if let Backend::Shardis(session) = &mut self.backend {
             session.next_policy = policy;

@@ -492,14 +492,12 @@ impl<'a> Session<'a> {
                         deferred,
                     );
                 } else if self.deferred.is_none() {
-                    super::extend_candidates(
-                        meta,
-                        &self.network,
-                        &mut unique,
-                        monitor.fresh_candidates(),
-                        8,
-                        &self.stats.addresses,
-                    );
+                    // The previous group is drained. Accept a genuinely new
+                    // port once during backoff. The normal admission gate
+                    // still checks quarantine and deduplicates by public IP.
+                    let mut fresh = monitor.fresh_candidates();
+                    fresh.retain(|a| !self.stats.addresses.contains(a));
+                    super::extend_candidates(meta, &self.network, &mut unique, fresh, 8, &[]);
                     if !unique.is_empty() {
                         self.deferred = Some(Deferred {
                             started,

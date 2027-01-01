@@ -85,16 +85,25 @@ impl Policy {
         Ok(())
     }
 
-    pub(super) fn peers(&self, now: u64) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.direct
+    pub(super) fn initial_peers(&self, now: u64, preview: &[SocketAddr]) -> Vec<SocketAddr> {
+        let recent = self
+            .recent
+            .iter()
+            .filter(move |(_, t)| *t <= now && now - t < CACHE_TTL)
+            .map(|&(addr, _)| addr);
+        let direct = self
+            .direct
             .iter()
             .filter(move |(_, t)| *t <= now && now - t < WEEK)
-            .chain(
-                self.recent
-                    .iter()
-                    .filter(move |(_, t)| *t <= now && now - t < CACHE_TTL),
-            )
-            .map(|&(addr, _)| addr)
+            .map(|&(addr, _)| addr);
+        let mut seen = HashSet::new();
+        // Prefer a port that actually transferred bytes to stale magnet hints.
+        recent
+            .chain(preview.iter().copied())
+            .chain(direct)
+            .filter(|addr| seen.insert(addr.ip()))
+            .take(MAX_HINTS)
+            .collect()
     }
 }
 
@@ -140,7 +149,11 @@ impl Engine {
         for (key, meta) in &self.meta {
             let path = location(&self.cache, key);
             if let Some(mut policy) = Policy::read(&path) {
-                let before = (policy.direct.len(), policy.recent.len(), policy.web_seeds.len());
+                let before = (
+                    policy.direct.len(),
+                    policy.recent.len(),
+                    policy.web_seeds.len(),
+                );
                 policy.prune(now(), meta.private);
                 if policy.direct.is_empty()
                     && policy.recent.is_empty()
@@ -149,7 +162,13 @@ impl Engine {
                 {
                     failed |= std::fs::remove_file(path).is_err();
                 } else {
-                    if before != (policy.direct.len(), policy.recent.len(), policy.web_seeds.len()) {
+                    if before
+                        != (
+                            policy.direct.len(),
+                            policy.recent.len(),
+                            policy.web_seeds.len(),
+                        )
+                    {
                         failed |= policy.save(&self.cache, key).is_err();
                     }
                     self.policies.insert(key.clone(), policy);
@@ -346,10 +365,14 @@ mod tests {
         policy.save(dir.path(), "job")?;
         let mut p = Policy::read(&location(dir.path(), "job")).unwrap();
         p.prune(50, false);
-        assert_eq!(p.peers(50).collect::<Vec<_>>(), [addr]);
-        assert_eq!(p.peers(42 + WEEK).count(), 0);
+        assert_eq!(p.initial_peers(50, &[]), [addr]);
+        let changed = SocketAddr::new(addr.ip(), 59001);
+        p.recent.push((changed, 50));
+        assert_eq!(p.initial_peers(51, &[addr]), [changed]);
+        assert_eq!(p.initial_peers(50 + CACHE_TTL, &[]), [addr]);
+        assert!(p.initial_peers(42 + WEEK, &[]).is_empty());
         p.prune(60, true);
-        assert_eq!(p.peers(60).count(), 0);
+        assert!(p.initial_peers(60, &[]).is_empty());
         Ok(())
     }
 }

@@ -59,6 +59,7 @@ impl<'a> Pair<'a> {
             let (commands, rx) = mpsc::channel(super::BASE_REQUESTS);
             session.peers.push(Peer {
                 incoming: false,
+                useful: false,
                 token: id,
                 protocol: Default::default(),
                 commands,
@@ -830,6 +831,7 @@ async fn a_full_group_waits_for_maps_flights_and_choked_isolated_sources() {
         let (commands, _) = mpsc::channel(1);
         s.peers.push(Peer {
             incoming: false,
+            useful: false,
             token: s.peers.len(),
             protocol: Default::default(),
             commands,

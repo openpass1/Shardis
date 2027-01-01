@@ -545,7 +545,11 @@ mod tests {
     #[test]
     fn empty_public_reply_can_try_another_tracker_without_skipping_its_deadline() {
         let now = Instant::now();
-        let mut sources = [Source::new(0, now), Source::new(1, now), Source::new(2, now)];
+        let mut sources = [
+            Source::new(0, now),
+            Source::new(1, now),
+            Source::new(2, now),
+        ];
         sources[0].success(now, Scope::Public, &report(300, None, None));
         sources[1].failure(now);
         try_alternative(&mut sources, now);
