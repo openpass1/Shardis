@@ -1,4 +1,4 @@
-//! BEP 9 v1 discovery. A magnet supplies a hash, never a trusted file name.
+//! BEP 9 and BEP 52 discovery. A magnet supplies hashes, never a trusted file name.
 //! Ordinary resolution uses only explicit trackers and x.pe hints. Public
 //! DHT disclosure of an unknown hash requires a separate opt-in call.
 
@@ -18,7 +18,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use url::Url;
 
 use crate::{
-    dht,
+    dht, metadata,
     metainfo::Info,
     network::{Scope, cancel},
     tracker::{self, Announce},
@@ -27,10 +27,40 @@ use crate::{
 const MAX_PEERS: usize = 32;
 const MAX_TRACKERS: usize = 32;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Topics {
+    V1([u8; 20]),
+    V2([u8; 32]),
+    Hybrid([u8; 20], [u8; 32]),
+}
+
+impl Topics {
+    pub(crate) fn v1(self) -> Option<[u8; 20]> {
+        match self {
+            Self::V1(hash) | Self::Hybrid(hash, _) => Some(hash),
+            Self::V2(_) => None,
+        }
+    }
+
+    pub(crate) fn v2(self) -> Option<[u8; 32]> {
+        match self {
+            Self::V2(hash) | Self::Hybrid(_, hash) => Some(hash),
+            Self::V1(_) => None,
+        }
+    }
+
+    pub(crate) fn primary(self) -> [u8; 20] {
+        match self {
+            Self::V1(hash) | Self::Hybrid(hash, _) => hash,
+            Self::V2(hash) => hash[..20].try_into().unwrap(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Magnet {
     scope: Scope,
-    hash: [u8; 20],
+    topics: Topics,
     trackers: Vec<Url>,
     direct: Vec<(String, u16)>,
 }
@@ -48,7 +78,7 @@ impl fmt::Debug for Magnet {
 pub struct Resolved {
     pub info: Info,
     pub peers: Vec<SocketAddr>,
-    /// Original authenticated bencoding. Re-encoding can change the v1 hash.
+    /// Original authenticated bencoding. Re-encoding can change the hashes.
     pub raw_info: Vec<u8>,
     /// Validated URLs from the magnet, in order. May contain passkeys.
     pub trackers: Vec<Url>,
@@ -68,14 +98,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn parse_hash(xt: &str) -> io::Result<[u8; 20]> {
-    if !xt
-        .get(..9)
-        .is_some_and(|s| s.eq_ignore_ascii_case("urn:btih:"))
-    {
-        return Err(invalid("only v1 btih topics are supported"));
-    }
-    let raw = &xt[9..];
+fn parse_btih(raw: &str) -> io::Result<[u8; 20]> {
     let bytes = match raw.len() {
         40 => HEXLOWER_PERMISSIVE.decode(raw.as_bytes()),
         32 => BASE32_NOPAD.decode(raw.to_ascii_uppercase().as_bytes()),
@@ -83,6 +106,19 @@ fn parse_hash(xt: &str) -> io::Result<[u8; 20]> {
     }
     .map_err(|_| invalid("invalid btih encoding"))?;
     bytes.try_into().map_err(|_| invalid("invalid btih"))
+}
+
+fn parse_btmh(raw: &str) -> io::Result<[u8; 32]> {
+    // BEP 52 fixes both the multihash code (SHA2-256) and digest length.
+    let digest = raw
+        .strip_prefix("1220")
+        .filter(|s| s.len() == 64)
+        .ok_or_else(|| invalid("invalid btmh multihash"))?;
+    HEXLOWER_PERMISSIVE
+        .decode(digest.as_bytes())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| invalid("invalid btmh encoding"))
 }
 
 fn direct_hint(scope: Scope, value: &str) -> io::Result<(String, u16)> {
@@ -129,8 +165,8 @@ fn allowance(left: Duration, cap: u64, fallback: bool) -> Duration {
 }
 
 impl Magnet {
-    /// Parse without network access. Accept hex or base32 btih, repeated
-    /// trackers and optional x.pe endpoints. Ignore untrusted display hints.
+    /// Accept hex or base32 btih, SHA2-256 btmh or both for a hybrid.
+    /// Parse trackers and x.pe without network I/O. Ignore display hints.
     pub fn parse(input: &str) -> io::Result<Self> {
         Self::parse_in(Scope::Loopback, input)
     }
@@ -148,7 +184,8 @@ impl Magnet {
         {
             return Err(invalid("invalid magnet URI"));
         }
-        let mut hash = None;
+        let mut v1 = None;
+        let mut v2 = None;
         let mut trackers = Vec::new();
         let mut blocked_tracker = None;
         let mut direct = Vec::new();
@@ -178,9 +215,21 @@ impl Magnet {
             }
             match key {
                 "xt" => {
-                    let requested = parse_hash(&value)?;
-                    if hash.replace(requested).is_some_and(|old| old != requested) {
-                        return Err(invalid("ambiguous btih"));
+                    let (scheme, raw) = value
+                        .split_at_checked(9)
+                        .ok_or_else(|| invalid("invalid magnet topic"))?;
+                    if scheme.eq_ignore_ascii_case("urn:btih:") {
+                        let hash = parse_btih(raw)?;
+                        if v1.replace(hash).is_some_and(|old| old != hash) {
+                            return Err(invalid("ambiguous btih"));
+                        }
+                    } else if scheme.eq_ignore_ascii_case("urn:btmh:") {
+                        let hash = parse_btmh(raw)?;
+                        if v2.replace(hash).is_some_and(|old| old != hash) {
+                            return Err(invalid("ambiguous btmh"));
+                        }
+                    } else {
+                        return Err(invalid("unsupported magnet topic"));
                     }
                 }
                 "tr" => {
@@ -216,9 +265,18 @@ impl Magnet {
         {
             return Err(error);
         }
+        let topics = match (v1, v2) {
+            (Some(a), Some(b)) if a == b[..20] => {
+                return Err(invalid("ambiguous hybrid identifiers"));
+            }
+            (Some(a), Some(b)) => Topics::Hybrid(a, b),
+            (Some(hash), None) => Topics::V1(hash),
+            (None, Some(hash)) => Topics::V2(hash),
+            (None, None) => return Err(invalid("missing btih or btmh")),
+        };
         Ok(Self {
             scope,
-            hash: hash.ok_or_else(|| invalid("missing btih"))?,
+            topics,
             trackers,
             direct,
         })
@@ -229,19 +287,31 @@ impl Magnet {
         !self.direct.is_empty() || !self.trackers.is_empty()
     }
 
+    /// Primary tracker, DHT and peer key. The v2 wire prefix is never
+    /// sufficient to authenticate metadata or identify a cached torrent.
     pub fn info_hash(&self) -> [u8; 20] {
-        self.hash
+        self.topics.primary()
+    }
+
+    pub fn v1_hash(&self) -> Option<[u8; 20]> {
+        self.topics.v1()
+    }
+
+    pub fn v2_hash(&self) -> Option<[u8; 32]> {
+        self.topics.v2()
     }
 
     fn verified(
         &self,
         peers: Vec<SocketAddr>,
-        raw_info: Vec<u8>,
+        fetched: metadata::Fetched,
         guard: cancel::Guard<'_>,
     ) -> io::Result<Resolved> {
-        // Once the hash matches, invalid content (e.g. private, v2 or
-        // an unsafe path) must stop discovery across all sources.
-        let info = Info::parse(self.hash, &raw_info)?;
+        let metadata::Fetched { raw_info, v2 } = fetched;
+        let info = match v2 {
+            Some(info) => info,
+            None => Info::parse(self.info_hash(), &raw_info)?,
+        };
         guard.check()?;
         Ok(Resolved {
             info,
@@ -251,7 +321,7 @@ impl Magnet {
         })
     }
 
-    /// Resolve a bare BTIH only after the user explicitly authorizes disclosure
+    /// Resolve only after the user explicitly authorizes disclosure
     /// of this unknown hash to DHT nodes and peers. The caller must first rule
     /// out known hashes, including private torrents whose cache is missing.
     /// No tracker or listener is announced. Clearing `enabled` or setting `stop`
@@ -294,14 +364,15 @@ impl Magnet {
         });
         guard.check()?;
         let budget = allowance(remaining(deadline)?, 8, true);
-        let mut peer_id = *b"-SH0001-000000000000";
+        let mut peer_id = [0; 20];
+        peer_id[..8].copy_from_slice(crate::PEER_PREFIX);
         SystemRandom::new()
             .fill(&mut peer_id[8..])
             .map_err(|_| io::Error::other("metadata peer ID generation failed"))?;
         std::thread::scope(|threads| {
             let (tx, rx) = tokio::sync::mpsc::channel(8);
             std::thread::Builder::new().spawn_scoped(threads, move || {
-                dht::lookup_magnet(self.scope, self.hash, bootstrap, budget, guard, tx);
+                dht::lookup_magnet(self.scope, self.info_hash(), bootstrap, budget, guard, tx);
             })?;
             let search = discovery::Search::public(self, deadline, peer_id, rx);
             search.resolve(guard, progress)
@@ -340,7 +411,7 @@ impl Magnet {
         let deadline = discovery_deadline(timeout)?;
         // A nonzero sentinel avoids announcing as a seed before we know
         // the size of the data. Discovery never sends a completed event.
-        let request = Announce::new(self.hash, port, 1)?;
+        let request = Announce::new(self.info_hash(), port, 1)?;
         if !self.has_sources() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
