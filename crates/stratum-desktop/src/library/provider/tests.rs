@@ -1,4 +1,5 @@
 use super::*;
+use crate::library::{Rating, RatingSource};
 use serde_json::json;
 
 #[test]
@@ -109,7 +110,7 @@ async fn invalid_input_fails_without_network_or_echoing_sensitive_data() {
 }
 
 // No real key or external network access. The production client is HTTPS-only.
-async fn loopback<T>(response: &[u8], run: impl AsyncFnOnce(RequestBuilder) -> T) -> T {
+pub(super) async fn loopback<T>(response: &[u8], run: impl AsyncFnOnce(RequestBuilder) -> T) -> T {
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -166,7 +167,43 @@ const FULL: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp/301.jp
 const IPHONE: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_301.jpg";
 const AVATAR: &str = "https://avatars.mds.yandex.net/get-kinopoisk-image/1773646/a12b-34cd/300x450";
 
-async fn poster_response(headers: &str, bytes: &[u8]) -> Result<reqwest::Response, String> {
+#[tokio::test]
+#[ignore = "set SHARDIS_TEST_POSTERS to a directory containing a real JPEG poster"]
+async fn real_gallery_poster_through_simulated_redirects() {
+    use crate::library::posters::Cache;
+    let source = std::env::var_os("SHARDIS_TEST_POSTERS").expect("SHARDIS_TEST_POSTERS");
+    let path = std::fs::read_dir(source)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "jpg"))
+        .min_by_key(|p| p.metadata().unwrap().len())
+        .expect("JPEG poster");
+    let bytes = std::fs::read(path).unwrap();
+    let result = artwork::download(
+        Provider::Kinopoisk,
+        PREVIEW,
+        POSTER_LIMIT,
+        async |url| match url.as_str() {
+            PREVIEW => poster_response(&format!("302 Found\r\nLocation: {IPHONE}"), &[]).await,
+            IPHONE => poster_response(&format!("302 Found\r\nLocation: {AVATAR}"), &[]).await,
+            AVATAR => poster_response("200 OK\r\nContent-Type: image/jpeg", &bytes).await,
+            _ => panic!("unexpected poster route"),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, bytes);
+    let profile = tempfile::tempdir().unwrap();
+    let cache = Cache::new(profile.path());
+    let path = cache.put(PREVIEW, &result).unwrap();
+    assert_eq!(cache.get(PREVIEW), Some(path.clone()));
+    assert!(image::open(path).unwrap().width() > 0);
+}
+
+pub(super) async fn poster_response(
+    headers: &str,
+    bytes: &[u8],
+) -> Result<reqwest::Response, String> {
     let mut raw = format!(
         "HTTP/1.1 {headers}\r\nContent-Length: {}\r\n\r\n",
         bytes.len()
@@ -389,6 +426,8 @@ fn tmdb_uses_each_translation_separately_and_keeps_original_title() {
         "id":550, "original_title":"Fight Club", "original_language":"en", "release_date":"1999-10-15",
         "external_ids":{"imdb_id":"tt0137523"}, "poster_path":"/abc123.jpg",
         "runtime":139, "genres":[{"name":"Drama"}],
+        "production_countries":[{"name":"United States of America"},{"name":"Germany"}],
+        "vote_average":8.417, "vote_count":1234,
         "overview":"Untagged fallback",
         "translations":{"id":550, "translations":[
             {"iso_639_1":"en","iso_3166_1":"US","data":{"title":"","overview":"American text"}},
@@ -404,11 +443,24 @@ fn tmdb_uses_each_translation_separately_and_keeps_original_title() {
     assert_eq!(movie.title_en, "Fight Club");
     assert_eq!(movie.runtime, Some(139));
     assert_eq!(movie.genres, ["Drama"]);
+    assert_eq!(movie.countries, ["United States of America", "Germany"]);
+    assert_eq!(
+        movie.ratings,
+        [Rating::new(RatingSource::Tmdb, 8.4, Some(1234)).unwrap()]
+    );
+    assert!(!movie.short_ru && !movie.short_en);
     assert_eq!(movie.imdb, "tt0137523");
     assert_eq!(movie.poster_url, format!("{TMDB_POSTERS}abc123.jpg"));
     assert_eq!(confident(&[movie], "Fight Club", Some(1999)), Some(0));
     details["translations"]["translations"][1]["data"]["overview"] = json!(" ");
     assert!(parse(&details).unwrap().overview_ru.is_empty());
+    let ru = "История. ".repeat(2000);
+    let en = "Story. ".repeat(3000);
+    details["translations"]["translations"][0]["data"]["overview"] = json!(en);
+    details["translations"]["translations"][1]["data"]["overview"] = json!(ru);
+    let movie = parse(&details).unwrap();
+    assert_eq!(movie.overview_ru, ru.trim());
+    assert_eq!(movie.overview_en, en.trim());
     details["id"] = json!(1);
     assert!(parse(&details).is_err());
 }
@@ -420,17 +472,40 @@ fn kinopoisk_does_not_invent_an_english_plot_or_accept_series() {
         "nameRu":"Матрица", "nameOriginal":"The Matrix", "nameEn":"The Matrix",
         "description":null, "shortDescription":"Краткое описание", "filmLength":136,
         "genres":[{"genre":"фантастика"}], "imdbId":"tt0133093",
+        "countries":[{"country":"США"},{"country":"Австралия"}],
+        "ratingKinopoisk":8.5, "ratingKinopoiskVoteCount":567,
+        "ratingImdb":8.7, "ratingImdbVoteCount":890,
+        "ratingAgeLimits":"age16", "ratingMpaa":"r",
         "posterUrlPreview":format!("{KP_PREVIEWS}301.jpg")
     });
     let page = json!({"total":1,"totalPages":1,"items":[details]});
     let candidates = data::candidates(Provider::Kinopoisk, &page, "Матрица", Some(1999)).unwrap();
     let movie = data::details(candidates[0].clone(), &details).unwrap();
     assert_eq!(movie.overview_ru, "Краткое описание");
+    assert!(movie.short_ru && !movie.short_en);
     assert!(movie.overview_en.is_empty());
     assert_eq!(movie.title_en, "The Matrix");
     assert_eq!(movie.runtime, Some(136));
     assert_eq!(movie.genres, ["фантастика"]);
+    assert_eq!(movie.countries, ["США", "Австралия"]);
+    assert_eq!(
+        movie.ratings,
+        [
+            Rating::new(RatingSource::Kinopoisk, 8.5, Some(567)).unwrap(),
+            Rating::new(RatingSource::Imdb, 8.7, Some(890)).unwrap(),
+        ]
+    );
+    assert_eq!(movie.age_rating, "16+ · MPAA R");
     assert_eq!(movie.poster_url, format!("{KP_PREVIEWS}301.jpg"));
+    let full = "Сюжет. ".repeat(3000);
+    details["description"] = json!(full);
+    let movie = data::details(candidates[0].clone(), &details).unwrap();
+    assert_eq!(movie.overview_ru, full.trim());
+    assert!(!movie.short_ru);
+    details["description"] = json!(" ");
+    details["shortDescription"] = json!(null);
+    let movie = data::details(candidates[0].clone(), &details).unwrap();
+    assert!(movie.overview_ru.is_empty() && !movie.short_ru);
     details["type"] = json!("TV_SERIES");
     assert!(data::details(candidates[0].clone(), &details).is_err());
     let page = json!({"total":1,"totalPages":1,"items":[details]});
@@ -439,6 +514,33 @@ fn kinopoisk_does_not_invent_an_english_plot_or_accept_series() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn malformed_metadata_and_zero_votes_do_not_create_ratings() {
+    let mut details = json!({
+        "kinopoiskId":301, "type":"FILM", "nameRu":"Матрица",
+        "countries":[{}, {"country":1}, {"country":" "}, {"country":"США "}, {"country":"США"}],
+        "ratingAgeLimits":"bad", "ratingMpaa":"pg13",
+        "ratingKinopoisk":8, "ratingKinopoiskVoteCount":0, "ratingImdb":7.5
+    });
+    let page = json!({"total":1,"totalPages":1,"items":[details]});
+    let candidates = data::candidates(Provider::Kinopoisk, &page, "Матрица", None).unwrap();
+    let parse = |v: &Value| data::details(candidates[0].clone(), v).unwrap();
+    let movie = parse(&details);
+    assert_eq!(movie.countries, ["США"]);
+    assert_eq!(movie.age_rating, "MPAA PG-13");
+    assert_eq!(
+        movie.ratings,
+        [Rating::new(RatingSource::Imdb, 7.5, None).unwrap()]
+    );
+    details["ratingAgeLimits"] = json!("age0");
+    details["ratingMpaa"] = json!("unknown");
+    details["ratingKinopoiskVoteCount"] = json!(-1);
+    details["ratingImdb"] = json!(11);
+    let movie = parse(&details);
+    assert_eq!(movie.age_rating, "0+");
+    assert!(movie.ratings.is_empty());
 }
 
 #[test]

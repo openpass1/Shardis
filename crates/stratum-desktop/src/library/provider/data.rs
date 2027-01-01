@@ -4,6 +4,7 @@ use super::{
     Movie, Provider, TMDB_POSTERS, Value, allowed_poster, artwork, confident, invalid_response,
     title_matches,
 };
+use crate::library::{Rating, RatingSource};
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default().trim()
@@ -11,6 +12,28 @@ fn text(value: &Value) -> &str {
 
 fn title(value: &Value) -> String {
     text(value).chars().take(512).collect()
+}
+
+fn names(rows: &Value, field: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for row in rows.as_array().into_iter().flatten() {
+        let name = text(&row[field]);
+        if !name.is_empty() && name.len() <= 128 && !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+            if names.len() == 16 {
+                break;
+            }
+        }
+    }
+    names
+}
+
+fn rating(item: &Value, source: RatingSource, average: &str, count: &str) -> Option<Rating> {
+    let votes = match &item[count] {
+        Value::Null => None,
+        n => Some(n.as_u64()?),
+    };
+    Rating::new(source, item[average].as_f64()?, votes)
 }
 
 fn year(value: &Value) -> Option<i32> {
@@ -48,7 +71,7 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
             movie.year = year(&item["year"]);
             item["kinopoiskId"].as_u64()?
         }
-        Provider::Local => return None,
+        Provider::Local | Provider::Wikimedia => return None,
     };
     if id == 0
         || (movie.title_ru.is_empty() && movie.title_en.is_empty() && movie.original.is_empty())
@@ -74,7 +97,7 @@ pub(super) fn candidates(
     let (list, total, pages) = match provider {
         Provider::Tmdb => ("results", "total_results", "total_pages"),
         Provider::Kinopoisk => ("items", "total", "totalPages"),
-        Provider::Local => return Err(invalid_response()),
+        Provider::Local | Provider::Wikimedia => return Err(invalid_response()),
     };
     let items = page[list]
         .as_array()
@@ -127,11 +150,12 @@ fn tmdb(movie: &mut Movie, item: &Value) -> Result<(), String> {
         } else if item["original_language"] == lang && !movie.original.is_empty() {
             title.clone_from(&movie.original);
         }
-        *overview = translated(rows, lang, region, "overview")
-            .chars()
-            .take(16_384)
-            .collect();
+        *overview = translated(rows, lang, region, "overview").to_owned();
     }
+    movie.countries = names(&item["production_countries"], "name");
+    movie.ratings = rating(item, RatingSource::Tmdb, "vote_average", "vote_count")
+        .into_iter()
+        .collect();
     let path = text(&item["poster_path"]);
     if let Some(name) = path.strip_prefix('/') {
         let url = format!("{TMDB_POSTERS}{name}");
@@ -144,13 +168,49 @@ fn tmdb(movie: &mut Movie, item: &Value) -> Result<(), String> {
 
 fn kinopoisk(movie: &mut Movie, item: &Value) {
     // nameEn is only a title. This API has no English plot field.
-    if let Some(description) = ["description", "shortDescription"]
-        .into_iter()
-        .map(|field| text(&item[field]))
-        .find(|s| !s.is_empty())
+    let description = text(&item["description"]);
+    let short = text(&item["shortDescription"]);
+    movie.short_ru = description.is_empty() && !short.is_empty();
+    movie.overview_ru = if movie.short_ru { short } else { description }.to_owned();
+    movie.countries = names(&item["countries"], "country");
+    movie.ratings = [
+        rating(
+            item,
+            RatingSource::Kinopoisk,
+            "ratingKinopoisk",
+            "ratingKinopoiskVoteCount",
+        ),
+        rating(
+            item,
+            RatingSource::Imdb,
+            "ratingImdb",
+            "ratingImdbVoteCount",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    movie.age_rating = age_rating(item);
+}
+
+fn age_rating(item: &Value) -> String {
+    let mut labels = Vec::new();
+    if let Some(age) = text(&item["ratingAgeLimits"])
+        .strip_prefix("age")
+        .and_then(|n| n.parse::<u8>().ok())
+        .filter(|&n| n <= 21)
     {
-        movie.overview_ru = description.chars().take(16_384).collect();
+        labels.push(format!("{age}+"));
     }
+    let mpaa = text(&item["ratingMpaa"]).to_ascii_uppercase();
+    let code = match mpaa.as_str() {
+        "PG13" => "PG-13",
+        "NC17" => "NC-17",
+        "G" | "PG" | "PG-13" | "R" | "NC-17" => &mpaa,
+        _ => return labels.join(" · "),
+    };
+    labels.push(format!("MPAA {code}"));
+    labels.join(" · ")
 }
 
 pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
@@ -190,7 +250,7 @@ pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
             kinopoisk(&mut movie, item);
             ("filmLength", "genre", text(&item["imdbId"]))
         }
-        Provider::Local => return Err(invalid_response()),
+        Provider::Local | Provider::Wikimedia => return Err(invalid_response()),
     };
     if imdb
         .strip_prefix("tt")
@@ -202,14 +262,6 @@ pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
         .as_i64()
         .and_then(|n| i32::try_from(n).ok())
         .filter(|n| *n > 0);
-    if let Some(genres) = item["genres"].as_array() {
-        movie.genres = genres
-            .iter()
-            .map(|g| text(&g[genre]))
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .take(16)
-            .map(str::to_owned)
-            .collect();
-    }
+    movie.genres = names(&item["genres"], genre);
     Ok(movie)
 }

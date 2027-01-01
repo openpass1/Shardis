@@ -4,6 +4,7 @@ mod posters;
 mod provider;
 mod queue;
 mod scan;
+mod sidecar;
 mod store;
 mod ui;
 mod watch;
@@ -20,6 +21,35 @@ enum Provider {
     Local,
     Tmdb,
     Kinopoisk,
+    Wikimedia,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum RatingSource {
+    Tmdb,
+    Kinopoisk,
+    Imdb,
+    Nfo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Rating {
+    source: RatingSource,
+    tenths: u8,
+    votes: Option<u64>,
+}
+
+impl Rating {
+    fn new(source: RatingSource, value: f64, votes: Option<u64>) -> Option<Self> {
+        if !value.is_finite() || !(0.05..=10.0).contains(&value) || votes == Some(0) {
+            return None;
+        }
+        Some(Self {
+            source,
+            tenths: (value * 10.0).round() as u8,
+            votes,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,14 +57,31 @@ struct Movie {
     provider: Provider,
     id: String,
     imdb: String,
+    // Article titles and external IDs are optional in older saved cards.
+    #[serde(default)]
+    kp_id: String,
+    #[serde(default)]
+    wiki_ru: String,
+    #[serde(default)]
+    wiki_en: String,
     title_ru: String,
     title_en: String,
     original: String,
     overview_ru: String,
     overview_en: String,
+    #[serde(default)]
+    short_ru: bool,
+    #[serde(default)]
+    short_en: bool,
     year: Option<i32>,
     runtime: Option<i32>,
     genres: Vec<String>,
+    #[serde(default)]
+    ratings: Vec<Rating>,
+    #[serde(default)]
+    countries: Vec<String>,
+    #[serde(default)]
+    age_rating: String,
     poster_url: String,
     #[serde(skip)]
     incomplete_search: bool,
@@ -55,11 +102,29 @@ struct Card {
     year: Option<i32>,
     files: Vec<CopyFile>,
     movie: Option<Movie>,
+    custom_poster: Option<String>,
     private: bool,
     manual: bool,
 }
 
 impl Card {
+    fn can_use_poster(&self, movie: &Movie) -> bool {
+        let Some(current) = &self.movie else {
+            return false;
+        };
+        let conflicts = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+        self.files.iter().any(|file| file.available)
+            && provider::allowed_poster(movie.provider, &movie.poster_url)
+            && !conflicts(&current.imdb, &movie.imdb)
+            && !conflicts(current.kinopoisk_id(), movie.kinopoisk_id())
+            && (current.provider != movie.provider || !conflicts(&current.id, &movie.id))
+            && current
+                .year
+                .or(self.year)
+                .zip(movie.year)
+                .is_none_or(|(a, b)| a == b)
+    }
+
     fn can_retry_poster(&self, source: Provider) -> bool {
         source != Provider::Local
             && !self.private
@@ -69,14 +134,33 @@ impl Card {
             })
     }
 
-    fn eligible(&self, single: bool) -> bool {
+    fn eligible(&self, single: bool, source: Provider) -> bool {
         self.files.iter().any(|f| f.available)
             && (single
                 || (!self.private
                     && self.year.is_some()
-                    && self.movie.is_none()
+                    && self.movie.as_ref().is_none_or(|m| {
+                        m.provider == Provider::Local
+                            || (m.provider == Provider::Wikimedia
+                                && (source == Provider::Tmdb
+                                    || (source == Provider::Wikimedia && !m.has_description())))
+                    })
                     && !self.manual
                     && provider::valid_title(&self.title)))
+    }
+}
+
+impl Movie {
+    fn has_description(&self) -> bool {
+        !self.overview_ru.trim().is_empty() || !self.overview_en.trim().is_empty()
+    }
+
+    fn kinopoisk_id(&self) -> &str {
+        if self.provider == Provider::Kinopoisk {
+            &self.id
+        } else {
+            &self.kp_id
+        }
     }
 }
 
@@ -117,6 +201,7 @@ enum Request {
     CancelBatch,
     AddFolder(PathBuf, bool),
     DetachFolder(i64),
+    Opened,
     Sync,
     Downloads(bool),
     Source(Provider),
@@ -126,6 +211,21 @@ enum Request {
     RetryPoster {
         card: i64,
         revision: i64,
+    },
+    SetPoster {
+        card: i64,
+        revision: i64,
+        path: PathBuf,
+    },
+    ResetPoster {
+        card: i64,
+        revision: i64,
+    },
+    UsePoster {
+        ticket: u64,
+        card: i64,
+        revision: i64,
+        movie: Box<Movie>,
     },
     Metadata {
         provider: Provider,

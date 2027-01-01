@@ -66,6 +66,16 @@ impl Cache {
         Ok(path)
     }
 
+    // Keep only a re-encoded thumbnail. Never persist the path the user
+    // picked or derive a disk location from an online service's response.
+    pub(super) fn import(&self, path: &Path) -> Result<String> {
+        let bytes = super::sidecar::read_image(path)
+            .ok_or_else(|| anyhow::anyhow!("Invalid local image"))?;
+        let key = format!("user:{:x}", Sha256::digest(&bytes));
+        self.put(&key, &bytes)?;
+        Ok(key)
+    }
+
     pub(super) fn clear(&self) -> Result<()> {
         if !ordinary_path(&self.0, true) {
             return Ok(());

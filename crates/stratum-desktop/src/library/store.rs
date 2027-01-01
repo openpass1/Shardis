@@ -14,6 +14,21 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{Card, CopyFile, Folder, Movie, Provider, Snapshot, scan};
 
+fn valid_poster_key(key: &str) -> bool {
+    key.strip_prefix("user:").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) || super::provider::poster_source(key).is_some()
+}
+
+fn read_poster(row: &Row<'_>) -> rusqlite::Result<Option<String>> {
+    Ok(row
+        .get::<_, Option<String>>("custom_poster")?
+        .filter(|s| valid_poster_key(s)))
+}
+
 pub(super) struct Store {
     db: Connection,
     // The queue knows a destination but cannot currently load its metadata.
@@ -124,7 +139,7 @@ impl Store {
         )?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            matches!(version, 0 | 1),
+            matches!(version, 0..=2),
             crate::tr_format!(
                 "Неподдерживаемая версия медиатеки",
                 "Unsupported media library version"
@@ -138,9 +153,9 @@ impl Store {
                 "CREATE TABLE settings (
                      id INTEGER PRIMARY KEY CHECK(id=1),
                      downloads INTEGER NOT NULL,
-                     provider TEXT NOT NULL
+                     provider TEXT NOT NULL,
+                     import_on_open INTEGER NOT NULL DEFAULT 0
                  ) STRICT;
-                 INSERT INTO settings VALUES (1, 0, '\"Local\"');
                  CREATE TABLE folders (
                      id INTEGER PRIMARY KEY AUTOINCREMENT,
                      name TEXT NOT NULL UNIQUE,
@@ -154,7 +169,8 @@ impl Store {
                      external_id TEXT UNIQUE,
                      details TEXT,
                      manual INTEGER NOT NULL DEFAULT 0,
-                     updated INTEGER
+                     updated INTEGER,
+                     custom_poster TEXT
                  ) STRICT;
                  CREATE TABLE files (
                      name TEXT PRIMARY KEY,
@@ -170,7 +186,22 @@ impl Store {
                      available INTEGER NOT NULL
                  ) STRICT;
                  CREATE INDEX by_card ON files(card);
-                 PRAGMA user_version=1;",
+                 PRAGMA user_version=2;",
+            )?;
+            tx.execute(
+                "INSERT INTO settings (id, downloads, provider, import_on_open)
+                 VALUES (1, 0, ?1, 1)",
+                [serde_json::to_string(&Provider::Wikimedia)?],
+            )?;
+            tx.commit()?;
+        } else if version == 1 {
+            // Version 1 stored no distinction between the initial false
+            // value and an explicit opt-out. Preserve both settings as-is.
+            let tx = db.transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE settings ADD COLUMN import_on_open INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE movies ADD COLUMN custom_poster TEXT;
+                 PRAGMA user_version=2;",
             )?;
             tx.commit()?;
         }
@@ -201,9 +232,21 @@ impl Store {
         Ok((downloads, serde_json::from_str(&provider)?))
     }
 
+    // The worker opens this database at startup, even when the user never
+    // visits the library. Only a visit may consume the one-time import.
+    pub(super) fn opened(&mut self) -> Result<bool> {
+        let changed = self.db.execute(
+            "UPDATE settings SET downloads=1, import_on_open=0 WHERE import_on_open=1",
+            [],
+        )?;
+        Ok(changed != 0)
+    }
+
     pub(super) fn downloads(&mut self, enabled: bool) -> Result<()> {
-        self.db
-            .execute("UPDATE settings SET downloads=?1", [enabled])?;
+        self.db.execute(
+            "UPDATE settings SET downloads=?1, import_on_open=0",
+            [enabled],
+        )?;
         Ok(())
     }
 
@@ -257,7 +300,7 @@ impl Store {
         let mut cards = BTreeMap::new();
         let mut movies = self
             .db
-            .prepare("SELECT id, revision, details, manual FROM movies")?;
+            .prepare("SELECT id, revision, details, manual, custom_poster FROM movies")?;
         let mut rows = movies.query([])?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
@@ -269,6 +312,7 @@ impl Store {
                     revision: row.get(1)?,
                     movie: details.as_deref().map(serde_json::from_str).transpose()?,
                     manual: row.get(3)?,
+                    custom_poster: read_poster(row)?,
                     ..Card::default()
                 },
             );
@@ -325,6 +369,29 @@ impl Store {
         Ok(false)
     }
 
+    pub(super) fn set_poster(&mut self, id: i64, revision: i64, key: &str) -> Result<bool> {
+        if !valid_poster_key(key) || !self.still_present(id)? {
+            return Ok(false);
+        }
+        let changed = self.db.execute(
+            "UPDATE movies SET custom_poster=?1, revision=revision+1
+             WHERE id=?2 AND revision=?3",
+            params![key, id, revision],
+        )?;
+        Ok(changed != 0)
+    }
+
+    pub(super) fn reset_poster(&mut self, id: i64, revision: i64) -> Result<bool> {
+        if !self.still_present(id)? {
+            return Ok(false);
+        }
+        Ok(self.db.execute(
+            "UPDATE movies SET custom_poster=NULL, revision=revision+1
+             WHERE id=?1 AND revision=?2 AND custom_poster IS NOT NULL",
+            params![id, revision],
+        )? != 0)
+    }
+
     pub(super) fn apply(
         &mut self,
         id: i64,
@@ -338,17 +405,36 @@ impl Store {
         {
             return Ok(false);
         }
-        let current: Option<bool> = self
+        let current: Option<(bool, Option<String>)> = self
             .db
             .query_row(
-                "SELECT manual FROM movies WHERE id=?1 AND revision=?2",
+                "SELECT manual, details FROM movies WHERE id=?1 AND revision=?2",
                 params![id, revision],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if current.is_none_or(|pinned| pinned && !manual) || !self.still_present(id)? {
+        let Some((pinned, previous)) = current else {
+            return Ok(false);
+        };
+        if (pinned && !manual) || !self.still_present(id)? {
             return Ok(false);
         }
+        // A metadata refresh for the same film may omit the artwork.
+        // Use the persisted URL, never a local override from the view.
+        let mut refreshed;
+        let movie = if movie.poster_url.is_empty()
+            && let Some(details) = previous
+            && let Ok(old) = serde_json::from_str::<Movie>(&details)
+            && old.provider == movie.provider
+            && old.id == movie.id
+            && super::provider::allowed_poster(old.provider, &old.poster_url)
+        {
+            refreshed = movie.clone();
+            refreshed.poster_url = old.poster_url;
+            &refreshed
+        } else {
+            movie
+        };
         let external_id = serde_json::to_string(&(movie.provider, &movie.id))?;
         let tx = self.db.transaction()?;
         let duplicate: Option<i64> = tx
@@ -363,6 +449,21 @@ impl Store {
         // selection on the destination during automatic lookup.
         if let Some(other) = duplicate {
             let (keep, drop) = if manual { (id, other) } else { (other, id) };
+            let poster = |id| {
+                tx.query_row(
+                    "SELECT custom_poster FROM movies WHERE id=?1",
+                    [id],
+                    read_poster,
+                )
+            };
+            if poster(keep)?.is_none()
+                && let Some(key) = poster(drop)?
+            {
+                tx.execute(
+                    "UPDATE movies SET custom_poster=?1 WHERE id=?2",
+                    params![key, keep],
+                )?;
+            }
             tx.execute(
                 "UPDATE files SET card=?1 WHERE card=?2",
                 params![keep, drop],
@@ -388,8 +489,11 @@ impl Store {
         tx.execute_batch(
             "DELETE FROM files;
              DELETE FROM movies;
-             DELETE FROM folders;
-             UPDATE settings SET downloads=0, provider='\"Local\"';",
+             DELETE FROM folders;",
+        )?;
+        tx.execute(
+            "UPDATE settings SET downloads=0, import_on_open=0, provider=?1",
+            [serde_json::to_string(&Provider::Local)?],
         )?;
         tx.commit()?;
         self.waiting.clear();

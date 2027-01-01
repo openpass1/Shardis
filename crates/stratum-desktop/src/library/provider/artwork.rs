@@ -1,11 +1,16 @@
 //! Poster URLs may come from the API, a previous installation, or a redirect.
 //! Only Kinopoisk images can redirect, and only along known image routes.
+#[cfg(test)]
+mod tests;
+
 use image::ImageFormat;
-use reqwest::{Response, StatusCode, Url, header::LOCATION};
+use reqwest::{
+    Response, StatusCode, Url,
+    header::{LOCATION, RETRY_AFTER},
+};
 
 use super::{
-    KP_POSTERS, KP_PREVIEWS, Movie, Provider, TMDB_POSTERS, content_type, invalid_response,
-    read_body, unavailable,
+    KP_POSTERS, KP_PREVIEWS, Movie, Provider, TMDB_POSTERS, content_type, message, read_body,
 };
 
 const IPHONE: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_";
@@ -61,6 +66,7 @@ pub(in super::super) fn allowed_poster(provider: Provider, url: &str) -> bool {
                     && matches!(ext, "jpg" | "png" | "webp")
             }),
         Provider::Kinopoisk => film_id(url).is_some() || avatar(url),
+        Provider::Wikimedia => super::wikimedia::allowed_poster(url),
         Provider::Local => false,
     }
 }
@@ -82,20 +88,73 @@ pub(super) fn kinopoisk_url(id: &str, url: &str) -> Option<String> {
     (valid_id(id) && (film_id(&url) == Some(id) || avatar(&url))).then_some(url)
 }
 
-async fn image(response: Response, remaining: &mut usize) -> Result<Vec<u8>, String> {
+// Keep request URLs, server-provided messages, and raw network errors out of UI.
+enum Failure {
+    Connection,
+    Http(u16),
+    Size,
+    Format,
+}
+
+impl Failure {
+    fn reason(&self) -> String {
+        match self {
+            Self::Connection => message(
+                "Нет связи с сервером постеров",
+                "Cannot reach the poster server",
+            ),
+            Self::Http(code) => format!(
+                "{} (HTTP {code})",
+                message("Постер недоступен", "Poster unavailable")
+            ),
+            Self::Size => message(
+                "Постер превышает лимит размера",
+                "Poster exceeds the size limit",
+            ),
+            Self::Format => message(
+                "Неподдерживаемый формат постера",
+                "Unsupported poster format",
+            ),
+        }
+    }
+}
+
+fn invalid_address() -> String {
+    message("Адрес постера отклонён", "Poster address rejected")
+}
+
+async fn image(response: Response, remaining: &mut usize) -> Result<Vec<u8>, Failure> {
     if response.status() != StatusCode::OK {
-        return Err(unavailable());
+        return Err(Failure::Http(response.status().as_u16()));
     }
     let format = match content_type(&response).to_ascii_lowercase().as_str() {
-        "image/jpeg" => ImageFormat::Jpeg,
-        "image/png" => ImageFormat::Png,
-        "image/webp" => ImageFormat::WebP,
-        _ => return Err(invalid_response()),
+        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
+        "image/png" => Some(ImageFormat::Png),
+        "image/webp" => Some(ImageFormat::WebP),
+        "application/octet-stream" => None,
+        _ => return Err(Failure::Format),
     };
-    let bytes = read_body(response, remaining).await?;
+    if response
+        .content_length()
+        .is_some_and(|n| n > *remaining as u64)
+    {
+        return Err(Failure::Size);
+    }
+    let bytes = read_body(response, remaining).await.map_err(|_| {
+        if *remaining == 0 {
+            Failure::Size
+        } else {
+            Failure::Connection
+        }
+    })?;
     // Full decoding and dimension limits belong to the thumbnail cache.
-    if image::guess_format(&bytes).ok() != Some(format) {
-        return Err(invalid_response());
+    let detected = image::guess_format(&bytes).map_err(|_| Failure::Format)?;
+    if !matches!(
+        detected,
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+    ) || format.is_some_and(|expected| expected != detected)
+    {
+        return Err(Failure::Format);
     }
     Ok(bytes)
 }
@@ -107,62 +166,73 @@ pub(super) async fn download(
     mut send: impl AsyncFnMut(Url) -> Result<Response, String>,
 ) -> Result<Vec<u8>, String> {
     if !allowed_poster(provider, url) {
-        return Err(invalid_response());
+        return Err(invalid_address());
     }
     let id = film_id(url);
     let mut backup = id
         .filter(|_| url.starts_with(KP_PREVIEWS))
         .map(|id| format!("{KP_POSTERS}{id}.jpg"));
+    let mut thumbnail = id
+        .filter(|_| url.starts_with(KP_PREVIEWS) || url.starts_with(KP_POSTERS))
+        .map(|id| format!("{IPHONE}{id}.jpg"));
     let mut current = url.to_owned();
     let mut redirects = 0;
     let mut visited = Vec::new();
     loop {
         if visited.contains(&current) {
-            return Err(invalid_response());
+            return Err(invalid_address());
         }
-        let target = Url::parse(&current).map_err(|_| invalid_response())?;
+        let target = Url::parse(&current).map_err(|_| invalid_address())?;
         visited.push(current);
-        let result = match send(target).await {
+        let response = send(target).await;
+        if let Ok(reply) = &response {
+            if matches!(reply.status().as_u16(), 402 | 429) {
+                super::status(reply.status())?;
+            }
+            if reply.status() != StatusCode::OK && reply.headers().contains_key(RETRY_AFTER) {
+                return Err(Failure::Http(reply.status().as_u16()).reason());
+            }
+        }
+        let failure = match response {
             Ok(response) if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) => {
                 if provider != Provider::Kinopoisk || redirects >= 3 {
-                    return Err(invalid_response());
+                    return Err(invalid_address());
                 }
                 let location = response
                     .headers()
                     .get(LOCATION)
                     .and_then(|s| s.to_str().ok())
-                    .ok_or_else(invalid_response)?;
+                    .ok_or_else(invalid_address)?;
                 // Preserve the film ID where the destination uses one. The
                 // final avatar URL instead carries an opaque image identifier.
                 if !avatar(location) && (id.is_none() || film_id(location) != id) {
-                    return Err(invalid_response());
+                    return Err(invalid_address());
                 }
                 redirects += 1;
                 current = location.to_owned();
                 continue;
             }
-            Ok(response) => {
-                // Changing the size won't lift a provider quota or retry delay.
-                if matches!(response.status().as_u16(), 402 | 429)
-                    || response
-                        .headers()
-                        .contains_key(reqwest::header::RETRY_AFTER)
-                {
-                    super::status(response.status())?;
-                }
-                image(response, &mut remaining).await
-            }
-            Err(error) => Err(error),
+            Ok(response) => match image(response, &mut remaining).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => error,
+            },
+            Err(_) => Failure::Connection,
         };
-        // The small and full poster endpoints can fail independently. Keep
-        // the original cache key, deadline, byte and redirect limits for both.
-        if result.is_err()
-            && remaining > 0
-            && let Some(url) = backup.take()
-        {
-            current = url;
-            continue;
+        // A missing preview may still have a full-size image. If the host
+        // itself cannot be reached, try the same ID on the known thumbnail
+        // host directly. Every attempt shares the time, byte and hop limits.
+        let unused = |candidate: &String| !visited.contains(candidate);
+        let next = match failure {
+            Failure::Connection => thumbnail.take().filter(unused).or_else(|| backup.take()),
+            Failure::Http(404 | 410 | 500..=599) => {
+                backup.take().filter(unused).or_else(|| thumbnail.take())
+            }
+            Failure::Format => backup.take(),
+            _ => None,
+        };
+        if remaining == 0 {
+            return Err(failure.reason());
         }
-        return result;
+        current = next.filter(unused).ok_or_else(|| failure.reason())?;
     }
 }

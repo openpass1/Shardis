@@ -1,6 +1,6 @@
 import { ComboBox, ListView, ScrollView } from "std-widgets.slint";
 import { Colors, Glyph, Panel, Label, Hint, Rule, VRule, Action, ModeTab } from "controls.slint";
-import { LibraryCard, LibraryFile, LibraryEdit, Poster, LanguageSwitch } from "library-common.slint";
+import { LibraryCard, LibraryFile, LibraryEdit, Poster, LanguageSwitch, WikipediaCredit } from "library-common.slint";
 
 export component LibraryToolbar inherits HorizontalLayout {
     in-out property <string> query;
@@ -49,7 +49,8 @@ export component LibraryToolbar inherits HorizontalLayout {
             Hint { text: @tr("Source"); }
             HorizontalLayout {
                 provider := Label {
-                    text: root.source == 1 ? "TMDB" : root.source == 2 ? @tr("KP · unofficial") : @tr("Local only");
+                    text: root.source == 3 ? @tr("Wikipedia") : root.source == 1 ? "TMDB"
+                        : root.source == 2 ? @tr("KP · unofficial") : @tr("Local only");
                     font-weight: 600; horizontal-stretch: 1;
                 }
                 Glyph {
@@ -75,7 +76,8 @@ component MovieTile inherits Rectangle {
     accessible-role: button;
     accessible-label: root.item.title + " " + root.item.year;
     accessible-action-default => { root.choose(); }
-    private property <string> flag: !item.available ? @tr("Unavailable") : item.unresolved ? @tr("Identify") : "";
+    private property <string> flag: !item.available ? @tr("Unavailable")
+        : item.unresolved && (item.poster.width == 0 || area.has-hover || root.focused) ? @tr("Identify") : "";
     poster := Poster {
         y: 3px; width: parent.width; height: round(self.width / 2px * 3) * 1px;
         picture: root.item.poster; title: root.item.title; movie-id: root.item.id;
@@ -173,6 +175,7 @@ component LibraryDetails inherits Panel {
     in property <bool> expanded;
     callback back();
     callback lookup(bool);
+    callback find-plot();
     callback request(string,string,string,string);
     private property <string> key: movie.id;
     changed key => { scroll.content-y = 0px; }
@@ -223,12 +226,24 @@ component LibraryDetails inherits Panel {
                         if root.movie.restricted: Hint { text: @tr("Private torrent"); color: Colors.ink; }
                     }
                 }
-                if root.movie.can-retry-poster: ModeTab {
+                if root.movie.poster.width == 0 && root.movie.can-retry-poster: ModeTab {
                     width: 228px; has-icon: true; glyph: @image-url("icons/download.svg");
                     label: @tr("Download poster");
                     accessible-description: @tr("Source") + " · " + root.movie.source;
                     enabled: root.active && !root.busy;
                     clicked => { root.request("retry-poster", root.movie.id, "", ""); }
+                }
+                if root.movie.available && root.movie.poster.width == 0: ModeTab {
+                    width: 228px; has-icon: true; glyph: @image-url("icons/folder.svg");
+                    label: @tr("Choose poster…");
+                    accessible-description: @tr("Choose an image from this computer");
+                    enabled: root.active && !root.busy;
+                    clicked => { root.request("choose-poster", root.movie.id, "", ""); }
+                }
+                if root.movie.available && root.movie.custom-poster: ModeTab {
+                    width: 228px; label: @tr("Reset cover selection");
+                    enabled: root.active && !root.busy;
+                    clicked => { root.request("reset-poster", root.movie.id, "", ""); }
                 }
                 if root.movie.detail != "": Hint { text: root.movie.detail; wrap: word-wrap; min-width: 0px; }
                 if root.movie.description != "": Label { text: root.movie.description; min-width: 0px; wrap: word-wrap; }
@@ -240,9 +255,23 @@ component LibraryDetails inherits Panel {
                     text: root.english ? @tr("Only the Russian description is available.") : @tr("Only the English description is available.");
                     min-width: 0px; wrap: word-wrap;
                 }
+                if root.movie.wikimedia: WikipediaCredit {
+                    ru: root.movie.article-ru; en: root.movie.article-en;
+                    excerpt: root.movie.description != ""; enabled: root.active;
+                    copy-link(kind) => { root.request("article", root.movie.id, kind, "movie"); }
+                }
+                if root.movie.wikimedia: ModeTab {
+                    label: @tr("Find a plot summary on TMDB"); selected: true;
+                    enabled: root.active && !root.busy;
+                    clicked => { root.find-plot(); }
+                }
+                if root.movie.available && root.movie.poster.width == 0 && !root.movie.unresolved: Hint {
+                    text: @tr("To find a poster online and keep this description, use Identify.");
+                    min-width: 0px; wrap: word-wrap;
+                }
                 HorizontalLayout {
                     spacing: 8px;
-                    ModeTab { label: @tr("Identify"); selected: true; enabled: root.active; horizontal-stretch: 1; clicked => { root.lookup(false); } }
+                    ModeTab { label: @tr("Identify"); selected: !root.movie.wikimedia; enabled: root.active; horizontal-stretch: 1; clicked => { root.lookup(false); } }
                     ModeTab { label: @tr("Compare"); enabled: root.active; horizontal-stretch: 1; clicked => { root.lookup(true); } }
                 }
                 Rule {}
@@ -342,7 +371,9 @@ export component LibraryView inherits Rectangle {
                         font-size: 18px; font-weight: 600; horizontal-alignment: center;
                     }
                     Hint {
-                        text: root.total == 0 ? @tr("Add a video folder with its subfolders or include completed Shardis downloads.") : @tr("Try another title or filter.");
+                        text: root.total != 0 ? @tr("Try another title or filter.") : root.downloads
+                            ? @tr("Completed Shardis downloads appear here automatically. You can also add a folder and its subfolders.")
+                            : @tr("Add a video folder with its subfolders or enable completed downloads in Folders.");
                         horizontal-alignment: center; wrap: word-wrap; min-width: 0px;
                     }
                     if root.total == 0: HorizontalLayout {
@@ -351,11 +382,6 @@ export component LibraryView inherits Rectangle {
                             width: 162px; primary: true; label: @tr("Add folder"); glyph: @image-url("icons/plus.svg");
                             enabled: root.active && !root.busy;
                             clicked => { root.request("add-folder", "1", "", ""); }
-                        }
-                        ModeTab {
-                            width: 242px; label: @tr("Completed Shardis downloads"); selected: root.downloads;
-                            enabled: root.active && !root.busy;
-                            clicked => { if root.downloads { root.dialog(1); } else { root.request("downloads", "1", "", ""); } }
                         }
                     }
                 }
@@ -381,6 +407,7 @@ export component LibraryView inherits Rectangle {
         status: root.status; active: root.active; busy: root.busy;
         back => { root.details = false; }
         lookup(compare) => { root.lookup(compare); }
+        find-plot => { root.dialog(8); }
         request(action, a, b, c) => { root.request(action, a, b, c); }
     }
 }

@@ -144,6 +144,7 @@ export component App inherits Window {
     in-out property <int> library-filter;
     in-out property <int> library-total;
     in-out property <int> library-missing;
+    in-out property <int> library-upgrades;
     in-out property <bool> library-en;
     in-out property <bool> library-shardis;
     in-out property <bool> library-tmdb;
@@ -460,7 +461,8 @@ export component App inherits Window {
                 query: root.library-query; source: root.library-source;
                 status: root.library-status; busy: root.library-busy;
                 dialog(value) => {
-                    if value == 6 && (root.library-source == 1 ? !root.library-tmdb : !root.library-kp) {
+                    if value == 6 && ((root.library-source == 1 && !root.library-tmdb)
+                            || (root.library-source == 2 && !root.library-kp)) {
                         root.library-dialog = 2;
                     } else {
                         if value == 6 { root.library-action("prepare-metadata", "", "", ""); }
@@ -529,7 +531,7 @@ export component App inherits Window {
         page <=> root.library-dialog; compare: root.library-compare;
         folders: root.library-folders; downloads: root.library-shardis;
         tmdb: root.library-tmdb; kp: root.library-kp;
-        missing: root.library-missing; source: root.library-source;
+        missing: root.library-missing; upgrades: root.library-upgrades; source: root.library-source;
         candidates: root.library-candidates; movie: root.library-current;
         busy: root.library-busy; english: root.library-en; status: root.library-status;
         request(name, a, b, c) => { root.library-action(name, a, b, c); }

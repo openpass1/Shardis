@@ -13,14 +13,23 @@ use anyhow::{Context, Result, ensure};
 use shardis::{i18n, tr_format};
 use slint::{ComponentHandle, Image, Model, ModelExt, ModelRc, Timer, TimerMode, VecModel};
 
-use super::{Card, CopyFile, Event, Movie, Provider, Request, Snapshot, text};
+use super::{
+    Card, CopyFile, Event, Movie, Provider, Rating, RatingSource, Request, Snapshot, text,
+};
 use crate::{App, LibraryCandidate, LibraryCard, LibraryFile, LibraryFolder, view};
 
-fn provider(value: &str) -> Option<Provider> {
+fn key_provider(value: &str) -> Option<Provider> {
     match value {
         "1" => Some(Provider::Tmdb),
         "2" => Some(Provider::Kinopoisk),
         _ => None,
+    }
+}
+
+fn provider(value: &str) -> Option<Provider> {
+    match value {
+        "3" => Some(Provider::Wikimedia),
+        _ => key_provider(value),
     }
 }
 
@@ -29,6 +38,31 @@ fn source(p: Provider) -> &'static str {
         Provider::Local => text("Только локально", "Local only"),
         Provider::Tmdb => "TMDB",
         Provider::Kinopoisk => text("Кинопоиск (неоф.)", "Kinopoisk (unofficial)"),
+        Provider::Wikimedia => text("Википедия", "Wikipedia"),
+    }
+}
+
+// Neither Slint nor saved metadata can supply an arbitrary URL. The only
+// variable parts are a verified article title or the numeric Wikidata ID.
+fn article(movie: &Movie, target: &str) -> Option<String> {
+    if movie.provider != Provider::Wikimedia {
+        return None;
+    }
+    match target {
+        "ru" => super::provider::article_url(&movie.wiki_ru, false),
+        "en" => super::provider::article_url(&movie.wiki_en, true),
+        "license" => Some("https://creativecommons.org/licenses/by-sa/4.0/".into()),
+        "data" => {
+            let id = movie.id.strip_prefix('Q')?;
+            if !(1..=12).contains(&id.len())
+                || id.starts_with('0')
+                || !id.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            Some(format!("https://www.wikidata.org/wiki/Q{id}"))
+        }
+        _ => None,
     }
 }
 
@@ -56,12 +90,104 @@ fn title(movie: &Movie, en: bool) -> &str {
         .map_or("", String::as_str)
 }
 
+fn description(movie: &Movie, english: bool) -> slint::SharedString {
+    let (overview, short) = if english {
+        (&movie.overview_en, movie.short_en)
+    } else {
+        (&movie.overview_ru, movie.short_ru)
+    };
+    if overview.trim().is_empty() {
+        return Default::default();
+    }
+    if short {
+        let label = text("Краткая аннотация", "Short summary");
+        format!("{label}\n{overview}").into()
+    } else {
+        overview.as_str().into()
+    }
+}
+
+fn rating_line(rating: &Rating, english: bool) -> String {
+    let name = match rating.source {
+        RatingSource::Kinopoisk if english => "Kinopoisk",
+        RatingSource::Kinopoisk => "Кинопоиск",
+        RatingSource::Imdb => "IMDb",
+        RatingSource::Tmdb => "TMDB",
+        RatingSource::Nfo => "NFO",
+    };
+    let decimal = if english { '.' } else { ',' };
+    let score = rating.tenths;
+    let value = format!("{name} {}{decimal}{}/10", score / 10, score % 10);
+    let Some(votes) = rating.votes else {
+        return value;
+    };
+    let mut count = votes.to_string();
+    let mut pos = count.len();
+    while pos > 3 {
+        pos -= 3;
+        count.insert(pos, if english { ',' } else { '\u{202f}' });
+    }
+    let unit = match (english, votes % 100, votes % 10) {
+        (true, _, _) if votes == 1 => "vote",
+        (true, _, _) => "votes",
+        (_, 11..=14, _) => "голосов",
+        (_, _, 1) => "голос",
+        (_, _, 2..=4) => "голоса",
+        _ => "голосов",
+    };
+    format!("{value} · {count} {unit}")
+}
+
 fn detail(movie: &Movie) -> String {
     let mut parts = movie.genres.clone();
     if let Some(minutes) = movie.runtime.filter(|m| *m > 0) {
         parts.push(tr_format!("{minutes} мин", "{minutes} min"));
     }
-    parts.join(" · ")
+    let mut lines = Vec::new();
+    if !parts.is_empty() {
+        lines.push(parts.join(" · "));
+    }
+    if !movie.countries.is_empty() {
+        lines.push(movie.countries.join(", "));
+    }
+    if !movie.age_rating.is_empty() {
+        lines.push(format!(
+            "{} · {}",
+            text("Возраст", "Age rating"),
+            movie.age_rating
+        ));
+    }
+    // Keep each source and its vote count together in the narrow inspector.
+    lines.extend(
+        movie
+            .ratings
+            .iter()
+            .map(|r| rating_line(r, i18n::english())),
+    );
+    lines.join("\n")
+}
+
+fn card_detail(movie: &Movie, has_poster: bool) -> String {
+    let mut info = detail(movie);
+    if !has_poster {
+        return info;
+    }
+    let key = &movie.poster_url;
+    let credit = if key.starts_with("local:") || key.starts_with("user:") {
+        text("Обложка с диска", "Local cover").to_owned()
+    } else {
+        let by = match super::provider::poster_source(key) {
+            Some(Provider::Wikimedia) => text("Викисклад", "Wikimedia Commons"),
+            Some(provider) if provider != movie.provider => source(provider),
+            _ => return info,
+        };
+        format!("{} · {by}", text("Обложка", "Cover"))
+    };
+    if !info.is_empty() {
+        info.push('\n');
+    }
+    info.push_str(&credit);
+    info
 }
 
 fn file_row(file: &CopyFile) -> LibraryFile {
@@ -144,7 +270,8 @@ impl Row {
             copies: card.files.len() as i32,
             available: card.files.iter().any(|f| f.available),
             restricted: card.private,
-            unresolved: movie.is_none(),
+            unresolved: movie.is_none_or(|m| !m.has_description()),
+            custom_poster: card.custom_poster.is_some(),
             ..Default::default()
         };
         let sort_title = fold(display);
@@ -152,13 +279,14 @@ impl Row {
         // never affects filtering or the order of the poster grid.
         let mut search = format!("{} {}", card.title, item.year);
         if let Some(m) = movie {
-            for value in [
+            let fields = [
                 &m.title_ru,
                 &m.title_en,
                 &m.original,
                 &m.overview_ru,
                 &m.overview_en,
-            ] {
+            ];
+            for value in fields.into_iter().chain(&m.genres).chain(&m.countries) {
                 search.push(' ');
                 search.push_str(value);
             }
@@ -201,16 +329,13 @@ impl Row {
             item.has_en = !m.overview_en.trim().is_empty();
             item.has_ru = !m.overview_ru.trim().is_empty();
             let english = if en { item.has_en } else { !item.has_ru };
-            item.description = if english {
-                &m.overview_en
-            } else {
-                &m.overview_ru
-            }
-            .as_str()
-            .into();
-            item.detail = detail(m).into();
+            item.description = description(m, english);
             item.source = source(m.provider).into();
+            item.wikimedia = m.provider == Provider::Wikimedia;
+            item.article_ru = article(m, "ru").is_some();
+            item.article_en = article(m, "en").is_some();
             item.poster = poster(posters.get(&m.poster_url));
+            item.detail = card_detail(m, item.poster.size().width > 0).into();
             item.can_retry_poster =
                 item.poster.size().width == 0 && self.card.can_retry_poster(provider);
         } else {
@@ -247,7 +372,12 @@ impl Lookup {
         })
     }
 
-    fn candidates(&self, en: bool, posters: &HashMap<String, PathBuf>) -> Vec<LibraryCandidate> {
+    fn candidates(
+        &self,
+        en: bool,
+        posters: &HashMap<String, PathBuf>,
+        missing_poster: Option<&Card>,
+    ) -> Vec<LibraryCandidate> {
         let mut rows = Vec::new();
         for reply in &self.replies {
             let source = reply.provider as i32;
@@ -259,18 +389,22 @@ impl Lookup {
                     for (i, m) in movies.iter().enumerate() {
                         // Keep missing translations visible during comparison.
                         // Only the normal card may fall back to another language.
-                        let description = if en { &m.overview_en } else { &m.overview_ru };
+                        let poster = poster(posters.get(&m.poster_url));
                         rows.push(LibraryCandidate {
                             id: self.candidate_id(reply.provider, i).into(),
                             source,
                             title: title(m, en).into(),
                             year: m.year.map(|y| y.to_string()).unwrap_or_default().into(),
-                            description: description.as_str().into(),
+                            description: description(m, en),
                             detail: detail(m).into(),
-                            poster: poster(posters.get(&m.poster_url)),
+                            can_use_poster: poster.size().width > 0
+                                && missing_poster.is_some_and(|card| card.can_use_poster(m)),
+                            poster,
                             selectable: true,
                             has_en: !m.overview_en.trim().is_empty(),
                             has_ru: !m.overview_ru.trim().is_empty(),
+                            article_ru: article(m, "ru").is_some(),
+                            article_en: article(m, "en").is_some(),
                         });
                     }
                     continue;
@@ -289,6 +423,7 @@ impl Lookup {
 
 #[derive(Default)]
 struct Library {
+    opened: bool,
     rows: Vec<Row>,
     selected: Option<i64>,
     posters: HashMap<String, PathBuf>,
@@ -318,9 +453,15 @@ impl Library {
 
     fn show_candidates(&self, app: &App) {
         if let Some(lookup) = &self.lookup {
-            app.set_library_candidates(view::model(
-                lookup.candidates(app.get_library_en(), &self.posters),
-            ));
+            let missing_poster = self
+                .current()
+                .filter(|_| app.get_library_current().poster.size().width == 0)
+                .map(|r| &r.card);
+            app.set_library_candidates(view::model(lookup.candidates(
+                app.get_library_en(),
+                &self.posters,
+                missing_poster,
+            )));
         } else {
             app.set_library_candidates(Default::default());
         }
@@ -331,8 +472,29 @@ impl Library {
         app.set_library_candidates(Default::default());
     }
 
+    fn eligible_cards(&self) -> impl Iterator<Item = &Card> {
+        self.rows
+            .iter()
+            .map(|r| &r.card)
+            .filter(|card| card.eligible(false, self.provider))
+    }
+
     fn update_missing(&self, app: &App) {
-        app.set_library_missing(self.rows.iter().filter(|r| r.card.eligible(false)).count() as i32);
+        let mut count = 0;
+        let mut upgrades = 0;
+        for card in self.eligible_cards() {
+            count += 1;
+            if self.provider == Provider::Tmdb
+                && card
+                    .movie
+                    .as_ref()
+                    .is_some_and(|m| m.provider == Provider::Wikimedia)
+            {
+                upgrades += 1;
+            }
+        }
+        app.set_library_missing(count);
+        app.set_library_upgrades(upgrades);
     }
 
     fn reset_requests(&mut self, app: &App) {
@@ -427,6 +589,9 @@ impl Library {
         }
         self.grid(app);
         self.show_card(app);
+        if self.lookup.is_some() {
+            self.show_candidates(app);
+        }
     }
 
     fn poster(&mut self, app: &App, url: String, path: PathBuf) {
@@ -505,7 +670,7 @@ impl Library {
             )
         };
         let services = match service {
-            "3" => vec![Provider::Tmdb, Provider::Kinopoisk],
+            "compare" => vec![Provider::Tmdb, Provider::Kinopoisk],
             _ => vec![provider(service).context(text("Выберите источник", "Select a provider"))?],
         };
         // A comparison with one configured service still has two columns.
@@ -517,6 +682,7 @@ impl Library {
             let ready = match provider {
                 Provider::Tmdb => app.get_library_tmdb(),
                 Provider::Kinopoisk => app.get_library_kp(),
+                Provider::Wikimedia => true,
                 Provider::Local => false,
             };
             if ready {
@@ -550,7 +716,7 @@ impl Library {
         })
     }
 
-    fn apply(&mut self, app: &App, id: &str) -> Result<Request> {
+    fn apply(&mut self, app: &App, id: &str, poster_only: bool) -> Result<Request> {
         let changed = text("Повторите поиск фильма", "Search for this movie again");
         let lookup = self.lookup.as_ref().context(changed)?;
         let row = self.current().context(changed)?;
@@ -558,14 +724,76 @@ impl Library {
             row.card.id == lookup.card && row.card.revision == lookup.revision,
             changed
         );
-        let movie = lookup.find(id).context(changed)?.clone();
-        let request = Request::Apply {
-            card: lookup.card,
-            revision: lookup.revision,
-            movie: Box::new(movie),
+        let movie = lookup.find(id).context(changed)?;
+        let request = if poster_only {
+            ensure!(
+                app.get_library_current().poster.size().width == 0
+                    && row.card.can_use_poster(movie)
+                    && poster(self.posters.get(&movie.poster_url)).size().width > 0,
+                changed
+            );
+            Request::UsePoster {
+                ticket: lookup.ticket,
+                card: lookup.card,
+                revision: lookup.revision,
+                movie: Box::new(movie.clone()),
+            }
+        } else {
+            Request::Apply {
+                card: lookup.card,
+                revision: lookup.revision,
+                movie: Box::new(movie.clone()),
+            }
         };
         self.clear_candidates(app);
         Ok(request)
+    }
+
+    fn article_link(&self, id: &str, target: &str, scope: &str) -> Option<String> {
+        let row = self.current()?;
+        let movie = match scope {
+            "movie" if row.item.id == id => row.card.movie.as_ref()?,
+            "candidate" => {
+                let lookup = self.lookup.as_ref()?;
+                if (lookup.card, lookup.revision) != (row.card.id, row.card.revision) {
+                    return None;
+                }
+                lookup.find(id)?
+            }
+            _ => return None,
+        };
+        article(movie, target)
+    }
+
+    fn poster_request(
+        &self,
+        app: &App,
+        action: &str,
+        id: &str,
+        choose: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<Request> {
+        let row = self.current()?;
+        let item = app.get_library_current();
+        if app.get_library_busy()
+            || row.item.id != id
+            || !item.available
+            || (item.poster.size().width != 0 && action != "reset-poster")
+        {
+            return None;
+        }
+        let (card, revision) = (row.card.id, row.card.revision);
+        let request = match action {
+            "retry-poster" if item.can_retry_poster => Request::RetryPoster { card, revision },
+            "reset-poster" if item.custom_poster => Request::ResetPoster { card, revision },
+            "choose-poster" => Request::SetPoster {
+                card,
+                revision,
+                path: choose()?,
+            },
+            _ => return None,
+        };
+        app.set_library_busy(true);
+        Some(request)
     }
 
     fn command(
@@ -578,6 +806,10 @@ impl Library {
     ) -> Result<Option<Request>> {
         let invalid = text("Выберите источник", "Select a provider");
         let request = match action {
+            "open" if !self.opened => {
+                self.opened = true;
+                Request::Opened
+            }
             "open" | "sync" => Request::Sync,
             "close" | "clear-candidates" | "cancel-metadata" => {
                 let ticket = self.lookup.as_ref().map(|lookup| lookup.ticket);
@@ -607,21 +839,26 @@ impl Library {
                 self.show_candidates(app);
                 return Ok(None);
             }
-            "retry-poster" => {
-                let Some(row) = self.current() else {
-                    return Ok(None);
-                };
-                if app.get_library_busy()
-                    || !app.get_library_current().can_retry_poster
-                    || a.parse::<i64>().ok() != Some(row.card.id)
-                {
-                    return Ok(None);
-                }
-                app.set_library_busy(true);
-                Request::RetryPoster {
-                    card: row.card.id,
-                    revision: row.card.revision,
-                }
+            "article" => {
+                let link = self
+                    .article_link(a, b, c)
+                    .context(text("Ссылка недоступна", "Link unavailable"))?;
+                arboard::Clipboard::new()
+                    .and_then(|mut clipboard| clipboard.set_text(link))
+                    .context(text(
+                        "Не удалось скопировать ссылку",
+                        "Could not copy the link",
+                    ))?;
+                app.set_library_status(text("Ссылка скопирована", "Link copied").into());
+                return Ok(None);
+            }
+            "retry-poster" | "choose-poster" | "reset-poster" => {
+                return Ok(self.poster_request(app, action, a, || {
+                    rfd::FileDialog::new()
+                        .set_title(text("Выбрать обложку", "Choose cover"))
+                        .add_filter("JPEG, PNG, WebP", &["jpg", "jpeg", "png", "webp"])
+                        .pick_file()
+                }));
             }
             "reveal" => {
                 let path = std::path::Path::new(a);
@@ -659,21 +896,18 @@ impl Library {
             }
             "save-key" => {
                 self.reset_requests(app);
-                Request::SaveKey(provider(a).context(invalid)?, b.trim().into())
+                Request::SaveKey(key_provider(a).context(invalid)?, b.trim().into())
             }
-            "check-key" => Request::CheckKey(provider(a).context(invalid)?, b.trim().into()),
+            "check-key" => Request::CheckKey(key_provider(a).context(invalid)?, b.trim().into()),
             "remove-key" => {
                 self.reset_requests(app);
-                Request::RemoveKey(provider(a).context(invalid)?)
+                Request::RemoveKey(key_provider(a).context(invalid)?)
             }
             "prepare-metadata" => {
                 // Freeze the exact recipients shown in the confirmation dialog.
                 // A background scan may discover other files before the click.
                 let targets: Vec<_> = self
-                    .rows
-                    .iter()
-                    .map(|r| &r.card)
-                    .filter(|card| card.eligible(false))
+                    .eligible_cards()
                     .map(|card| (card.id, card.revision))
                     .collect();
                 app.set_library_missing(targets.len() as i32);
@@ -707,7 +941,7 @@ impl Library {
                 }
             }
             "lookup" => self.search(app, a, b, c)?,
-            "apply" => self.apply(app, a)?,
+            "apply" | "apply-poster" => self.apply(app, a, action == "apply-poster")?,
             "clear" => {
                 self.reset_requests(app);
                 self.posters.clear();
@@ -762,4 +996,4 @@ pub(super) fn bind(app: &App, tx: Sender<Request>, rx: Receiver<Event>) -> Timer
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

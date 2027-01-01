@@ -2,6 +2,8 @@ use std::{fs, sync::mpsc};
 
 use super::*;
 use crate::library::Card;
+mod basic;
+mod preview;
 
 fn setup(profile: &Path) -> Result<(Worker, mpsc::Receiver<Event>)> {
     let (input, requests) = mpsc::channel();

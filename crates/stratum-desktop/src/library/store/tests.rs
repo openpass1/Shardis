@@ -58,6 +58,279 @@ fn extended_drive_and_unc_spellings_match_the_same_queue_entry() {
 }
 
 #[test]
+fn only_the_first_library_visit_enables_import_in_a_new_catalog() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let folder = home.path().join("Downloads");
+    let first = ready(&video(&folder, "Fight.Club.1999.1080p.mkv")?);
+    let mut second = ready(&video(&folder, "Fight.Club.1999.2160p.mp4")?);
+    second.private = true;
+    let mut partial = ready(&video(&folder, "Dune.1984.mkv")?);
+    partial.ready = false;
+    let mut original = ready(&video(&folder, "Arrival.2016.mkv")?);
+    original.original = true;
+    let queue = [first.clone(), first, second, partial, original];
+    let mut store = Store::open(home.path())?;
+    store.sync(&queue)?;
+    let fresh = store.snapshot()?;
+    assert!(!fresh.downloads && fresh.cards.is_empty());
+    assert_eq!(fresh.provider, Provider::Wikimedia);
+    drop(store);
+
+    let mut store = Store::open(home.path())?;
+    store.sync(&queue)?;
+    assert_eq!(store.snapshot()?, fresh);
+    assert!(store.opened()?);
+    store.sync(&queue)?;
+    let imported = store.snapshot()?;
+    assert!(imported.downloads);
+    assert_eq!(imported.cards.len(), 1);
+    let card = &imported.cards[0];
+    assert!(card.private && card.movie.is_none());
+    assert_eq!(card.files.len(), 2);
+    let writes = store.db.total_changes();
+    assert!(!store.opened()?);
+    assert_eq!(store.db.total_changes(), writes);
+    drop(store);
+
+    let mut store = Store::open(home.path())?;
+    assert!(!store.opened()?);
+    store.sync(&queue)?;
+    assert_eq!(store.snapshot()?, imported);
+    Ok(())
+}
+
+#[test]
+fn explicit_import_and_source_preferences_survive_visits_and_restarts() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    store.source(Provider::Local)?;
+    assert!(store.opened()?);
+    assert_eq!(store.snapshot()?.provider, Provider::Local);
+    store.downloads(false)?;
+    drop(store);
+    let mut store = Store::open(home.path())?;
+    assert!(!store.opened()?);
+    assert!(!store.snapshot()?.downloads);
+    assert_eq!(store.snapshot()?.provider, Provider::Local);
+
+    for enabled in [false, true] {
+        let fresh = tempfile::tempdir()?;
+        let mut store = Store::open(fresh.path())?;
+        store.downloads(enabled)?;
+        drop(store);
+        let mut store = Store::open(fresh.path())?;
+        assert!(!store.opened()?);
+        assert_eq!(store.snapshot()?.downloads, enabled);
+    }
+    Ok(())
+}
+
+#[test]
+fn clearing_before_first_visit_does_not_repopulate_the_catalog() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    store.clear()?;
+    drop(store);
+    let mut store = Store::open(home.path())?;
+    assert!(!store.opened()?);
+    store.sync(&[ready(&video(home.path(), "Arrival.2016.mkv")?)])?;
+    let data = store.snapshot()?;
+    assert!(!data.downloads && data.cards.is_empty());
+    assert_eq!(data.provider, Provider::Local);
+    Ok(())
+}
+
+#[test]
+fn version_one_migration_keeps_the_provider_import_choice_and_pinned_movies() -> Result<()> {
+    for (provider, downloads) in [
+        (Provider::Local, false),
+        (Provider::Tmdb, true),
+        (Provider::Kinopoisk, false),
+    ] {
+        let home = tempfile::tempdir()?;
+        let path = video(home.path(), "Fight.Club.1999.mkv")?;
+        let mut store = Store::open(home.path())?;
+        store.add_folder(home.path(), false)?;
+        store.downloads(downloads)?;
+        store.source(provider)?;
+        store.sync(&[ready(&path)])?;
+        let card = &store.snapshot()?.cards[0];
+        assert!(store.apply(card.id, card.revision, &movie(), true)?);
+        let before = store.snapshot()?;
+        // A v1 movie had no wiki links or separate Kinopoisk cross-reference.
+        let mut details = serde_json::to_value(movie())?;
+        for field in ["kp_id", "wiki_ru", "wiki_en"] {
+            details.as_object_mut().unwrap().remove(field);
+        }
+        store
+            .db
+            .execute("UPDATE movies SET details=?1", [details.to_string()])?;
+        store.db.execute_batch(
+            "ALTER TABLE settings DROP COLUMN import_on_open;
+             ALTER TABLE movies DROP COLUMN custom_poster;
+             PRAGMA user_version=1;",
+        )?;
+        drop(store);
+        for _ in 0..2 {
+            let mut store = Store::open(home.path())?;
+            let version: i64 = store
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(version, 2);
+            assert!(!store.opened()?);
+            store.sync(&[ready(&path)])?;
+            assert_eq!(store.snapshot()?, before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_poster_requires_an_existing_copy_current_revision_and_valid_cache_key() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = video(home.path(), "Fight.Club.1999.mkv")?;
+    let mut store = Store::open(home.path())?;
+    store.add_folder(home.path(), false)?;
+    store.sync(&[])?;
+    let initial = &store.snapshot()?.cards[0];
+    let key = format!("user:{}", "a1".repeat(32));
+    for rejected in [
+        path.to_string_lossy().into_owned(),
+        key.to_uppercase(),
+        format!("user:{}", "C".repeat(64)),
+        format!("user:{}", "x".repeat(64)),
+        format!("user:{}", "a".repeat(63)),
+        format!("{key}0"),
+        format!("user:../{}", "1".repeat(61)),
+        "https://image.tmdb.org.example/t/p/w342/abc.jpg".into(),
+        "https://image.tmdb.org/t/p/w342/abc.jpg?key=private".into(),
+    ] {
+        assert!(!store.set_poster(initial.id, initial.revision, &rejected)?);
+    }
+    assert!(!store.set_poster(initial.id, initial.revision + 1, &key)?);
+    assert!(store.set_poster(initial.id, initial.revision, &key)?);
+    assert!(!store.apply(initial.id, initial.revision, &movie(), true)?);
+    let customized = &store.snapshot()?.cards[0];
+    assert_eq!(customized.revision, initial.revision + 1);
+    assert_eq!(customized.custom_poster.as_ref(), Some(&key));
+    assert!(store.apply(customized.id, customized.revision, &movie(), true)?);
+    drop(store);
+
+    let mut store = Store::open(home.path())?;
+    store.sync(&[])?;
+    let persisted = &store.snapshot()?.cards[0];
+    assert_eq!(persisted.custom_poster.as_ref(), Some(&key));
+    assert_eq!(persisted.movie, Some(movie()));
+    fs::remove_file(path)?;
+    assert!(!store.set_poster(persisted.id, persisted.revision, &key)?);
+    // A corrupted or externally edited database must never supply a path.
+    store
+        .db
+        .execute("UPDATE movies SET custom_poster='../x'", [])?;
+    assert!(store.snapshot()?.cards[0].custom_poster.is_none());
+    store.clear()?;
+    assert!(store.snapshot()?.cards.is_empty());
+    Ok(())
+}
+
+#[test]
+fn poster_from_another_provider_does_not_replace_the_movie_or_its_source() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = video(home.path(), "Fight.Club.1999.mkv")?;
+    let mut store = Store::open(home.path())?;
+    assert!(store.opened()?);
+    store.sync(&[ready(&path)])?;
+    let initial = &store.snapshot()?.cards[0];
+    let wiki = Movie {
+        provider: Provider::Wikimedia,
+        id: "Q190050".into(),
+        overview_en: "Saved description".into(),
+        ..movie()
+    };
+    assert!(store.apply(initial.id, initial.revision, &wiki, false)?);
+    let card = &store.snapshot()?.cards[0];
+    let source = "https://image.tmdb.org/t/p/w342/abc123.jpg";
+    assert!(store.set_poster(card.id, card.revision, source)?);
+    drop(store);
+
+    let store = Store::open(home.path())?;
+    let data = store.snapshot()?;
+    let card = &data.cards[0];
+    assert_eq!(data.provider, Provider::Wikimedia);
+    assert_eq!(card.movie.as_ref(), Some(&wiki));
+    assert_eq!(card.custom_poster.as_deref(), Some(source));
+    assert!(!card.manual);
+    Ok(())
+}
+
+#[test]
+fn refreshing_details_keeps_a_missing_poster_only_for_the_same_film() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = video(home.path(), "Fight.Club.1999.mkv")?;
+    let mut store = Store::open(home.path())?;
+    store.opened()?;
+    store.sync(&[ready(&path)])?;
+    let initial = &store.snapshot()?.cards[0];
+    let mut film = movie();
+    let url = "https://image.tmdb.org/t/p/w342/abc123.jpg";
+    film.poster_url = url.into();
+    assert!(store.apply(initial.id, initial.revision, &film, true)?);
+    film.poster_url.clear();
+    film.overview_ru = "Обновление".into();
+    let saved = &store.snapshot()?.cards[0];
+    assert!(store.apply(saved.id, saved.revision, &film, true)?);
+    let refreshed = &store.snapshot()?.cards[0];
+    let details = refreshed.movie.as_ref().unwrap();
+    assert_eq!(details.poster_url, url);
+    assert_eq!(details.overview_ru, "Обновление");
+    film.id = "551".into();
+    assert!(store.apply(refreshed.id, refreshed.revision, &film, true)?);
+    assert_eq!(store.snapshot()?.cards[0].movie.as_ref(), Some(&film));
+    Ok(())
+}
+
+#[test]
+fn merging_cards_preserves_the_surviving_poster_or_inherits_the_other_one() -> Result<()> {
+    let first = format!("user:{}", "a".repeat(64));
+    let second = format!("user:{}", "b".repeat(64));
+    for (manual, both) in [(true, false), (true, true), (false, false), (false, true)] {
+        let home = tempfile::tempdir()?;
+        video(home.path(), "Fight.Club.1999.mkv")?;
+        video(home.path(), "Бойцовский.клуб.1999.avi")?;
+        let mut store = Store::open(home.path())?;
+        store.add_folder(home.path(), false)?;
+        store.sync(&[])?;
+        store.source(Provider::Tmdb)?;
+        let data = store.snapshot()?;
+        assert_eq!(data.cards.len(), 2);
+        // Applying the same TMDB ID twice keeps the second card for explicit
+        // selections and the original destination for automatic matches.
+        let keep = &data.cards[usize::from(manual)];
+        let other = &data.cards[usize::from(!manual)];
+        if both {
+            assert!(store.set_poster(keep.id, keep.revision, &first)?);
+        } else if manual {
+            // An unrecognized old key is not a usable poster.
+            store.db.execute(
+                "UPDATE movies SET custom_poster='bad' WHERE id=?1",
+                [keep.id],
+            )?;
+        }
+        assert!(store.set_poster(other.id, other.revision, &second)?);
+        for card in store.snapshot()?.cards {
+            assert!(store.apply(card.id, card.revision, &movie(), manual)?);
+        }
+        let merged = store.snapshot()?;
+        assert_eq!(merged.cards.len(), 1);
+        assert_eq!(merged.cards[0].id, keep.id);
+        assert_eq!(merged.cards[0].files.len(), 2);
+        let expected = if both { &first } else { &second };
+        assert_eq!(merged.cards[0].custom_poster.as_ref(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn del_keeps_only_the_download_across_restart_until_file_deletion() -> Result<()> {
     let home = tempfile::tempdir()?;
     let folder = home.path().join("Downloads");
@@ -67,7 +340,13 @@ fn del_keeps_only_the_download_across_restart_until_file_deletion() -> Result<()
     let mut file = ready(&path);
     file.private = true;
     store.sync(std::slice::from_ref(&file))?;
-    assert_eq!(store.snapshot()?, Snapshot::default());
+    assert_eq!(
+        store.snapshot()?,
+        Snapshot {
+            provider: Provider::Wikimedia,
+            ..Snapshot::default()
+        }
+    );
     store.downloads(true)?;
     store.sync(&[file])?;
     let saved = store.snapshot()?;
@@ -428,7 +707,13 @@ fn source_changes_manual_selection_replacement_and_clear_reject_late_results() -
     assert_ne!(new.id, pinned.id);
     assert!(new.movie.is_none());
     store.clear()?;
-    assert_eq!(store.snapshot()?, Snapshot::default());
+    assert_eq!(
+        store.snapshot()?,
+        Snapshot {
+            provider: Provider::Local,
+            ..Snapshot::default()
+        }
+    );
     assert!(path.is_file());
     store.downloads(true)?;
     store.sync(&[replacement])?;

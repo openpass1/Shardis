@@ -4,6 +4,7 @@ mod artwork;
 mod data;
 #[cfg(test)]
 mod tests;
+mod wikimedia;
 
 use std::{path::Path, time::Duration};
 
@@ -19,6 +20,13 @@ use tokio::{
 
 use super::{Movie, Provider, keys, scan};
 pub(super) use artwork::{allowed_poster, restore_poster};
+pub(super) use wikimedia::article_url;
+
+pub(super) fn poster_source(url: &str) -> Option<Provider> {
+    [Provider::Tmdb, Provider::Kinopoisk, Provider::Wikimedia]
+        .into_iter()
+        .find(|&p| allowed_poster(p, url))
+}
 
 const TMDB: &str = "https://api.themoviedb.org/3";
 const KP: &str = "https://kinopoiskapiunofficial.tech/api/v2.2";
@@ -31,6 +39,7 @@ const POSTER_LIMIT: usize = 2 * 1024 * 1024;
 pub(super) struct Client {
     http: reqwest::Client,
     next_kp: Mutex<Instant>,
+    next_wiki: Mutex<Instant>,
 }
 
 fn message(ru: &str, en: &str) -> String {
@@ -109,7 +118,7 @@ fn api_url(provider: Provider, operation: Operation<'_>) -> Result<Url, String> 
     let root = match provider {
         Provider::Tmdb => TMDB,
         Provider::Kinopoisk => KP,
-        Provider::Local => return Err(unavailable()),
+        Provider::Local | Provider::Wikimedia => return Err(unavailable()),
     };
     let tmdb = provider == Provider::Tmdb;
     let path = match operation {
@@ -199,7 +208,11 @@ async fn read_body(
 impl Client {
     pub(super) fn new() -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
-            .user_agent(concat!("Shardis/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!(
+                "Shardis/",
+                env!("CARGO_PKG_VERSION"),
+                " (+https://github.com/openpass1/Shardis)"
+            ))
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -210,6 +223,7 @@ impl Client {
         Ok(Self {
             http,
             next_kp: Mutex::new(Instant::now()),
+            next_wiki: Mutex::new(Instant::now()),
         })
     }
 
@@ -235,7 +249,7 @@ impl Client {
                 HeaderName::from_static("x-api-key"),
                 HeaderValue::from_str(key),
             ),
-            Provider::Local => return Err(unavailable()),
+            Provider::Local | Provider::Wikimedia => return Err(unavailable()),
         };
         let mut value = value.map_err(|_| invalid_key())?;
         value.set_sensitive(true);
@@ -278,6 +292,9 @@ impl Client {
         title: &str,
         year: Option<i32>,
     ) -> Result<Vec<Movie>, String> {
+        if provider == Provider::Wikimedia {
+            return wikimedia::search(self, title, year).await;
+        }
         // Bound the entire sequence, including waits for the provider's limit.
         timeout(Duration::from_secs(20), async {
             let page = self
@@ -311,7 +328,12 @@ impl Client {
             }),
         )
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| {
+            message(
+                "Истекло время загрузки постера",
+                "Poster download timed out",
+            )
+        })?
     }
 }
 

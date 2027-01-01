@@ -1,17 +1,56 @@
 import { LineEdit } from "std-widgets.slint";
-import { Colors, Glyph, Label, ModeTab } from "controls.slint";
+import { Colors, Glyph, Hint, Label, ModeTab } from "controls.slint";
 
 export struct LibraryCard {
     id: string, title: string, original: string, year: string, detail: string,
     description: string, source: string, poster: image, copies: int, available: bool,
     unresolved: bool, has-en: bool, has-ru: bool, query: string, restricted: bool,
-    can-retry-poster: bool,
+    can-retry-poster: bool, custom-poster: bool, wikimedia: bool, article-ru: bool, article-en: bool,
 }
 export struct LibraryFolder { id: string, path: string, count: int, available: bool, recursive: bool }
 export struct LibraryFile { path: string, name: string, folder: string, detail: string, available: bool }
 export struct LibraryCandidate {
     id: string, source: int, title: string, year: string, description: string, detail: string,
-    poster: image, selectable: bool, has-en: bool, has-ru: bool,
+    poster: image, selectable: bool, has-en: bool, has-ru: bool, article-ru: bool, article-en: bool,
+    can-use-poster: bool,
+}
+
+// Keep article attribution alongside the text, including uncommitted results.
+export component WikipediaCredit inherits VerticalLayout {
+    in property <bool> ru;
+    in property <bool> en;
+    in property <bool> excerpt;
+    in property <bool> enabled: true;
+    callback copy-link(string);
+    spacing: 3px;
+    if root.excerpt: Hint {
+        text: @tr("Article introduction · CC BY-SA 4.0");
+        wrap: word-wrap; min-width: 0px;
+    }
+    HorizontalLayout {
+        alignment: start; spacing: 3px; height: 28px;
+        Hint { text: @tr("Copy link"); }
+        if root.ru: ModeTab {
+            label: "RU"; width: 35px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy Russian Wikipedia article link");
+            clicked => { root.copy-link("ru"); }
+        }
+        if root.en: ModeTab {
+            label: "EN"; width: 35px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy English Wikipedia article link");
+            clicked => { root.copy-link("en"); }
+        }
+        if root.ru || root.en: ModeTab {
+            label: @tr("License"); width: 83px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy CC BY-SA 4.0 license link");
+            clicked => { root.copy-link("license"); }
+        }
+        if !root.ru && !root.en: ModeTab {
+            label: "Wikidata · CC0"; width: 124px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy Wikidata item link");
+            clicked => { root.copy-link("data"); }
+        }
+    }
 }
 
 export component LibraryEdit inherits LineEdit {

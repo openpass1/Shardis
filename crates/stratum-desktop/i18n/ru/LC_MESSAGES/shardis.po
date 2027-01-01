@@ -879,14 +879,17 @@ msgstr "   ·   Включая подпапки"
 msgid "  ·  Files "
 msgstr "  ·  Файлов "
 
-msgid "A key is required for each service you want to use."
-msgstr "Для каждого сервиса нужен отдельный ключ."
+msgid "TMDB and Kinopoisk use separate API keys."
+msgstr "Для TMDB и Кинопоиска нужны отдельные ключи API."
+
+msgid "This source requires a key. Wikipedia works without one."
+msgstr "Для этого источника нужен ключ. Википедия работает без ключа."
 
 msgid "API key"
 msgstr "Ключ API"
 
-msgid "Add a video folder with its subfolders or include completed Shardis downloads."
-msgstr "Подключите папку с видео и её подпапки или добавьте готовые загрузки Shardis."
+msgid "Add a video folder with its subfolders or enable completed downloads in Folders."
+msgstr "Добавьте папку с видео и её подпапки или включите готовые загрузки в разделе «Папки»."
 
 msgid "Add a video folder without creating a torrent."
 msgstr "Подключите папку с видео без создания торрента."
@@ -1002,8 +1005,8 @@ msgstr "После удаления торрента из очереди фил�
 msgid "Key saved"
 msgstr "Ключ сохранён"
 
-msgid "Keys are stored in Windows Credential Manager. Each provider needs its own key."
-msgstr "Ключи хранятся в диспетчере учётных данных Windows. Для каждого сервиса нужен свой ключ."
+msgid "Windows Credential Manager stores separate keys for TMDB and Kinopoisk."
+msgstr "Диспетчер учётных данных Windows хранит ключи TMDB и Кинопоиска отдельно."
 
 msgid "Local only"
 msgstr "Только локально"
@@ -1059,8 +1062,14 @@ msgstr "Вставьте токен доступа или ключ API"
 msgid "Private torrent"
 msgstr "Приватная раздача"
 
-msgid "Private torrents, movies without a year and movies with saved details are skipped. File paths stay on your computer."
-msgstr "Приватные раздачи, фильмы без года выпуска и уже найденные фильмы пропускаются. Пути к файлам останутся на компьютере."
+msgid "Movies with online descriptions, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer."
+msgstr "Пропускаем фильмы с описаниями из сети, карточки с ручным выбором, приватные раздачи и фильмы без года выпуска. Пути к файлам останутся на компьютере."
+
+msgid "Send cleaned movie titles to Wikidata? Shardis checks years locally. This covers the entire library, including movies hidden by filters."
+msgstr "Отправить очищенные названия фильмов в Викиданные? Shardis проверит годы выпуска на компьютере. Поиск охватит всю медиатеку, включая фильмы, скрытые фильтрами."
+
+msgid "Movies with local NFO descriptions are eligible. NFO files stay on your computer."
+msgstr "Фильмы с описанием из NFO тоже могут попасть в поиск. Сами файлы NFO не отправляются."
 
 msgid "Recently added"
 msgstr "Сначала новые"
@@ -1142,6 +1151,90 @@ msgstr "Год неизвестен"
 
 msgid "Your files stay on this computer"
 msgstr "Файлы остаются на вашем компьютере"
+
+msgid "Article introduction · CC BY-SA 4.0"
+msgstr "Введение из статьи · CC BY-SA 4.0"
+
+msgid "Automatic Wikipedia matches included"
+msgstr "Из них найдено автоматически в Википедии"
+
+msgid "TMDB results may replace these entries."
+msgstr "Данные TMDB могут заменить содержимое этих карточек."
+
+msgid "Choose an image from this computer"
+msgstr "Выбрать изображение на компьютере"
+
+msgid "Choose poster…"
+msgstr "Выбрать обложку…"
+
+msgid "Reset cover selection"
+msgstr "Сбросить выбор обложки"
+
+msgid "Completed Shardis downloads appear here automatically. You can also add a folder and its subfolders."
+msgstr "Готовые загрузки Shardis появятся здесь автоматически. Можно добавить папку с видео и её подпапки."
+
+msgid "Copy CC BY-SA 4.0 license link"
+msgstr "Скопировать ссылку на лицензию CC BY-SA 4.0"
+
+msgid "Copy English Wikipedia article link"
+msgstr "Скопировать ссылку на статью в английской Википедии"
+
+msgid "Copy Russian Wikipedia article link"
+msgstr "Скопировать ссылку на статью в русской Википедии"
+
+msgid "Copy Wikidata item link"
+msgstr "Скопировать ссылку на элемент Викиданных"
+
+msgid "Copy link"
+msgstr "Скопировать"
+
+msgid "Find a plot summary on TMDB"
+msgstr "Найти сюжет в TMDB"
+
+msgid "For descriptions without an account or API key, choose Wikipedia."
+msgstr "Чтобы получать описания без регистрации и ключа API, выберите «Википедия»."
+
+msgid "Keep the saved description and use this poster"
+msgstr "Оставить сохранённое описание и использовать эту обложку"
+
+msgid "Kinopoisk (unoff.)"
+msgstr "Кинопоиск (неоф.)"
+
+msgid "License"
+msgstr "Лицензия"
+
+msgid "Poster only"
+msgstr "Только обложка"
+
+msgid "Other online matches, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer."
+msgstr "Пропускаем остальные найденные в сети фильмы, карточки с ручным выбором, приватные раздачи и фильмы без года выпуска. Пути к файлам останутся на компьютере."
+
+msgid "Search Wikidata and Wikipedia for this title and year? File paths and torrent details stay on your computer."
+msgstr "Найти фильм по этому названию и году в Викиданных и Википедии? Пути к файлам и сведения о торренте останутся на компьютере."
+
+msgid "Searches start only after you confirm. For a plot summary, try TMDB from the movie details."
+msgstr "Поиск начнётся только после подтверждения. Чтобы найти описание сюжета, выберите TMDB в карточке фильма."
+
+msgid "Shardis uses Wikidata and Wikipedia to find article introductions in Russian and English, plus an image when available."
+msgstr "Shardis ищет в Викиданных и Википедии введение из статьи на русском и английском языках и загружает изображение, если оно есть."
+
+msgid "To find a poster online and keep this description, use Identify."
+msgstr "Чтобы найти обложку в сети и сохранить это описание, нажмите «Уточнить»."
+
+msgid "Use Wikipedia"
+msgstr "Выбрать Википедию"
+
+msgid "Wikipedia"
+msgstr "Википедия"
+
+msgid "Wikipedia and Wikidata"
+msgstr "Википедия и Викиданные"
+
+msgid "Wikipedia · no account or API key needed"
+msgstr "Википедия · без регистрации и ключа API"
+
+msgid "Wikipedia · no key"
+msgstr "Википедия · без ключа"
 
 msgid "Copied"
 msgstr "Скопировано"

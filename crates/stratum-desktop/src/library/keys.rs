@@ -39,7 +39,7 @@ impl Keys {
 
     fn target(&self, provider: Provider) -> Option<String> {
         let name = match provider {
-            Provider::Local => return None,
+            Provider::Local | Provider::Wikimedia => return None,
             Provider::Tmdb => "tmdb",
             Provider::Kinopoisk => "kinopoisk",
         };

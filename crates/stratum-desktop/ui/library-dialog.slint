@@ -1,22 +1,26 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Colors, Label, Hint, Action, ModeTab, Rule, Panel, Toggle, VRule } from "controls.slint";
-import { LibraryCard, LibraryFolder, LibraryCandidate, LibraryEdit, LanguageSwitch, Poster } from "library-common.slint";
+import { LibraryCard, LibraryFolder, LibraryCandidate, LibraryEdit, LanguageSwitch, Poster, WikipediaCredit } from "library-common.slint";
 
 component SourceTabs inherits HorizontalLayout {
     in-out property <int> value;
     in property <bool> local;
     spacing: 5px; height: 36px;
     if root.local: ModeTab {
-        horizontal-stretch: 1; selected: root.value == 0;
+        width: 130px; selected: root.value == 0;
         label: @tr("Local only"); clicked => { root.value = 0; }
+    }
+    ModeTab {
+        width: 181px; selected: root.value == 3;
+        label: @tr("Wikipedia · no key"); clicked => { root.value = 3; }
     }
     ModeTab {
         horizontal-stretch: 1; selected: root.value == 1;
         label: "TMDB"; clicked => { root.value = 1; }
     }
     ModeTab {
-        width: 215px; selected: root.value == 2;
-        label: "Kinopoisk API Unofficial"; clicked => { root.value = 2; }
+        width: root.local ? 143px : 212px; selected: root.value == 2;
+        label: root.local ? @tr("Kinopoisk (unoff.)") : "Kinopoisk API Unofficial"; clicked => { root.value = 2; }
     }
 }
 
@@ -102,8 +106,27 @@ component SourceSettings inherits VerticalLayout {
             text: @tr("Browse your videos and search saved descriptions without contacting a provider.");
             wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
         }
+        Hint {
+            text: @tr("For descriptions without an account or API key, choose Wikipedia.");
+            color: Colors.ink; wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
     }
-    if root.choice != 0: VerticalLayout {
+    if root.choice == 3: VerticalLayout {
+        alignment: center; spacing: 10px;
+        Label {
+            text: @tr("Wikipedia · no account or API key needed");
+            font-weight: 650; horizontal-alignment: center;
+        }
+        Hint {
+            text: @tr("Shardis uses Wikidata and Wikipedia to find article introductions in Russian and English, plus an image when available.");
+            wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
+        Hint {
+            text: @tr("Searches start only after you confirm. For a plot summary, try TMDB from the movie details.");
+            wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
+    }
+    if root.choice == 1 || root.choice == 2: VerticalLayout {
         spacing: 8px; alignment: start;
         HorizontalLayout {
             height: 22px;
@@ -139,7 +162,7 @@ component SourceSettings inherits VerticalLayout {
             }
         }
         Hint {
-            text: @tr("Keys are stored in Windows Credential Manager. Each provider needs its own key.");
+            text: @tr("Windows Credential Manager stores separate keys for TMDB and Kinopoisk.");
             wrap: word-wrap; min-width: 0px;
         }
         if root.choice == 1: Hint {
@@ -195,7 +218,9 @@ component SearchForm inherits VerticalLayout {
     }
     Rule {}
     Label {
-        text: @tr("Only the title and year shown above and the movie type will be sent. File paths and torrent details stay on your computer.");
+        text: !root.compare && root.choice == 3
+            ? @tr("Search Wikidata and Wikipedia for this title and year? File paths and torrent details stay on your computer.")
+            : @tr("Only the title and year shown above and the movie type will be sent. File paths and torrent details stay on your computer.");
         min-width: 0px; wrap: word-wrap;
     }
     if root.movie.restricted: Label {
@@ -210,9 +235,13 @@ component SearchColumn inherits VerticalLayout {
     in property <[LibraryCandidate]> candidates;
     in property <int> provider;
     in property <bool> english;
-    callback apply(string);
+    callback apply(string, bool);
+    callback article(string, string);
     spacing: 7px;
-    Label { text: root.provider == 1 ? "TMDB" : "Kinopoisk API Unofficial"; font-weight: 650; color: Colors.ink; }
+    Label {
+        text: root.provider == 3 ? @tr("Wikipedia") : root.provider == 1 ? "TMDB" : "Kinopoisk API Unofficial";
+        font-weight: 650; color: Colors.ink;
+    }
     list := ScrollView {
         horizontal-scrollbar-policy: always-off;
         content-width: self.visible-width;
@@ -240,16 +269,29 @@ component SearchColumn inherits VerticalLayout {
                             if item.detail != "": Hint { text: item.detail; min-width: 0px; wrap: word-wrap; }
                         }
                     }
-                    if item.selectable: ModeTab {
-                        label: root.provider == 1 ? @tr("Use TMDB") : @tr("Use Kinopoisk");
-                        selected: true; horizontal-stretch: 1;
-                        clicked => { root.apply(item.id); }
+                    if item.selectable: HorizontalLayout {
+                        spacing: 6px; height: 35px;
+                        ModeTab {
+                            label: root.provider == 3 ? @tr("Use Wikipedia") : root.provider == 1 ? @tr("Use TMDB") : @tr("Use Kinopoisk");
+                            selected: true; horizontal-stretch: 1;
+                            clicked => { root.apply(item.id, false); }
+                        }
+                        if item.can-use-poster && item.poster.width > 0: ModeTab {
+                            width: 137px; label: @tr("Poster only");
+                            accessible-description: @tr("Keep the saved description and use this poster");
+                            clicked => { root.apply(item.id, true); }
+                        }
                     }
                     if item.selectable: Label {
                         text: item.description != "" ? item.description : root.english
                             ? @tr("No English description") : @tr("No Russian description");
                         color: item.description == "" ? Colors.muted : Colors.text;
                         min-width: 0px; wrap: word-wrap;
+                    }
+                    if item.selectable && root.provider == 3: WikipediaCredit {
+                        ru: item.article-ru; en: item.article-en;
+                        excerpt: item.description != "";
+                        copy-link(kind) => { root.article(item.id, kind); }
                     }
                     Rule {}
                 }
@@ -262,6 +304,7 @@ export component LibraryDialog inherits Rectangle {
     in-out property <int> page;
     in property <int> source;
     in property <int> missing;
+    in property <int> upgrades;
     in property <bool> tmdb;
     in property <bool> kp;
     in property <bool> english;
@@ -276,20 +319,32 @@ export component LibraryDialog inherits Rectangle {
     callback cancel();
     private property <LibraryFolder> removing;
     private property <int> provider: source;
-    private property <int> lookup-source: source == 2 ? 2 : 1;
+    // Local mode remains local. Preselect a keyless option for explicit searches.
+    private property <int> lookup-source: source == 0 ? 3 : source;
+    private property <bool> pair: compare;
     private property <string> name: movie.query;
     private property <string> year: movie.year;
-    private property <bool> configured: provider == 0 || (provider == 1 ? tmdb : kp);
-    private property <bool> ready: compare ? tmdb || kp : lookup-source == 1 ? tmdb : kp;
-    private property <bool> missing-key: !ready || (compare && (!tmdb || !kp));
+    private property <bool> configured: provider == 0 || provider == 3 || (provider == 1 ? tmdb : kp);
+    private property <bool> ready: pair ? tmdb || kp : lookup-source == 3 || (lookup-source == 1 ? tmdb : kp);
+    private property <bool> missing-key: !ready || (pair && (!tmdb || !kp));
     private property <bool> settings: page == 1 || page == 2;
     private property <bool> return-to-search;
+
+    // Reuse the normal review / confirmation flow for an existing Wikipedia card.
+    init => {
+        if root.page == 8 {
+            root.lookup-source = 1;
+            root.pair = false;
+            root.page = 3;
+        }
+    }
 
     background: (Colors.dark ? #000000 : Colors.text).transparentize(0.65);
     TouchArea { clicked => { root.cancel(); } }
     Panel {
         width: root.page == 4 ? 726px : 596px;
-        height: root.page >= 5 ? 338px
+        height: root.page == 6 ? (root.upgrades > 0 ? 418px : 372px)
+            : root.page >= 5 ? 338px
             : root.page == 3 ? 396px + (root.movie.restricted ? 47px : 0px) + (root.missing-key ? 47px : 0px)
             : 520px;
         TouchArea {}
@@ -300,7 +355,7 @@ export component LibraryDialog inherits Rectangle {
                 Label {
                     text: root.settings ? @tr("Media library") : root.page == 5 ? @tr("Disconnect folder?")
                         : root.page == 6 ? @tr("Get descriptions?") : root.page == 7 ? @tr("Clear the library?")
-                        : root.compare ? @tr("Compare sources") : @tr("Identify movie");
+                        : root.pair ? @tr("Compare sources") : @tr("Identify movie");
                     font-size: 20px; font-weight: 650; horizontal-stretch: 1;
                 }
                 if root.page == 4: LanguageSwitch {
@@ -329,18 +384,19 @@ export component LibraryDialog inherits Rectangle {
                 request(action, a, b, c) => { root.request(action, a, b, c); }
             }
             if root.page == 3: SearchForm {
-                movie: root.movie; compare: root.compare; choice <=> root.lookup-source;
+                movie: root.movie; compare: root.pair; choice <=> root.lookup-source;
                 name <=> root.name; year <=> root.year;
             }
             if root.page == 4: HorizontalLayout {
-                vertical-stretch: 1; spacing: root.compare ? 14px : 0px;
-                for service in [1, 2]: Rectangle {
-                    width: root.compare ? (parent.width - 14px) / 2 : root.lookup-source == service ? parent.width : 0px;
+                vertical-stretch: 1; spacing: root.pair ? 14px : 0px;
+                for column[i] in (root.pair ? 2 : 1): Rectangle {
+                    width: root.pair ? (parent.width - 14px) / 2 : parent.width;
                     clip: true;
-                    if root.compare || root.lookup-source == service: SearchColumn {
-                        candidates: root.candidates; provider: service; english: root.english;
-                        apply(id) => {
-                            root.request("apply", id, "", "");
+                    SearchColumn {
+                        candidates: root.candidates; provider: root.pair ? i + 1 : root.lookup-source; english: root.english;
+                        article(id, kind) => { root.request("article", id, kind, "candidate"); }
+                        apply(id, cover-only) => {
+                            root.request(cover-only ? "apply-poster" : "apply", id, "", "");
                             root.page = 0;
                         }
                     }
@@ -358,15 +414,29 @@ export component LibraryDialog inherits Rectangle {
             if root.page == 6: VerticalLayout {
                 spacing: 9px; alignment: start;
                 Label {
-                    text: (root.source == 1 ? "TMDB" : "Kinopoisk API Unofficial") + "   ·   " + @tr("Movies") + "  " + root.missing;
+                    text: (root.source == 3 ? @tr("Wikipedia and Wikidata") : root.source == 1 ? "TMDB" : "Kinopoisk API Unofficial")
+                        + "   ·   " + @tr("Movies") + "  " + root.missing;
                     font-weight: 600;
                 }
                 Label {
-                    text: @tr("Send cleaned movie titles and years from completed downloads and connected folders to this provider? This covers the entire library, including movies hidden by filters.");
+                    text: root.source == 3
+                        ? @tr("Send cleaned movie titles to Wikidata? Shardis checks years locally. This covers the entire library, including movies hidden by filters.")
+                        : @tr("Send cleaned movie titles and years from completed downloads and connected folders to this provider? This covers the entire library, including movies hidden by filters.");
                     min-width: 0px; wrap: word-wrap;
                 }
                 Hint {
-                    text: @tr("Private torrents, movies without a year and movies with saved details are skipped. File paths stay on your computer.");
+                    text: @tr("Movies with local NFO descriptions are eligible. NFO files stay on your computer.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.upgrades > 0: Label {
+                    text: @tr("Automatic Wikipedia matches included") + " · " + root.upgrades + ". "
+                        + @tr("TMDB results may replace these entries.");
+                    min-width: 0px; wrap: word-wrap; font-weight: 600;
+                }
+                Hint {
+                    text: root.upgrades > 0
+                        ? @tr("Other online matches, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer.")
+                        : @tr("Movies with online descriptions, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer.");
                     min-width: 0px; wrap: word-wrap;
                 }
             }
@@ -384,14 +454,15 @@ export component LibraryDialog inherits Rectangle {
             if root.page == 3 && root.missing-key: HorizontalLayout {
                 height: 36px; spacing: 6px;
                 Hint {
-                    text: root.compare && root.ready ? (root.tmdb ? "Kinopoisk API Unofficial" : "TMDB") + " · " + @tr("No saved key")
-                        : @tr("A key is required for each service you want to use.");
+                    text: root.pair && root.ready ? (root.tmdb ? "Kinopoisk API Unofficial" : "TMDB") + " · " + @tr("No saved key")
+                        : root.pair ? @tr("TMDB and Kinopoisk use separate API keys.")
+                        : @tr("This source requires a key. Wikipedia works without one.");
                     wrap: word-wrap; horizontal-stretch: 1; min-width: 0px;
                 }
                 ModeTab {
                     width: 158px; label: @tr("Configure keys"); selected: true;
                     clicked => {
-                        root.provider = root.compare ? (root.tmdb ? 2 : 1) : root.lookup-source;
+                        root.provider = root.pair ? (root.tmdb ? 2 : 1) : root.lookup-source;
                         root.return-to-search = true;
                         root.page = 2;
                     }
@@ -400,7 +471,7 @@ export component LibraryDialog inherits Rectangle {
             if (root.page == 3 || root.page == 4) && root.movie.id == "": Hint {
                 text: @tr("This movie is no longer available."); color: Colors.red;
             }
-            if (root.settings || (root.page == 4 && root.candidates.length == 0)) && root.status != "": Hint {
+            if (root.settings || (root.page == 4 && (root.candidates.length == 0 || (!root.pair && root.lookup-source == 3)))) && root.status != "": Hint {
                 text: root.status; wrap: word-wrap; min-width: 0px; max-height: 34px; color: Colors.ink;
             }
             Rule {}
@@ -437,7 +508,7 @@ export component LibraryDialog inherits Rectangle {
                     enabled: root.name != "" && root.movie.id != "" && root.ready && !root.busy;
                     clicked => {
                         root.page = 4;
-                        root.request("lookup", root.name, root.year, root.compare ? "3" : "" + root.lookup-source);
+                        root.request("lookup", root.name, root.year, root.pair ? "compare" : "" + root.lookup-source);
                     }
                 }
                 if root.page == 5: ModeTab {
@@ -446,7 +517,7 @@ export component LibraryDialog inherits Rectangle {
                 }
                 if root.page == 6: ModeTab {
                     width: 183px; label: @tr("Get descriptions"); primary: true;
-                    enabled: root.missing > 0 && !root.busy && root.source != 0 && (root.source == 1 ? root.tmdb : root.kp);
+                    enabled: root.missing > 0 && !root.busy && root.source != 0 && (root.source == 3 || (root.source == 1 ? root.tmdb : root.kp));
                     clicked => { root.request("metadata", "all", "", ""); root.page = 0; }
                 }
                 if root.page == 7: ModeTab {

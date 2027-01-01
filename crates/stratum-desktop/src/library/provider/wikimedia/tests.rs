@@ -1,0 +1,362 @@
+use super::*;
+use serde_json::json;
+
+const THUMB: &str =
+    "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Example.jpg/330px-Example.jpg";
+
+fn statement(value: Value) -> Value {
+    json!({"rank":"normal", "mainsnak":{"snaktype":"value","datavalue":{"value":value}}})
+}
+
+fn entity(id: &str, year: i32) -> Value {
+    json!({
+        "id":id,
+        "labels":{"en":{"language":"en","value":"Solaris"}, "ru":{"language":"ru","value":"Солярис"}},
+        "sitelinks":{"enwiki":{"title":"Solaris (1972 film)"},"ruwiki":{"title":"Солярис (фильм, 1972)"}},
+        "claims":{
+            "P31":[statement(json!({"id":"Q11424"}))],
+            "P577":[statement(json!({"time":format!("+{year}-03-01T00:00:00Z"),"precision":11}))],
+            "P1476":[statement(json!({"language":"ru","text":"Солярис"}))],
+            "P345":[statement(json!("tt0069293"))],
+            "P2603":[statement(json!("43911"))],
+            "P3383":[statement(json!("Example.jpg"))],
+            "P18":[statement(json!("Landscape.png"))],
+        }
+    })
+}
+
+fn results(entities: Value, complete: bool) -> Vec<Candidate> {
+    let ids = entities
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    let reply: Reply = serde_json::from_value(json!({"entities":entities})).unwrap();
+    let coverage = if complete {
+        data::Coverage::Full
+    } else {
+        data::Coverage::Partial
+    };
+    data::candidates(reply, &ids, coverage, "Солярис", Some(1972)).unwrap()
+}
+
+#[test]
+fn noisy_search_checks_all_contenders_before_auto_selection() {
+    let mut rows = (1..=18)
+        .map(|id| {
+            json!({"id":format!("Q{id}"),"label":"Solaris",
+        "match":{"text":"Солярис"},"description":"album by a band"})
+        })
+        .collect::<Vec<_>>();
+    for (id, year) in [(19, 2002), (20, 1972)] {
+        rows.push(json!({"id":format!("Q{id}"),"label":"Solaris",
+            "match":{"text":"Солярис"},"description":format!("{year} science fiction film")}));
+    }
+    let page = serde_json::from_value(json!({"search":rows,"search-continue":20})).unwrap();
+    let (ids, coverage) = data::select_ids(&page, "Солярис", Some(1972)).unwrap();
+    assert_eq!(ids[0], "Q20");
+    let select = |first: Value, second: Value| {
+        let mut batch = json!({"Q20":first, "Q19":second});
+        for id in &ids[2..] {
+            batch[id] = json!({"id":id, "claims":{"P31":[statement(json!({"id":"Q482994"}))]}});
+        }
+        let reply = serde_json::from_value(json!({"entities":batch})).unwrap();
+        data::candidates(reply, &ids, coverage, "Солярис", Some(1972)).unwrap()
+    };
+    let single = select(entity("Q20", 1972), entity("Q19", 2002));
+    assert_eq!(single.len(), 1);
+    assert!(!single[0].movie.incomplete_search);
+    let duplicate = select(entity("Q20", 1972), entity("Q19", 1972));
+    assert_eq!(duplicate.len(), 2);
+    assert!(duplicate.iter().all(|c| c.movie.incomplete_search));
+    let mut anonymous = entity("Q20", 1972);
+    anonymous["claims"]["P2603"] = json!([]);
+    anonymous["claims"]["P345"] = json!([]);
+    assert!(
+        select(anonymous, entity("Q19", 2002))[0]
+            .movie
+            .incomplete_search
+    );
+
+    // More exact film candidates than we can request in one batch.
+    let page = serde_json::from_value(json!({"search":(1..=9).map(|n| json!({
+        "id":format!("Q{n}"), "label":"Solaris", "description":"1972 film"
+    })).collect::<Vec<_>>()}))
+    .unwrap();
+    assert!(data::select_ids(&page, "Solaris", Some(1972)).unwrap().1 == data::Coverage::Partial);
+}
+
+#[test]
+fn duration_units_and_large_references() {
+    for (unit, amount, expected) in [
+        ("Q7727", "+164", Some(164)),
+        ("Q11574", "+9840", Some(164)),
+        ("Q25235", "+2.5", Some(150)),
+        ("Q999", "+164", None),
+        ("Q7727", "-10", None),
+    ] {
+        let mut item = entity("Q1", 1972);
+        item["claims"]["P2047"] = json!([statement(json!({
+            "unit":format!("http://www.wikidata.org/entity/{unit}"),"amount":amount
+        }))]);
+        let found = results(json!({"Q1":item}), true);
+        assert_eq!(found[0].movie.runtime, expected);
+    }
+    let mut item = entity("Q1", 1972);
+    item["claims"]["P31"][0]["references"] = json!([{"unrelated":"x".repeat(JSON_LIMIT + 50)}]);
+    let body = serde_json::to_vec(&json!({"entities":{"Q1":item}})).unwrap();
+    assert!(body.len() > JSON_LIMIT && body.len() < ENTITIES_LIMIT);
+    let reply: Reply = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply.entities.unwrap().len(), 1);
+}
+
+#[test]
+fn requests_use_fixed_hosts_and_encode_titles() {
+    assert!(api("https://other.invalid", "query").is_err());
+    let url = search_url("Солярис & #1", false).unwrap();
+    assert_eq!(url.host_str(), Some("www.wikidata.org"));
+    assert_eq!(url.path(), "/w/api.php");
+    let params: BTreeMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["search"], "Солярис & #1");
+    assert_eq!(params["language"], "ru");
+    assert!(!params.contains_key("token"));
+    let items = results(json!({"Q1":entity("Q1", 1972)}), true);
+    for (english, host) in [(true, "en.wikipedia.org"), (false, "ru.wikipedia.org")] {
+        let query = article_query(&items, english).unwrap().unwrap();
+        assert_eq!(query.host_str(), Some(host));
+        let article = items[0].article(english);
+        assert!(
+            query
+                .query_pairs()
+                .any(|(k, v)| k == "titles" && v == article)
+        );
+        let link = Url::parse(&article_url(article, english).unwrap()).unwrap();
+        assert_eq!(link.host_str(), Some(host));
+        assert!(link.path().starts_with("/wiki/"));
+    }
+    for name in ["", "..", "Bad|Name", "https://other.invalid", "a#b", "a\nb"] {
+        assert!(article_url(name, false).is_none());
+    }
+    assert_eq!(
+        images::query(&items).unwrap().unwrap().host_str(),
+        Some("commons.wikimedia.org")
+    );
+}
+
+#[tokio::test]
+async fn invalid_input_and_cooldown_stop_before_network_access() {
+    let client = Client::new().unwrap();
+    *client.next_wiki.lock().await = Instant::now() + Duration::from_secs(60);
+    for bad in ["Private.mkv", r"C:\Private\Movie", "magnet:?xt=private"] {
+        let error = search(&client, bad, None).await.unwrap_err();
+        assert_ne!(error, limited());
+        assert!(!error.contains(bad));
+    }
+    let error = search(&client, "Private query", Some(2000))
+        .await
+        .unwrap_err();
+    assert_eq!(error, limited());
+    assert!(!error.contains("Private query"));
+}
+
+#[test]
+fn selects_movies_only_and_requires_unambiguous_complete_results() {
+    let mut series = entity("Q2", 1972);
+    series["claims"]["P31"][0] = statement(json!({"id":"Q5398426"}));
+    let input = json!({"Q1":entity("Q1",1972), "Q2":series, "Q3":entity("Q3",2002)});
+    let found = results(input.clone(), true);
+    assert_eq!(found.len(), 1);
+    let m = &found[0].movie;
+    assert!(!m.incomplete_search);
+    assert_eq!(m.id, "Q1");
+    assert_eq!(m.year, Some(1972));
+    assert_eq!(m.title_en, "Solaris");
+    assert_eq!(m.original, "Солярис");
+    assert_eq!(m.kp_id, "43911");
+    assert_eq!(m.imdb, "tt0069293");
+    assert_eq!(found[0].images, ["Example.jpg", "Landscape.png"]);
+    assert!(
+        results(input, false)
+            .iter()
+            .all(|c| c.movie.incomplete_search)
+    );
+    let duplicates = results(json!({"Q1":entity("Q1",1972),"Q2":entity("Q2",1972)}), true);
+    assert_eq!(duplicates.len(), 2);
+    assert!(duplicates.iter().all(|c| c.movie.incomplete_search));
+}
+
+#[test]
+fn ignores_deprecated_claims_conflicting_ids_and_wrong_languages() {
+    let mut item = entity("Q1", 1972);
+    item["claims"]["P2603"][0]["rank"] = json!("deprecated");
+    item["claims"]["P345"]
+        .as_array_mut()
+        .unwrap()
+        .push(statement(json!("tt1234567")));
+    item["claims"]["P577"][0]["mainsnak"]["datavalue"]["value"]["precision"] = json!(8);
+    item["labels"]["ru"]["language"] = json!("en");
+    let found = results(json!({"Q1":item}), true);
+    let m = &found[0].movie;
+    assert!(m.kp_id.is_empty() && m.imdb.is_empty() && m.title_ru.is_empty());
+    assert_eq!(m.year, None);
+    assert!(m.incomplete_search);
+}
+
+#[test]
+fn keeps_article_language_and_id_together() {
+    let mut items = results(json!({"Q1":entity("Q1", 1972)}), true);
+    let mut page = json!({"ns":0, "title":"Solaris (1972 film)", "pagelanguage":"en",
+        "pageprops":{"wikibase_item":"Q1"}, "extract":"English introduction."});
+    data::apply_excerpts(&mut items, &json!({"pages":[page]}), true);
+    assert_eq!(items[0].movie.overview_en, "English introduction.");
+    page["title"] = json!("Солярис (фильм, 1972)");
+    data::apply_excerpts(&mut items, &json!({"pages":[page]}), false);
+    assert!(items[0].movie.overview_ru.is_empty());
+    page["pagelanguage"] = json!("ru");
+    page["pageprops"]["wikibase_item"] = json!("Q2");
+    data::apply_excerpts(&mut items, &json!({"pages":[page]}), false);
+    assert!(items[0].movie.overview_ru.is_empty());
+    page["pageprops"]["wikibase_item"] = json!("Q1");
+    page["extract"] = json!("Вступление на русском.");
+    data::apply_excerpts(&mut items, &json!({"pages":[page]}), false);
+    assert_eq!(items[0].movie.overview_ru, "Вступление на русском.");
+}
+
+#[test]
+fn keeps_the_full_introduction_but_never_requests_the_rest_of_the_article() {
+    let mut items = results(json!({"Q1":entity("Q1", 1972)}), true);
+    for (english, lang) in [(true, "en"), (false, "ru")] {
+        let url = article_query(&items, english).unwrap().unwrap();
+        let params: BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["exintro"], "1");
+        assert_eq!(params["explaintext"], "1");
+        assert!(!params.contains_key("exchars") && !params.contains_key("exsentences"));
+        let extract = format!("{}End / Конец", "Introduction. Введение.\n\n".repeat(900));
+        let query = json!({"pages":[{
+            "ns":0, "title":items[0].article(english), "pagelanguage":lang,
+            "pageprops":{"wikibase_item":"Q1"}, "extract":extract
+        }]});
+        assert!(serde_json::to_vec(&query).unwrap().len() < JSON_LIMIT);
+        data::apply_excerpts(&mut items, &query, english);
+        let movie = &items[0].movie;
+        let actual = if english {
+            &movie.overview_en
+        } else {
+            &movie.overview_ru
+        };
+        assert_eq!(actual, &extract);
+    }
+}
+
+#[test]
+fn translates_genres_and_countries_with_one_optional_batch() {
+    let mut first = entity("Q1", 1972);
+    let mut second = entity("Q2", 1972);
+    let q = |id: &str| statement(json!({"id":id}));
+    first["claims"]["P136"] = json!([q("Q10"), q("Q10"), q("Q20"), q("Q99")]);
+    first["claims"]["P136"][3]["rank"] = json!("deprecated");
+    first["claims"]["P495"] = json!([q("Q30"), q("Q40"), q("Q5|Q6")]);
+    second["claims"]["P136"] = json!([q("Q10")]);
+    let entities = json!({"Q1":first, "Q2":second});
+    let reply: Reply = serde_json::from_value(json!({"entities":{
+        "Q10":{"id":"Q10", "labels":{"ru":{"language":"ru","value":"драма"},
+            "en":{"language":"en","value":"drama"}}},
+        "Q20":{"id":"Q20", "labels":{"ru":{"language":"fr","value":"incorrect"},
+            "en":{"language":"en","value":"science fiction"}}},
+        "Q30":{"id":"Q30", "labels":{"ru":{"language":"ru","value":"СССР"}}},
+        "Q40":{"id":"Q41", "labels":{"en":{"language":"en","value":"wrong entity"}}}
+    }}))
+    .unwrap();
+    for (english, genre) in [(false, "драма"), (true, "drama")] {
+        let mut items = results(entities.clone(), true);
+        let query = data::label_query(&items).unwrap();
+        let params: BTreeMap<_, _> = query.query_pairs().collect();
+        assert_eq!(query.host_str(), Some("www.wikidata.org"));
+        assert_eq!(params["ids"], "Q10|Q20|Q30|Q40");
+        assert_eq!(params["props"], "labels");
+        assert_eq!(params["languages"], "ru|en");
+        let before = items[0].movie.clone();
+        data::apply_labels(&mut items, &Reply::default(), english);
+        assert_eq!(before, items[0].movie);
+        data::apply_labels(&mut items, &reply, english);
+        assert_eq!(items[0].movie.genres, [genre, "science fiction"]);
+        assert_eq!(items[0].movie.countries, ["СССР"]);
+        assert_eq!(items[1].movie.genres, [genre]);
+        assert!(items[1].movie.countries.is_empty());
+    }
+    let none = results(json!({"Q1":entity("Q1",1972)}), true);
+    assert!(data::label_query(&none).is_none());
+}
+
+#[test]
+fn accepts_only_named_commons_thumbnails_with_explicit_free_licensing() {
+    let mut items = results(json!({"Q1":entity("Q1",1972)}), true);
+    let mut info = json!({"thumburl":THUMB, "extmetadata":{
+        "LicenseShortName":{"value":"CC0"},
+        "LicenseUrl":{"value":"https://creativecommons.org/publicdomain/zero/1.0/"},
+        "AttributionRequired":{"value":"False"}
+    }});
+    let pages =
+        |item: &Value| json!({"pages":[{"ns":6, "title":"File:Example.jpg", "imageinfo":[item]}]});
+    for (key, value) in [
+        ("LicenseShortName", "CC BY-SA 4.0"),
+        ("LicenseUrl", "https://other.invalid"),
+        ("NonFree", "true"),
+        ("AttributionRequired", "True"),
+        ("Restrictions", "trademark"),
+        ("DeletionReason", "copyright"),
+    ] {
+        let mut bad = info.clone();
+        bad["extmetadata"][key] = json!({"value":value});
+        images::apply(&mut items, &pages(&bad));
+        assert!(items[0].movie.poster_url.is_empty(), "{key}");
+    }
+    images::apply(&mut items, &pages(&info));
+    assert_eq!(items[0].movie.poster_url, THUMB);
+    items[0].movie.poster_url.clear();
+    info["thumburl"] = json!(THUMB.replace("Example", "Other"));
+    images::apply(&mut items, &pages(&info));
+    assert!(items[0].movie.poster_url.is_empty());
+}
+
+#[test]
+fn restricted_poster_can_fall_back_to_public_domain_image() {
+    let mut items = results(json!({"Q1":entity("Q1",1972)}), true);
+    let backup = THUMB.replace("Example.jpg", "Landscape.png");
+    let mut query = json!({"pages":[
+        {"ns":6, "title":"File:Example.jpg", "imageinfo":[{"thumburl":THUMB}]},
+        {"ns":6, "title":"File:Landscape.png", "imageinfo":[{
+            "thumburl":backup, "extmetadata":{
+                "LicenseShortName":{"value":"Public domain"},
+                "Copyrighted":{"value":"False"},
+                "AttributionRequired":{"value":"False"}
+            }
+        }]}
+    ]});
+    images::apply(&mut items, &query);
+    assert_eq!(items[0].movie.poster_url, backup);
+    items[0].movie.poster_url.clear();
+    query["pages"][1]["imageinfo"][0]["extmetadata"]["NonFree"] = json!({"value":true});
+    images::apply(&mut items, &query);
+    assert!(items[0].movie.poster_url.is_empty());
+}
+
+#[test]
+fn rejects_non_commons_and_unexpected_thumbnail_routes() {
+    assert!(allowed_poster(THUMB));
+    assert!(allowed_poster(&THUMB.replace("Example", "%D0%AF_Example")));
+    for url in [
+        THUMB.replace("https:", "http:"),
+        THUMB.replace("commons", "en"),
+        THUMB.replace("wikimedia.org", "wikimedia.org.other.invalid"),
+        THUMB.replace("Example", "..%2fother"),
+        THUMB.replace("Example", "%252fother"),
+        THUMB.replace("330px-", "330px-other-"),
+        THUMB.replace("jpg", "svg"),
+        format!("{THUMB}?width=1"),
+        format!("{THUMB}#fragment"),
+    ] {
+        assert!(!allowed_poster(&url), "{url}");
+    }
+}

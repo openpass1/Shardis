@@ -1,5 +1,6 @@
 //! Serial owner of the catalog database. External I/O never runs in the Slint
 //! event loop or in the scheduler. No automatic scans enqueue web requests.
+mod local;
 #[cfg(test)]
 mod tests;
 
@@ -18,7 +19,7 @@ use super::{
     keys::Keys,
     posters::Cache,
     provider::{self, Client},
-    queue,
+    queue, sidecar,
     store::Store,
     text,
     watch::Watch,
@@ -61,6 +62,8 @@ struct Worker {
     keys: Keys,
     watch: Watch,
     posters: Cache,
+    sidecars: sidecar::Index,
+    failed_covers: HashSet<String>,
     shown: HashSet<String>,
     queue: Vec<QueueFile>,
     data: Snapshot,
@@ -142,6 +145,8 @@ impl Worker {
             keys: Keys::new(profile),
             watch: Watch::default(),
             posters: Cache::new(profile),
+            sidecars: sidecar::Index::default(),
+            failed_covers: HashSet::new(),
             shown: HashSet::new(),
             queue: Vec::new(),
             data: Snapshot::default(),
@@ -168,7 +173,10 @@ impl Worker {
     fn sync(&mut self) -> Result<()> {
         self.next_scan = Instant::now() + Duration::from_secs(60);
         self.store.sync(&self.queue)?;
-        self.publish()?;
+        let data = self.store.snapshot()?;
+        self.sidecars.refresh(&data.cards);
+        self.failed_covers.clear();
+        self.publish_snapshot(data)?;
         if self.store.pending() {
             self.next_scan = Instant::now() + Duration::from_secs(2);
         }
@@ -176,11 +184,12 @@ impl Worker {
     }
 
     fn publish(&mut self) -> Result<()> {
-        let mut data = self.store.snapshot()?;
-        // Older versions could save the description without a poster URL.
-        // Restoring the public URL locally does not make an HTTP request.
-        for movie in data.cards.iter_mut().filter_map(|c| c.movie.as_mut()) {
-            provider::restore_poster(movie);
+        self.publish_snapshot(self.store.snapshot()?)
+    }
+
+    fn publish_snapshot(&mut self, mut data: Snapshot) -> Result<()> {
+        for card in &mut data.cards {
+            self.attach_local_data(card);
         }
         data.tmdb_key = self.keys.load(Provider::Tmdb).ok().flatten().is_some();
         data.kp_key = self.keys.load(Provider::Kinopoisk).ok().flatten().is_some();
@@ -246,9 +255,9 @@ impl Worker {
             };
             if let Job::Search(query) = &job {
                 let current = self.data.cards.iter().find(|c| c.id == query.id);
-                if !current
-                    .is_some_and(|c| c.revision == query.revision && c.eligible(query.single))
-                    || !self.store.still_present(query.id).unwrap_or(false)
+                if !current.is_some_and(|c| {
+                    c.revision == query.revision && c.eligible(query.single, query.provider)
+                }) || !self.store.still_present(query.id).unwrap_or(false)
                 {
                     if let Some(ticket) = query.ticket {
                         self.send(Event::Results {
@@ -309,7 +318,7 @@ impl Worker {
 
     fn artwork(&mut self, movie: &Movie) {
         let url = &movie.poster_url;
-        if url.is_empty() || self.shown.contains(url) {
+        if !provider::allowed_poster(movie.provider, url) || self.shown.contains(url) {
             return;
         }
         if let Some(path) = self.posters.get(url) {
@@ -402,12 +411,9 @@ impl Worker {
             Response::Search(query, result) => {
                 let id = query.id;
                 let revision = query.revision;
-                let valid = self
-                    .data
-                    .cards
-                    .iter()
-                    .any(|c| c.id == id && c.revision == revision && c.eligible(query.single))
-                    && self.store.still_present(id).unwrap_or(false);
+                let valid = self.data.cards.iter().any(|c| {
+                    c.id == id && c.revision == revision && c.eligible(query.single, query.provider)
+                }) && self.store.still_present(id).unwrap_or(false);
                 if let Some(ticket) = query.ticket {
                     let result = if valid { result } else { Err(changed().into()) };
                     self.send(Event::Results {
@@ -434,11 +440,12 @@ impl Worker {
                     };
                     self.reviewed += 1;
                     if let Some(index) = provider::confident(&movies, &query.title, query.year)
+                        && self.can_apply(&query, &movies[index])
                         && self.store.apply(id, revision, &movies[index], false)?
                     {
-                        self.matched += 1;
+                        self.matched += usize::from(movies[index].has_description());
                         self.publish()?;
-                        self.artwork(&movies[index]);
+                        self.saved_artwork(id, &movies[index]);
                     }
                     self.status(crate::tr_format!(
                         "Обработано — {}. Найдено — {}. Остальные можно уточнить вручную.",
@@ -458,6 +465,10 @@ impl Worker {
                 let (queue, roots) = queue::expand(&items);
                 self.store.private_roots(&roots);
                 self.queue = queue;
+                self.sync()?;
+            }
+            Request::Opened => {
+                self.store.opened()?;
                 self.sync()?;
             }
             Request::Sync => {
@@ -513,6 +524,8 @@ impl Worker {
                 self.cancel();
                 self.store.clear()?;
                 self.shown.clear();
+                self.sidecars = sidecar::Index::default();
+                self.failed_covers.clear();
                 self.publish()?;
                 self.posters.clear()?;
                 self.status(text("Медиатека очищена", "Library cleared"));
@@ -535,7 +548,9 @@ impl Worker {
                 );
                 let approved = targets.into_iter().collect::<HashSet<_>>();
                 for card in &self.data.cards {
-                    if approved.contains(&(card.id, card.revision)) && card.eligible(single) {
+                    if approved.contains(&(card.id, card.revision))
+                        && card.eligible(single, provider)
+                    {
                         self.jobs.push_back(Job::Search(Query {
                             id: card.id,
                             revision: card.revision,
@@ -554,6 +569,23 @@ impl Worker {
                 });
             }
             Request::RetryPoster { card, revision } => self.retry_poster(card, revision)?,
+            Request::ResetPoster { card, revision } => {
+                self.cancel();
+                ensure!(self.store.reset_poster(card, revision)?, changed());
+                self.publish()?;
+                self.status(text("Выбор обложки сброшен", "Cover selection reset"));
+            }
+            Request::SetPoster {
+                card,
+                revision,
+                path,
+            } => self.select_local_cover(card, revision, &path)?,
+            Request::UsePoster {
+                ticket,
+                card,
+                revision,
+                movie,
+            } => self.use_candidate_cover(ticket, card, revision, &movie)?,
             Request::Lookup {
                 card,
                 revision,
@@ -585,7 +617,7 @@ impl Worker {
                 self.cancel();
                 ensure!(self.store.apply(card, revision, &movie, true)?, changed());
                 self.publish()?;
-                self.artwork(&movie);
+                self.saved_artwork(card, &movie);
                 self.status(text(
                     "Выбор сохранён для этого фильма",
                     "Selection saved for this movie",
