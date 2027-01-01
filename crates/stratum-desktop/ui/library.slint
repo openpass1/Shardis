@@ -30,6 +30,8 @@ export component LibraryToolbar inherits HorizontalLayout {
     }
     LibraryEdit {
         min-width: 180px; horizontal-stretch: 1;
+        // Move keyboard focus off the hidden torrent table.
+        init => { self.focus(); }
         height: 37px; cross-axis-self-alignment: center;
         accessible-label: @tr("Search the library");
         placeholder-text: @tr("Title, file or plot");

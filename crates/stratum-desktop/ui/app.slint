@@ -1,3 +1,8 @@
+import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate } from "library-common.slint";
+import { LibraryToolbar, LibraryView } from "library.slint";
+import { LibraryDialog } from "library-dialog.slint";
+export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate }
+
 import { Importer, ImportRow } from "importer.slint";
 import { Creator } from "creator.slint";
 import { Original } from "original.slint";
@@ -7,10 +12,6 @@ import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, 
 import { Colors, Label, Hint, Glyph, Action, ModeTab, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
 import { Row, Line, Sample, FileGesture, FileMark, FileMarks, Sidebar, Transfers, Inspector, Details } from "table.slint";
 import { FileSelection, Choice, ChoiceAction } from "selection.slint";
-import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate } from "library-common.slint";
-import { LibraryToolbar, LibraryView } from "library.slint";
-import { LibraryDialog } from "library-dialog.slint";
-export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate }
 export { Row, Line, Sample, FileGesture, FileMark, FileMarks, Colors, Choice, ChoiceAction, ImportRow }
 
 export enum EngineChoice { libtorrent, rqbit, shardis }
@@ -152,9 +153,8 @@ export component App inherits Window {
     callback library-action(string,string,string,string);
     in-out property <bool> library-details;
     in-out property <bool> library-compare;
-    // Both pages own their scroll positions while the other one is visible.
+    // The transfer table stays mounted, only the library view is recreated.
     private property <length> library-scroll;
-    private property <length> transfers-scroll;
     private property <bool> library-active: library-open && library-dialog == 0 && modal == 0;
     changed library-query => { library-details = false; }
     public function library-back() {
@@ -387,12 +387,13 @@ export component App inherits Window {
                     clicked => { root.modal = 5; }
                 }
             }
-            if !root.library-open: HorizontalLayout {
-                horizontal-stretch: 1;
+            Rectangle { horizontal-stretch: 1;
+            HorizontalLayout {
+                visible: !root.library-open;
+                width: parent.width; height: parent.height;
                 VerticalLayout {
                     horizontal-stretch: 1;
                     Transfers { mark: logo.mark; vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; columns: root.columns;
-                        scroll <=> root.transfers-scroll;
                         sorted: root.sort-column; descending: root.descending; dragging <=> root.dragging;
                         sort(i) => { root.sort(i); }
                         open(row) => { root.row-action("folder",row,root.menu-file); }
@@ -415,7 +416,7 @@ export component App inherits Window {
                         copy-error => { root.row-action("copy-error",root.current,root.menu-file); }
                         file-marks: root.file-marks;
                         compact: root.width - (root.prefs.card && root.wide ? min(root.card-width, root.width - 865px) : 0px) < 975px;
-                        file-actions: root.modal == 0 && root.menu == 0 && !root.pending-action;
+                        file-actions: !root.library-open && root.modal == 0 && root.menu == 0 && !root.pending-action;
                         mark-file(action, index, ctrl, shift) => { root.mark-file(action, index, ctrl, shift); }
                         set-files(download) => { root.set-files(root.current.key, download); }
                         file-menu(file,x,y) => {
@@ -430,7 +431,7 @@ export component App inherits Window {
                 if root.prefs.card && root.wide: Inspector { width: min(root.card-width, root.width - 865px); item: root.current; close => { root.action("card"); } }
             }
             if root.library-open: LibraryView {
-                horizontal-stretch: 1;
+                width: parent.width; height: parent.height;
                 scroll <=> root.library-scroll;
                 cards: root.library-cards; current: root.library-current; files: root.library-files;
                 active: root.library-active; wide: root.wide; english: root.library-en;
@@ -450,6 +451,7 @@ export component App inherits Window {
                 }
                 lookup(compare) => { root.library-compare = compare; root.library-dialog = 3; }
                 request(name, a, b, c) => { root.library-action(name, a, b, c); }
+            }
             }
         }
     }
