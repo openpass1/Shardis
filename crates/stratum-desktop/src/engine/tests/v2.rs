@@ -225,7 +225,8 @@ async fn aligned_selection_audit_and_repair_survive_reopen() -> Result<()> {
     fs::create_dir(home.join("a"))?;
     let plan = engine.plan(&preview, home, vec![2], false)?;
     engine.commit(&preview, plan).await?;
-    engine.change_files(&key, vec![2, 4]).await?;
+    engine.set_files(&key, vec![4], true).await?;
+    engine.apply(Input::Stop(key.clone())).await?;
     let t = engine.queue.entries()[0].torrent().clone();
     assert_eq!(t.files, [2, 4]);
     assert!(!Path::new(&t.source).with_extension("parts").exists());
@@ -373,7 +374,7 @@ async fn other_backends_refuse_v2_previews_and_saved_jobs() -> Result<()> {
     for kind in [EngineKind::Libtorrent, EngineKind::Rqbit] {
         let mut engine = client(&db, &rq, cache.clone(), kind)?;
         assert!(engine.repair(key.clone(), None).await.is_err());
-        assert!(engine.change_files(&key, vec![2]).await.is_err());
+        assert!(engine.set_files(&key, vec![2], true).await.is_err());
         engine.apply(Input::Resume(key.clone())).await?;
         let Status::Failed(reason) = engine.queue.entries()[0].status() else {
             anyhow::bail!("v2 job was not refused");

@@ -761,6 +761,30 @@ fn only_a_full_check_can_complete_the_selection_after_a_single_file_repair() {
 }
 
 #[test]
+fn downloading_skipped_files_from_pause_respects_an_occupied_slot() -> Result<(), Error> {
+    let mut q = queue(&["a", "b"]);
+    q.apply(0, limit(1))?;
+    let old = run(&q, "a");
+    q.apply(1, Stop("a".into()))?;
+    q.apply(2, Report(old, Stopped))?;
+    let current = run(&q, "b");
+    let effects = q.apply(
+        3,
+        ChangeFiles {
+            key: "a".into(),
+            files: vec![1, 2],
+            released: None,
+            resume: true,
+        },
+    )?;
+    assert!(effects.is_empty());
+    assert_eq!(run(&q, "b"), current);
+    assert_eq!(entry(&q, "a").status(), Status::Queued);
+    assert_eq!(entry(&q, "a").torrent().files, [1, 2]);
+    Ok(())
+}
+
+#[test]
 fn uploads_follow_the_job_across_selection_stop_and_resume() -> Result<(), Error> {
     let mut q = queue(&["a"]);
     let first = run(&q, "a");

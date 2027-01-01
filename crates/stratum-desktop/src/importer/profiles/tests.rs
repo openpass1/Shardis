@@ -249,12 +249,8 @@ fn classic_can_replace_disconnected_metadata_and_data_drives() -> Result<()> {
 
         fs::write(&resume, record(&key, &old, &data, false))?;
         assert!(scan(client, root)?[0].issue.is_some());
-        let manual = scan_with_torrents(
-            client,
-            root,
-            Some(external.path()),
-            &AtomicBool::new(false),
-        )?;
+        let manual =
+            scan_with_torrents(client, root, Some(external.path()), &AtomicBool::new(false))?;
         assert_eq!(manual[0].issue, None);
         assert_eq!(manual[0].source, data);
 

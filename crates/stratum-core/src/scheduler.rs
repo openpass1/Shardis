@@ -159,8 +159,11 @@ impl State {
                 job.repair_file = None;
                 job.repair_downloaded = None;
                 if resume {
-                    job.intent = Intent::Enabled;
-                } else if matches!(job.intent, Intent::Failed(_)) {
+                    // Resume previously paused work at the tail without
+                    // displacing an unrelated download in the last slot.
+                    return self.step(now, Input::Resume(key));
+                }
+                if matches!(job.intent, Intent::Failed(_)) {
                     job.intent = Intent::Stopped;
                 }
             }

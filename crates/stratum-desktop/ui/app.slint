@@ -340,6 +340,7 @@ export component App inherits Window {
                         copied: root.current.key == root.copied-error;
                         copy-error => { root.row-action("copy-error",root.current,root.menu-file); }
                         file-marks: root.file-marks;
+                        compact: root.width - (root.prefs.card && root.wide ? min(root.card-width, root.width - 865px) : 0px) < 975px;
                         file-actions: root.modal == 0 && root.menu == 0 && !root.pending-action;
                         mark-file(action, index, ctrl, shift) => { root.mark-file(action, index, ctrl, shift); }
                         set-files(download) => { root.set-files(root.current.key, download); }
