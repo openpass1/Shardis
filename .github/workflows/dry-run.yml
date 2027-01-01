@@ -65,10 +65,12 @@ jobs:
               Ok(())
           }
           '@ | Add-Content -LiteralPath crates/stratum-desktop/src/update.rs -Encoding utf8
-          cargo +stable test --locked -p shardis --bin shardis --no-run
-          $exe = @(Get-ChildItem -File 'target/debug/deps/shardis-*.exe')
+          $exe = @(cargo +stable test --locked -p shardis --bin shardis --no-run --message-format=json-render-diagnostics | ForEach-Object {
+            $row = ConvertFrom-Json -InputObject $_
+            if ($row.reason -eq 'compiler-artifact' -and $row.target.name -eq 'shardis' -and $row.profile.test -and $row.executable) { $row.executable }
+          })
           if ($exe.Count -ne 1) { throw "Unexpected number of test runners $($exe.Count)" }
-          Copy-Item -LiteralPath $exe[0].FullName -Destination 'UpgradeCheck.exe'
+          Copy-Item -LiteralPath $exe[0] -Destination 'UpgradeCheck.exe'
           .\UpgradeCheck.exe --list --exact update::verify_stable_from_alpha
           Write-Host "UpgradeCheck.exe SHA256=$((Get-FileHash UpgradeCheck.exe -Algorithm SHA256).Hash)"
       - uses: actions/upload-artifact@v6
@@ -77,41 +79,3 @@ jobs:
           path: UpgradeCheck.exe
           if-no-files-found: error
           retention-days: 1
-  port-selection:
-    runs-on: windows-latest
-    timeout-minutes: 3
-    steps:
-      - name: Check dual transport binding on Windows loopback
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $ip = [Net.IPAddress]::Loopback
-          foreach ($first in 'Tcp','Udp') {
-            $errors = @{}
-            $ranges = @{}
-            for ($n=0; $n -lt 512; $n++) {
-              $tcp = [Net.Sockets.TcpListener]::new($ip, 0)
-              $udp = [Net.Sockets.UdpClient]::new()
-              try {
-                if ($first -eq 'Tcp') {
-                  $tcp.Start()
-                  $ep = $tcp.LocalEndpoint
-                  $udp.Client.Bind($ep)
-                } else {
-                  $udp.Client.Bind([Net.IPEndPoint]::new($ip,0))
-                  $ep = $udp.Client.LocalEndPoint
-                  $tcp = [Net.Sockets.TcpListener]::new($ep)
-                  $tcp.Start()
-                }
-              } catch {
-                $code = $_.Exception.GetBaseException().NativeErrorCode
-                if (!$code) { throw }
-                $errors["$code"]++
-                $ranges["$([Math]::Floor($ep.Port/100))xx"]++
-              } finally {
-                $udp.Dispose()
-                $tcp.Stop()
-              }
-            }
-            Write-Host "$first first, 512 attempts, bind failures $(ConvertTo-Json -Compress $errors) $(ConvertTo-Json -Compress $ranges)"
-          }
