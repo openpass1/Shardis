@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod creator;
+mod file_rows;
 mod importer;
 mod launch;
 mod locks;
@@ -120,6 +121,10 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
 fn delete_shortcut(app: &App, modifiers: ModifiersState) -> bool {
     if app.get_modal() != 0
         || app.get_pending_action()
+        || (app.get_menu() == 0
+            && app.get_tab() == 1
+            && app.get_file_marks().cursor >= 0
+            && !app.get_file_marks().key.is_empty())
         || modifiers
             .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
     {
@@ -225,12 +230,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
             }
             app.set_pending_action(true);
             let ids = selection::ids(app);
-            let key = app.get_edit_key();
-            if key.is_empty() {
-                Command::Confirm(app.get_folder().as_str().into(), ids, app.get_subfolder())
-            } else {
-                Command::ChangeFiles(key.to_string(), ids)
-            }
+            Command::Confirm(app.get_folder().as_str().into(), ids, app.get_subfolder())
         }
         "save-rules" if app.get_modal() == 15 && !app.get_pending_action() => {
             use slint::Model;
@@ -324,10 +324,7 @@ fn bind(app: &App, tx: Sender) {
     selection::bind(app);
     creator::bind(app, tx.clone());
     importer::bind(app, tx.clone());
-    let send = tx.clone();
-    app.on_edit_files(move |key| {
-        let _ = send.send(Command::EditFiles(key.to_string()));
-    });
+    file_rows::bind(app, tx.clone());
     let send = tx.clone();
     app.on_set_limit(move |n| {
         let _ = send.send(Command::Limit(n));

@@ -214,7 +214,7 @@ impl OriginalSource {
         let mut fields = stem.split('.');
         if torrent.directory.is_none()
             || !torrent.files.is_empty()
-            || !hex(&torrent.key, 40)
+            || !(hex(&torrent.key, 40) || hex(&torrent.key, 64))
             || !hex(&self.digest, 64)
             || !hex(&self.manifest_digest, 64)
             || fields.next() != Some(torrent.key.as_str())
@@ -510,6 +510,8 @@ pub enum Input {
         key: String,
         files: Vec<u32>,
         released: Option<RunId>,
+        /// An explicit download command enables the new selection atomically.
+        resume: bool,
     },
     /// Move to the target's slot in queue order, skipping ineligible jobs.
     Reorder {

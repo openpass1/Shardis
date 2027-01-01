@@ -35,7 +35,7 @@ use profiles::{Candidate, Client};
 const MODAL: i32 = 16;
 const OFFLINE: &str = "Служба очереди недоступна";
 const SCANNING: &str = "Читаем профиль без подключения к сети…";
-const HINT: &str = "Выберите нужные пути и проверьте файлы. Сверка проходит без сети. Загрузка и перезапись исключены.";
+const HINT: &str = "Проверьте пути и отметьте раздачи. Проверка читает только выбранные файлы и не изменяет их.";
 
 struct Row {
     label: String,
@@ -47,23 +47,8 @@ struct Row {
     message: String,
 }
 
-// Component comparisons avoid prefix collisions such as Data and Data2.
-// The profile reader rejects parent components before this check. Opening
-// the payload independently rejects links and junctions in every component.
-fn allowed(source: &Path, roots: &[PathBuf]) -> bool {
-    !source
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-        && roots.iter().any(|root| source.starts_with(root))
-}
-
 impl Row {
-    fn new(
-        item: Candidate,
-        context: Option<&OriginalContext>,
-        roots: &[PathBuf],
-        seen: &mut HashSet<String>,
-    ) -> Self {
+    fn new(item: Candidate, seen: &mut HashSet<String>) -> Self {
         let mut row = Self {
             label: item.name,
             path: item.source,
@@ -82,14 +67,7 @@ impl Row {
             return row;
         };
         row.label.clone_from(&preview.meta.name);
-        let Some(context) = context.filter(|_| allowed(&row.path, roots)) else {
-            row.message =
-                crate::i18n::text("Вне выбранных папок. Укажите папку через «Данные…»").into();
-            return row;
-        };
-        if let Err(e) = context.preview_import(&preview, &row.path) {
-            row.message = e.to_string();
-        } else if !seen.insert(preview.meta.key.clone()) {
+        if !seen.insert(preview.meta.key.clone()) {
             row.message = crate::i18n::text("Повтор в профиле").into();
         } else {
             row.preview = Some(preview);
@@ -169,7 +147,12 @@ fn context(tx: &Sender) -> Result<OriginalContext> {
     result.recv().context(crate::i18n::text(OFFLINE))?
 }
 
-fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
+fn verify(rows: &mut [Row], profile: &Path, tx: &Sender, p: &Progress) -> Result<()> {
+    // Even a queue error at the start of a repeat check must invalidate
+    // earlier results for this batch.
+    for row in rows.iter_mut() {
+        row.checked = None;
+    }
     let context = context(tx)?;
     let total = rows
         .iter()
@@ -187,8 +170,15 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
             .as_ref()
             .context(crate::i18n::text("Нет метаданных"))?;
         p.index.store(i + 1, Ordering::Release);
-        row.checked = None;
         row.message.clear();
+        let planned = context
+            .preview_import(preview, &row.path)
+            .and_then(|_| profiles::check_source(profile, &row.path, preview.meta.multi));
+        if let Err(e) = planned {
+            row.selected = false;
+            row.message = e.to_string();
+            continue;
+        }
         let targets = preview.meta.files.iter().map(|file| {
             let target = if preview.meta.multi {
                 row.path.join(&file.name)
@@ -229,7 +219,14 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
     Ok(())
 }
 
-fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) -> Result<String> {
+fn commit(
+    rows: &mut [Row],
+    profile: &Path,
+    tx: &Sender,
+    start: bool,
+    fast: bool,
+    p: &Progress,
+) -> Result<String> {
     ensure!(
         rows.iter().all(|r| !r.selected || r.checked.is_some()),
         crate::i18n::text("Проверьте выбранные файлы")
@@ -245,6 +242,16 @@ fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) 
             .checked
             .take()
             .context(crate::i18n::text("Нет результата проверки"))?;
+        let preview = row
+            .preview
+            .as_ref()
+            .context(crate::i18n::text("Нет метаданных"))?;
+        if let Err(e) = profiles::check_source(profile, &row.path, preview.meta.multi) {
+            failed += 1;
+            row.selected = false;
+            row.message = e.to_string();
+            continue;
+        }
         let (reply, result) = mpsc::channel();
         let active = start && !row.paused;
         tx.send(Command::ImportOriginal(checked, active, fast, reply))
@@ -293,7 +300,6 @@ struct Dialog {
     pending_scan: bool,
     profile: Option<PathBuf>,
     torrents: Option<PathBuf>,
-    roots: Vec<PathBuf>,
     rows: Vec<Row>,
     job: Option<Job>,
 }
@@ -322,6 +328,7 @@ impl Dialog {
 
     fn reset(&mut self, app: &App) {
         self.rows.clear();
+        app.set_import_start(false);
         app.set_import_progress(0.);
         app.set_import_profile(
             self.profile
@@ -329,13 +336,6 @@ impl Dialog {
                 .map(|p| p.to_string_lossy().as_ref().into())
                 .unwrap_or_default(),
         );
-        let folders = self
-            .roots
-            .iter()
-            .map(|p| p.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
-        app.set_import_roots(folders.into());
         app.set_import_torrents(
             self.torrents
                 .as_ref()
@@ -370,7 +370,6 @@ impl Dialog {
     fn select_client(&mut self, app: &App, index: i32) -> Result<()> {
         self.profile = self.defaults[index as usize].clone();
         self.torrents = None;
-        self.roots.clear();
         app.set_import_client(index);
         self.scan(app)
     }
@@ -383,13 +382,16 @@ impl Dialog {
         if cmd == "open" && app.get_modal() == 1 && app.get_import_work() < Operation::Verify as i32
         {
             app.set_error_message("".into());
-            app.set_import_start(false);
             app.set_import_proof(true);
             app.set_modal(MODAL);
             let default = self
                 .defaults
                 .iter()
-                .position(|dir| dir.as_ref().is_some_and(|p| p.is_dir()))
+                .enumerate()
+                .position(|(i, dir)| {
+                    dir.as_ref()
+                        .is_some_and(|p| profiles::present(client(i as i32), p))
+                })
                 .unwrap_or(0);
             return self.select_client(app, default as i32);
         }
@@ -403,7 +405,6 @@ impl Dialog {
                     self.cancel_job();
                     self.profile = None;
                     self.torrents = None;
-                    self.roots.clear();
                     self.reset(app);
                     app.set_import_work(0);
                     if cmd == "back" {
@@ -437,15 +438,6 @@ impl Dialog {
             return Ok(());
         }
         match cmd {
-            "roots" => {
-                if let Some(roots) = rfd::FileDialog::new()
-                    .set_title(crate::i18n::text("Папки с готовыми раздачами"))
-                    .pick_folders()
-                {
-                    self.roots = roots;
-                    self.scan(app)?;
-                }
-            }
             "profile" | "torrents" => {
                 let folder = rfd::FileDialog::new()
                     .set_title(if cmd == "profile" {
@@ -456,7 +448,6 @@ impl Dialog {
                     .pick_folder();
                 if let Some(folder) = folder {
                     if cmd == "profile" {
-                        self.roots.clear();
                         self.profile = Some(folder);
                         self.torrents = None;
                     } else {
@@ -466,6 +457,7 @@ impl Dialog {
                 }
             }
             "toggle" | "all" | "none" => {
+                let mut changed = false;
                 for (i, row) in self
                     .rows
                     .iter_mut()
@@ -475,7 +467,15 @@ impl Dialog {
                     if cmd == "toggle" && i as i32 != index {
                         continue;
                     }
-                    row.selected = cmd == "all" || (cmd == "toggle" && !row.selected);
+                    let selected = cmd == "all" || (cmd == "toggle" && !row.selected);
+                    changed |= row.selected != selected;
+                    row.selected = selected;
+                }
+                if changed {
+                    for row in &mut self.rows {
+                        row.checked = None;
+                    }
+                    app.set_import_progress(0.);
                 }
                 self.show(app);
                 app.set_import_status(crate::i18n::text(HINT).into());
@@ -494,7 +494,6 @@ impl Dialog {
             .clone()
             .context(crate::i18n::text("Выберите профиль"))?;
         let torrents = self.torrents.clone();
-        let roots = self.roots.clone();
         let tx = self.service.clone();
         let start = app.get_import_start();
         let fast = app.get_import_proof();
@@ -513,34 +512,27 @@ impl Dialog {
                     Operation::Scan => {
                         rows.clear();
                         let list = profiles::scan_with_torrents(source, &profile, torrents.as_deref(), &p.cancel)?;
-                        // Until the user grants access to data folders, discovery reads
-                        // only the source profile. No queue request or payload check.
-                        let queue = if roots.is_empty() || list.is_empty() || !p.wait() {
-                            None
-                        } else {
-                            Some(context(&tx)?)
-                        };
+                        // Discovery has no queue access and never opens data paths.
+                        // Check reservations against a fresh queue only on Verify.
                         let mut seen = HashSet::new();
                         for item in list {
                             if !p.wait() {
                                 break;
                             }
-                            rows.push(Row::new(item, queue.as_ref(), &roots, &mut seen));
+                            rows.push(Row::new(item, &mut seen));
                         }
                         Ok(if rows.is_empty() {
                             crate::i18n::text("Раздач в этой папке нет.")
-                        } else if roots.is_empty() {
-                            crate::i18n::text("Проверьте пути. Выберите папки с файлами через «Данные…».")
                         } else {
                             crate::i18n::text(HINT)
                         }.into())
                     }
                     Operation::Verify => {
-                        verify(&mut rows, &tx, &p)?;
+                        verify(&mut rows, &profile, &tx, &p)?;
                         let ready = rows.iter().filter(|r| r.selected && r.checked.is_some()).count();
                         Ok(crate::tr_format!("Проверено и готово к импорту {ready}. После импорта остановленные задачи останутся на паузе.", "Verified and ready to import {ready}. Paused torrents will stay paused."))
                     }
-                    Operation::Commit => commit(&mut rows, &tx, start, fast, &p),
+                    Operation::Commit => commit(&mut rows, &profile, &tx, start, fast, &p),
                 }
             })();
             (rows, result)
@@ -653,7 +645,6 @@ fn bind_profiles(app: &App, service: Sender, defaults: [Option<PathBuf>; 3]) {
         pending_scan: false,
         profile: None,
         torrents: None,
-        roots: Vec::new(),
         rows: Vec::new(),
         job: None,
     }));
@@ -672,14 +663,4 @@ fn bind_profiles(app: &App, service: Sender, defaults: [Option<PathBuf>; 3]) {
             tick(ui.clone(), state.clone());
         }
     });
-}
-
-#[test]
-fn import_stays_within_the_selected_folders() {
-    let roots = [PathBuf::from("Data"), PathBuf::from("Other")];
-    assert!(allowed(Path::new("Data/Film/part"), &roots));
-    assert!(allowed(Path::new("Other"), &roots));
-    assert!(!allowed(Path::new("Data2/part"), &roots));
-    assert!(!allowed(Path::new("Data/../part"), &roots));
-    assert!(!allowed(Path::new("Data/part"), &[]));
 }

@@ -12,6 +12,7 @@ export component Creator inherits VerticalLayout {
     in-out property <string> tracker;
     in-out property <string> comment;
     in-out property <int> piece;
+    in-out property <bool> v2;
     in property <[Choice]> rows;
     in property <string> summary;
     in property <int> marked;
@@ -29,10 +30,22 @@ export component Creator inherits VerticalLayout {
             Action { width: 100px; label: @tr("File…"); glyph: @image-url("icons/file.svg"); selected: true; clicked => { root.request("file"); } }
             Action { width: 100px; label: @tr("Folder…"); glyph: @image-url("icons/folder.svg"); selected: true; clicked => { root.request("folder"); } }
             Label { text: root.source-name; font-weight: 600; min-width: 0px; horizontal-stretch: 1; }
+            ComboBox {
+                width: 88px; accessible-label: @tr("Torrent format");
+                model: ["v1", "v2"];
+                current-index: root.v2 ? 1 : 0;
+                selected(_) => {
+                    root.v2 = self.current-index == 1;
+                    if (root.v2 && root.piece > 9) { root.piece = 0; }
+                }
+            }
             Hint { text: @tr("Piece size"); }
             ComboBox {
                 width: 160px; accessible-label: @tr("Piece size");
-                model: [@tr("Auto"), @tr("16 KiB"), @tr("32 KiB"), @tr("64 KiB"), @tr("128 KiB"), @tr("256 KiB"), @tr("512 KiB"),
+                model: root.v2
+                    ? [@tr("Auto"), @tr("16 KiB"), @tr("32 KiB"), @tr("64 KiB"), @tr("128 KiB"), @tr("256 KiB"),
+                       @tr("512 KiB"), @tr("1 MiB"), @tr("2 MiB"), @tr("4 MiB")]
+                    : [@tr("Auto"), @tr("16 KiB"), @tr("32 KiB"), @tr("64 KiB"), @tr("128 KiB"), @tr("256 KiB"), @tr("512 KiB"),
                         @tr("1 MiB"), @tr("2 MiB"), @tr("4 MiB"), @tr("8 MiB"), @tr("16 MiB")];
                 current-index: root.piece;
                 selected(_) => { root.piece = self.current-index; }
@@ -114,7 +127,7 @@ export component Creator inherits VerticalLayout {
             horizontal-stretch: 1; min-width: 0px; wrap: char-wrap; max-height: 37px;
             text: root.done ? @tr("Seeding hasn’t started.") : root.busy ? @tr("Creating the .torrent file on this computer")
                 : root.source-name != "" && !root.has-data ? @tr("Select at least one non-empty file.")
-                : root.status != "" ? root.status : @tr("Only the v1 .torrent file will be saved. Seeding won’t start.");
+                : root.status != "" ? root.status : @tr("Only the .torrent file will be saved. Seeding won’t start.");
         }
         if root.done && !root.busy: Action {
             label: @tr("Start seeding…"); width: 176px; glyph: @image-url("icons/upload.svg");

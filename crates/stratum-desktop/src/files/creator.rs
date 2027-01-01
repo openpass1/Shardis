@@ -1,4 +1,4 @@
-//! Offline v1 creation. This module has no queue or network session. Opening
+//! Offline public v1 and v2 creation. This module has no queue or network session. Opening
 //! the original files for seeding requires a separate, explicit operation.
 mod source;
 #[cfg(test)]
@@ -12,10 +12,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use librqbit_sha1_wrapper::{ISha1, Sha1};
 use shardis_engine::{
     create::{Plan, PublicTracker},
     metainfo::{FileSpec, TorrentFile},
+    network::Scope,
 };
 
 use crate::metainfo::{self, Preview};
@@ -23,6 +23,7 @@ pub use source::{Item, Source};
 
 #[derive(Default)]
 pub struct Options {
+    pub v2: bool,
     pub piece_size: Option<u32>,
     pub tracker: String,
     pub comment: String,
@@ -32,6 +33,7 @@ pub struct Selection<'a> {
     source: &'a Source,
     indices: Vec<usize>,
     plan: Plan,
+    multi: bool,
 }
 
 fn running(stop: &AtomicBool) -> Result<()> {
@@ -80,9 +82,13 @@ impl Source {
                     .context(crate::i18n::text("Нужен публичный адрес трекера"))?,
             ),
         };
-        let plan = Plan::new(
-            self.name(),
-            self.is_multi(),
+        // A single leaf directly under the BEP 52 file tree describes a
+        // single file, even if the user originally picked a directory.
+        let multi = self.is_multi() && !(options.v2 && files.len() == 1 && files[0].path.len() == 1);
+        let create = if options.v2 { Plan::new_v2 } else { Plan::new };
+        let plan = create(
+            if multi { self.name() } else { &files[0].path[0] },
+            multi,
             &files,
             options.piece_size,
             tracker.as_ref(),
@@ -93,39 +99,8 @@ impl Source {
             source: self,
             indices,
             plan,
+            multi,
         })
-    }
-}
-
-// Hash a single continuous byte stream, including across empty files.
-// The final partial piece is emitted exactly once at the end of the set.
-struct Pieces {
-    digest: Sha1,
-    hashes: Vec<[u8; 20]>,
-    size: usize,
-    used: usize,
-}
-
-impl Pieces {
-    fn push(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            let count = input.len().min(self.size - self.used);
-            self.digest.update(&input[..count]);
-            input = &input[count..];
-            self.used += count;
-            if self.used == self.size {
-                let full = std::mem::replace(&mut self.digest, Sha1::new());
-                self.hashes.push(full.finish());
-                self.used = 0;
-            }
-        }
-    }
-
-    fn finish(mut self) -> Vec<[u8; 20]> {
-        if self.used > 0 {
-            self.hashes.push(self.digest.finish());
-        }
-        self.hashes
     }
 }
 
@@ -174,13 +149,8 @@ impl Selection<'_> {
         &self,
         stop: &AtomicBool,
         mut progress: impl FnMut(u64),
-    ) -> Result<(Vec<[u8; 20]>, Vec<File>)> {
-        let mut pieces = Pieces {
-            digest: Sha1::new(),
-            hashes: Vec::new(),
-            size: self.piece_size() as usize,
-            used: 0,
-        };
+    ) -> Result<(Vec<u8>, Vec<File>)> {
+        let mut pieces = self.plan.hasher();
         let mut readers = Vec::with_capacity(self.indices.len());
         let mut buffer = vec![0u8; 128 * 1024];
         let mut done = 0;
@@ -193,7 +163,7 @@ impl Selection<'_> {
                 let size = remaining.min(buffer.len() as u64) as usize;
                 file.read_exact(&mut buffer[..size])
                     .context(crate::i18n::text("Не удалось прочитать исходный файл"))?;
-                pieces.push(&buffer[..size]);
+                pieces.update(&buffer[..size])?;
                 done += size as u64;
                 remaining -= size as u64;
                 progress(done);
@@ -209,7 +179,7 @@ impl Selection<'_> {
             done == self.plan.total(),
             crate::i18n::text("Размер данных изменился")
         );
-        Ok((pieces.finish(), readers))
+        Ok((pieces.finish()?, readers))
     }
 
     pub fn save(
@@ -244,10 +214,9 @@ impl Selection<'_> {
             name.to_ascii_lowercase().ends_with(".torrent"),
             crate::i18n::text("Укажите расширение .torrent")
         );
-        let (hashes, readers) = self.hash(stop, progress)?;
+        let (encoded, readers) = self.hash(stop, progress)?;
         running(stop)?;
-        let encoded = self.plan.encode(&hashes)?;
-        let expected = TorrentFile::parse(&encoded)?;
+        let expected = TorrentFile::parse_for_session(&encoded, Scope::Public)?;
         self.source.check_output(output)?;
         let path = super::publication_path(output).map_err(temporary_error)?;
         let parent = path
@@ -282,15 +251,17 @@ impl Selection<'_> {
             checked == encoded,
             crate::i18n::text("Записаны неверные данные .torrent")
         );
-        let preview = metainfo::preview(checked, vec![], None)?;
-        let hash = data_encoding::HEXLOWER.encode(&expected.hash);
+        let preview = metainfo::shardis_preview(checked, vec![], None)?;
+        let hash = data_encoding::HEXLOWER.encode(expected.info.full_hash());
+        let name = if self.multi { self.source.name() } else { &self.source.items()[self.indices[0]].path()[0] };
         ensure!(
             preview.meta.key == hash
-                && preview.meta.name == self.source.name()
-                && preview.meta.multi == self.source.is_multi()
+                && preview.meta.name == name
+                && preview.meta.multi == self.multi
                 && preview.meta.files.len() == self.indices.len(),
             crate::i18n::text("Не удалось подтвердить сохранённые метаданные")
         );
+        if !preview.meta.is_v2() {
         // libtorrent can interpret a path as legacy padding even if the
         // other parsers accept it. Its offline adapter checks every file ID.
         shardis_libtorrent::validate(
@@ -299,6 +270,7 @@ impl Selection<'_> {
             preview.meta.files.iter().map(|f| (f.id, f.size)).collect(),
         )
         .context(crate::i18n::text("Файл .torrent несовместим с libtorrent"))?;
+        }
         for ((&index, file), entry) in self.indices.iter().zip(&readers).zip(&preview.meta.files) {
             running(stop)?;
             let item = &self.source.items()[index];

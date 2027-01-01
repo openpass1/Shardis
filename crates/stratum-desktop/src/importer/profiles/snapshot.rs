@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use shardis_engine::create::check_name;
 
-use super::{LIMIT, UNSAFE};
+use super::{Client, LIMIT, UNSAFE};
 
 const CHANGED: &str = "Профиль изменился. Закройте исходный клиент и повторите поиск";
 const READ: &str = "Служебный файл недоступен. Закройте исходный клиент и проверьте папку";
@@ -110,6 +110,41 @@ fn inspect(path: &Path, directory: bool) -> Result<Option<Stamp>> {
         }
     }
     bail!(crate::i18n::text(UNSAFE))
+}
+
+// Prefer an actual profile over an empty directory left by an old install.
+// Apply the same drive and link checks even when choosing the initial tab.
+pub(in crate::importer) fn present(client: Client, profile: &Path) -> bool {
+    let exists = |name: &str, directory| {
+        inspect(&profile.join(name), directory).is_ok_and(|stamp| stamp.is_some())
+    };
+    match client {
+        Client::Utorrent | Client::Bittorrent => exists("resume.dat", false),
+        Client::Qbittorrent => exists("torrents.db", false) || exists("BT_backup", true),
+    }
+}
+
+// Called only for selected rows on Verify and again on Import. Check the
+// current drive mapping and each component before resolving local aliases.
+// OriginalPlan separately checks every file, its identity and Shardis' cache.
+pub(in crate::importer) fn check_source(profile: &Path, source: &Path, multi: bool) -> Result<()> {
+    fn resolved(path: &Path, directory: bool) -> Result<PathBuf> {
+        let missing = crate::i18n::text("Файл или папка недоступны");
+        inspect(path, directory)?.context(missing)?;
+        let path = path.canonicalize().context(missing)?;
+        local(&path)?;
+        #[cfg(windows)]
+        let path = PathBuf::from(path.to_str().context(missing)?.to_uppercase());
+        Ok(path)
+    }
+
+    let profile = resolved(profile, true)?;
+    let source = resolved(source, multi)?;
+    ensure!(
+        !source.starts_with(&profile) && !profile.starts_with(&source),
+        crate::i18n::text("Выберите папку за пределами профиля клиента")
+    );
+    Ok(())
 }
 
 // Read bounded copies into memory. Revalidate the whole set (including

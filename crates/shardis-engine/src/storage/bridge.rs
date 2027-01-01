@@ -7,7 +7,7 @@ use crate::metainfo::Info;
 
 use super::invalid;
 
-/// File ids are original, zero-based v1 indices, including gaps for padding.
+/// File ids are original, zero-based indices, including gaps for padding.
 /// The host must route unselected ids to private scratch space and serialize
 /// operations with finalization and close. A read fills the complete buffer
 /// or returns an error. Only UnexpectedEof means absent data during resume.
@@ -169,11 +169,11 @@ impl Layout {
         })
     }
 
-    /// Require an entire v1 seed, including padding-only pieces. There is
+    /// Require an entire seed, including any v1 padding-only pieces. There is
     /// no selectable subset, ordinary checkpoint or writable fallback.
     pub fn original(info: &Info, files: &[(u32, u64)]) -> io::Result<Self> {
-        if info.is_v2() {
-            return Err(invalid("original sources require v1"));
+        if info.is_hybrid() || (info.is_v2() && info.is_private()) {
+            return Err(invalid("original sources require v1 or public v2"));
         }
         let mut layout = Self::new(info, files, &[])?;
         layout.original = true;

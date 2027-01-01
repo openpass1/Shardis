@@ -31,10 +31,13 @@ export component Context inherits Panel {
     in property <Row> item;
     in property <Line> file;
     in property <[bool]> columns;
+    in property <bool> can-download-files;
+    in property <bool> can-skip-files;
+    private property <bool> file-actions: kind == 2 && item.can-choose && !item.original;
     callback choose(string);
     callback column(int);
     width: kind == 1 ? 318px : kind == 2 ? 262px : 216px;
-    height: (kind == 1 ? 510px : kind == 2 ? 231px : 367px) + (kind != 3 && item.can-choose ? 35px : 0px);
+    height: kind == 1 ? 510px : kind == 2 ? (file-actions ? 301px : 231px) : 367px;
     drop-shadow-color: #13254628;
     drop-shadow-blur: 16px;
     drop-shadow-offset-y: 5px;
@@ -58,7 +61,6 @@ export component Context inherits Panel {
             Rule {}
             Item { label: @tr("Open folder"); hint: @tr("Double-click"); glyph: @image-url("icons/folder.svg"); clicked => { root.choose("folder"); } }
             Item { label: @tr("Files tab"); glyph: @image-url("icons/file.svg"); clicked => { root.choose("files"); } }
-            if root.item.can-choose: Item { label: @tr("Select files…"); glyph: @image-url("icons/all.svg"); enabled: !root.item.auditing; clicked => { root.choose("edit-files"); } }
             Item { label: @tr("Verify and resume"); glyph: @image-url("icons/verify.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("verify"); } }
             Item { label: @tr("Repair"); glyph: @image-url("icons/download.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("repair"); } }
             Item { label: @tr("Transfer rules…"); glyph: @image-url("icons/queue.svg"); clicked => { root.choose("rules"); } }
@@ -69,7 +71,14 @@ export component Context inherits Panel {
         }
         if root.kind == 2: VerticalLayout {
             spacing: 2px;
-            if root.item.can-choose: Item { label: @tr("Select files…"); glyph: @image-url("icons/all.svg"); enabled: !root.item.auditing; clicked => { root.choose("edit-files"); } }
+            if root.file-actions: Item {
+                label: @tr("Download selected"); glyph: @image-url("icons/download.svg");
+                enabled: root.can-download-files; clicked => { root.choose("download-files"); }
+            }
+            if root.file-actions: Item {
+                label: @tr("Skip selected"); glyph: @image-url("icons/stop.svg");
+                enabled: root.can-skip-files; clicked => { root.choose("skip-files"); }
+            }
             Item { label: @tr("Show in File Explorer"); enabled: root.file.selected && !root.file.missing; glyph: @image-url("icons/folder.svg"); clicked => { root.choose("reveal"); } }
             Item { label: @tr("Who’s using this file?"); glyph: @image-url("icons/warning.svg"); enabled: root.file.selected && !root.file.missing; clicked => { root.choose("locks"); } }
             Item { label: @tr("Repair file"); glyph: @image-url("icons/download.svg"); enabled: root.file.selected && !root.item.auditing && !root.item.original; clicked => { root.choose("repair-file"); } }

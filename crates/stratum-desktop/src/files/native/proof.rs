@@ -413,6 +413,33 @@ impl Slot {
 }
 
 impl Native {
+    /// Capture only the revisions already held at finalization. Do not
+    /// reopen files here or replace a missing marker with a newer one.
+    /// The upload worker still owns this storage.
+    pub(crate) fn seed_proof(&self) -> Option<FileProof> {
+        let guard = self.files.lock().ok()?;
+        let files = guard.as_ref()?;
+        let mut entries = Vec::with_capacity(files.slots.len());
+        for (&id, slot) in &files.slots {
+            if !matches!(slot.access, Access::Verified) {
+                return None;
+            }
+            let backing = match (&slot.expected, slot.tracking) {
+                (Some(stamp), Tracking::Known(marker)) => Some((stamp.clone(), marker)),
+                _ => None,
+            };
+            entries.push(Entry {
+                id,
+                path: slot.path.clone(),
+                selected: slot.selected,
+                size: slot.size,
+                backing,
+            });
+        }
+        let proof = FileProof { hash: self.hash.clone(), entries };
+        proof.reusable().then_some(proof)
+    }
+
     /// Terminal operation after all workers joined. Failure still releases
     /// all handles, but the next run must scan the selected pieces again.
     #[cfg(test)]

@@ -92,9 +92,10 @@ fn scan(path: PathBuf, progress: &Progress) -> Result<Finished> {
 }
 
 fn options(app: &App) -> Result<Options> {
+    let v2 = app.get_create_v2();
     let piece_size = match app.get_create_piece() {
         0 => None,
-        i @ 1..=11 => Some((16 * 1024) << (i - 1)),
+        i @ 1..=11 if !v2 || i <= 9 => Some((16 * 1024) << (i - 1)),
         _ => anyhow::bail!(crate::i18n::text("Выберите размер части")),
     };
     let url = app.get_create_tracker();
@@ -109,6 +110,7 @@ fn options(app: &App) -> Result<Options> {
             .to_owned()
     };
     Ok(Options {
+        v2,
         piece_size,
         tracker,
         comment: app.get_create_comment().to_string(),
@@ -208,9 +210,14 @@ impl Dialog {
                 let preview = plan.save(&output, &progress.stop, |n| {
                     progress.done.store(n, Ordering::Release);
                 })?;
+                let path = if source.is_multi() && !preview.meta.multi {
+                    source.root().join(&preview.meta.files[0].name)
+                } else {
+                    source.root().to_owned()
+                };
                 let data = original::Input {
                     preview,
-                    path: Some(source.root().to_owned()),
+                    path: Some(path),
                 };
                 Ok(Finished::Saved(output, plan.piece_size(), Box::new(data)))
             },
@@ -232,6 +239,7 @@ impl Dialog {
         app.set_create_tracker("".into());
         app.set_create_comment("".into());
         app.set_create_piece(0);
+        app.set_create_v2(false);
         app.set_create_error("".into());
         app.set_create_status("".into());
         app.set_create_progress(0.);

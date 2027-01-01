@@ -151,7 +151,7 @@ impl Original {
             .context(crate::i18n::text(INVALID))?;
         let count = meta.files.len();
         ensure!(
-            t.key == meta.key && t.key.len() == 40,
+            t.key == meta.key && (t.key.len() == 40 || (t.key.len() == 64 && !meta.private)),
             crate::i18n::text(INVALID)
         );
         ensure!(

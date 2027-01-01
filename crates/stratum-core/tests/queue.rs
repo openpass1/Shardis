@@ -776,6 +776,7 @@ fn uploads_follow_the_job_across_selection_stop_and_resume() -> Result<(), Error
             key: "a".into(),
             files: vec![1],
             released: Some(first),
+            resume: false,
         },
     )?;
     let second = run(&q, "a");

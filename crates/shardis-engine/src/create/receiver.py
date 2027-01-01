@@ -1,6 +1,7 @@
 """Independent libtorrent receiver. Its only source of addresses is the torrent."""
 
 import errno
+from hashlib import sha256
 from pathlib import Path
 import re
 import sys
@@ -50,10 +51,45 @@ def session():
     return client
 
 
+def check_v2(raw):
+    """Independent 16 KiB leaves and a partially populated final subtree."""
+    def node(data):
+        return sha256(data).digest()
+
+    def leaf(length, root):
+        return {b"": {b"length": length, b"pieces root": root}}
+
+    block = 16384
+    a, b, c, d = (node(bytes([value]) * block) for value in range(4))
+    first = node(a + b)
+    second = node(c + d)
+    third = node(node(b"end") + bytes(32))
+    root = node(node(first + second) + node(third + node(bytes(64))))
+    info = {
+        b"file tree": {
+            b"a": leaf(3, node(b"abc")),
+            b"dir": {b"tail": leaf(4 * block + 3, root)},
+        },
+        b"meta version": 2,
+        b"name": b"bundle",
+        b"piece length": 2 * block,
+    }
+    expected = {b"info": info, b"piece layers": {root: first + second + third}}
+    if raw != lt.bencode(expected):
+        raise ValueError("unexpected BEP 52 file tree or piece layers")
+    torrent = lt.load_torrent_buffer(raw).ti
+    if torrent.piece_length() != 2 * block or torrent.name() != "bundle":
+        raise ValueError("libtorrent did not recognize the v2 layout")
+
+
 def receive(case):
     if lt.__version__.split(".")[:3] != ["2", "1", "3"]:
         raise RuntimeError("expected libtorrent 2.1.3")
-    params = lt.load_torrent_buffer(Path("created.torrent").read_bytes())
+    raw = Path("created.torrent").read_bytes()
+    if case == "verify-v2":
+        check_v2(raw)
+        return
+    params = lt.load_torrent_buffer(raw)
     if (
         len(params.trackers) != 1
         or not re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/announce", params.trackers[0])

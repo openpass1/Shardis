@@ -53,10 +53,9 @@ pub enum Command {
     ContinueLookup(i32, String),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
-    EditFiles(String),
     Rules(String),
     SaveRules(String, shardis::engine::Rules),
-    ChangeFiles(String, Vec<u32>),
+    SetFiles(String, Vec<u32>, bool),
     Sort(i32),
     Verify(String),
     Repair(String, Option<u32>),
@@ -92,7 +91,7 @@ impl Command {
             Self::Verify(_) => "verify",
             Self::VerifySuspect => "verify_suspect",
             Self::Repair(..) => "repair",
-            Self::ChangeFiles(..) => "selection",
+            Self::SetFiles(..) => "selection",
             Self::Save(_) | Self::Limit(_) => "settings",
             Self::Quit => "quit",
             _ => return None,
@@ -332,7 +331,7 @@ impl Worker {
                     app.set_folder(app.get_prefs().folder);
                     app.set_subfolder(subfolder);
                     app.set_subfolder_name(name.into());
-                    tree.show(&app, "");
+                    tree.show(&app);
                 });
             }
             Err(e) => {
@@ -632,38 +631,12 @@ impl Worker {
                     app.set_modal(15);
                 });
             }
-            Command::EditFiles(key) => {
-                let meta = self
-                    .engine
-                    .meta
-                    .get(&key)
-                    .context(crate::i18n::text("Нет метаданных торрента"))?;
-                let torrent = self
-                    .engine
-                    .queue
-                    .entries()
-                    .iter()
-                    .map(|e| e.torrent())
-                    .find(|t| t.key == key)
-                    .context(crate::i18n::text("Торрент удалён"))?;
-                ensure!(
-                    torrent.original.is_none(),
-                    crate::i18n::text("Состав оригиналов менять нельзя")
-                );
-                let ids = &torrent.files;
-                let tree = Tree::new(&meta.files, (!ids.is_empty()).then_some(ids));
-                let title = meta.name.clone();
-                let _ = self.ui.upgrade_in_event_loop(move |app| {
-                    app.set_pending_action(false);
-                    if app.get_modal() == 0 {
-                        app.set_incoming(title.into());
-                        tree.show(&app, &key);
-                    }
-                });
-            }
-            Command::ChangeFiles(key, ids) => {
-                self.engine.change_files(&key, ids).await?;
-                close = true;
+            Command::SetFiles(key, ids, download) => {
+                self.engine.set_files(&key, ids, download).await?;
+                if download && self.view.key == key {
+                    self.view.filter = 0;
+                }
+                let _ = self.ui.upgrade_in_event_loop(|app| app.set_pending_action(false));
             }
             Command::Confirm(folder, files, subfolder) => {
                 let preview = self

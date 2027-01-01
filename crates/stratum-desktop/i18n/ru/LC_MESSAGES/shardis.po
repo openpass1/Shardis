@@ -113,9 +113,6 @@ msgstr "Все"
 msgid "Appearance"
 msgstr "Оформление"
 
-msgid "Apply"
-msgstr "Применить"
-
 msgid "Auto"
 msgstr "Авто"
 
@@ -160,9 +157,6 @@ msgstr "От 1024 до 65535. Каждая задача занимает отд�
 
 msgid "Choose an existing file or folder containing this torrent’s data."
 msgstr "Укажите существующий файл или папку с данными этой раздачи."
-
-msgid "Choose folders where Shardis may verify and seed files"
-msgstr "Выберите папки, в которых разрешено проверять и раздавать файлы"
 
 msgid "Choose the client’s profile folder"
 msgstr "Укажите папку профиля клиента"
@@ -239,17 +233,11 @@ msgstr "Поиск DHT выключен. Для magnet нужен трекер (
 msgid "Dark"
 msgstr "Тёмная"
 
-msgid "Data…"
-msgstr "Данные…"
-
 msgid "Default folder"
 msgstr "Папка по умолчанию"
 
 msgid "Deselect all"
 msgstr "Снять все"
-
-msgid "Deselected files will stay on disk"
-msgstr "Снятые с загрузки файлы останутся на диске"
 
 msgid "Details"
 msgstr "Карточка"
@@ -476,9 +464,6 @@ msgstr "Здесь пока пусто"
 msgid "Ocean"
 msgstr "Океан"
 
-msgid "Only the v1 .torrent file will be saved. Seeding won’t start."
-msgstr "Сохранится только файл .torrent v1. Раздача не запустится."
-
 msgid "Open .torrent file"
 msgstr "Открыть файл .torrent"
 
@@ -688,12 +673,6 @@ msgstr "Выбрать данные…"
 
 msgid "Select files to give them high priority. Excluded files will still be skipped."
 msgstr "Отметьте файлы с высоким приоритетом. Исключённые файлы по-прежнему пропускаются."
-
-msgid "Select files"
-msgstr "Выбрать файлы"
-
-msgid "Select files…"
-msgstr "Выбрать файлы…"
 
 msgid "Settings"
 msgstr "Настройки"
@@ -916,3 +895,19 @@ msgstr "Выделить всё"
 
 msgid "Version {}"
 msgstr "Версия {}"
+
+msgid "Torrent format"
+msgstr "Формат торрента"
+
+msgid "Only the .torrent file will be saved. Seeding won’t start."
+msgstr "Сохранится только файл .torrent. Раздача не запустится."
+
+msgid "Manual setup"
+msgstr "Настроить вручную"
+
+msgid "Skip"
+msgstr "Пропустить"
+
+msgctxt "files"
+msgid "Download"
+msgstr "Скачать"

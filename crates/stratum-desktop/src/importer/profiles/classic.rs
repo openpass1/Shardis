@@ -49,7 +49,13 @@ pub(super) fn scan(
                 .and_then(Value::bytes)
                 .context(crate::i18n::text(INVALID))?;
             ensure!(hash.len() == 20, crate::i18n::text(INVALID));
-            let metadata = find_torrent(snapshot, profile, torrents, Path::new(&key))?;
+            let metadata = find_torrent(
+                snapshot,
+                profile,
+                torrents,
+                Path::new(&key),
+                resume.get(b"trackers").is_some(),
+            )?;
             item.metadata = snapshot.read(&metadata, TorrentFile::MAX_BYTES)?;
             super::restore_trackers(&mut item.metadata, &resume, true)?;
             let info = item.validate(hash)?;
@@ -80,6 +86,7 @@ fn find_torrent(
     profile: &Path,
     torrents: Option<&Path>,
     key: &Path,
+    has_trackers: bool,
 ) -> Result<PathBuf> {
     let name = key
         .file_name()
@@ -93,7 +100,12 @@ fn find_torrent(
     if key.is_absolute() {
         local(key)?;
         if key.parent() != Some(profile) {
-            return Ok(torrents.context(crate::i18n::text(EXTERNAL))?.join(name));
+            if let Some(dir) = torrents {
+                return Ok(dir.join(name));
+            }
+            // A copied profile may still name the former location. Only
+            // use a local copy if resume.dat replaces its tracker list.
+            ensure!(has_trackers, crate::i18n::text(EXTERNAL));
         }
     } else {
         ensure!(key.components().count() == 1, crate::i18n::text(UNSAFE));
@@ -133,7 +145,14 @@ fn targets(item: &mut Candidate, info: &Info, resume: &Value<'_>) -> Result<()> 
                 path == item.source.join(file.path.join("/")),
                 crate::i18n::text(RENAMED)
             );
-        } else {
+        } else if relative.is_absolute() {
+            // A retargeted single file may be on a different local drive.
+            // Expose its exact path before selection, never an allowed root.
+            item.set_source(relative)?;
+        } else if relative != Path::new(&file.path.join("/")) {
+            // Classic can repeat the original single-file name in targets
+            // even when path is the actual renamed file.
+            ensure!(!relative.has_root(), crate::i18n::text(UNSAFE));
             let root = item.source.parent().context(crate::i18n::text(UNSAFE))?;
             let path = root.join(relative);
             ensure!(path.starts_with(root), crate::i18n::text(UNSAFE));

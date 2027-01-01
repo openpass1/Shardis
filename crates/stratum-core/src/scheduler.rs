@@ -139,6 +139,7 @@ impl State {
                 key,
                 mut files,
                 released,
+                resume,
             } => {
                 let entry = self.ordinary(&key)?;
                 if entry.run_id() != released || entry.run.is_some_and(|run| run.stopping) {
@@ -157,7 +158,9 @@ impl State {
                 job.last_known_downloaded = None;
                 job.repair_file = None;
                 job.repair_downloaded = None;
-                if matches!(job.intent, Intent::Failed(_)) {
+                if resume {
+                    job.intent = Intent::Enabled;
+                } else if matches!(job.intent, Intent::Failed(_)) {
                     job.intent = Intent::Stopped;
                 }
             }

@@ -56,8 +56,8 @@ impl OriginalContext {
         progress: impl FnMut(u64),
     ) -> Result<CheckedOriginal> {
         ensure!(
-            !preview.meta.is_v2() && preview.hybrid_btih.is_none(),
-            crate::i18n::text("Для раздачи оригиналов нужен файл .torrent v1")
+            preview.hybrid_btih.is_none() && !(preview.meta.is_v2() && preview.meta.private),
+            crate::i18n::text("Выберите .torrent v1 или публичный v2 без гибридной разметки")
         );
         let plan = OriginalPlan::new(&preview, path, &self.cache, &self.busy, stop, progress)?;
         Ok(CheckedOriginal { preview, plan })

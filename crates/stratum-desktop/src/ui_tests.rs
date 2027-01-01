@@ -377,7 +377,7 @@ fn desktop_views() -> Result<()> {
     );
     right(&app, 353., 198.);
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
-    click(&app, 460., 681.);
+    click(&app, 460., 646.);
     assert_eq!(app.get_modal(), 6);
     assert_eq!(app.get_remove_row().key.as_str(), "1");
     assert!(!app.get_with_files());
@@ -451,17 +451,16 @@ fn desktop_views() -> Result<()> {
         let missing = i == 1;
         files.push(Line {
             name: format!("Документация / Выпуск {i:02} · Руководство по настройке и использованию системы с дополнительными материалами.pdf").into(),
-            id:i, size:"14,2 МБ".into(),progress:"—".into(),file:true,selected:missing,missing,problem:missing,
+            id: if missing { 1 } else { i * 2 }, size:"14,2 МБ".into(),progress:"—".into(),file:true,selected:missing,missing,problem:missing,
             value:if missing {"Отсутствует"} else {"Пропущен"}.into(),
             ..Default::default()
         });
     }
     app.set_lines(view::model(files));
     app.set_tab(1);
+    file_rows::sync(&app);
     capture(&app, "files")?;
-    click(&app, 895., 575.);
-    assert!(matches!(rx.try_recv(),Ok(Command::EditFiles(key)) if key=="0"));
-    app.set_pending_action(false);
+    file_row_selection(&app, &mut rx)?;
     file_selection(&app, &mut rx)?;
     app.window().set_size(LogicalSize::new(930., 600.));
     capture(&app, "files-compact")?;
@@ -486,6 +485,8 @@ fn desktop_views() -> Result<()> {
     click(&app, 430., 653.);
     assert!(matches!(rx.try_recv(),Ok(Command::Repair(k,Some(1))) if k=="0"));
     app.set_tab(0);
+    file_rows::sync(&app);
+    assert!(app.get_file_marks().key.is_empty());
     click(&app, 419., 42.);
     assert!(matches!(rx.try_recv(),Ok(Command::Queue(Input::Stop(key))) if key=="0"));
     click(&app, 1180., 38.);
@@ -605,7 +606,7 @@ fn desktop_views() -> Result<()> {
         ],
         None,
     )
-    .show(&app, "");
+    .show(&app);
     app.invoke_choose(ChoiceAction::Toggle, 0, false, false);
     app.set_modal(8);
     app.set_conflict_root(r"C:\Downloads\Example".into());
@@ -654,6 +655,126 @@ fn desktop_views() -> Result<()> {
     Ok(())
 }
 
+fn file_row_selection(
+    app: &App,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+) -> Result<()> {
+    use slint::platform::{Key as UiKey, WindowEvent as Event};
+
+    let down = |key: UiKey| app.window().dispatch_event(Event::KeyPressed { text: key.into() });
+    let up = |key: UiKey| app.window().dispatch_event(Event::KeyReleased { text: key.into() });
+    let press = |key: UiKey| {
+        down(key);
+        up(key);
+    };
+    let marked = || {
+        app.get_file_marks()
+            .rows
+            .iter()
+            .filter(|m| m.marked)
+            .map(|m| m.id)
+            .collect::<Vec<_>>()
+    };
+
+    // The skipped rows have sparse IDs 4 and 6. A selection does not itself
+    // change the download set or trigger a queue operation.
+    click(app, 329., 706.);
+    assert_eq!(marked(), [4]);
+    down(UiKey::Control);
+    click(app, 329., 732.);
+    up(UiKey::Control);
+    assert_eq!(marked(), [4, 6]);
+    assert!(app.get_file_marks().can_download);
+    assert!(!app.get_file_marks().can_skip);
+    assert!(!app.get_lines().row_data(2).unwrap().selected);
+    assert!(!delete_shortcut(app, ModifiersState::SHIFT));
+    assert!(rx.try_recv().is_err());
+    capture(app, "files-marked")?;
+    right(app, 329., 706.);
+    assert_eq!(marked(), [4, 6]);
+    click(app, 430., 511.);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::SetFiles(key, ids, true)) if key == "0" && ids == [4, 6]
+    ));
+    app.invoke_set_files("0".into(), true);
+    assert!(rx.try_recv().is_err());
+    app.set_pending_action(false);
+
+    click(app, 329., 646.);
+    down(UiKey::Shift);
+    click(app, 329., 706.);
+    up(UiKey::Shift);
+    assert_eq!(marked(), [0, 1, 4]);
+    // All currently included files are highlighted. Never skip the last one.
+    assert!(!app.get_file_marks().can_skip);
+    app.invoke_set_files("0".into(), false);
+    assert!(rx.try_recv().is_err());
+    down(UiKey::Control);
+    click(app, 329., 676.);
+    press(UiKey::DownArrow);
+    up(UiKey::Control);
+    assert_eq!(marked(), [0, 4]);
+    press(UiKey::Space);
+    assert_eq!(marked(), [0]);
+    assert!(app.get_file_marks().can_skip);
+    click(app, 875., 575.);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::SetFiles(key, ids, false)) if key == "0" && ids == [0]
+    ));
+    app.set_pending_action(false);
+
+    for letter in ["a", "ф"] {
+        click(app, 329., 646.);
+        down(UiKey::Control);
+        app.window().dispatch_event(Event::KeyPressed { text: letter.into() });
+        app.window().dispatch_event(Event::KeyReleased { text: letter.into() });
+        up(UiKey::Control);
+        assert_eq!(app.get_file_marks().count, 16);
+    }
+    press(UiKey::End);
+    assert_eq!(marked(), [30]);
+    press(UiKey::Home);
+    press(UiKey::DownArrow);
+    press(UiKey::DownArrow);
+    down(UiKey::Shift);
+    press(UiKey::DownArrow);
+    up(UiKey::Shift);
+    assert_eq!(marked(), [4, 6]);
+    let mut lines: Vec<_> = app.get_lines().iter().collect();
+    lines[0].progress = "71%".into();
+    app.set_lines(view::model(lines));
+    file_rows::sync(app);
+    assert_eq!(marked(), [4, 6]);
+    assert!(rx.try_recv().is_err());
+    click(app, 690., 575.);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::SetFiles(key, ids, true)) if key == "0" && ids == [4, 6]
+    ));
+    app.set_pending_action(false);
+    press(UiKey::Home);
+    let current = app.get_current();
+    app.set_current(Row { resume: true, ..current.clone() });
+    file_rows::sync(app);
+    assert!(app.get_file_marks().can_download);
+    for original in [true, false] {
+        app.set_current(Row { original, auditing: !original, ..current.clone() });
+        file_rows::sync(app);
+        assert!(!app.get_file_marks().can_download && !app.get_file_marks().can_skip);
+        app.invoke_set_files("0".into(), false);
+    }
+    app.set_current(app.get_rows().row_data(1).unwrap());
+    app.invoke_set_files("0".into(), true);
+    file_rows::sync(app);
+    assert_eq!(app.get_file_marks().count, 0);
+    assert!(rx.try_recv().is_err());
+    app.set_current(current);
+    file_rows::sync(app);
+    Ok(())
+}
+
 fn file_selection(app: &App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Result<()> {
     let files = [
         File {
@@ -678,57 +799,42 @@ fn file_selection(app: &App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Comma
         },
     ];
     app.set_incoming("Документация".into());
-    selection::Tree::new(&files, Some(&[0, 3])).show(app, "0");
+    selection::Tree::new(&files, Some(&[0, 3])).show(app);
     let rows = app.get_choices();
     assert!(rows.row_data(0).unwrap().partial);
     assert_eq!(rows.row_count(), 6);
     capture(app, "file-selection")?;
-    click(app, 203., 188.);
+    app.invoke_choose(ChoiceAction::Fold, 0, false, false);
     assert_eq!(rows.row_count(), 2);
-    click(app, 230., 188.);
+    app.invoke_choose(ChoiceAction::Toggle, 0, false, false);
     assert_eq!(selection::ids(app), [0, 2, 3, 6]);
-    click(app, 999., 146.);
+    app.invoke_choose(ChoiceAction::NoneChecked, 0, false, false);
     assert!(!app.get_has_data());
     app.invoke_action("confirm".into());
     assert!(rx.try_recv().is_err());
-    click(app, 203., 188.);
-    click(app, 304., 218.);
+    app.invoke_choose(ChoiceAction::Fold, 0, false, false);
+    app.invoke_choose(ChoiceAction::Mark, 1, false, false);
     assert_eq!(app.get_marked(), 1);
-    for (modifier, y) in [
-        (slint::platform::Key::Shift, 251.),
-        (slint::platform::Key::Control, 343.),
-    ] {
-        use slint::platform::WindowEvent;
-        app.window().dispatch_event(WindowEvent::KeyPressed {
-            text: modifier.into(),
-        });
-        click(app, 304., y);
-        app.window().dispatch_event(WindowEvent::KeyReleased {
-            text: modifier.into(),
-        });
-    }
+    app.invoke_choose(ChoiceAction::Mark, 2, false, true);
+    app.invoke_choose(ChoiceAction::Mark, 5, true, false);
     assert_eq!(app.get_marked(), 3);
-    click(app, 750., 637.);
+    app.invoke_choose(ChoiceAction::Include, 0, false, false);
     assert_eq!(selection::ids(app), [0, 2, 3]);
-    click(app, 955., 637.);
+    app.invoke_choose(ChoiceAction::Exclude, 0, false, false);
     assert!(selection::ids(app).is_empty());
-    click(app, 246., 218.);
+    app.invoke_choose(ChoiceAction::Toggle, 1, false, false);
     assert_eq!(selection::ids(app), [0, 2, 3]);
     capture(app, "file-selection-marked")?;
-    // A worker refresh may change the selected row while editing.
-    let current = app.get_current();
-    app.set_current(app.get_rows().row_data(1).unwrap());
     app.invoke_action("confirm".into());
     app.invoke_action("confirm".into());
     assert!(
-        matches!(rx.try_recv(), Ok(Command::ChangeFiles(key, ids)) if key == "0" && ids == [0, 2, 3])
+        matches!(rx.try_recv(), Ok(Command::Confirm(_, ids, _)) if ids == [0, 2, 3])
     );
     assert!(rx.try_recv().is_err());
     app.set_pending_action(false);
     app.invoke_cancel();
     assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
     assert_eq!(app.get_choices().row_count(), 0);
-    app.set_current(current);
     Ok(())
 }
 

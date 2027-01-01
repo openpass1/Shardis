@@ -26,6 +26,7 @@ fn state(engine: &Engine, run: RunId) -> Arc<super::super::State> {
 #[derive(Clone, Copy)]
 enum End {
     Stop,
+    PowerLoss,
     Exit,
     PendingRecheckAndExit,
     Fail,
@@ -61,6 +62,11 @@ async fn interrupt(engine: &mut Engine, job: &Job, end: End) -> Result<()> {
         ticks.tick().await;
     }
     assert_eq!(engine.queue.entries()[0].downloaded(), 0);
+    if matches!(end, End::PowerLoss) {
+        // Only reached in the child of the abrupt exit regression test.
+        // Leave the worker, file handles and WAL open.
+        std::process::exit(42);
+    }
     if matches!(end, End::Fail | End::FailAndExit | End::PendingAndExit) {
         // Close only this temporary transfer's storage after the third
         // request. The real disk adapter will reject its pending write.

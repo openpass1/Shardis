@@ -31,8 +31,7 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// An empty magnet selection means nothing matched. Queue entries that
-    /// don't list individual file IDs pass None (all files).
+    /// An empty magnet selection means nothing matched. None selects all files.
     pub fn new(files: &[File], selection: Option<&[u32]>) -> Self {
         let mut order: Vec<_> = files.iter().collect();
         order.sort_by(|a, b| a.name.split('/').cmp(b.name.split('/')));
@@ -79,9 +78,8 @@ impl Tree {
         tree
     }
 
-    pub fn show(self, app: &App, key: &str) {
+    pub fn show(self, app: &App) {
         app.set_modal(3);
-        app.set_edit_key(key.into());
         self.attach(app);
     }
 

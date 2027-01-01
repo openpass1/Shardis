@@ -246,7 +246,7 @@ impl Engine {
     /// Validate new paths before disturbing a running download. Stop just
     /// that run and swap its selection in one queue transition so the next
     /// waiting download doesn't start and immediately get preempted.
-    pub async fn change_files(&mut self, key: &str, ids: Vec<u32>) -> Result<()> {
+    pub async fn set_files(&mut self, key: &str, mut ids: Vec<u32>, download: bool) -> Result<()> {
         self.drain().await?;
         ensure!(
             !self.checking(key),
@@ -262,15 +262,37 @@ impl Engine {
             entry.status() != Status::Stopping,
             crate::i18n::text("Дождитесь остановки")
         );
+        ensure!(
+            entry.torrent().original.is_none(),
+            crate::i18n::text("Состав оригиналов менять нельзя")
+        );
+        ensure!(
+            entry.repair_file().is_none() && !self.entry_needs_recheck(entry),
+            crate::i18n::text("Дождитесь завершения операции")
+        );
         let t = entry.torrent().clone();
         let released = entry.run_id();
         files::check_source(&t, &self.cache)?;
         let (meta, bytes) = Meta::load(&t)?;
         self.backend.check_format(&meta)?;
-        let selection = files::Selection::plan(&t, &meta, ids, &self.cache, &self.occupied(key)?)?;
-        if selection.files == t.files {
+        // Apply only the marked rows to the latest selection. File IDs can
+        // have gaps (v2 padding), and an empty stored selection means all.
+        ids.sort_unstable();
+        ids.dedup();
+        ensure!(
+            !ids.is_empty() && ids.iter().all(|id| meta.files.binary_search_by_key(id, |f| f.id).is_ok()),
+            crate::i18n::text("Выберите файлы для загрузки")
+        );
+        if ids.iter().all(|id| files::selected(&t.files, *id) == download) {
+            if download && !entry.complete() && matches!(entry.status(), Status::Stopped | Status::RetryAt(_) | Status::Failed(_)) {
+                return self.apply(Input::Resume(key.to_owned())).await;
+            }
             return Ok(());
         }
+        let next = meta.files.iter().filter(|f| {
+            if ids.binary_search(&f.id).is_ok() { download } else { files::selected(&t.files, f.id) }
+        }).map(|f| f.id).collect();
+        let selection = files::Selection::plan(&t, &meta, next, &self.cache, &self.occupied(key)?)?;
         self.discard_paused(Some(key)).await?;
         self.checkpoints.take(key);
         crate::recheck::event(key, "restore", "selection_changed", None, 0, None);
@@ -285,6 +307,7 @@ impl Engine {
                     key: key.to_owned(),
                     files: selection.files,
                     released,
+                    resume: download,
                 },
             )?;
             guard.committed = true;

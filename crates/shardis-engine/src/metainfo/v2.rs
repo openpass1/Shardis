@@ -15,7 +15,7 @@ use crate::{pieces::BLOCK_SIZE, wire::MAX_V2_PIECE_SIZE};
 
 const BLOCK: usize = BLOCK_SIZE as usize;
 const MAX_SLOTS: usize = 65_536;
-const MAX_PIECES: usize = 65_536;
+pub(crate) const MAX_PIECES: usize = 65_536;
 type Hash = [u8; 32];
 type Dict<'a> = BTreeMap<&'a [u8], Value<'a>>;
 
@@ -85,21 +85,8 @@ impl V2Pieces {
             .partition_point(|file| file.first_piece <= index);
         let file = &self.files[next - 1];
         let expected = file.hashes[(index - file.first_piece) as usize];
-        // A short standalone file has only the levels needed by its own
-        // blocks. A short tail in a larger tree reaches the full piece layer.
-        let width = if file.hashes.len() == 1 {
-            data.len().div_ceil(BLOCK).next_power_of_two()
-        } else {
-            self.blocks_per_piece
-        };
-        let matches_v2 = merkle(0, width, &|i| {
-            let start = i * BLOCK;
-            if start >= data.len() {
-                [0; 32]
-            } else {
-                sha256(&data[start..data.len().min(start + BLOCK)])
-            }
-        }) == expected;
+        let actual = piece_root(data, self.blocks_per_piece, file.hashes.len() == 1);
+        let matches_v2 = actual == expected;
         if let Some(proof) = &self.v1
             && proof.matches(index, data) != matches_v2
         {
@@ -107,6 +94,30 @@ impl V2Pieces {
         }
         Ok(matches_v2)
     }
+}
+
+// A short standalone file needs only the levels covering its own blocks.
+// A short tail in a larger tree must reach the full piece layer.
+pub(crate) fn piece_root(data: &[u8], blocks_per_piece: usize, single: bool) -> Hash {
+    let width = if single {
+        data.len().div_ceil(BLOCK).next_power_of_two()
+    } else {
+        blocks_per_piece
+    };
+    merkle(0, width, &|i| {
+        let start = i * BLOCK;
+        if start >= data.len() {
+            [0; 32]
+        } else {
+            sha256(&data[start..data.len().min(start + BLOCK)])
+        }
+    })
+}
+
+pub(crate) fn file_root(hashes: &[Hash], pad: Hash) -> Hash {
+    merkle(0, hashes.len().next_power_of_two(), &|i| {
+        hashes.get(i).copied().unwrap_or(pad)
+    })
 }
 
 fn sha256(bytes: &[u8]) -> Hash {
@@ -322,10 +333,7 @@ impl LayerPlan {
             if hashes.contains(&[0; 32]) {
                 return Err(invalid("missing v2 piece hash"));
             }
-            let actual = merkle(0, count.next_power_of_two(), &|i| {
-                hashes.get(i).copied().unwrap_or(pad)
-            });
-            if actual != file.root {
+            if file_root(hashes, pad) != file.root {
                 return Err(invalid("v2 piece layer does not match file root"));
             }
             pieces.files[i].hashes = Arc::from(hashes);
@@ -352,7 +360,7 @@ impl LayerPlan {
 }
 
 // Beyond EOF the leaf hash is zero. Higher layers hash pairs of pad subtrees.
-fn padding(level: u32) -> Hash {
+pub(crate) fn padding(level: u32) -> Hash {
     let mut pad = [0; 32];
     for _ in 0..level {
         pad = sha256([pad, pad].as_flattened());
@@ -362,18 +370,28 @@ fn padding(level: u32) -> Hash {
 
 impl V2Pieces {
     pub(super) fn write_layers(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(b"12:piece layersd");
-        for (root, &index) in &self.by_root {
-            let hashes = &self.files[index].hashes;
-            if hashes.len() > 1 {
-                out.extend_from_slice(b"32:");
-                out.extend_from_slice(root);
-                out.extend(format!("{}:", hashes.len() * 32).bytes());
-                out.extend_from_slice(hashes.as_flattened());
-            }
-        }
-        out.push(b'e');
+        let layers = self
+            .by_root
+            .iter()
+            .map(|(root, &i)| (root, self.files[i].hashes.as_ref()));
+        write_layers(out, layers);
     }
+}
+
+pub(crate) fn write_layers<'a>(
+    out: &mut Vec<u8>,
+    layers: impl IntoIterator<Item = (&'a Hash, &'a [Hash])>,
+) {
+    out.extend_from_slice(b"12:piece layersd");
+    for (root, hashes) in layers {
+        if hashes.len() > 1 {
+            out.extend_from_slice(b"32:");
+            out.extend_from_slice(root);
+            out.extend(format!("{}:", hashes.len() * 32).bytes());
+            out.extend_from_slice(hashes.as_flattened());
+        }
+    }
+    out.push(b'e');
 }
 
 struct Tree {

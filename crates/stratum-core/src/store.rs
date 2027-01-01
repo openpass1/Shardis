@@ -136,7 +136,8 @@ impl Store {
             sequence: 0,
         };
         // Consume snapshots in the same commit that allocates the session.
-        // A crash before the next explicit save leaves no reusable rows.
+        // A crash may leave proofs from finalized seeds, never a bitmap
+        // for bytes that were still being downloaded when the writer died.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS shardis_checkpoints (
                  key TEXT PRIMARY KEY,
@@ -161,11 +162,20 @@ impl Store {
                 } else {
                     &entry.torrent().key
                 };
-                let args = params![key, session - 1, remaining.min(MAX_CHECKPOINT) as i64];
-                if let Some(data) = read
-                    .query_row(args, |r| r.get::<_, Vec<u8>>(0))
-                    .optional()?
+                let mut lookup = |key: &str| {
+                    let args = params![key, session - 1, remaining.min(MAX_CHECKPOINT) as i64];
+                    read.query_row(args, |r| r.get::<_, Vec<u8>>(0)).optional()
+                };
+                let mut data = lookup(key)?;
+                // Never use a seed proof for a later download/repair with
+                // the same hash. The adapter also checks the binding,
+                // selection, file identities and individual revisions.
+                if data.is_none() && (entry.complete() || entry.is_original())
+                    && !entry.needs_verification() && entry.repair_file().is_none()
                 {
+                    data = lookup(&format!("seed/v1/{key}"))?;
+                }
+                if let Some(data) = data {
                     remaining -= data.len();
                     checkpoints.insert(key.clone(), data);
                 }
@@ -174,6 +184,20 @@ impl Store {
         tx.execute("DELETE FROM shardis_checkpoints", [])?;
         tx.commit()?;
         Ok((Self(db), state, checkpoints))
+    }
+
+    pub fn save_seed_proof(&mut self, session: i64, key: &str, data: &[u8]) -> Result<bool, Error> {
+        if data.is_empty() || data.len() > MAX_CHECKPOINT {
+            return Ok(false);
+        }
+        // One atomic statement, bounded by the same budget as a clean
+        // shutdown. A failed refresh never authorizes an unchecked file.
+        let written = self.0.prepare_cached(
+            "INSERT OR REPLACE INTO shardis_checkpoints (key, session, data)
+             SELECT ?1, ?2, ?3
+             WHERE (SELECT COALESCE(SUM(length(data)), 0) FROM shardis_checkpoints WHERE key <> ?1) <= ?4",
+        )?.execute(params![format!("seed/v1/{key}"), session, data, (MAX_TOTAL - data.len()) as i64])?;
+        Ok(written == 1)
     }
 
     pub fn save_shardis_checkpoints(

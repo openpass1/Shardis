@@ -31,7 +31,9 @@ fn pick() -> Result<Option<Preview>> {
 
 fn describe(input: &Preview, reference: Option<&Preview>) -> Result<String> {
     let meta = &input.meta;
-    let kind = if meta.private {
+    let kind = if meta.is_v2() {
+        crate::i18n::text("Публичная v2")
+    } else if meta.private {
         crate::i18n::text("Приватная v1 • только трекер")
     } else {
         crate::i18n::text("Публичная v1")

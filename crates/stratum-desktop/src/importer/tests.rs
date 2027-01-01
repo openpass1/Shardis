@@ -14,16 +14,16 @@ fn wait_for_scan(app: &App) {
     }
 }
 
-// Use only disposable profiles. Even a valid record must remain unavailable
-// until the user chooses the data folder and requests verification.
+// A missing payload can still be selected for an offline check. The UI
+// harness has no queue worker, so discovery must not request a context.
 pub(crate) fn exercise(app: &App, service: Sender) -> Result<()> {
     let home = tempfile::tempdir()?;
     let qb = home.path().join("qBittorrent");
     let ut = home.path().join("uTorrent");
     let bt = home.path().join("BitTorrent");
+    fs::create_dir(&qb)?; // Empty leftover folder, no qBittorrent profile.
     fs::create_dir(&ut)?;
     fs::create_dir(&bt)?;
-    fs::write(bt.join("resume.dat"), b"de")?;
     let torrent =
         b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890ee";
     let payload = home.path().join("x");
@@ -33,7 +33,14 @@ pub(crate) fn exercise(app: &App, service: Sender) -> Result<()> {
     resume.extend(format!("4:path{}:{path}ee", path.len()).bytes());
     fs::write(ut.join("x.torrent"), torrent)?;
     fs::write(ut.join("resume.dat"), &resume)?;
-    bind_profiles(app, service, [qb.clone(), ut.clone(), bt].map(Some));
+    let other = home.path().join("Другая папка").join("Фильм.bin");
+    let path_bt = other.to_str().unwrap();
+    let mut classic = b"d9:x.torrentd4:info20:".to_vec();
+    classic.extend_from_slice(&shardis_engine::metainfo::TorrentFile::parse(torrent)?.hash);
+    classic.extend(format!("4:path{}:{path_bt}7:startedi1eee", path_bt.len()).bytes());
+    fs::write(bt.join("x.torrent"), torrent)?;
+    fs::write(bt.join("resume.dat"), &classic)?;
+    bind_profiles(app, service, [qb.clone(), ut.clone(), bt.clone()].map(Some));
 
     app.set_modal(1);
     app.set_magnet("magnet:?tr=private-marker".into());
@@ -45,11 +52,14 @@ pub(crate) fn exercise(app: &App, service: Sender) -> Result<()> {
     assert_eq!(app.get_import_rows().row_count(), 1);
     let row = app.get_import_rows().row_data(0).unwrap();
     assert_eq!(row.name.as_str(), "x");
-    assert!(!row.available && !row.selected && !row.verified);
-    assert!(app.get_import_roots().is_empty());
+    assert!(row.available && !row.selected && !row.verified);
+    assert_eq!(row.path.as_str(), path);
     app.invoke_import_command("all".into(), 0);
-    assert_eq!(app.get_import_count(), 0);
+    assert_eq!(app.get_import_count(), 1);
     assert_eq!(app.get_import_ready(), 0);
+    app.invoke_import_command("commit".into(), 0);
+    assert_eq!(app.get_import_work(), 0);
+    assert!(!payload.exists());
     capture(app, "import-client-1")?;
 
     // Clicking an active tab does not repeat the scan. Switching clients
@@ -58,11 +68,20 @@ pub(crate) fn exercise(app: &App, service: Sender) -> Result<()> {
     app.invoke_import_command("client".into(), 1);
     assert_eq!(app.get_import_work(), 0);
     fs::create_dir_all(qb.join("BT_backup"))?;
+    app.set_import_start(true);
     app.invoke_import_command("client".into(), 2);
     assert_eq!(app.get_import_rows().row_count(), 0);
     wait_for_scan(app);
     assert_eq!(app.get_import_client(), 2);
+    assert_eq!(app.get_import_count(), 0);
+    assert!(!app.get_import_start());
+    let row = app.get_import_rows().row_data(0).unwrap();
+    assert!(row.available && !row.selected && !row.verified);
+    assert_eq!(row.path.as_str(), path_bt);
     capture(app, "import-client-2")?;
+    click(app, 960., 110.);
+    capture(app, "import-client-manual")?;
+    click(app, 960., 110.);
     for client in [1, 2, 0] {
         app.invoke_import_command("client".into(), client);
         assert_eq!(app.get_import_client(), client);
@@ -89,6 +108,7 @@ pub(crate) fn exercise(app: &App, service: Sender) -> Result<()> {
     assert_eq!(app.get_modal(), 0);
     assert!(app.get_magnet().is_empty());
     assert_eq!(fs::read(ut.join("resume.dat"))?, resume);
-    assert!(!payload.exists());
+    assert_eq!(fs::read(bt.join("resume.dat"))?, classic);
+    assert!(!payload.exists() && !other.exists());
     Ok(())
 }

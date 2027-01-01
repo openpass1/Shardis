@@ -104,6 +104,96 @@ fn classic_single_file_target_keeps_the_original_info_hash() -> Result<()> {
 }
 
 #[test]
+fn bittorrent_classic_uses_the_exact_saved_file_and_folder_across_locations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = dir.path().join("BitTorrent");
+    fs::create_dir(&profile)?;
+    assert!(!present(Client::Bittorrent, &profile));
+    let first = tempfile::tempdir()?;
+    let second = tempfile::tempdir()?;
+    let file = first.path().join("Переименованный файл.bin");
+    let folder = second.path().join("Moved");
+    let single = dict(&[
+        ("info", blob(&TorrentFile::parse(SINGLE)?.hash)),
+        ("path", path_bytes(&file)),
+        ("rootdir", path_bytes(first.path())),
+        ("targets", b"lli0e1:xee".to_vec()),
+        ("trackers", b"le".to_vec()),
+        ("prio", blob(&[8])),
+    ]);
+    let multi = dict(&[
+        ("info", blob(&TorrentFile::parse(MULTI)?.hash)),
+        ("path", path_bytes(&folder)),
+        ("prio", blob(&[8, 8])),
+        ("started", b"i1e".to_vec()),
+    ]);
+    // An old absolute torrent key never grants access to the old folder.
+    let key = first.path().join("x.torrent");
+    fs::write(&key, b"wrong metadata")?;
+    let records = dict(&[
+        (".fileguard", blob(b"ignored")),
+        ("rec", b"i4e".to_vec()),
+        (key.to_str().unwrap(), single),
+        ("root.torrent", multi),
+    ]);
+    fs::write(profile.join("resume.dat"), &records)?;
+    fs::write(profile.join("x.torrent"), SINGLE)?;
+    fs::write(profile.join("root.torrent"), MULTI)?;
+    assert!(present(Client::Bittorrent, &profile));
+    let rows = scan(Client::Bittorrent, &profile)?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.issue.is_none()));
+    assert!(rows.iter().any(|row| row.source == file && row.paused));
+    assert!(rows.iter().any(|row| row.source == folder && !row.paused));
+    assert!(!file.exists() && !folder.exists());
+    fs::write(&file, b"x")?;
+    fs::create_dir(&folder)?;
+    check_source(&profile, &file, false)?;
+    check_source(&profile, &folder, true)?;
+    assert!(check_source(&profile, &profile.join("resume.dat"), false).is_err());
+    assert!(check_source(&profile, dir.path(), true).is_err());
+    assert!(check_source(&profile, &folder.join("../Moved"), true).is_err());
+    assert_eq!(fs::read(profile.join("resume.dat"))?, records);
+    assert_eq!(fs::read(file)?, b"x");
+    Ok(())
+}
+
+#[test]
+fn classic_single_file_retarget_can_use_another_local_directory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let data = tempfile::tempdir()?;
+    let target = data.path().join("new.bin");
+    let paths = [b"lli0e".to_vec(), path_bytes(&target), b"ee".to_vec()].concat();
+    let entry = dict(&[
+        ("info", blob(&TorrentFile::parse(SINGLE)?.hash)),
+        ("path", path_bytes(&root.join("old.bin"))),
+        ("targets", paths),
+    ]);
+    fs::write(root.join("x.torrent"), SINGLE)?;
+    fs::write(root.join("resume.dat"), dict(&[("x.torrent", entry)]))?;
+    let rows = scan(Client::Bittorrent, root)?;
+    assert_eq!(rows[0].issue, None);
+    assert_eq!(rows[0].source, target);
+    assert!(!target.exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn network_device_and_drive_relative_sources_are_rejected() {
+    for name in [
+        r"\\server\share\x",
+        r"\\?\UNC\server\share\x",
+        r"\\.\pipe\x",
+        r"C:relative",
+        r"\rooted",
+    ] {
+        assert!(local(Path::new(name)).is_err());
+    }
+}
+
+#[test]
 fn classic_priority_and_path_checks_and_cp1251() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let root = profile.path();
@@ -613,5 +703,7 @@ fn symlink_in_profile_is_never_followed() -> Result<()> {
     fs::write(root.join("foreign"), b"de")?;
     std::os::unix::fs::symlink(root.join("foreign"), root.join("resume.dat"))?;
     assert!(scan(Client::Utorrent, root).is_err());
+    assert!(!present(Client::Bittorrent, root));
+    assert!(check_source(root, &root.join("resume.dat"), false).is_err());
     Ok(())
 }

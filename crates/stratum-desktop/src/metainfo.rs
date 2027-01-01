@@ -198,7 +198,7 @@ pub(crate) fn cache_binding(t: &Torrent) -> Option<CacheBinding<'_>> {
         None
     };
     if let Some(source) = &t.original
-        && (t.key.len() != 40 || digest != Some(source.digest.as_str()))
+        && (!matches!(t.key.len(), 40 | 64) || btih.is_some() || digest != Some(source.digest.as_str()))
     {
         return None;
     }

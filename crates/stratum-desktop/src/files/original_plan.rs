@@ -1,4 +1,4 @@
-//! Match an existing data set to an unchanged v1 torrent. Only the two
+//! Match an existing data set to an unchanged torrent. Only the two
 //! profile files written by reserve() may be created by this module.
 use std::{
     collections::HashSet,
@@ -43,12 +43,12 @@ fn running(stop: &AtomicBool) -> Result<()> {
 fn validate(preview: &Preview) -> Result<Info> {
     let torrent = TorrentFile::parse_for_session(&preview.bytes, Scope::Public)
         .or_else(|_| TorrentFile::parse_for_session(&preview.bytes, Scope::Loopback))
-        .map_err(|_| anyhow!(crate::i18n::text("Нужен корректный файл .torrent v1")))?;
+        .map_err(|_| anyhow!(crate::i18n::text("Выберите .torrent v1 или публичный v2 без гибридной разметки")))?;
     let info = torrent.info;
     let meta = &preview.meta;
     ensure!(
-        !info.is_v2() && preview.hybrid_btih.is_none(),
-        crate::i18n::text("Раздача исходных файлов доступна для торрентов v1")
+        !info.is_hybrid() && preview.hybrid_btih.is_none() && !(info.is_v2() && info.is_private()),
+        crate::i18n::text("Выберите .torrent v1 или публичный v2 без гибридной разметки")
     );
     let files = info.files().iter().enumerate().filter(|(_, f)| !f.padding);
     ensure!(
@@ -229,6 +229,11 @@ fn verify(
     let mut position = 0;
     for spec in info.files() {
         running(stop)?;
+        // v2 starts a fresh Merkle tree for each file. Its virtual padding
+        // aligns wire offsets and is never part of a file's final block.
+        if info.is_v2() && spec.padding {
+            continue;
+        }
         let name = if spec.padding {
             None
         } else {
@@ -279,7 +284,7 @@ fn verify(
             used += n;
             position += n as u64;
             left -= n as u64;
-            if used == piece.len() || position == info.length() {
+            if used == piece.len() || (info.is_v2() && left == 0) || position == info.payload_length() {
                 if readable && !info.check_piece(index, &piece[..used]) {
                     let part = index + 1;
                     let files = match (first, last) {
@@ -303,7 +308,7 @@ fn verify(
     running(stop)?;
     problems.finish()?;
     ensure!(
-        position == info.length() && names.next().is_none(),
+        position == info.payload_length() && names.next().is_none(),
         crate::i18n::text(CHANGED)
     );
     Ok(snapshots)

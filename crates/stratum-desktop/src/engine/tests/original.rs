@@ -155,6 +155,59 @@ async fn paused_import_never_starts_or_owns_payload_even_after_restart() -> Resu
 }
 
 #[tokio::test]
+async fn v2_creation_verifies_each_file_and_seeds_read_only_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let root = home.join("набор");
+    fs::create_dir(&root)?;
+    let first = root.join("a");
+    let last = root.join("данные");
+    let bytes = vec![47; 32769];
+    fs::write(&first, b"ab")?;
+    fs::write(root.join("b"), b"")?;
+    fs::write(&last, &bytes)?;
+    let stop = AtomicBool::new(false);
+    let source = files::creator::Source::scan(&root, &stop)?;
+    let options = files::creator::Options {
+        v2: true,
+        piece_size: Some(16384),
+        ..Default::default()
+    };
+    let single = source.prepare(&[2], &options)?.save(&home.join("one.torrent"), &stop, |_| {})?;
+    assert!(!single.meta.multi && single.meta.is_v2());
+    assert_eq!(single.meta.name, "данные");
+    let output = home.join("many.torrent");
+    let plan = source.prepare(&[2, 0, 1], &options)?;
+    assert_eq!(plan.total(), bytes.len() as u64 + 2);
+    let preview = plan.save(&output, &stop, |_| {})?;
+    assert!(preview.meta.multi && preview.meta.is_v2());
+    assert!(preview.hybrid_btih.is_none());
+    let key = preview.meta.key.clone();
+    let mut engine = open(home)?;
+    let context = engine.original_context()?;
+    context.check(single, &last, &stop, |_| {})?;
+    let mut checked_bytes = 0;
+    let checked = context.check(Preview::open_original(&output)?, &root, &stop, |n| checked_bytes = n)?;
+    assert_eq!(checked_bytes, plan.total());
+    engine.seed_original(checked).await?;
+    super::resume::wait_live(&mut engine).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
+    engine.shutdown().await?;
+    drop(engine);
+    let mut restored = open(home)?;
+    super::resume::wait_live(&mut restored).await?;
+    let entry = &restored.queue.entries()[0];
+    assert_eq!(entry.torrent().key, key);
+    assert_eq!(entry.status(), Status::Seeding);
+    assert!(entry.torrent().original.is_some());
+    assert!(restored.set_files(&key, vec![0], false).await.is_err());
+    restored.shutdown().await?;
+    assert_eq!(fs::read(first)?, b"ab");
+    assert_eq!(fs::read(last)?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn original_survives_stop_and_restart_and_cannot_be_edited_or_deleted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
@@ -192,7 +245,7 @@ async fn original_survives_stop_and_restart_and_cannot_be_edited_or_deleted() ->
     assert_eq!(entry.torrent().key, key);
     assert!(entry.torrent().original.is_some());
     restored.apply(Input::Stop(key.clone())).await?;
-    assert!(restored.change_files(&key, vec![0]).await.is_err());
+    assert!(restored.set_files(&key, vec![0], true).await.is_err());
     assert!(restored.repair(key.clone(), Some(0)).await.is_err());
     assert!(restored.repair(key.clone(), None).await.is_err());
     assert!(restored.remove(key.clone(), true).await.is_err());

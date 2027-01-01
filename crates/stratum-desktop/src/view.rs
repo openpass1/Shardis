@@ -548,7 +548,9 @@ impl View {
                     peers: member_count(live.map(|_| peers), totals.peers),
                     magnet: meta.map(|m| m.magnet_for(t).into()).unwrap_or_default(),
                     original: t.original.is_some(),
-                    can_choose: t.original.is_none() && meta.is_some_and(|m| m.files.len() > 1),
+                    can_choose: t.original.is_none() && meta.is_some()
+                        && status != Status::Stopping && entry.repair_file().is_none()
+                        && !engine.entry_needs_recheck(entry) && !missing && !mismatch,
                     file_count: meta.map_or(0, |m| {
                         if t.files.is_empty() {
                             m.files.len()
@@ -669,6 +671,8 @@ impl View {
                             };
                             item.file = true;
                             item.selected = selected;
+                            item.complete = done;
+                            item.empty_file = file.size == 0;
                             let local = t
                                 .original
                                 .as_ref()
@@ -842,6 +846,7 @@ impl View {
             if !app.get_lines().iter().eq(snap.lines.iter().cloned()) {
                 app.set_lines(model(snap.lines));
             }
+            crate::file_rows::sync(&app);
             if !app.get_pieces().iter().eq(snap.pieces.iter().copied()) {
                 app.set_pieces(model(snap.pieces));
             }

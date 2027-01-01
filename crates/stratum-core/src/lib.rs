@@ -57,7 +57,7 @@ impl Queue {
         format!("import/v1/{key}")
     }
 
-    /// Take the previous clean shutdown's opaque snapshots once at startup.
+    /// Take the previous session's opaque snapshots once at startup.
     /// The engine must validate them against the actual files before use.
     pub fn take_shardis_checkpoints(&mut self) -> HashMap<String, Vec<u8>> {
         let mut pending = std::mem::take(&mut self.shardis_checkpoints);
@@ -66,6 +66,25 @@ impl Queue {
             pending.remove(&entry.torrent().key);
         }
         pending
+    }
+
+    /// Persist only the proof of a finalized seed. An interrupted writer's
+    /// checkpoint can only be published by the clean shutdown path below.
+    pub fn save_seed_proof(&mut self, run: RunId, data: &[u8]) -> Result<bool, Error> {
+        if self.state.settings.engine != EngineKind::Shardis {
+            return Ok(false);
+        }
+        let entry = self.state.entries.iter()
+            .find(|e| e.run_id() == Some(run)).ok_or(Error::NotFound)?;
+        if entry.repair_file().is_some() || entry.status() == Status::Stopping {
+            return Ok(false);
+        }
+        let key = if entry.is_original() {
+            Self::import_checkpoint_key(&entry.torrent().key)
+        } else {
+            entry.torrent().key.clone()
+        };
+        self.store.save_seed_proof(self.state.session, &key, data)
     }
 
     /// Save as the last step of a clean shutdown, after flushing all files.

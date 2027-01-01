@@ -39,6 +39,31 @@ impl Checkpoints {
         self.maps.remove(key).or(imported)
     }
 
+    /// A loss of power can bypass shutdown. Only after the last file
+    /// has been flushed and released may a seed publish its verified map.
+    pub fn persist_seed(&self, queue: &mut Queue, run: stratum_core::RunId, task: &super::Task) {
+        if !self.enabled || task.failure().is_some() {
+            return;
+        }
+        let have = task.pieces();
+        let data = match (&task.import_proof, &task.storage) {
+            (Some(proof), _) if !have.is_empty() && !have.contains(&false)
+                && proof.iter().any(|entry| entry.2.is_some()) => task.binding.seal(proof),
+            (_, Some(storage)) if have.contains(&true) => storage.seed_proof()
+                .and_then(|files| task.binding.encode(have, files)),
+            _ => None,
+        };
+        let reason = match data {
+            Some(data) => match queue.save_seed_proof(run, &data) {
+                Ok(true) => "seed_proof",
+                Ok(false) => "seed_skipped",
+                Err(_) => "write_error",
+            },
+            None => "seed_unavailable",
+        };
+        crate::recheck::event(&task.key, "save", reason, None, 0, None);
+    }
+
     pub fn remember(&mut self, task: &super::Task) {
         let event = |reason| crate::recheck::event(&task.key, "checkpoint", reason, None, 0, None);
         if !self.enabled || task.failure().is_some() {

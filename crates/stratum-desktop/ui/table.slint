@@ -10,7 +10,13 @@ export struct Row {
     connections: string, upload-summary: string,
     live-seeds: string, live-peers: string, estimate-seeds: string, estimate-peers: string,
 }
-export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, path: string }
+export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, complete: bool, empty-file: bool, path: string }
+export enum FileGesture { select, context, navigate, toggle, all }
+export struct FileMark { id: int, marked: bool }
+export struct FileMarks {
+    key: string, rows: [FileMark], cursor: int, anchor: int, count: int,
+    can-download: bool, can-skip: bool,
+}
 export struct Filter { name: string, count: int, glyph: image }
 export struct Sample { down: float, up: float }
 
@@ -405,6 +411,96 @@ component PeerSummary inherits VerticalLayout {
     }
 }
 
+// Highlighting belongs to the file list. Line.selected is the saved download
+// choice and only changes when the engine publishes a new snapshot.
+component FileList inherits Rectangle {
+    in property <[Line]> lines;
+    in property <FileMarks> marks;
+    in property <bool> interactive;
+    callback mark-file(FileGesture, int, bool, bool);
+    callback file-menu(Line, length, length);
+    min-height: 45px;
+    vertical-stretch: 1;
+    function navigate(position: int, ctrl: bool, shift: bool) {
+        let target = clamp(position, 0, root.lines.length - 1);
+        root.mark-file(FileGesture.navigate, target, ctrl, shift);
+        list.ensure-row-visible(target, ScrollBehavior.instant);
+    }
+    keys := FocusScope {
+        width: 0px;
+        init => { if root.interactive { self.focus(); } }
+        key-pressed(event) => {
+            if !root.interactive || root.lines.length == 0 || !root.lines[0].file
+                || event.modifiers.alt || event.modifiers.meta { return reject; }
+            let ctrl = event.modifiers.control;
+            let shift = event.modifiers.shift;
+            let cursor = root.marks.cursor;
+            if ctrl && !shift && (event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф") {
+                if !event.repeat { root.mark-file(FileGesture.all, max(cursor, 0), false, false); }
+            } else if event.text == Key.Space {
+                if !event.repeat {
+                    root.mark-file(FileGesture.toggle, max(cursor, 0), ctrl, shift);
+                    list.ensure-row-visible(max(cursor, 0), ScrollBehavior.instant);
+                }
+            } else if event.text == Key.DownArrow {
+                root.navigate(cursor + 1, ctrl, shift);
+            } else if event.text == Key.UpArrow {
+                root.navigate(cursor - 1, ctrl, shift);
+            } else if event.text == Key.Home {
+                root.navigate(0, ctrl, shift);
+            } else if event.text == Key.End {
+                root.navigate(root.lines.length - 1, ctrl, shift);
+            } else if event.text == Key.PageDown || event.text == Key.PageUp {
+                let page = max(1, floor(list.visible-height / 31px));
+                root.navigate(cursor + (event.text == Key.PageDown ? page : -page), ctrl, shift);
+            } else { return reject; }
+            return accept;
+        }
+    }
+    list := ListView {
+        width: parent.width; height: parent.height;
+        accessible-item-count: root.lines.length;
+        accessible-delegate-focus: root.marks.cursor;
+        for line[i] in root.lines: Rectangle {
+            height: 31px; border-radius: 6px;
+            property <bool> marked: line.file && i < root.marks.rows.length
+                && root.marks.rows[i].id == line.id && root.marks.rows[i].marked;
+            background: marked ? Colors.selected : mouse.has-hover && line.file ? Colors.hover : transparent;
+            border-width: line.file && keys.has-focus && root.marks.cursor == i ? 1px : 0px;
+            border-color: Colors.ink;
+            if marked: Rectangle { x: 0; width: 3px; height: 21px; border-radius: 2px; background: Colors.ink; }
+            mouse := TouchArea {
+                enabled: line.file && root.interactive;
+                accessible-role: list-item;
+                accessible-label: line.name + "   " + line.value;
+                accessible-item-selectable: line.file;
+                accessible-item-selected: parent.marked;
+                accessible-item-index: i;
+                accessible-action-default => { keys.focus(); root.mark-file(FileGesture.select, i, false, false); }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        keys.focus();
+                        root.mark-file(FileGesture.select, i, e.modifiers.control, e.modifiers.shift);
+                    }
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                        keys.focus();
+                        root.mark-file(FileGesture.context, i, false, false);
+                        root.file-menu(line, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    }
+                }
+            }
+            HorizontalLayout {
+                padding-left: 6px; padding-right: 22px; spacing: 12px;
+                if line.file: Glyph { source: line.problem ? @image-url("icons/warning.svg") : @image-url("icons/file.svg"); colorize: line.problem ? Colors.red : Colors.muted; cross-axis-self-alignment: center; width: 15px; height: 15px; }
+                Label { text: line.name; min-width: 0px; horizontal-stretch: 1; color: line.file && !line.selected ? Colors.muted : Colors.text; }
+                if line.file: Hint { text: line.size; width: 82px; horizontal-alignment: right; }
+                if line.file: Hint { text: line.progress; width: 76px; horizontal-alignment: right; }
+                Hint { text: line.value; width: 104px; color: line.problem ? Colors.red : line.complete ? Colors.green : Colors.muted; horizontal-alignment: right; }
+            }
+        }
+    }
+}
+
 export component Details inherits Panel {
     in property <Row> item;
     in property <[Line]> lines;
@@ -414,7 +510,12 @@ export component Details inherits Panel {
     callback change-tab(int);
     in property <bool> copied;
     callback copy-error();
-    callback edit-files();
+    in property <FileMarks> file-marks;
+    in property <bool> file-actions;
+    private property <bool> editable: item.can-choose && !item.original;
+    private property <bool> compact: width < 750px;
+    callback mark-file(FileGesture, int, bool, bool);
+    callback set-files(bool);
     callback file-menu(Line,length,length);
     VerticalLayout {
         padding-left: 14px; padding-right: 14px; padding-bottom: root.tab == 2 ? 6px : 10px; spacing: 5px;
@@ -431,16 +532,29 @@ export component Details inherits Panel {
                 if root.tab == i: Rectangle { y: parent.height - 2px; height: 2px; background: Colors.ink; }
                 area := TouchArea { mouse-cursor: pointer; clicked => { root.change-tab(i); } }
             }
-            Hint { min-width: 0px; horizontal-stretch: 1; text: root.summary; horizontal-alignment: right; }
+            Hint {
+                min-width: 0px; horizontal-stretch: 1;
+                text: root.tab == 1 && root.editable ? "" : root.summary;
+                horizontal-alignment: right;
+            }
             if root.tab == 0 && root.item.state == 5 && root.item.note != "": Action {
                 height: 30px; width: 178px; cross-axis-self-alignment: center;
                 label: root.copied ? @tr("Copied") : @tr("Copy error"); glyph: @image-url("icons/copy.svg");
                 selected: true; clicked => { root.copy-error(); }
             }
-            if root.tab == 1 && root.item.can-choose: Action {
-                height: 30px; width: 157px; cross-axis-self-alignment: center;
-                label: @tr("Select files"); glyph: @image-url("icons/file.svg"); selected: true;
-                enabled: !root.item.auditing; clicked => { root.edit-files(); }
+            if root.tab == 1 && root.editable: Action {
+                height: 30px; width: root.compact ? 100px : 160px; cross-axis-self-alignment: center;
+                label: root.compact ? @tr("files" => "Download") : @tr("Download selected");
+                accessible-label: @tr("Download selected"); has-icon: false;
+                enabled: root.file-actions && root.file-marks.can-download;
+                primary: self.enabled; clicked => { root.set-files(true); }
+            }
+            if root.tab == 1 && root.editable: Action {
+                height: 30px; width: root.compact ? 108px : 175px; cross-axis-self-alignment: center;
+                label: root.compact ? @tr("Skip") : @tr("Skip selected");
+                accessible-label: @tr("Skip selected"); has-icon: false;
+                enabled: root.file-actions && root.file-marks.can-skip;
+                selected: self.enabled; clicked => { root.set-files(false); }
             }
         }
         Rule {}
@@ -476,35 +590,29 @@ export component Details inherits Panel {
         }
         if root.tab == 1 && root.item.key != "": HorizontalLayout {
             height: 20px; padding-left: 5px; padding-right: 22px; spacing: 12px;
-            Hint { text: @tr("File name"); horizontal-stretch: 1; }
+            Hint { text: @tr("File name"); }
+            Hint {
+                horizontal-stretch: 1; min-width: 0px;
+                text: root.file-marks.count > 0 ? @tr("Files selected   ") + root.file-marks.count : "Ctrl   ·   Shift   ·   Ctrl+A";
+                color: root.file-marks.count > 0 ? Colors.ink : Colors.muted;
+            }
             Hint { text: @tr("Size"); width: 82px; horizontal-alignment: right; }
             Hint { text: @tr("Progress"); width: 76px; horizontal-alignment: right; }
             Hint { text: @tr("Status"); width: 104px; horizontal-alignment: right; }
         }
         if root.tab == 2 && root.item.peer-status != "": PeerSummary { item: root.item; narrow: root.width < 740px; }
-        if root.tab != 0 && (root.item.key != "" || root.tab == 4): ListView {
+        if root.tab == 1 && root.item.key != "": FileList {
+            lines: root.lines; marks: root.file-marks; interactive: root.file-actions;
+            mark-file(action, index, ctrl, shift) => { root.mark-file(action, index, ctrl, shift); }
+            file-menu(file, x, y) => { root.file-menu(file, x, y); }
+        }
+        if root.tab != 0 && root.tab != 1 && (root.item.key != "" || root.tab == 4): ListView {
             vertical-stretch: 1;
-            for line in root.lines: Rectangle {
+            for line in root.lines: HorizontalLayout {
                 height: root.tab == 2 ? 27px : 31px;
-                border-radius: 6px;
-                background: mouse.has-hover && line.file ? Colors.hover : transparent;
-                mouse := TouchArea {
-                    enabled: line.file;
-                    pointer-event(e) => {
-                        if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
-                            root.file-menu(line,self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    padding-left: 5px; padding-right: 22px; spacing: 12px;
-                    if line.file: Glyph { source: line.problem ? @image-url("icons/warning.svg") : @image-url("icons/file.svg"); colorize: line.problem ? Colors.red : Colors.muted; cross-axis-self-alignment: center; width: 15px; height: 15px; }
-                    Label { text: line.name; min-width: 0px; horizontal-stretch: 1; color: line.file && !line.selected ? Colors.muted : Colors.text; }
-                    if line.file: Hint { text: line.size; width: 82px; horizontal-alignment: right; }
-                    if line.file: Hint { text: line.progress; width: 76px; horizontal-alignment: right; }
-                    if line.file: Hint { text: line.value; width: 104px; color: line.problem ? Colors.red : line.progress == "100%" ? Colors.green : Colors.muted; horizontal-alignment: right; }
-                    if !line.file: Hint { text: line.value; horizontal-alignment: right; }
-                }
+                padding-left: 5px; padding-right: 22px; spacing: 12px;
+                Label { text: line.name; min-width: 0px; horizontal-stretch: 1; }
+                Hint { text: line.value; horizontal-alignment: right; }
             }
         }
     }

@@ -21,6 +21,7 @@ use shardis_engine::{
 };
 
 use snapshot::{Snapshot, local};
+pub(super) use snapshot::{check_source, present};
 
 const MAX_JOBS: usize = 10_000;
 const LIMIT: &str = "Профиль слишком большой для импорта за один раз";

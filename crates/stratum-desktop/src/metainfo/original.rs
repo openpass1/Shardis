@@ -17,8 +17,8 @@ impl Preview {
     pub fn open_original(path: &Path) -> Result<Self> {
         let preview = inspect_shardis_file(path)?;
         ensure!(
-            !preview.meta.is_v2() && preview.hybrid_btih.is_none(),
-            crate::i18n::text("Для раздачи оригиналов выберите .torrent v1")
+            preview.hybrid_btih.is_none() && !(preview.meta.is_v2() && preview.meta.private),
+            crate::i18n::text("Выберите .torrent v1 или публичный v2 без гибридной разметки")
         );
         Ok(preview)
     }

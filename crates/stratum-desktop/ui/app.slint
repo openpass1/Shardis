@@ -5,9 +5,9 @@ import { Context } from "menus.slint";
 import { Wordmark } from "identity.slint";
 import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, Palette } from "std-widgets.slint";
 import { Colors, Label, Hint, Glyph, Action, ModeTab, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
-import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
+import { Row, Line, Sample, FileGesture, FileMark, FileMarks, Sidebar, Transfers, Inspector, Details } from "table.slint";
 import { FileSelection, Choice, ChoiceAction } from "selection.slint";
-export { Row, Line, Sample, Colors, Choice, ChoiceAction, ImportRow }
+export { Row, Line, Sample, FileGesture, FileMark, FileMarks, Colors, Choice, ChoiceAction, ImportRow }
 
 export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
@@ -101,6 +101,7 @@ export component App inherits Window {
             // The next model refresh may wait until dragging has finished.
             // Never offer peer or file data under a different selection.
             lines = [];
+            file-marks = {key: "", rows: [], cursor: -1, anchor: -1, count: 0, can-download: false, can-skip: false};
             pieces = [];
             current = row;
         }
@@ -117,6 +118,9 @@ export component App inherits Window {
     in property <[int]> counts;
     in-out property <[float]> pieces;
     in-out property <[Line]> lines;
+    in-out property <FileMarks> file-marks;
+    callback mark-file(FileGesture, int, bool, bool);
+    callback set-files(string, bool);
     in property <[Sample]> history;
     in property <string> down;
     in property <string> up;
@@ -137,7 +141,6 @@ export component App inherits Window {
     in property <int> import-client;
     in property <string> import-profile;
     in property <string> import-torrents;
-    in property <string> import-roots;
     in property <[ImportRow]> import-rows;
     in property <int> import-count;
     in property <int> import-ready;
@@ -188,11 +191,9 @@ export component App inherits Window {
     }
     in property <string> incoming;
     in-out property <[Choice]> choices;
-    in property <string> edit-key;
     in property <bool> has-data;
     in property <int> marked;
-    private property <bool> editing: edit-key != "";
-    private property <string> choice-title: editing ? @tr("Select files") : @tr("Add torrent");
+    private property <string> choice-title: @tr("Add torrent");
     in property <string> selection;
     callback creator(string);
     in property <string> create-name;
@@ -204,6 +205,7 @@ export component App inherits Window {
     in-out property <string> create-tracker;
     in-out property <string> create-comment;
     in-out property <int> create-piece;
+    in-out property <bool> create-v2;
     in property <string> origin-summary;
     in property <string> origin-path;
     in property <bool> origin-ready;
@@ -231,15 +233,6 @@ export component App inherits Window {
     callback set-limit(int);
     callback save(Options);
     callback choose(ChoiceAction,int,bool,bool);
-    callback edit-files(string);
-    function request-files(row: Row) {
-        menu = 0;
-        if modal == 0 && !pending-action && row.can-choose && !row.auditing {
-            error-message = "";
-            pending-action = true;
-            edit-files(row.key);
-        }
-    }
 
     function style() {
         Palette.color-scheme = appearance.theme == 1 ? ColorScheme.light : appearance.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
@@ -346,7 +339,10 @@ export component App inherits Window {
                     Details { height: min(root.details-height,root.height - 300px); item: root.current; pieces: root.pieces; lines: root.lines; tab: root.tab; summary: root.summary; change-tab(i) => { root.set-tab(i); }
                         copied: root.current.key == root.copied-error;
                         copy-error => { root.row-action("copy-error",root.current,root.menu-file); }
-                        edit-files => { root.request-files(root.current); }
+                        file-marks: root.file-marks;
+                        file-actions: root.modal == 0 && root.menu == 0 && !root.pending-action;
+                        mark-file(action, index, ctrl, shift) => { root.mark-file(action, index, ctrl, shift); }
+                        set-files(download) => { root.set-files(root.current.key, download); }
                         file-menu(file,x,y) => {
                             root.menu-file = file; root.menu-row = root.current; root.show-menu(2,x,y);
                         }
@@ -389,10 +385,15 @@ export component App inherits Window {
             x: clamp(root.anchor-x, 6px, root.width - self.width - 6px);
             y: clamp(root.anchor-y, 6px, root.height - self.height - 6px);
             kind: root.menu; item: root.menu-row; file: root.menu-file; columns: root.columns;
+            can-download-files: !root.pending-action && root.menu-row.key == root.file-marks.key && root.file-marks.can-download;
+            can-skip-files: !root.pending-action && root.menu-row.key == root.file-marks.key && root.file-marks.can-skip;
             column(i) => { root.column(i); if i == -1 { root.menu = 0; } }
             choose(name) => {
                 if name == "remove" || name == "purge" { root.request-remove(root.menu-row,name == "purge"); }
-                else if name == "edit-files" { root.request-files(root.menu-row); }
+                else if name == "download-files" || name == "skip-files" {
+                    root.menu = 0;
+                    root.set-files(root.menu-row.key, name == "download-files");
+                }
                 else if name == "locks" {
                     root.menu = 0;
                     root.lock-path = root.menu-file.path;
@@ -534,7 +535,6 @@ export component App inherits Window {
                     client: root.import-client;
                     profile: root.import-profile;
                     torrents: root.import-torrents;
-                    roots: root.import-roots;
                     rows: root.import-rows;
                     selected-count: root.import-count;
                     ready-count: root.import-ready;
@@ -557,6 +557,7 @@ export component App inherits Window {
                     tracker <=> root.create-tracker;
                     comment <=> root.create-comment;
                     piece <=> root.create-piece;
+                    v2 <=> root.create-v2;
                     rows: root.choices; summary: root.selection; marked: root.marked; has-data: root.has-data;
                     choose(a,i,c,s) => { root.choose(a,i,c,s); }
                     request(command) => { root.creator(command); }
@@ -588,12 +589,12 @@ export component App inherits Window {
                 if root.modal == 3: VerticalLayout {
                     spacing: 10px;
                     Label { text: root.incoming; font-weight: 600; font-size: 15px; }
-                    if !root.editing: HorizontalLayout {
+                    HorizontalLayout {
                         spacing: 8px;
                         LineEdit { text <=> root.folder; placeholder-text: @tr("Download folder"); horizontal-stretch: 1; }
                         Action { glyph: @image-url("icons/folder.svg"); label: @tr("Browse"); width: 108px; selected: true; clicked => { root.action("folder"); } }
                     }
-                    if !root.editing: HorizontalLayout {
+                    HorizontalLayout {
                         spacing: 10px;
                         CheckBox { text: @tr("Create subfolder"); checked <=> root.subfolder; }
                         Hint { text: root.subfolder ? root.subfolder-name : ""; horizontal-stretch: 1; color: Colors.ink; }
@@ -608,14 +609,12 @@ export component App inherits Window {
                         Hint {
                             horizontal-stretch: 1; wrap: word-wrap;
                             text: !root.has-data ? @tr("Select at least one non-empty file")
-                                : root.editing ? @tr("Deselected files will stay on disk")
                                 : @tr("Shardis will ask before overwriting files");
                         }
                         Action { has-icon: false; label: @tr("Cancel"); enabled: !root.pending-action; clicked => { root.cancel(); } }
                         Action {
                             primary: true; width: 126px;
-                            label: root.editing ? @tr("Apply") : @tr("Add");
-                            has-icon: !root.editing; glyph: @image-url("icons/plus.svg");
+                            label: @tr("Add"); glyph: @image-url("icons/plus.svg");
                             enabled: !root.pending-action && root.has-data;
                             clicked => { root.action("confirm"); }
                         }
