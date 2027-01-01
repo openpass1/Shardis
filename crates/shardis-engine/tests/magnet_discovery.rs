@@ -430,3 +430,52 @@ fn authenticated_private_dictionary_cannot_prompt_for_dht() -> io::Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn first_dht_batch_can_win_while_another_router_is_silent() -> io::Result<()> {
+    let link = Magnet::parse(&uri(INFO))?;
+    let fast = router()?;
+    let silent = router()?;
+    let nodes = [fast.local_addr()?, silent.local_addr()?];
+    let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| link.resolve_public(&nodes, TIMEOUT, &stop, &enabled));
+        silent.recv_from(&mut [0; 512])?;
+        let start = Instant::now();
+        reply(&fast, link.info_hash(), &[seed.local_addr()?], || {})?;
+        metadata::serve_one(accept(&seed)?, link.info_hash(), INFO, LIMIT)?;
+        assert_eq!(worker.join().unwrap()?.raw_info, INFO);
+        // No need to wait for the other router's 1200 ms request timeout.
+        assert!(start.elapsed() < Duration::from_secs(1));
+        quiet(&fast)
+    })
+}
+
+#[test]
+fn tracker_peers_are_tried_while_stopped_reply_is_outstanding() -> io::Result<()> {
+    let tracker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let link = Magnet::parse(&format!(
+        "{}&tr=http://{}/a",
+        uri(INFO),
+        tracker.local_addr()?
+    ))?;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| link.resolve(6881, TIMEOUT));
+        tracker_reply(tracker_request(&tracker, "started")?, &[seed.local_addr()?])?;
+        let stopped = tracker_request(&tracker, "stopped")?;
+        let stream = accept(&seed)?;
+        stopped.set_nonblocking(true)?;
+        assert_eq!(
+            stopped.peek(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        stopped.set_nonblocking(false)?;
+        tracker_reply(stopped, &[])?;
+        metadata::serve_one(stream, link.info_hash(), INFO, LIMIT)?;
+        assert_eq!(worker.join().unwrap()?.raw_info, INFO);
+        Ok(())
+    })
+}

@@ -292,19 +292,20 @@ impl Magnet {
             dht: true,
             ..Default::default()
         });
-        let budget = allowance(remaining(deadline)?, 8, true);
-        let found = dht::lookup_magnet(self.scope, self.hash, bootstrap, budget, guard);
         guard.check()?;
-        let peers = found?;
-        if peers.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no peers from DHT"));
-        }
+        let budget = allowance(remaining(deadline)?, 8, true);
         let mut peer_id = *b"-SH0001-000000000000";
         SystemRandom::new()
             .fill(&mut peer_id[8..])
             .map_err(|_| io::Error::other("metadata peer ID generation failed"))?;
-        let search = discovery::Search::public(self, deadline, peer_id, peers);
-        search.resolve(guard, progress)
+        std::thread::scope(|threads| {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            std::thread::Builder::new().spawn_scoped(threads, move || {
+                dht::lookup_magnet(self.scope, self.hash, bootstrap, budget, guard, tx);
+            })?;
+            let search = discovery::Search::public(self, deadline, peer_id, rx);
+            search.resolve(guard, progress)
+        })
     }
 
     /// Blocking one-shot discovery, including a best-effort stopped event

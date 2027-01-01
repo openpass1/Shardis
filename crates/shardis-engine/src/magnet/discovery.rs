@@ -12,9 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::task::JoinSet;
+use tokio::{sync::mpsc, task::JoinSet};
 
-use super::{MAX_PEERS, Magnet, Resolved};
+use super::{MAX_PEERS, MAX_TRACKERS, Magnet, Resolved};
 use crate::{
     metadata,
     network::{Scope, cancel},
@@ -126,9 +126,15 @@ fn announce(
     mut request: Announce,
     deadline: Instant,
     stop: &AtomicBool,
-) -> Lookup {
-    let budget = super::remaining(deadline)?;
-    let result = tracker::announce_in_with_stop(scope, url, &request, budget, stop)?;
+    updates: mpsc::Sender<Lookup>,
+) {
+    let result = super::remaining(deadline).and_then(|budget| {
+        tracker::announce_in_with_stop(scope, url, &request, budget, stop).map(|reply| reply.peers)
+    });
+    let started = result.is_ok();
+    if updates.blocking_send(result).is_err() || !started {
+        return;
+    }
     // Best effort only. Finishing an announce must not hold up the next
     // tracker in another slot, nor extend this worker's original deadline.
     if let Ok(left) = super::remaining(deadline) {
@@ -142,7 +148,6 @@ fn announce(
             stop,
         );
     }
-    Ok(result.peers)
 }
 
 #[derive(Default)]
@@ -150,7 +155,7 @@ struct Sources {
     names: VecDeque<(String, u16)>,
     trackers: VecDeque<url::Url>,
     dns: JoinSet<Lookup>,
-    announces: JoinSet<Lookup>,
+    announces: JoinSet<()>,
 }
 
 impl Sources {
@@ -168,6 +173,7 @@ impl Sources {
         stop: &StopWorkers,
         left: Duration,
         allow_trackers: bool,
+        updates: &mpsc::Sender<Lookup>,
     ) {
         while self.dns.len() < LOOKUPS {
             let Some((name, port)) = self.names.pop_front() else {
@@ -188,8 +194,9 @@ impl Sources {
             let batches = (self.trackers.len() + self.announces.len() + 1).div_ceil(TRACKERS);
             let budget = (left / (batches as u32 + 1)).min(Duration::from_secs(4));
             let until = Instant::now() + budget;
+            let updates = updates.clone();
             self.announces
-                .spawn_blocking(move || announce(scope, &url, request, until, &stop));
+                .spawn_blocking(move || announce(scope, &url, request, until, &stop, updates));
         }
     }
 }
@@ -239,7 +246,8 @@ impl DiscoveryProgress {
 pub(super) struct Search<'a> {
     magnet: &'a Magnet,
     deadline: Instant,
-    request: Option<Announce>,
+    request: Option<(Announce, mpsc::Sender<Lookup>)>,
+    updates: mpsc::Receiver<Lookup>,
     peer_id: [u8; 20],
     sources: Sources,
     peers: Candidates,
@@ -261,11 +269,15 @@ impl<'a> Search<'a> {
             }
         }
         peers.add(direct);
+        // At most one result per tracker. A worker can always finish even
+        // while shutdown waits for blocking tasks and no receiver is polled.
+        let (tx, updates) = mpsc::channel(MAX_TRACKERS);
         Self {
             magnet,
             deadline,
             peer_id: request.peer_id,
-            request: Some(request),
+            request: Some((request, tx)),
+            updates,
             sources,
             peers,
         }
@@ -275,18 +287,23 @@ impl<'a> Search<'a> {
         magnet: &'a Magnet,
         deadline: Instant,
         peer_id: [u8; 20],
-        found: Vec<SocketAddr>,
+        updates: mpsc::Receiver<Lookup>,
     ) -> Self {
-        let mut peers = Candidates::default();
-        peers.add(found);
         Self {
             magnet,
             deadline,
             peer_id,
             request: None,
+            updates,
             sources: Sources::default(),
-            peers,
+            peers: Candidates::default(),
         }
+    }
+
+    fn pending(&self) -> bool {
+        self.sources.pending()
+            || (self.request.is_none() && !self.updates.is_closed())
+            || !self.updates.is_empty()
     }
 
     pub(super) fn resolve(
@@ -300,8 +317,11 @@ impl<'a> Search<'a> {
             peers_found: self.peers.seen.len(),
             ..Default::default()
         };
-        report(stats);
+        if !stats.dht {
+            report(stats);
+        }
         let result = guard.run(self.race(guard, &mut stats, &mut report));
+        self.updates.close();
         guard.check()?;
         stats.peers_active = 0;
         if let Ok(value) = &result {
@@ -316,6 +336,8 @@ impl<'a> Search<'a> {
     fn exhausted(&self, timeout: bool, cause: ErrorKind) -> io::Error {
         let (kind, message) = if timeout {
             (ErrorKind::TimedOut, "magnet discovery deadline expired")
+        } else if self.peers.seen.is_empty() && self.request.is_none() {
+            (cause, "no peers from DHT")
         } else if self.peers.seen.is_empty() {
             (cause, "no peers from explicit magnet sources")
         } else {
@@ -361,27 +383,27 @@ impl<'a> Search<'a> {
                 }
                 return Err(self.exhausted(true, cause));
             }
-            if let Some(request) = &self.request {
+            if let Some((request, tx)) = &self.request {
                 let allow = now >= trackers_after
                     || (downloads.tasks.is_empty()
                         && self.peers.seen.len() == stats.peers_tried
                         && self.sources.names.is_empty()
                         && self.sources.dns.is_empty());
                 self.sources
-                    .launch(self.magnet.scope, request, &stop, left, allow);
+                    .launch(self.magnet.scope, request, &stop, left, allow, tx);
             }
             while downloads.tasks.len() < FETCHES {
                 // Leave two slots available for newly discovered sources.
-                let reserve = self.sources.pending() && downloads.tasks.len() >= FETCHES - 2;
+                let reserve = self.pending() && downloads.tasks.len() >= FETCHES - 2;
                 let Some(addr) = self.peers.next(reserve) else {
                     break;
                 };
-                let more = self.peers.seen.len() > stats.peers_tried + 1 || self.sources.pending();
+                let more = self.peers.seen.len() > stats.peers_tried + 1 || self.pending();
                 let budget = super::allowance(left, 8, more);
                 downloads.start(self.magnet, addr, self.peer_id, now + budget);
                 stats.peers_tried += 1;
             }
-            if downloads.tasks.is_empty() && !self.sources.pending() {
+            if downloads.tasks.is_empty() && !self.pending() {
                 return Err(self.exhausted(false, cause));
             }
             if now >= next_report {
@@ -411,10 +433,19 @@ impl<'a> Search<'a> {
                     }
                 }
                 Some(done) = self.sources.announces.join_next(), if !self.sources.announces.is_empty() => {
-                    stats.trackers_done += 1;
-                    if let Ok(addresses) = done.map_err(io::Error::other)? {
-                        stats.trackers_ok += 1;
-                        self.peers.add(addresses);
+                    done.map_err(io::Error::other)?;
+                }
+                update = self.updates.recv(), if !self.updates.is_closed() || !self.updates.is_empty() => {
+                    let Some(update) = update else { continue };
+                    guard.check()?;
+                    if self.request.is_some() {
+                        stats.trackers_done += 1;
+                        if let Ok(addresses) = update {
+                            stats.trackers_ok += 1;
+                            self.peers.add(addresses);
+                        }
+                    } else {
+                        self.peers.add(update?);
                     }
                 }
                 _ = tokio::time::sleep(next_report.min(self.deadline).saturating_duration_since(Instant::now())) => {}
