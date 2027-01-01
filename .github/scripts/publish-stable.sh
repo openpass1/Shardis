@@ -2,7 +2,7 @@
 # The main workflow calls this once, after all checks on the release commit.
 set -euo pipefail
 
-version=1.0.1
+version=1.0.2
 tag="v$version"
 repo=openpass1/Shardis
 asset="Shardis-$version-windows-x64.exe"
