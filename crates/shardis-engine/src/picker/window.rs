@@ -163,6 +163,14 @@ impl Window {
         WINDOW + self.extra
     }
 
+    pub(super) fn responsive(&self) -> bool {
+        self.baseline_ms.is_some()
+            && self
+                .turnaround
+                .as_ref()
+                .is_some_and(|t| t.mean <= super::ENDGAME_DELAY_MS)
+    }
+
     pub(super) fn run_blocks(&self) -> usize {
         if self.run_blocks == 0 {
             WINDOW

@@ -544,7 +544,7 @@ async fn receive(
 
 async fn transmit(
     mut writer: impl AsyncWrite + Unpin,
-    geometry: Geometry,
+    mut geometry: Geometry,
     mut commands: mpsc::Receiver<Command>,
     mut pex: Option<pex::Publisher>,
     policy: &Policy,
@@ -607,7 +607,9 @@ async fn transmit(
                 if geometry.requires_replies() && policy.duplex.is_none() {
                     continue;
                 }
-                codec::have(index)
+                let mut frame = codec::have(index);
+                geometry.suggest_verified(index, &mut frame);
+                frame
             }
             Command::Peers(peers) => {
                 if let Some(publisher) = &mut pex {

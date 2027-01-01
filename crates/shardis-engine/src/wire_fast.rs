@@ -78,6 +78,14 @@ impl Geometry {
         self.granted.contains(&piece)
     }
 
+    // The first newly verified piece is likely still cached. Announce
+    // this hint only once per connection, immediately after its HAVE.
+    pub(in crate::wire) fn suggest_verified(&mut self, index: u32, out: &mut Vec<u8>) {
+        if std::mem::take(&mut self.suggest_next) {
+            out.extend(frame(13, &[index], &[]));
+        }
+    }
+
     // Only the locally generated BITFIELD can supply bits. Do not select
     // replacements for missing indices; the remote's stable set must not
     // grow as our selection or verified inventory changes.
@@ -87,6 +95,7 @@ impl Geometry {
         remote: IpAddr,
         super_seed: bool,
     ) -> Vec<u8> {
+        self.suggest_next = self.fast && !super_seed;
         if !self.fast {
             return bitfield.unwrap_or_default();
         }
@@ -160,8 +169,14 @@ mod tests {
         let sent = g.initial_map(map(), ip, false);
         assert_eq!(sent, [map().unwrap(), frame(17, &[1], &[])].concat());
         assert!(g.allowed_fast(1) && !g.allowed_fast(0));
+        let mut hints = Vec::new();
+        g.suggest_verified(0, &mut hints);
+        g.suggest_verified(1, &mut hints);
+        assert_eq!(hints, frame(13, &[0], &[]));
         assert_eq!(g.initial_map(map(), ip, true), map().unwrap());
         assert!(!g.allowed_fast(1));
+        g.suggest_verified(1, &mut hints);
+        assert_eq!(hints, frame(13, &[0], &[]));
         for all in [false, true] {
             let mut first = true;
             let id = if all { 14 } else { 15 };

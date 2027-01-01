@@ -66,7 +66,7 @@ struct Peer {
     allowed: Vec<u32>,
     suggested: Vec<u32>,
     flights: BTreeMap<Block, Flight>,
-    // BEP 52 still requires one response after CHOKE or CANCEL. Do not
+    // BEPs 6 and 52 require one response after CHOKE or CANCEL. Do not
     // reissue the same range while the previous reply is ambiguous.
     retired: BTreeMap<Block, u64>,
     // One sequential reader per connection, blocked on a complete reply.
@@ -314,8 +314,8 @@ impl Picker {
         }
     }
 
-    /// Replace this peer's validated map. Choked peers count as sources,
-    /// but can't receive requests. Replaying a map doesn't change rarity.
+    /// Choked peers count as sources but can only receive allowed-fast
+    /// requests. Replaying a validated map does not change rarity.
     pub fn update(&mut self, peer: usize, have: &[bool]) {
         if self.stopped {
             return;
@@ -531,8 +531,8 @@ impl Picker {
         }
         let deadline = now_ms.saturating_add(timeout_ms);
         let rank = p.next_rank(&self.ready, &self.priorities, &self.availability);
-        let (ticket, other) = if rank.is_some()
-            && let Some((other, ticket)) = self.rescue_tail(peer, now_ms)
+        let (ticket, other) = if let Some(((priority, _), _)) = rank
+            && let Some((other, ticket)) = self.rescue_tail(peer, now_ms, priority)
         {
             self.copies += 1;
             (ticket, Some(other))
@@ -585,7 +585,7 @@ impl Picker {
         self.release(flight);
     }
 
-    /// BEP 52 REJECT retires one copy only. A CHOKE or an endgame winner
+    /// REJECT retires one copy only. A CHOKE or an endgame winner
     /// may already have released it while the reply was in transit.
     pub(crate) fn reject(&mut self, peer: usize, block: Block) -> bool {
         let Some(flight) = self.peers.get_mut(&peer).and_then(|p| p.remove(block)) else {
@@ -593,6 +593,7 @@ impl Picker {
         };
         let p = self.peers.get_mut(&peer).unwrap();
         p.pipeline = window::Window::default();
+        p.adjacent = 0;
         p.allowed.retain(|&i| i != block.index);
         self.release(flight);
         true
@@ -639,13 +640,13 @@ impl Picker {
     // piece. Limit this exception to one duplicate across the torrent,
     // with at most one search per peer per quarter second. The first
     // valid reply wins using the normal cancel and receipt machinery.
-    fn rescue_tail(&mut self, peer: usize, now: u64) -> Option<(usize, Request)> {
+    fn rescue_tail(&mut self, peer: usize, now: u64, priority: u8) -> Option<(usize, Request)> {
         let target = self.peers.get_mut(&peer)?;
         if self.copies != 0
             || self.disk_busy
             || now < target.rescue_after
             || !target.unchoked
-            || target.pipeline.baseline_ms? > ENDGAME_DELAY_MS
+            || !target.pipeline.responsive()
             || now.saturating_sub(target.last_reply_ms?) > ENDGAME_DELAY_MS
         {
             return None;
@@ -666,7 +667,10 @@ impl Picker {
                         .then_some((id, block, f.sent))
                 })
             })
-            .filter(|(_, b, _)| self.piece(b.index).last_block_pending())
+            .filter(|(_, b, _)| {
+                self.priorities[b.index as usize] <= priority
+                    && self.piece(b.index).last_block_pending()
+            })
             .min_by_key(|&(_, _, sent)| sent)?;
         let original = self.peers.get_mut(&other)?.flights.get_mut(&block)?;
         original.other = Some(peer);

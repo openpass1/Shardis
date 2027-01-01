@@ -393,6 +393,7 @@ impl Protocol {
 pub(super) struct Geometry {
     pub(super) fast: bool,
     pub(super) granted: Vec<u32>,
+    suggest_next: bool,
     info_hash: [u8; 20],
     hybrid_v2: Option<[u8; 20]>,
     count: usize,
@@ -408,6 +409,7 @@ impl From<&V1<'_>> for Geometry {
         Self {
             fast: false,
             granted: Vec::new(),
+            suggest_next: false,
             info_hash: meta.info_hash,
             hybrid_v2: match meta.hashes {
                 super::Hashes::V2 { full, pieces } if pieces.v1_hash().is_some() => {

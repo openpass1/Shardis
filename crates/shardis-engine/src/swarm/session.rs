@@ -848,11 +848,13 @@ impl<'a> Session<'a> {
 
     fn choke(&mut self, id: usize) {
         let peer = &mut self.peers[id];
-        if self.picker.in_flight(id) != 0 {
-            peer.refusals = peer.refusals.saturating_add(1);
-        }
+        let before = self.picker.in_flight(id);
         peer.unchoked = false;
         self.picker.choke(id);
+        // CHOKE leaves allowed-fast reservations intact.
+        if self.picker.in_flight(id) < before {
+            peer.refusals = peer.refusals.saturating_add(1);
+        }
     }
 
     // One reservation per peer per pass. Both the total number of requests

@@ -102,6 +102,25 @@ fn one_stalled_tail_can_race_fresh_work_only_after_a_prompt_delivery() {
 }
 
 #[test]
+fn a_tail_cannot_preempt_preferred_files_or_recruit_a_slow_peer() {
+    for (priority, delay) in [(0, 20), (3, 500)] {
+        let mut p = plan(4, 2);
+        p.prioritize(vec![3, priority, priority, priority]);
+        p.update(0, &[true, false, false, false]);
+        p.unchoke(0);
+        let first = p.next(0, 0, 5000).unwrap();
+        let late = p.next(0, 0, 5000).unwrap();
+        store(&mut p, 0, first, 20);
+        p.update(1, &[true; 4]);
+        p.unchoke(1);
+        let fresh = p.next(1, 800, 5000).unwrap();
+        store(&mut p, 1, fresh, 800 + delay);
+        assert_ne!(p.next(1, 800 + delay, 5000), Some(late));
+        assert_eq!(p.copies, 0);
+    }
+}
+
+#[test]
 fn allowed_fast_is_not_a_have_and_rejection_revokes_the_exception() {
     let mut p = plan(3, 2);
     p.allow_fast(0, 2);
