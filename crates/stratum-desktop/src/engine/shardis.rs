@@ -196,15 +196,19 @@ pub(super) async fn preview(
                             {
                                 preview.direct.push(addr);
                             }
-                        } else if key.eq_ignore_ascii_case("ws") && value.len() <= 4096
+                        } else if key.eq_ignore_ascii_case("ws")
+                            && value.len() <= 4096
                             && preview.web_seeds.len() < 8
                             && let Ok(url) = reqwest::Url::parse(&value)
                             && matches!(url.scheme(), "http" | "https")
-                            && url.username().is_empty() && url.password().is_none()
+                            && url.username().is_empty()
+                            && url.password().is_none()
                             && url.fragment().is_none()
                         {
                             preview.web_seeds.push(url.to_string());
-                        } else if key.eq_ignore_ascii_case("tr") || key.to_ascii_lowercase().starts_with("tr.") {
+                        } else if key.eq_ignore_ascii_case("tr")
+                            || key.to_ascii_lowercase().starts_with("tr.")
+                        {
                             only_direct = false;
                         }
                     }

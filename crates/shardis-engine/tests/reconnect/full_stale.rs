@@ -89,7 +89,7 @@ fn serve(listener: TcpListener, index: u32, data: &[u8]) -> io::Result<TcpStream
     let mut hello = [0; 68];
     socket.read_exact(&mut hello)?;
     assert_eq!(&hello[..20], b"\x13BitTorrent protocol");
-    hello[25] = 0; // BEP 3 only
+    hello[20..28].fill(0); // BEP 3 only
     hello[48..].fill(10 + index as u8);
     socket.write_all(&hello)?;
     let mut interested = [0; 5];

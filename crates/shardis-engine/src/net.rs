@@ -60,6 +60,9 @@ pub(super) enum Event {
     Decline(Block),
     HashRequest(super::hashes::Request),
     Connected(Protocol),
+    Fast,
+    AllowedFast(u32),
+    Suggest(u32),
     RequestLimit(usize),
     Peers(Vec<SocketAddr>),
     Bitfield(Vec<bool>),
@@ -155,7 +158,7 @@ struct Policy {
     seeding: bool,
     duplex: Option<Duplex>,
     upload_idle: Option<UploadIdle>,
-    // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
+    // BEP 6 and 52 require one PIECE or REJECT, even after CANCEL or
     // CHOKE. Keep these receipts independent of picker reservations.
     pending: std::sync::Mutex<Receipts>,
     network: Network,
@@ -171,7 +174,7 @@ impl Policy {
             .unwrap()
             .remove(block)
             .then_some(())
-            .ok_or_else(|| invalid("unsolicited v2 reply"))
+            .ok_or_else(|| invalid("unsolicited block or rejection"))
     }
 
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
@@ -297,6 +300,9 @@ fn spawn_peer(
             if events.send((id, event)).await.is_err() {
                 return Ok(());
             }
+            if geometry.fast && events.send((id, Event::Fast)).await.is_err() {
+                return Ok(());
+            }
             match socket {
                 Connection::Tcp(mut stream) => {
                     let pair = stream.split();
@@ -322,6 +328,7 @@ async fn connect(
     let mut hello = geometry.handshake(policy.network.peer_id)?;
     if policy.private.is_none() {
         hello[25] |= pex::EXTENDED;
+        hello[27] |= codec::FAST;
     }
     let (mut connection, local, first) = peer::start(policy, &hello).await?;
     let exchange = match &mut connection {
@@ -343,8 +350,13 @@ async fn handshake(
     remote[0] = first;
     socket.read_exact(&mut remote[1..]).await?;
     geometry.negotiate(hello, &remote, true)?;
-    if let Some(frame) = policy.duplex.as_ref().and_then(Duplex::bitfield) {
-        policy.write(socket, &frame).await?;
+    let initial = geometry.initial_map(
+        policy.duplex.as_ref().and_then(Duplex::bitfield),
+        policy.addr.ip(),
+        false,
+    );
+    if !initial.is_empty() {
+        policy.write(socket, &initial).await?;
     }
     let exchange = if hello[25] & remote[25] & pex::EXTENDED != 0 {
         let hello = pex::handshake(policy.network.pex, policy.duplex.is_some());
@@ -377,7 +389,7 @@ async fn session(
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
     let publisher = publisher.flatten();
-    let inbox = duplex::Inbox::new(geometry.is_v2());
+    let inbox = duplex::Inbox::for_peer(&geometry);
     let (ready, replies) = mpsc::channel(1);
     let upload = duplex::serve(&policy, &inbox, ready);
     // Keep a single continuous reader. Selecting on each read_exact separately
@@ -421,6 +433,7 @@ async fn receive(
 ) -> io::Result<()> {
     let mut buffer = vec![0; FRAME_CAPACITY];
     let mut first = true;
+    let mut hints = codec::Hints::default();
     let mut hash_budget = super::hashes::Budget::default();
     loop {
         // A rate-limited public connection may wait for a keepalive. Once a
@@ -458,6 +471,9 @@ async fn receive(
             continue;
         }
         let frame = geometry.decode(&mut first, &buffer[..len])?;
+        if !hints.accept(&frame)? {
+            continue;
+        }
         if policy.duplex.is_some() && inbox.accept(&frame)? {
             if let Some(status) = &policy.upload_idle
                 && status.drained()
@@ -475,6 +491,8 @@ async fn receive(
             codec::Event::HashRequest(request) => Event::HashRequest(*request),
             codec::Event::Bitfield(bits) => Event::Bitfield(bits),
             codec::Event::Have(index) => Event::Have(index),
+            codec::Event::AllowedFast(i) => Event::AllowedFast(i),
+            codec::Event::Suggest(i) => Event::Suggest(i),
             codec::Event::Choke => Event::Choke,
             codec::Event::Unchoke => Event::Unchoke,
             codec::Event::Reject(b) => {
@@ -482,7 +500,7 @@ async fn receive(
                 Event::Reject(b)
             }
             codec::Event::Block(b, data) => {
-                if geometry.is_v2() {
+                if geometry.requires_replies() {
                     policy.reply(b)?;
                 }
                 // A slow peer cannot hold a slot with an incomplete frame.
@@ -514,7 +532,7 @@ async fn receive(
                 Event::Block(b, Payload::copy(data, slot))
             }
             // Download-only APIs have never unchoked the remote peer.
-            codec::Event::Request(b) if geometry.is_v2() => Event::Decline(b),
+            codec::Event::Request(b) if geometry.requires_replies() => Event::Decline(b),
             codec::Event::Request(_) => return Err(invalid("request from a choked peer")),
             _ => continue,
         };
@@ -526,7 +544,7 @@ async fn receive(
 
 async fn transmit(
     mut writer: impl AsyncWrite + Unpin,
-    geometry: Geometry,
+    mut geometry: Geometry,
     mut commands: mpsc::Receiver<Command>,
     mut pex: Option<pex::Publisher>,
     policy: &Policy,
@@ -586,10 +604,12 @@ async fn transmit(
             }
             Command::Have(index) => {
                 geometry.validate_piece(index)?;
-                if geometry.is_v2() && policy.duplex.is_none() {
+                if geometry.requires_replies() && policy.duplex.is_none() {
                     continue;
                 }
-                codec::have(index)
+                let mut frame = codec::have(index);
+                geometry.suggest_verified(index, &mut frame);
+                frame
             }
             Command::Peers(peers) => {
                 if let Some(publisher) = &mut pex {
@@ -691,7 +711,8 @@ mod tests {
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
             assert_eq!(hello[28..48], spec.info_hash);
-            assert_eq!(hello[20..28], [0, 0, 0, 0, 0, 0x10, 0, 0]);
+            assert_eq!(hello[20..28], [0, 0, 0, 0, 0, 0x10, 0, codec::FAST]);
+            hello[27] = 0; // exercise the unnegotiated path
             if !extended {
                 hello[25] = 0;
             }

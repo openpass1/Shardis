@@ -462,7 +462,12 @@ impl Worker {
             }
             Command::Rules(key) => {
                 let rules = self.engine.rules(&key)?;
-                let meta = self.engine.meta.get(&key).context("Нет метаданных торрента")?.clone();
+                let meta = self
+                    .engine
+                    .meta
+                    .get(&key)
+                    .context("Нет метаданных торрента")?
+                    .clone();
                 let _ = self.ui.upgrade_in_event_loop(move |app| {
                     if app.get_modal() != 0 || app.get_updating() || app.get_pending_action() {
                         return;
@@ -479,11 +484,16 @@ impl Worker {
                         remember: rules.remember,
                         super_seed: rules.super_seed,
                     });
-                    app.set_rule_files(view::model(meta.files.iter().map(|f| crate::RuleFile {
-                        id: f.id as i32,
-                        name: f.name.as_str().into(),
-                        high: rules.high.binary_search(&f.id).is_ok(),
-                    }).collect()));
+                    app.set_rule_files(view::model(
+                        meta.files
+                            .iter()
+                            .map(|f| crate::RuleFile {
+                                id: f.id as i32,
+                                name: f.name.as_str().into(),
+                                high: rules.high.binary_search(&f.id).is_ok(),
+                            })
+                            .collect(),
+                    ));
                     app.set_rule_tab(0);
                     app.set_modal(15);
                 });

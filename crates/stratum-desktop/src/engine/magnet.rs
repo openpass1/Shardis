@@ -131,7 +131,10 @@ impl Engine {
             .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка, BTIH или BTMH"))?;
         let v1 = magnet.v1_hash().map(|h| data_encoding::HEXLOWER.encode(&h));
         let hash = if let Some(v2) = magnet.v2_hash() {
-            ensure!(self.running_engine() == EngineKind::Shardis, "Для magnet v2 и гибридных ссылок выберите движок Shardis");
+            ensure!(
+                self.running_engine() == EngineKind::Shardis,
+                "Для magnet v2 и гибридных ссылок выберите движок Shardis"
+            );
             data_encoding::HEXLOWER.encode(&v2)
         } else {
             data_encoding::HEXLOWER.encode(&magnet.info_hash())

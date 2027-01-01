@@ -166,7 +166,14 @@ async fn aligned_selection_audit_and_repair_survive_reopen() -> Result<()> {
     fs::write(&input, &raw)?;
     let mut engine = open(home)?;
     let preview = engine.preview(Source::File(input)).await?;
-    assert!(preview.meta.is_v2() && preview.meta.multi && preview.meta.magnet().starts_with(&format!("magnet:?xt=urn:btmh:1220{key}")));
+    assert!(
+        preview.meta.is_v2()
+            && preview.meta.multi
+            && preview
+                .meta
+                .magnet()
+                .starts_with(&format!("magnet:?xt=urn:btmh:1220{key}"))
+    );
     assert_eq!(preview.meta.key, key);
     assert_eq!(preview.selected, [0, 2, 4]);
     assert_eq!(preview.meta.files[1].name, "d/b");

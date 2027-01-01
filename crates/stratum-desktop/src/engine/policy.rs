@@ -37,7 +37,10 @@ pub(super) struct Policy {
 }
 
 fn location(dir: &Path, key: &str) -> PathBuf {
-    dir.join(format!("{}.prefs.json", crate::metainfo::metadata_digest(key.as_bytes())))
+    dir.join(format!(
+        "{}.prefs.json",
+        crate::metainfo::metadata_digest(key.as_bytes())
+    ))
 }
 
 impl Policy {
@@ -52,9 +55,7 @@ impl Policy {
             self.recent.clear();
         }
         for (peers, ttl) in [(&mut self.direct, WEEK), (&mut self.recent, CACHE_TTL)] {
-            peers.retain(|&(addr, at)| {
-                Scope::Public.allows(addr) && at <= now && now - at < ttl
-            });
+            peers.retain(|&(addr, at)| Scope::Public.allows(addr) && at <= now && now - at < ttl);
             peers.truncate(MAX_HINTS);
         }
         self.web_seeds.retain(|url| url.len() <= 4096);
@@ -79,8 +80,14 @@ impl Policy {
     }
 
     pub(super) fn peers(&self, now: u64) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.direct.iter().filter(move |(_, t)| *t <= now && now - t < WEEK)
-            .chain(self.recent.iter().filter(move |(_, t)| *t <= now && now - t < CACHE_TTL))
+        self.direct
+            .iter()
+            .filter(move |(_, t)| *t <= now && now - t < WEEK)
+            .chain(
+                self.recent
+                    .iter()
+                    .filter(move |(_, t)| *t <= now && now - t < CACHE_TTL),
+            )
             .map(|&(addr, _)| addr)
     }
 }
@@ -92,14 +99,22 @@ pub(super) struct SeedClock {
 }
 
 impl SeedClock {
-    fn reason(&mut self, rules: &Rules, now: Instant, uploaded: u64, size: u64) -> Option<&'static str> {
+    fn reason(
+        &mut self,
+        rules: &Rules,
+        now: Instant,
+        uploaded: u64,
+        size: u64,
+    ) -> Option<&'static str> {
         if self.sent != uploaded {
             self.sent = uploaded;
             self.last = now;
         }
-        let reached = |minutes: u32, at: Instant| minutes > 0
-            && now.duration_since(at) >= Duration::from_secs(u64::from(minutes) * 60);
-        if rules.ratio_percent > 0 && size != 0
+        let reached = |minutes: u32, at: Instant| {
+            minutes > 0 && now.duration_since(at) >= Duration::from_secs(u64::from(minutes) * 60)
+        };
+        if rules.ratio_percent > 0
+            && size != 0
             && u128::from(uploaded) * 100 >= u128::from(size) * u128::from(rules.ratio_percent)
         {
             Some("достигнут коэффициент отдачи")
@@ -119,7 +134,11 @@ impl Engine {
             let path = location(&self.cache, key);
             if let Some(mut policy) = Policy::read(&path) {
                 policy.prune(now(), meta.private);
-                if policy.direct.is_empty() && policy.recent.is_empty() && policy.web_seeds.is_empty() && policy.rules == Rules::default() {
+                if policy.direct.is_empty()
+                    && policy.recent.is_empty()
+                    && policy.web_seeds.is_empty()
+                    && policy.rules == Rules::default()
+                {
                     let _ = std::fs::remove_file(path);
                 } else {
                     self.policies.insert(key.clone(), policy);
@@ -153,7 +172,11 @@ impl Engine {
 
     pub fn rules(&self, key: &str) -> Result<Rules> {
         ensure!(self.meta.contains_key(key), "Нет метаданных торрента");
-        Ok(self.policies.get(key).map(|p| p.rules.clone()).unwrap_or_default())
+        Ok(self
+            .policies
+            .get(key)
+            .map(|p| p.rules.clone())
+            .unwrap_or_default())
     }
 
     pub fn set_rules(&mut self, key: &str, rules: Rules) -> Result<()> {
@@ -162,17 +185,33 @@ impl Engine {
         policy.rules = rules;
         policy.prune(now(), meta.private);
         let known: HashSet<_> = meta.files.iter().map(|f| f.id).collect();
-        ensure!(policy.rules.high.iter().all(|id| known.contains(id)), "Нет такого файла");
-        policy.save(&self.cache, key).context("Не удалось сохранить правила раздачи")?;
+        ensure!(
+            policy.rules.high.iter().all(|id| known.contains(id)),
+            "Нет такого файла"
+        );
+        policy
+            .save(&self.cache, key)
+            .context("Не удалось сохранить правила раздачи")?;
         self.policies.insert(key.to_owned(), policy);
         Ok(())
     }
 
     pub(super) fn cache_useful(&mut self, run: RunId) {
-        let Some(entry) = self.queue.entries().iter().find(|e| e.run_id() == Some(run)) else { return };
+        let Some(entry) = self
+            .queue
+            .entries()
+            .iter()
+            .find(|e| e.run_id() == Some(run))
+        else {
+            return;
+        };
         let key = &entry.torrent().key;
-        let Some(policy) = self.policies.get_mut(key).filter(|p| p.rules.remember) else { return };
-        let Some(Running::Shardis(task)) = self.active.get(&run).map(|a| &a.handle) else { return };
+        let Some(policy) = self.policies.get_mut(key).filter(|p| p.rules.remember) else {
+            return;
+        };
+        let Some(Running::Shardis(task)) = self.active.get(&run).map(|a| &a.handle) else {
+            return;
+        };
         if self.meta.get(key).is_none_or(|m| m.private) {
             return;
         }
@@ -181,7 +220,9 @@ impl Engine {
         policy.prune(now, false);
         for address in task.useful() {
             if Scope::Public.allows(address) {
-                policy.recent.retain(|&(other, _)| other.ip() != address.ip());
+                policy
+                    .recent
+                    .retain(|&(other, _)| other.ip() != address.ip());
                 policy.recent.insert(0, (address, now));
                 policy.recent.truncate(MAX_HINTS);
             }
@@ -196,18 +237,27 @@ impl Engine {
         let mut stop = Vec::new();
         for entry in self.queue.entries() {
             let key = &entry.torrent().key;
-            let Some(policy) = self.policies.get(key) else { continue };
+            let Some(policy) = self.policies.get(key) else {
+                continue;
+            };
             let Some(run) = entry.run_id() else { continue };
-            if entry.status() != Status::Seeding || !entry.complete()
-                || !self.snapshot(run).is_some_and(|s| s.finished && s.phase == Phase::Live)
+            if entry.status() != Status::Seeding
+                || !entry.complete()
+                || !self
+                    .snapshot(run)
+                    .is_some_and(|s| s.finished && s.phase == Phase::Live)
             {
                 self.seeding_since.remove(&run);
                 continue;
             }
             let timer = self.seeding_since.entry(run).or_insert(SeedClock {
-                start: now, last: now, sent: entry.uploaded(),
+                start: now,
+                last: now,
+                sent: entry.uploaded(),
             });
-            if let Some(reason) = timer.reason(&policy.rules, now, entry.uploaded(), entry.downloaded()) {
+            if let Some(reason) =
+                timer.reason(&policy.rules, now, entry.uploaded(), entry.downloaded())
+            {
                 stop.push((key.clone(), reason));
             }
         }
@@ -226,14 +276,35 @@ mod tests {
     #[test]
     fn timer_resets_only_idle_on_upload_and_compares_exact_ratio() {
         let now = Instant::now();
-        let mut timer = SeedClock { start: now, last: now, sent: 0 };
-        let mut rules = Rules { ratio_percent: 150, idle_minutes: 1, seed_minutes: 5, ..Default::default() };
+        let mut timer = SeedClock {
+            start: now,
+            last: now,
+            sent: 0,
+        };
+        let mut rules = Rules {
+            ratio_percent: 150,
+            idle_minutes: 1,
+            seed_minutes: 5,
+            ..Default::default()
+        };
         assert!(timer.reason(&rules, now, 149, 100).is_none());
         assert!(timer.reason(&rules, now, 150, 100).is_some());
-        assert!(timer.reason(&rules, now + Duration::from_secs(60), 151, 200).is_none());
-        assert!(timer.reason(&rules, now + Duration::from_secs(120), 151, 200).is_some());
+        assert!(
+            timer
+                .reason(&rules, now + Duration::from_secs(60), 151, 200)
+                .is_none()
+        );
+        assert!(
+            timer
+                .reason(&rules, now + Duration::from_secs(120), 151, 200)
+                .is_some()
+        );
         rules.idle_minutes = 0;
-        assert!(timer.reason(&rules, now + Duration::from_secs(300), 152, 200).is_some());
+        assert!(
+            timer
+                .reason(&rules, now + Duration::from_secs(300), 152, 200)
+                .is_some()
+        );
     }
 
     #[test]
@@ -241,7 +312,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let addr = SocketAddr::from(([1, 1, 1, 1], 59000));
         let local = SocketAddr::from(([127, 0, 0, 1], 80));
-        let policy = Policy { direct: vec![(addr, 42), (local, 42)], ..Default::default() };
+        let policy = Policy {
+            direct: vec![(addr, 42), (local, 42)],
+            ..Default::default()
+        };
         policy.save(dir.path(), "job")?;
         let mut p = Policy::read(&location(dir.path(), "job")).unwrap();
         p.prune(50, false);

@@ -566,8 +566,16 @@ impl State {
     // Never cache the ephemeral source port of an incoming connection.
     pub(super) fn useful(&self) -> Vec<SocketAddr> {
         let last = self.latest.lock().unwrap();
-        last.outgoing.iter()
-            .filter(|p| p.connected && (p.received > 0 || last.reverse_uploads.get(&p.address).is_some_and(|&bytes| bytes > 0)))
+        last.outgoing
+            .iter()
+            .filter(|p| {
+                p.connected
+                    && (p.received > 0
+                        || last
+                            .reverse_uploads
+                            .get(&p.address)
+                            .is_some_and(|&bytes| bytes > 0))
+            })
             .map(|p| p.address)
             .collect()
     }
@@ -726,6 +734,10 @@ impl State {
 }
 
 impl Monitor for State {
+    fn download_priorities(&self) -> (Vec<u32>, bool) {
+        (self.rules.high.clone(), self.rules.video)
+    }
+
     fn private_connector(&self) -> Option<PrivateConnector> {
         self.connector
             .get()

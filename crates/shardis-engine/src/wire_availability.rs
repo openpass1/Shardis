@@ -106,6 +106,7 @@ pub(super) struct Advertised<'a> {
     log: Option<&'a PieceLog>,
     cursor: usize,
     messages: Vec<u8>,
+    recent: Option<u32>,
 }
 
 impl<'a> Availability<'a> {
@@ -119,6 +120,7 @@ impl<'a> Availability<'a> {
             log,
             cursor: 0,
             messages: Vec::new(),
+            recent: None,
         };
         // Take the initial bitfield and cursor under the same lock. Any
         // publication during the bitfield write will be a subsequent HAVE.
@@ -163,6 +165,7 @@ impl Advertised<'_> {
                 && known.get(index as usize) != Some(&true)
             {
                 codec::append_have(&mut self.messages, index);
+                self.recent = Some(index);
             }
             *bit = true;
         }
@@ -176,11 +179,66 @@ impl Advertised<'_> {
     pub(super) fn update(&mut self, peer: &mut Connection) -> io::Result<bool> {
         self.collect(Some(&peer.have))?;
         if !self.messages.is_empty() {
+            if let Some(index) = self.recent.take() {
+                peer.geometry.suggest_verified(index, &mut self.messages);
+            }
             peer.write_all(&self.messages)?;
             self.messages.clear();
         }
         Ok(self.live())
     }
+}
+
+#[test]
+fn first_live_have_suggests_one_verified_piece_only_after_fast_negotiation() -> io::Result<()> {
+    use crate::{network::Network, wire::V1};
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+    };
+
+    let spec = V1::new([2; 20], 32768, 16384, &[[1; 20]; 2])?;
+    for fast in [false, true] {
+        let log = PieceLog::default();
+        let mut state = Availability::Live(&log).start(2)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(codec::IDLE))?;
+        let mut hello = codec::Geometry::from(&spec).handshake(Some([3; 20]))?;
+        if fast {
+            hello[27] |= codec::FAST;
+        }
+        client.write_all(&hello)?;
+        let mut peer = Connection::accept(
+            listener.accept()?.0,
+            &spec,
+            codec::IDLE,
+            &Network::default(),
+            None,
+        )?;
+        client.read_exact(&mut hello)?;
+        peer.advertise(&state.have, true)?;
+        for index in 0..2 {
+            log.push(index);
+            state.update(&mut peer)?;
+        }
+        peer.unchoke()?;
+        let mut expected = if fast {
+            vec![0, 0, 0, 1, 15]
+        } else {
+            codec::bitfield(&[0])
+        };
+        expected.extend(codec::have(0));
+        if fast {
+            expected.extend([0, 0, 0, 5, 13, 0, 0, 0, 0]);
+        }
+        expected.extend(codec::have(1));
+        expected.extend([0, 0, 0, 1, 1]);
+        let mut actual = vec![0; expected.len()];
+        client.read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
+    Ok(())
 }
 
 #[test]

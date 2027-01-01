@@ -180,6 +180,19 @@ impl Piece {
         self.key.index
     }
 
+    // Only completed writes count. A large window of reservations is
+    // not evidence that a piece is about to be verified.
+    pub(crate) fn remaining(&self) -> usize {
+        match &self.phase {
+            Phase::Collecting(blocks) => self.len.div_ceil(BLOCK_SIZE) as usize - blocks.stored,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn last_block_pending(&self) -> bool {
+        self.len > BLOCK_SIZE && self.remaining() == 1
+    }
+
     /// Constant-time eligibility check for the swarm's rarity index.
     pub(crate) fn can_request(&self) -> bool {
         !self.stopping

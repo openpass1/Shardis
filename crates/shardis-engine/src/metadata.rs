@@ -78,8 +78,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         let mut reply = [0; 68];
         reply[0] = first;
         self.0.read_exact(&mut reply[1..]).await?;
-        let same_swarm = reply[28..48] == hello[28..48]
-            || upgrade.is_some_and(|prefix| prefix == reply[28..48]);
+        let same_swarm =
+            reply[28..48] == hello[28..48] || upgrade.is_some_and(|prefix| prefix == reply[28..48]);
         if &reply[..20] != HEADER || !same_swarm || reply[48..] == hello[48..] {
             return Err(invalid("unexpected metadata peer handshake"));
         }

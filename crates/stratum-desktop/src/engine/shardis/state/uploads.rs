@@ -296,7 +296,8 @@ impl State {
                 // A rare swarm receives twice as many useful upload bytes
                 // per fair turn. Charge the real bytes to both physical limits.
                 let priority = Arc::ptr_eq(served, &self.upload_service)
-                    && self.rules.rare && self.seed_ready.load(Ordering::Acquire)
+                    && self.rules.rare
+                    && self.seed_ready.load(Ordering::Acquire)
                     && self.rare_swarm.load(Ordering::Relaxed);
                 let cost = if priority { bytes.div_ceil(2) } else { bytes };
                 served.store(q.floor.saturating_add(u64::from(cost)), Ordering::Relaxed);

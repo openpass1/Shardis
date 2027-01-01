@@ -4,6 +4,8 @@
 
 #[cfg(test)]
 mod recovery;
+#[cfg(test)]
+mod strategy;
 mod window;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -23,7 +25,7 @@ pub const ENDGAME_DELAY_MS: u64 = 250;
 // of a stall before using even one extra request per silent source.
 const ENDGAME_BLOCKS: usize = 2 * WINDOW;
 
-type Rank = (usize, u32); // number of sources, piece index
+type Rank = ((u8, usize), u32); // file priority, number of sources, piece index
 
 struct Flight {
     ticket: Request,
@@ -59,8 +61,12 @@ struct Peer {
     have: Vec<bool>,
     require_replies: bool,
     unchoked: bool,
+    // Both are bounded by the negotiated BEP 6 decoder. Neither can
+    // establish possession or override a filtered availability map.
+    allowed: Vec<u32>,
+    suggested: Vec<u32>,
     flights: BTreeMap<Block, Flight>,
-    // BEP 52 still requires one response after CHOKE or CANCEL. Do not
+    // BEPs 6 and 52 require one response after CHOKE or CANCEL. Do not
     // reissue the same range while the previous reply is ambiguous.
     retired: BTreeMap<Block, u64>,
     // One sequential reader per connection, blocked on a complete reply.
@@ -74,6 +80,8 @@ struct Peer {
     // A preference, never an exclusive lease. A second peer may help
     // when it has no equally rare alternative.
     focus: Option<u32>,
+    adjacent: usize,
+    rescue_after: u64,
     last_reply_ms: Option<u64>,
     // Lift the single-probe restriction only if another sender has
     // actually returned the missing data before this one.
@@ -98,10 +106,26 @@ impl Peer {
     }
 
     fn can_request(&self) -> bool {
-        self.unchoked
+        (self.unchoked || !self.allowed.is_empty())
             && !self.have.is_empty()
             && self.buffer_wait.is_none()
             && self.retired.is_empty()
+    }
+
+    fn offers(&self, index: u32) -> bool {
+        self.have.get(index as usize) == Some(&true)
+            && (self.unchoked || self.allowed.contains(&index))
+    }
+
+    fn focus_on(&mut self, index: u32) {
+        let continuing = self
+            .focus
+            .is_some_and(|last| last == index || last.checked_add(1) == Some(index));
+        if !continuing || self.adjacent == 0 {
+            self.adjacent = self.pipeline.run_blocks();
+        }
+        self.focus = Some(index);
+        self.adjacent -= 1;
     }
 
     fn timely(&self, now: u64) -> bool {
@@ -117,15 +141,30 @@ impl Peer {
                 .is_none_or(|t| now.saturating_sub(t) >= self.pipeline.backup_delay(true))
     }
 
-    fn next_rank(&mut self, ready: &BTreeSet<Rank>) -> Option<Rank> {
+    fn next_rank(
+        &mut self,
+        ready: &BTreeSet<Rank>,
+        priorities: &[u8],
+        sources: &[usize],
+    ) -> Option<Rank> {
         if !self.can_request() {
             return None;
+        }
+        if !self.unchoked {
+            return self
+                .allowed
+                .iter()
+                .copied()
+                .filter(|&i| self.have[i as usize])
+                .map(|i| ((priorities[i as usize], sources[i as usize]), i))
+                .filter(|rank| ready.contains(rank))
+                .min();
         }
         let rank = ready
             .range(self.cursor..)
             .copied()
             .find(|&(_, index)| self.have[index as usize]);
-        self.cursor = rank.unwrap_or((usize::MAX, u32::MAX));
+        self.cursor = rank.unwrap_or(((u8::MAX, usize::MAX), u32::MAX));
         rank
     }
 
@@ -141,6 +180,7 @@ pub struct Picker {
     pieces: Vec<Option<Piece>>,
     peers: BTreeMap<usize, Peer>,
     availability: Vec<usize>,
+    priorities: Vec<u8>,
     ready: BTreeSet<Rank>,
     // Subset of ready with work already reserved or written. Recover
     // abandoned pieces before opening more ranges of the same rarity.
@@ -167,6 +207,7 @@ impl Picker {
         }
         Self {
             availability: vec![0; pieces.len()],
+            priorities: vec![0; pieces.len()],
             pieces,
             peers: BTreeMap::new(),
             ready: BTreeSet::new(),
@@ -180,6 +221,29 @@ impl Picker {
             reply_time_ms: 0,
             buffer_waits: 0,
             stopped: false,
+        }
+    }
+
+    /// Apply file preferences before attaching the first socket. Ignore
+    /// hints for an incompatible piece layout.
+    pub(crate) fn prioritize(&mut self, priorities: Vec<u8>) {
+        debug_assert!(self.peers.is_empty());
+        if self.pieces.len() == priorities.len() {
+            self.priorities = priorities;
+        }
+    }
+
+    pub(crate) fn allow_fast(&mut self, peer: usize, index: u32) {
+        let p = self.peers.entry(peer).or_default();
+        if !p.allowed.contains(&index) {
+            p.allowed.push(index);
+        }
+    }
+
+    pub(crate) fn suggest(&mut self, peer: usize, index: u32) {
+        let p = self.peers.entry(peer).or_default();
+        if !p.suggested.contains(&index) {
+            p.suggested.push(index);
         }
     }
 
@@ -232,25 +296,26 @@ impl Picker {
         let Some(piece) = &self.pieces[index] else {
             return;
         };
+        let priority = self.priorities[index];
         let count = &mut self.availability[index];
-        self.ready.remove(&(*count, piece.index()));
-        self.partial.remove(&(*count, piece.index()));
+        self.ready.remove(&((priority, *count), piece.index()));
+        self.partial.remove(&((priority, *count), piece.index()));
         if present {
             *count += 1;
         } else {
             *count -= 1;
         }
         if *count > 0 && piece.can_request() {
-            self.ready.insert((*count, piece.index()));
+            self.ready.insert(((priority, *count), piece.index()));
             if piece.state() == State::Downloading {
-                self.partial.insert((*count, piece.index()));
+                self.partial.insert(((priority, *count), piece.index()));
             }
             self.rewind = true;
         }
     }
 
-    /// Replace this peer's validated map. Choked peers count as sources,
-    /// but can't receive requests. Replaying a map doesn't change rarity.
+    /// Choked peers count as sources but can only receive allowed-fast
+    /// requests. Replaying a validated map does not change rarity.
     pub fn update(&mut self, peer: usize, have: &[bool]) {
         if self.stopped {
             return;
@@ -304,19 +369,24 @@ impl Picker {
     }
 
     pub fn choke(&mut self, peer: usize) {
-        let Some(p) = self.peers.get_mut(&peer) else {
+        let Some(mut p) = self.peers.remove(&peer) else {
             return;
         };
         p.unchoked = false;
         p.focus = None;
         p.lost_probe = false;
         p.pipeline = window::Window::default();
-        if p.require_replies {
-            p.retired.extend(p.flights.values().map(Flight::receipt));
-        }
-        for f in std::mem::take(&mut p.flights).into_values() {
+        for f in p
+            .flights
+            .extract_if(.., |b, _| !p.allowed.contains(&b.index))
+            .map(|(_, f)| f)
+        {
+            if p.require_replies {
+                p.retired.extend([f.receipt()]);
+            }
             self.release(f);
         }
+        self.peers.insert(peer, p);
     }
 
     pub fn unchoke(&mut self, peer: usize) {
@@ -351,11 +421,14 @@ impl Picker {
 
     fn refresh(&mut self) {
         for index in self.dirty.drain() {
-            let count = self.availability[index as usize];
+            let count = (
+                self.priorities[index as usize],
+                self.availability[index as usize],
+            );
             let piece = self.pieces[index as usize]
                 .as_ref()
                 .expect("selected piece");
-            if count > 0 && piece.can_request() {
+            if count.1 > 0 && piece.can_request() {
                 self.rewind |= self.ready.insert((count, index));
                 if piece.state() == State::Downloading {
                     self.partial.insert((count, index));
@@ -369,7 +442,7 @@ impl Picker {
         }
         if self.rewind {
             for p in self.peers.values_mut() {
-                p.cursor = (0, 0);
+                p.cursor = Rank::default();
             }
             self.rewind = false;
         }
@@ -382,28 +455,51 @@ impl Picker {
     fn prefer(&self, id: usize, first: Rank) -> Rank {
         let p = &self.peers[&id];
         let (count, start) = first;
-        if let Some(i) = p.focus
-            && self.partial.contains(&(count, i))
-        {
-            return (count, i);
-        }
-        let available = |i: u32| p.have[i as usize];
+        let available = |i: u32| p.offers(i);
         let end = (count, u32::MAX);
         const LOOKAHEAD: usize = 32;
-        for &rank @ (_, i) in self.partial.range(first..=end).take(LOOKAHEAD) {
-            if available(i) && !self.peers.values().any(|other| other.focus == Some(i)) {
-                return rank;
-            }
-        }
-        if count == 1 || self.ready.len() == 1 {
-            return first;
+        // A sender may finish its own piece or an abandoned one. Compare
+        // actual completed writes before using locality as a tiebreaker.
+        let focus = p
+            .focus
+            .map(|i| (count, i))
+            .filter(|r| available(r.1) && self.partial.contains(r));
+        if let Some(rank) = focus
+            .into_iter()
+            .chain(
+                self.partial
+                    .range(first..=end)
+                    .take(LOOKAHEAD)
+                    .copied()
+                    .filter(|&(_, i)| {
+                        available(i) && !self.peers.values().any(|other| other.focus == Some(i))
+                    }),
+            )
+            .min_by_key(|&(_, i)| self.piece(i).remaining())
+        {
+            return rank;
         }
         let fresh = |rank: &Rank| available(rank.1) && !self.partial.contains(rank);
-        if let Some(next) = p.focus.and_then(|i| i.checked_add(1)) {
+        if p.adjacent > 0
+            && let Some(next) = p.focus.and_then(|i| i.checked_add(1))
+        {
             let neighbor = (count, next);
             if self.ready.contains(&neighbor) && fresh(&neighbor) {
                 return neighbor;
             }
+        }
+        // Suggestions are advisory and may only break ties among fresh
+        // pieces of exactly the same priority and rarity.
+        if let Some(rank) = p
+            .suggested
+            .iter()
+            .map(|&i| (count, i))
+            .find(|r| self.ready.contains(r) && fresh(r))
+        {
+            return rank;
+        }
+        if count.1 == 1 || self.ready.len() == 1 {
+            return first;
         }
         // Reverse the bits of the number of existing runs to spread new
         // ones across the interval (0, 1/2, 1/4, 3/4, ...). Seek directly
@@ -434,11 +530,16 @@ impl Picker {
             return None;
         }
         let deadline = now_ms.saturating_add(timeout_ms);
-        let rank = p.next_rank(&self.ready);
-        let (ticket, other) = if let Some(first) = rank {
+        let rank = p.next_rank(&self.ready, &self.priorities, &self.availability);
+        let (ticket, other) = if let Some(((priority, _), _)) = rank
+            && let Some((other, ticket)) = self.rescue_tail(peer, now_ms, priority)
+        {
+            self.copies += 1;
+            (ticket, Some(other))
+        } else if let Some(first) = rank {
             let rank @ (_, index) = self.prefer(peer, first);
             let sender = self.peers.get_mut(&peer)?;
-            sender.focus = Some(index);
+            sender.focus_on(index);
             sender.lost_probe = false;
             let piece = self.pieces[index as usize]
                 .as_mut()
@@ -484,13 +585,16 @@ impl Picker {
         self.release(flight);
     }
 
-    /// BEP 52 REJECT retires one copy only. A CHOKE or an endgame winner
+    /// REJECT retires one copy only. A CHOKE or an endgame winner
     /// may already have released it while the reply was in transit.
     pub(crate) fn reject(&mut self, peer: usize, block: Block) -> bool {
         let Some(flight) = self.peers.get_mut(&peer).and_then(|p| p.remove(block)) else {
             return false;
         };
-        self.peers.get_mut(&peer).unwrap().pipeline = window::Window::default();
+        let p = self.peers.get_mut(&peer).unwrap();
+        p.pipeline = window::Window::default();
+        p.adjacent = 0;
+        p.allowed.retain(|&i| i != block.index);
         self.release(flight);
         true
     }
@@ -525,10 +629,52 @@ impl Picker {
     fn has_sendable_work(&mut self) -> bool {
         self.refresh();
         !self.ready.is_empty()
-            && self
-                .peers
-                .values_mut()
-                .any(|p| p.flights.len() < p.window() && p.next_rank(&self.ready).is_some())
+            && self.peers.values_mut().any(|p| {
+                p.flights.len() < p.window()
+                    && p.next_rank(&self.ready, &self.priorities, &self.availability)
+                        .is_some()
+            })
+    }
+
+    // Even with fresh work, a proven fast peer may finish a stalled
+    // piece. Limit this exception to one duplicate across the torrent,
+    // with at most one search per peer per quarter second. The first
+    // valid reply wins using the normal cancel and receipt machinery.
+    fn rescue_tail(&mut self, peer: usize, now: u64, priority: u8) -> Option<(usize, Request)> {
+        let target = self.peers.get_mut(&peer)?;
+        if self.copies != 0
+            || self.disk_busy
+            || now < target.rescue_after
+            || !target.unchoked
+            || !target.pipeline.responsive()
+            || now.saturating_sub(target.last_reply_ms?) > ENDGAME_DELAY_MS
+        {
+            return None;
+        }
+        target.rescue_after = now.saturating_add(ENDGAME_DELAY_MS);
+        if !target.timely(now) || self.has_buffer_wait() {
+            return None;
+        }
+        let target = &self.peers[&peer];
+        let (other, block, _) = self
+            .peers
+            .iter()
+            .filter(|&(&id, p)| id != peer && p.silent(now))
+            .flat_map(|(&id, p)| {
+                let delay = p.pipeline.backup_delay(true);
+                p.flights.iter().filter_map(move |(&block, f)| {
+                    (f.ready_to_duplicate(now, delay) && target.offers(block.index))
+                        .then_some((id, block, f.sent))
+                })
+            })
+            .filter(|(_, b, _)| {
+                self.priorities[b.index as usize] <= priority
+                    && self.piece(b.index).last_block_pending()
+            })
+            .min_by_key(|&(_, _, sent)| sent)?;
+        let original = self.peers.get_mut(&other)?.flights.get_mut(&block)?;
+        original.other = Some(peer);
+        Some((other, original.ticket))
     }
 
     fn duplicate(&mut self, peer: usize, now: u64) -> Option<(usize, Request)> {
@@ -541,7 +687,7 @@ impl Picker {
         if self.has_sendable_work() {
             return None;
         }
-        let have = &self.peers[&peer].have;
+        let target = &self.peers[&peer];
         let (other, i, original) = self
             .peers
             .iter()
@@ -554,7 +700,7 @@ impl Picker {
             .flat_map(|(&id, p)| {
                 let delay = p.pipeline.backup_delay(large);
                 p.flights.iter().filter_map(move |(&i, f)| {
-                    (have[i.index as usize] && f.ready_to_duplicate(now, delay))
+                    (target.offers(i.index) && f.ready_to_duplicate(now, delay))
                         .then_some((id, i, f))
                 })
             })
@@ -562,12 +708,12 @@ impl Picker {
         // A cancellation opens a slot on a stalled sender. Don't let it
         // monopolize the only backup of another stalled range while a
         // responsive source is available. Preserve the two-peer fallback.
-        let index = original.ticket.block.index as usize;
+        let index = original.ticket.block.index;
         if !self.peers[&peer].timely(now)
             && self
                 .peers
                 .values()
-                .any(|p| p.can_request() && p.have[index] && p.timely(now))
+                .any(|p| p.can_request() && p.offers(index) && p.timely(now))
         {
             return None;
         }

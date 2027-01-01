@@ -164,7 +164,7 @@ async fn transient_failure_can_rejoin_a_small_or_full_group_without_losing_live_
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut hello = [0; 68];
             socket.read_exact(&mut hello).await.unwrap();
-            hello[25] = 0; // BEP 3 only
+            hello[20..28].fill(0); // BEP 3 only
             hello[48..].fill(42);
             socket.write_all(&hello).await.unwrap();
             let (token, event) = rx.recv().await.unwrap();

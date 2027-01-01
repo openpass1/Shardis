@@ -247,7 +247,7 @@ impl Returns {
             .position(|q| matches!(q, Queued::Piece(p) if *p == b))
         {
             self.queue.remove(i);
-            if peer.is_v2() {
+            if peer.geometry.requires_replies() {
                 peer.write_all(&codec::reject(b))?;
             }
         }
@@ -268,7 +268,7 @@ impl Returns {
         let done = self.active.take().unwrap();
         self.cache = Some(response.0);
         if done.cancelled.load(Ordering::Acquire) {
-            if peer.is_v2()
+            if peer.geometry.requires_replies()
                 && let Query::Piece(block) = done.query
             {
                 peer.write_all(&codec::reject(block))?;
@@ -458,6 +458,15 @@ impl<'a> Incoming<'a> {
             if let Some(limit) = peer.take_request_limit() {
                 feed.post(peer, Event::RequestLimit(limit))?;
             }
+            if peer.geometry.fast {
+                feed.post(peer, Event::Fast)?;
+                for &index in &peer.hints.suggested {
+                    feed.post(peer, Event::Suggest(index))?;
+                }
+                for &index in &peer.hints.allowed {
+                    feed.post(peer, Event::AllowedFast(index))?;
+                }
+            }
             feed.post(peer, Event::Bitfield(peer.have.clone()))?;
             if !peer.choked {
                 feed.post(peer, Event::Unchoke)?;
@@ -521,8 +530,8 @@ impl<'a> Incoming<'a> {
                     vec![0, 0, 0, 1, if yes { 2 } else { 3 }]
                 }
                 Command::Cancel(b) => {
-                    // v1 permits silence after CANCEL. v2 still owes a reply.
-                    if !peer.is_v2() && self.pending.remove(b) {
+                    // Only legacy BEP 3 permits silence after CANCEL.
+                    if !peer.geometry.requires_replies() && self.pending.remove(b) {
                         self.retired.push_back(b);
                         Self::trim(&mut self.retired);
                     }
@@ -550,7 +559,7 @@ impl<'a> Incoming<'a> {
         live: bool,
     ) -> io::Result<bool> {
         use codec::Event as Wire;
-        if matches!(frame, Wire::NotInterested) && !peer.is_v2() {
+        if matches!(frame, Wire::NotInterested) && !peer.geometry.requires_replies() {
             self.returns.disinterest_v1();
         }
         if let Wire::Request(_) = frame {
@@ -576,7 +585,7 @@ impl<'a> Incoming<'a> {
             self.retry.get_or_insert(std::time::Instant::now());
             self.offer(peer);
         }
-        if matches!(frame, Wire::Choke) && !peer.is_v2() {
+        if matches!(frame, Wire::Choke) && !peer.geometry.requires_replies() {
             self.retired.extend(self.pending.drain());
             Self::trim(&mut self.retired);
         }
@@ -590,6 +599,8 @@ impl<'a> Incoming<'a> {
             Wire::Choke => Event::Choke,
             Wire::Unchoke => Event::Unchoke,
             Wire::Have(i) => Event::Have(*i),
+            Wire::Suggest(i) => Event::Suggest(*i),
+            Wire::AllowedFast(i) => Event::AllowedFast(*i),
             Wire::Block(b, _) | Wire::Reject(b) => {
                 if !self.pending.remove(*b) {
                     let Some(i) = self.retired.iter().position(|p| p == b) else {

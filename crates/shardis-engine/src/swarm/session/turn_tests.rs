@@ -399,7 +399,7 @@ async fn request_turnaround_includes_local_queues_on_both_sides_of_tcp() -> std:
             peer.set_nodelay(true)?;
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
-            hello[25] = 0;
+            hello[20..28].fill(0);
             hello[48..].fill(7);
             peer.write_all(&hello).await?;
             let mut interest = [0; 5];
@@ -926,17 +926,17 @@ async fn full_torrent_window_does_not_reserve_or_overrun_the_shared_receive_pool
         assert_eq!(host.last.lock().unwrap().1, pending.len());
         assert_eq!(host.memory.blocks.available_permits(), 256);
         now += 200;
-        if pending.len() == MAX_REQUESTS {
+        if pending.len() == MAX_REQUESTS - 1 {
             break;
         }
         for (id, block) in pending.drain(..) {
             deliver(&mut pair.session.picker, id, block, now);
         }
     }
-    assert_eq!(pair.session.stats.peak_requests, 2048);
-    assert_eq!(pending.len() * BLOCK_SIZE as usize, 32 * 1024 * 1024);
+    assert_eq!(pair.session.stats.peak_requests, MAX_REQUESTS - 1);
+    assert_eq!((pending.len() + 1) * BLOCK_SIZE as usize, 32 * 1024 * 1024);
     for id in 0..2 {
-        assert_eq!(pair.session.picker.in_flight(id), MAX_REQUESTS / 2);
+        assert!(pair.session.picker.in_flight(id).abs_diff(MAX_REQUESTS / 2) <= 1);
     }
 
     // Other transfers filled the receive pool. No fresh requests until
@@ -946,11 +946,11 @@ async fn full_torrent_window_does_not_reserve_or_overrun_the_shared_receive_pool
         deliver(&mut pair.session.picker, id, block, now);
     }
     pair.session.assign(now, 25_000, &mut pair.turn);
-    assert_eq!(*host.last.lock().unwrap(), (super::BASE_REQUESTS, 2032));
+    assert_eq!(*host.last.lock().unwrap(), (super::BASE_REQUESTS, 2031));
     assert!(pair.wires.iter().all(mpsc::Receiver::is_empty));
     drop(held);
     pair.session.assign(now, 25_000, &mut pair.turn);
-    assert_eq!(*host.last.lock().unwrap(), (2048, 2048));
+    assert_eq!(*host.last.lock().unwrap(), (2047, 2047));
     for (id, block) in pending.into_iter().rev() {
         deliver(&mut pair.session.picker, id, block, now);
     }
@@ -985,6 +985,7 @@ async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
         })
         .collect();
 
+    const REGULAR: usize = MAX_REQUESTS - 1;
     // One fast seed per torrent. Refill after every reply at 100 ms RTT.
     let mut now = 0;
     for _ in 0..8192 {
@@ -994,7 +995,7 @@ async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
                 pending.push_back((block, now + 100));
             }
         }
-        if jobs.iter().all(|(_, q)| q.len() == MAX_REQUESTS) {
+        if jobs.iter().all(|(_, q)| q.len() == REGULAR) {
             break;
         }
         now = jobs[0].1.front().unwrap().1;
@@ -1009,7 +1010,7 @@ async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
     // responses still count, but neither vacancy can be filled for free.
     let gate = Arc::<Gate>::default();
     for (i, (pair, pending)) in jobs.iter_mut().enumerate() {
-        assert_eq!(pending.len(), MAX_REQUESTS);
+        assert_eq!(pending.len(), REGULAR);
         pair.gate = gate.clone();
         pair.session.network.monitor = Some(gate.clone());
         for (block, due) in pending.drain(..2) {
@@ -1018,7 +1019,7 @@ async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
         }
         pair.session.assign(now, 25_000, &mut pair.turn);
         assert!(pair.turn.waiting() && pair.wires[0].is_empty());
-        assert_eq!(pair.session.picker.in_flight(0), MAX_REQUESTS - 2);
+        assert_eq!(pair.session.picker.in_flight(0), REGULAR - 2);
         if i != 0 {
             assert!(!poll_once(&mut pair.turn).await);
         }
@@ -1032,7 +1033,7 @@ async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
             }
             pending.push_back((pair.grant(now, 0), now + 100));
             assert!(!gate.available.load(Ordering::Relaxed));
-            assert_eq!(pair.session.picker.in_flight(0), MAX_REQUESTS - 1 + round);
+            assert_eq!(pair.session.picker.in_flight(0), REGULAR - 1 + round);
             assert_eq!(pair.turn.waiting(), round == 0);
             if round == 0 {
                 assert!(!poll_once(&mut pair.turn).await);
@@ -1044,6 +1045,58 @@ async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
             answer(&mut pair, block, due);
         }
         assert!(!pair.session.picker.has_requests());
-        assert_eq!(pair.session.stats.peak_requests, MAX_REQUESTS);
+        assert_eq!(pair.session.stats.peak_requests, REGULAR);
     }
+}
+#[tokio::test]
+async fn saturated_peer_leaves_exactly_one_probe_inside_the_hard_limit() {
+    use crate::picker::MAX_REQUESTS;
+
+    let mut have = vec![false; 16_384];
+    let mut stats = SwarmStats::default();
+    let mut pair = Pair::with_blocks(&mut have, &mut stats, 1);
+    pair.choke(1);
+    pair.session.network.monitor = None;
+    let mut now = 0;
+    let pending = loop {
+        let mut pending = Vec::new();
+        loop {
+            pair.session.assign(now, 25_000, &mut pair.turn);
+            if pair.wires[0].is_empty() {
+                break;
+            }
+            while let Ok(Command::Request(block)) = pair.wires[0].try_recv() {
+                pending.push(block);
+            }
+        }
+        assert!(!pending.is_empty());
+        if pending.len() == MAX_REQUESTS - 1 {
+            break pending;
+        }
+        now += 100;
+        for block in pending {
+            answer(&mut pair, block, now);
+        }
+    };
+    // Both peers now offer exactly the remaining window of work.
+    let mut offered = vec![false; 16_384];
+    for block in &pending {
+        offered[block.index as usize] = true;
+    }
+    for id in 0..2 {
+        pair.session.picker.update(id, &offered);
+    }
+    pair.session.picker.unchoke(1);
+    pair.session.peers[1].unchoked = true;
+    pair.session.assign(now + 749, 25_000, &mut pair.turn);
+    assert!(pair.wires[1].is_empty());
+    pair.session.assign(now + 750, 25_000, &mut pair.turn);
+    assert_eq!(pair.wires[1].len(), 1);
+    let Ok(Command::Request(block)) = pair.wires[1].try_recv() else {
+        panic!("probe not delivered");
+    };
+    assert!(pending.contains(&block));
+    pair.session.assign(now + 751, 25_000, &mut pair.turn);
+    assert!(pair.wires[1].is_empty());
+    assert_eq!(pair.session.stats.peak_requests, MAX_REQUESTS);
 }

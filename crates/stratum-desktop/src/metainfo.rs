@@ -242,7 +242,8 @@ fn check_magnet_query(
     let mut remaining = 65_536usize;
     for (key, value) in parsed.query_pairs() {
         // librqbit can ignore differently cased v2 topics and resolve only the BTIH.
-        if !allow_v2 && key.eq_ignore_ascii_case("xt")
+        if !allow_v2
+            && key.eq_ignore_ascii_case("xt")
             && value
                 .get(..9)
                 .is_some_and(|s| s.eq_ignore_ascii_case("urn:btmh:"))
@@ -858,7 +859,8 @@ impl Meta {
 
     pub fn magnet_for(&self, torrent: &Torrent) -> String {
         let mut uri = self.magnet();
-        if !uri.is_empty() && self.is_v2()
+        if !uri.is_empty()
+            && self.is_v2()
             && let Some(alias) = cache_binding(torrent).and_then(|b| b.btih)
         {
             uri.push_str("&xt=urn:btih:");
