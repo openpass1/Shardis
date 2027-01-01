@@ -256,7 +256,12 @@ fn action(app: &App, tx: &Sender, name: &str) {
         "stable" => Command::Channel(UpdateChannel::Stable),
         "preview" => Command::Channel(UpdateChannel::PreRelease),
         "check" => Command::Check,
-        "install" if app.get_update_ready() && !app.get_updating() && !app.get_checking() => {
+        "install"
+            if app.get_modal() == 5
+                && app.get_update_ready()
+                && !app.get_updating()
+                && !app.get_checking() =>
+        {
             if app.get_waiting_documents() {
                 app.set_error_message("Сначала просмотрите торренты из Проводника.".into());
                 return;
@@ -264,7 +269,6 @@ fn action(app: &App, tx: &Sender, name: &str) {
             // Lock the button synchronously, including a possible second click.
             app.set_updating(true);
             app.set_update_progress(0.);
-            app.set_modal(5);
             Command::Install(app.get_available_version().to_string())
         }
         _ => return,

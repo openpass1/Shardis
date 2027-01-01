@@ -370,7 +370,14 @@ impl View {
             if self.filter != 0 && self.filter != state as i32 {
                 continue;
             }
-            let stored = entry.downloaded().min(total);
+            // A paused original has no live verification until it starts again.
+            let previous = t.original.is_some() && status == Status::Stopped && !checking;
+            let stored = if previous {
+                entry.last_known_downloaded().unwrap_or(entry.downloaded())
+            } else {
+                entry.downloaded()
+            }
+            .min(total);
             // Padding entries are absent from the file list. Look up the
             // original torrent ID, not the visible row number.
             let repair_size = entry.repair_file().and_then(|id| {
@@ -473,7 +480,9 @@ impl View {
                     } else {
                         format!(
                             "{}%",
-                            if entry.complete() && !verifying {
+                            if (entry.complete() || (previous && stored == total && total > 0))
+                                && !verifying
+                            {
                                 100
                             } else {
                                 (progress * 100.).floor().min(99.) as u32

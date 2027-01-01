@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -48,7 +48,7 @@ type Probe = Vec<(Arc<Meta>, BTreeSet<u32>)>;
 pub(super) struct Integrity {
     reports: HashMap<String, Audit>,
     pub(super) protected: HashSet<String>,
-    pending: VecDeque<String>,
+    pending: BTreeSet<String>,
     checks: HashMap<String, Check>,
     probe: Option<Scan<Probe>>,
     next_probe: Option<Instant>,
@@ -58,7 +58,7 @@ impl Integrity {
     // Keep ownership across await, even if a Stop or shutdown future is
     // dropped. Removing a live spawn_blocking handle detaches the reader.
     async fn stop_check(&mut self, key: &str) {
-        self.pending.retain(|item| item != key);
+        self.pending.remove(key);
         if let Some(check) = self.checks.get_mut(key) {
             check.scan.cancel.store(true, Ordering::Relaxed);
             let _ = (&mut check.scan.task).await;
@@ -87,7 +87,7 @@ impl Integrity {
             Input::Stop(key) | Input::Forget(key) => self.stop_check(key).await,
             Input::Resume(key) | Input::SetForced { key, enabled: true } => {
                 ensure!(
-                    !self.checks.contains_key(key) && !self.pending.iter().any(|k| k == key),
+                    !self.checks.contains_key(key) && !self.pending.contains(key),
                     "Дождитесь окончания проверки"
                 );
                 ensure!(
@@ -103,7 +103,7 @@ impl Integrity {
     pub(super) fn clear(&mut self, key: &str) {
         self.reports.remove(key);
         self.protected.remove(key);
-        self.pending.retain(|item| item != key);
+        self.pending.remove(key);
         self.next_probe = None;
     }
 }
@@ -119,7 +119,7 @@ impl Engine {
     }
 
     pub fn checking(&self, key: &str) -> bool {
-        self.integrity.checks.contains_key(key) || self.integrity.pending.iter().any(|k| k == key)
+        self.integrity.checks.contains_key(key) || self.integrity.pending.contains(key)
     }
 
     pub fn entry_needs_recheck(&self, entry: &stratum_core::Entry) -> bool {
@@ -163,12 +163,13 @@ impl Engine {
             return Ok(false);
         };
         if Self::legacy_error(entry) {
-            self.integrity.pending.push_back(key.to_owned());
+            self.integrity.pending.insert(key.to_owned());
             self.start_suspects()?;
             return Ok(true);
         }
         ensure!(
-            entry.complete()
+            entry.torrent().original.is_some()
+                || entry.complete()
                 || entry.last_known_downloaded().is_none()
                 || entry.needs_verification(),
             "Сначала проверьте файлы или выберите «Восстановить»"
@@ -202,7 +203,7 @@ impl Engine {
 
     fn start_suspects(&mut self) -> Result<()> {
         while self.integrity.checks.len() < 2 {
-            let Some(key) = self.integrity.pending.pop_front() else {
+            let Some(key) = self.integrity.pending.pop_first() else {
                 break;
             };
             if self

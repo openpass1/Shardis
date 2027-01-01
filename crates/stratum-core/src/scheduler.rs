@@ -116,13 +116,13 @@ impl State {
                 self.entries.push(Entry {
                     job: Job {
                         torrent: torrent.into(),
-                        downloaded: paused_size.unwrap_or(0),
+                        downloaded: 0,
                         uploaded: 0,
-                        last_known_downloaded: None,
+                        last_known_downloaded: paused_size,
                         rechecking: false,
                         repair_file: None,
                         repair_downloaded: None,
-                        complete: paused_size.is_some(),
+                        complete: false,
                         intent: if paused_size.is_some() {
                             Intent::Stopped
                         } else if original || self.settings.auto_start {

@@ -55,12 +55,15 @@ impl Checkpoints {
         }
         let have = task.pieces();
         if let Some(proof) = &task.import_proof {
-            if snapshot.finished && !have.is_empty() && !have.contains(&false)
+            if snapshot.finished
+                && !have.is_empty()
+                && !have.contains(&false)
                 && proof.iter().any(|entry| entry.2.is_some())
                 && let Some(data) = task.binding.seal(proof)
                 && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
             {
-                self.maps.insert(Queue::import_checkpoint_key(&task.key), data);
+                self.maps
+                    .insert(Queue::import_checkpoint_key(&task.key), data);
                 event("saved");
             } else {
                 event("unavailable");
@@ -85,8 +88,11 @@ impl Checkpoints {
     /// A successful offline scan can supply the next start even when the
     /// user opted to leave the verified job stopped.
     pub fn audited(&mut self, t: &Torrent, audit: &mut crate::files::Audit) {
-        let Some((digest, have, proof)) = audit.resume.take() else { return };
-        if self.enabled && t.original.is_none()
+        let Some((digest, have, proof)) = audit.resume.take() else {
+            return;
+        };
+        if self.enabled
+            && t.original.is_none()
             && let Ok(binding) = Binding::for_digest(t, digest)
             && let Some(data) = binding.encode(have, proof)
             && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
@@ -101,7 +107,18 @@ impl Checkpoints {
             let saved = queue.save_shardis_checkpoints(&self.maps);
             for key in self.maps.keys() {
                 let key = key.strip_prefix("import/v1/").unwrap_or(key);
-                crate::recheck::event(key, "save", if saved.is_ok() { "committed" } else { "write_error" }, None, 0, None);
+                crate::recheck::event(
+                    key,
+                    "save",
+                    if saved.is_ok() {
+                        "committed"
+                    } else {
+                        "write_error"
+                    },
+                    None,
+                    0,
+                    None,
+                );
             }
             saved?;
         }
@@ -194,7 +211,9 @@ impl Binding {
             return None;
         };
         let prior = have.iter().filter(|&&b| b).count();
-        let map = layout.resume_subset(have, |id, end| confirmed.contains(&id) && files.covers(id, end));
+        let map = layout.resume_subset(have, |id, end| {
+            confirmed.contains(&id) && files.covers(id, end)
+        });
         event(match &map {
             None => "unconfirmed",
             Some(m) if m.verified_count() < prior => "partial",

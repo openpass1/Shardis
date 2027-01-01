@@ -36,30 +36,48 @@ async fn fast_import_rechecks_changed_time_and_reuses_only_verified_content() ->
     let preview = Preview::import_original(fs::read(&source)?)?;
     let key = preview.meta.key.clone();
     let mut engine = open(home)?;
-    let checked = engine.original_context()?.check(preview, &data, &AtomicBool::new(false), |_| {})?;
+    let checked =
+        engine
+            .original_context()?
+            .check(preview, &data, &AtomicBool::new(false), |_| {})?;
     engine.import_original(checked, false, true).await?;
 
     let modified = data.metadata()?.modified()? + Duration::from_secs(60);
-    fs::OpenOptions::new().write(true).open(&data)?.set_modified(modified)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&data)?
+        .set_modified(modified)?;
     engine.apply(Input::Resume(key.clone())).await?;
     let id = super::resume::wait_live(&mut engine).await?;
-    let Running::Shardis(task) = &engine.active[&id].handle else { unreachable!() };
+    let Running::Shardis(task) = &engine.active[&id].handle else {
+        unreachable!()
+    };
     assert_eq!(task.restored, 0);
     engine.shutdown().await?;
     drop(engine);
 
     let mut engine = open(home)?;
     let id = super::resume::wait_live(&mut engine).await?;
-    let Running::Shardis(task) = &engine.active[&id].handle else { unreachable!() };
-    if cfg!(all(unix, not(feature = "engine-lab"))) || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some() {
+    let Running::Shardis(task) = &engine.active[&id].handle else {
+        unreachable!()
+    };
+    if cfg!(all(unix, not(feature = "engine-lab")))
+        || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some()
+    {
         assert_eq!(task.restored, 1);
     }
     engine.apply(Input::Stop(key.clone())).await?;
     fs::write(&data, b"modified")?;
-    fs::OpenOptions::new().write(true).open(&data)?.set_modified(modified)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&data)?
+        .set_modified(modified)?;
     engine.apply(Input::Resume(key.clone())).await?;
     assert!(super::resume::wait_live(&mut engine).await.is_err());
-    assert!(matches!(engine.queue.entries()[0].status(), Status::Failed(_)));
+    assert!(matches!(
+        engine.queue.entries()[0].status(),
+        Status::Failed(_)
+    ));
     assert!(engine.active.is_empty());
     assert!(engine.repair(key.clone(), None).await.is_err());
     assert!(engine.remove(key, true).await.is_err());
@@ -76,7 +94,10 @@ async fn fast_import_rejects_replacement_and_length_change_before_seeding() -> R
     let preview = create(&data, &[0], &home.join("source.torrent"))?;
     let meta = preview.meta.clone();
     let mut engine = open(home)?;
-    let checked = engine.original_context()?.check(preview, &data, &AtomicBool::new(false), |_| {})?;
+    let checked =
+        engine
+            .original_context()?
+            .check(preview, &data, &AtomicBool::new(false), |_| {})?;
     engine.import_original(checked, false, true).await?;
     let torrent = engine.queue.entries()[0].torrent();
     let modified = data.metadata()?.modified()?;
@@ -85,7 +106,10 @@ async fn fast_import_rejects_replacement_and_length_change_before_seeding() -> R
     assert_eq!(fs::read(&data)?, b"original+tail");
     fs::rename(&data, home.join("old"))?;
     fs::write(&data, b"original")?;
-    fs::OpenOptions::new().write(true).open(&data)?.set_modified(modified)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&data)?
+        .set_modified(modified)?;
     assert!(files::original::Original::open(torrent, &meta).is_err());
     assert_eq!(fs::read(data)?, b"original");
     engine.shutdown().await
@@ -118,8 +142,9 @@ async fn paused_import_never_starts_or_owns_payload_even_after_restart() -> Resu
     engine.tick().await?;
     let entry = &engine.queue.entries()[0];
     assert_eq!(entry.status(), Status::Stopped);
-    assert_eq!(entry.downloaded(), 8);
-    assert!(entry.complete() && engine.active.is_empty());
+    assert_eq!(entry.last_known_downloaded(), Some(8));
+    assert_eq!(entry.downloaded(), 0);
+    assert!(!entry.complete() && engine.active.is_empty());
     engine.apply(Input::Resume(key.clone())).await?;
     super::resume::wait_live(&mut engine).await?;
     engine.apply(Input::Stop(key.clone())).await?;

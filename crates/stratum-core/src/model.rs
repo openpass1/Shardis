@@ -339,6 +339,9 @@ pub(crate) struct Job {
 
 impl Job {
     pub(crate) fn clear_verification(&mut self) {
+        if self.torrent.original.is_some() && self.complete && self.downloaded > 0 {
+            self.last_known_downloaded = Some(self.downloaded);
+        }
         self.downloaded = 0;
         self.complete = false;
     }

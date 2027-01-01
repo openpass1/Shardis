@@ -324,7 +324,7 @@ async fn reopen(home: &std::path::Path, folder: &std::path::Path) -> Result<()> 
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut damaged = expected[BAD].clone();
     damaged[BLOCK] ^= 1;
-    fs::write(&paths[BAD], damaged)?;
+    fs::write(&paths[BAD], &damaged)?;
 
     let mut restored = Engine::with_backend(
         Queue::open(home.join("queue.sqlite"))?,
@@ -350,7 +350,9 @@ async fn reopen(home: &std::path::Path, folder: &std::path::Path) -> Result<()> 
         .collect::<Result<Vec<_>>>()?;
     let key = entry.torrent().key.clone();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    restored.peers.insert(key, vec![listener.local_addr()?]);
+    restored
+        .peers
+        .insert(key.clone(), vec![listener.local_addr()?]);
     let serve = offer_repair(&listener, hashes[BAD], &expected[BAD]);
     let Backend::Shardis(session) = &restored.backend else {
         unreachable!()
@@ -361,15 +363,26 @@ async fn reopen(home: &std::path::Path, folder: &std::path::Path) -> Result<()> 
     let recover = async {
         let mut ticks = interval(Duration::from_millis(20));
         let mut seen_download = false;
+        let mut approved = false;
         loop {
             ticks.tick().await;
             restored.tick().await?;
+            let failed = &restored.queue.entries()[BAD];
+            if !approved && matches!(failed.status(), Status::Failed(_)) {
+                assert!(!failed.complete());
+                assert_eq!(failed.downloaded(), BLOCK as u64);
+                assert_eq!(failed.last_known_downloaded(), Some(expected[BAD].len() as u64));
+                assert_eq!(fs::read(&paths[BAD])?, damaged);
+                assert!(!seen_download);
+                restored.repair(key.clone(), None).await?;
+                approved = true;
+            }
             let mut seeding = 0;
             for (i, entry) in restored.queue.entries().iter().enumerate() {
                 match entry.status() {
                     Status::Failed(reason) => bail!("job {i} after restart: {reason}"),
                     Status::Downloading => {
-                        ensure!(i == BAD, "clean job {i} was redownloaded");
+                        ensure!(approved && i == BAD, "unexpected download for job {i}");
                         seen_download = true;
                     }
                     Status::Seeding => {

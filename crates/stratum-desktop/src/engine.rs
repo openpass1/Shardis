@@ -1954,7 +1954,7 @@ mod tests {
         restored.peers.insert(key.clone(), vec![peer]);
         restored.tick().await?;
         assert!(!dest.exists());
-        restored.apply(Input::Resume(key.clone())).await?;
+        assert!(restored.apply(Input::Resume(key.clone())).await.is_err());
         assert!(matches!(
             restored.queue.entries()[0].status(),
             Status::Failed(_)

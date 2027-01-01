@@ -353,6 +353,29 @@ Assert-Registration $false
 if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/shardis.exe).Hash) { throw 'Upgrade changed the binary' }
 Write-Output 'Upgrade gracefully closed the installed tray client and respected incompatible sessions'
 
+# Reuse the two offline fixtures as already completed, paused legacy jobs.
+# No transfer or external discovery is permitted during this smoke test.
+@'
+import hashlib, json, sqlite3, sys
+from pathlib import Path
+db, folder, *samples = sys.argv[1:]
+cache = Path(db).parent / "torrents"
+cache.mkdir(exist_ok=True)
+with sqlite3.connect(db) as con:
+    if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(1, 0)]:
+        raise SystemExit("Preview unexpectedly changed the empty profile")
+    for pos, sample in enumerate(samples):
+        raw = Path(sample).read_bytes()
+        key = hashlib.sha1(raw[7:-1]).hexdigest()
+        source = cache / f"{key}.torrent"
+        source.write_bytes(raw)
+        (Path(folder) / f"{pos}.bin").write_bytes(bytes([pos]))
+        torrent = dict(key=key, source=str(source), directory=folder, files=[])
+        job = dict(torrent=torrent, intent="Stopped", complete=True, downloaded=1)
+        con.execute("INSERT INTO queue VALUES(?, ?)", (pos, json.dumps(job)))
+'@ | python - $database $temp $first $second
+if ($LASTEXITCODE) { throw 'Could not prepare completed paused jobs' }
+
 # An EXE-only update cannot register a missing protocol. Repair with Setup.
 Copy-Item -LiteralPath 'target/release/shardis.exe' -Destination $exe -Force
 Assert-Registration $false
@@ -377,12 +400,19 @@ if ((Test-Path $exe) -or (Test-Path $link) -or (Test-Path $licenseFile) -or (Tes
 }
 @'
 import json, sqlite3, sys
+from pathlib import Path
 with sqlite3.connect(sys.argv[1]) as con:
     settings, = con.execute("SELECT settings FROM profile").fetchone()
     if json.loads(settings).get("engine") != "Shardis":
         raise SystemExit("Upgrade must preserve the engine selected by the offline test profile")
-    if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(2,0)]:
-        raise SystemExit("Expected two profile sessions and no committed jobs")
-'@ | python - $database
+    if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(2, 2)]:
+        raise SystemExit("Expected two profile sessions and two retained jobs")
+    for pos, raw in con.execute("SELECT position, job FROM queue ORDER BY position"):
+        job = json.loads(raw)
+        if job["intent"] != "Stopped" or not job["complete"] or job["downloaded"] != 1:
+            raise SystemExit("Upgrade changed a verified paused job")
+        if (Path(sys.argv[2]) / f"{pos}.bin").read_bytes() != bytes([pos]):
+            raise SystemExit("Upgrade changed a paused job's content")
+'@ | python - $database $temp
 if ($LASTEXITCODE) { throw 'Profile check failed' }
 Write-Output 'Uninstall preserved the profile, user choice and other handlers'

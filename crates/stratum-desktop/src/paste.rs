@@ -53,7 +53,7 @@ mod tests {
         app.set_menu(1);
         assert!(!shortcut(&app, &key("v"), v, ctrl));
         app.set_menu(0);
-        for modal in [1, 3, 4, 12, 13] {
+        for modal in [1, 3, 4, 6, 13, 16] {
             app.set_modal(modal);
             assert!(!shortcut(&app, &key("м"), v, ctrl));
         }

@@ -303,10 +303,43 @@ async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() ->
     assert_restored(offline_ready(&mut engine).await?, 1);
     assert!(!engine.entry_needs_recheck(&engine.queue.entries()[0]));
     assert_eq!(fs::read(&job.path)?, job.data[..BLOCK]);
+
+    // The dedicated NTFS run is serial, so its process-wide observation
+    // cannot pick up another fixture with the same torrent key.
+    let journal = std::env::var_os("SHARDIS_TEST_JOURNAL").is_some();
+    let capture = || crate::recheck::Capture::begin([7; 32], std::time::Instant::now());
+    let before = journal.then(capture);
     engine.shutdown().await?;
     drop(engine);
+    let after = journal.then(capture);
     let mut engine = open(home)?;
     assert_restored(offline_ready(&mut engine).await?, 2);
+    if let (Some(before), Some(after)) = (before, after) {
+        let task = before.task(&job.key);
+        assert_eq!(task, after.task(&job.key));
+        let events = |log: &crate::recheck::Capture| {
+            let (rows, missed) = log.take();
+            assert_eq!(missed, 0);
+            serde_json::to_value(rows).unwrap()
+        };
+        let first = events(&before);
+        let last = events(&after);
+        let has = |rows: &serde_json::Value, stage: &str, reason: &str| {
+            rows.as_array().unwrap().iter().any(|r| {
+                r["task"] == task && r["stage"] == stage && r["reason"] == reason
+            })
+        };
+        assert!(has(&first, "exit", "release"));
+        assert!(has(&first, "save", "committed"));
+        assert!(has(&last, "restore", "accepted"));
+        assert!(last.as_array().unwrap().iter().any(|r| {
+            r["task"] == task
+                && r["stage"] == "scan_result"
+                && r["reason"] == "verified"
+                && r["bytes_read"] == 0
+                && r["mismatched_pieces"] == 0
+        }));
+    }
     engine.shutdown().await?;
     drop(engine);
 

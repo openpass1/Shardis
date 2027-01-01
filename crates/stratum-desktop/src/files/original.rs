@@ -127,7 +127,11 @@ impl Original {
         Self::open_with_proof(t, meta, None)
     }
 
-    pub(crate) fn open_with_proof(t: &Torrent, meta: &Meta, previous: Option<&ImportProof>) -> Result<Arc<Self>> {
+    pub(crate) fn open_with_proof(
+        t: &Torrent,
+        meta: &Meta,
+        previous: Option<&ImportProof>,
+    ) -> Result<Arc<Self>> {
         let original = t.original.as_ref().context(INVALID)?;
         let source = Path::new(&t.source);
         let cache = source.parent().context(INVALID)?;
@@ -170,7 +174,10 @@ impl Original {
             ensure!(names.insert(name.to_uppercase()), INVALID);
             let reader = Reader::open(path)?;
             if let (Some(markers), Some(proof)) = (&map.imported, &mut import_proof) {
-                ensure!(reader.stamp.same_file(expected) && reader.stamp.size == expected.size, CHANGED);
+                ensure!(
+                    reader.stamp.same_file(expected) && reader.stamp.size == expected.size,
+                    CHANGED
+                );
                 ensure!(markers.len() == count, INVALID);
                 // The digest of this manifest is pinned in the queue. Certify
                 // only the exact file and journal version held by this reader.

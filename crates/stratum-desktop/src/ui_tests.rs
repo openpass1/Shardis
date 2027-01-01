@@ -103,6 +103,21 @@ fn desktop_views() -> Result<()> {
     app.set_magnet("magnet:?tr=private-marker".into());
     app.invoke_cancel();
     assert!(app.get_magnet().is_empty());
+    // Opening the importer does not enqueue or announce any torrents.
+    app.set_modal(1);
+    app.invoke_import_command("open".into(), 0);
+    assert_eq!(app.get_modal(), 16);
+    assert!(!app.get_import_start());
+    for client in 0..3 {
+        app.invoke_import_command("client".into(), client);
+        assert_eq!(app.get_import_client(), client);
+        assert_eq!(app.get_import_count(), 0);
+        assert!(app.get_import_roots().is_empty());
+        capture(&app, &format!("import-client-{client}"))?;
+    }
+    app.invoke_cancel();
+    assert_eq!(app.get_modal(), 0);
+    assert!(rx.try_recv().is_err());
     // Explorer must not replace the current preview or approve any download.
     app.set_modal(3);
     assert!(app.invoke_open_document("Один файл.torrent".into()));
@@ -477,8 +492,14 @@ fn desktop_views() -> Result<()> {
     app.invoke_cancel();
     app.window().set_size(LogicalSize::new(930., 600.));
     capture(&app, "update-notice")?;
-    click(&app, 95., 357.);
+    // Opening the highlighted button is never permission to install.
+    app.invoke_action("install".into());
+    assert!(rx.try_recv().is_err());
+    click(&app, 95., 570.);
     assert_eq!(app.get_modal(), 5);
+    assert!(!app.get_updating());
+    assert!(rx.try_recv().is_err());
+    click(&app, 613., 466.);
     assert!(app.get_updating());
     assert!(matches!(rx.try_recv(), Ok(Command::Install(v)) if v == "1.0.1"));
     app.invoke_action("install".into());

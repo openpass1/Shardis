@@ -151,7 +151,14 @@ impl<'a> Paths<'a> {
         ensure!(stamp == prior, CHANGED);
         let revision = revision(&file);
         let marker = super::native::verified_marker(&file);
-        Ok((file, Snapshot { stamp, revision, marker }))
+        Ok((
+            file,
+            Snapshot {
+                stamp,
+                revision,
+                marker,
+            },
+        ))
     }
 }
 
@@ -367,7 +374,11 @@ impl OriginalPlan {
         let mut ownership: Ownership = serde_json::from_slice(&self.manifest)?;
         ownership.imported = Some(markers);
         self.manifest = serde_json::to_vec(&ownership)?;
-        self.torrent.original.as_mut().context(CHANGED)?.manifest_digest = metadata_digest(&self.manifest);
+        self.torrent
+            .original
+            .as_mut()
+            .context(CHANGED)?
+            .manifest_digest = metadata_digest(&self.manifest);
         Ok(())
     }
 
