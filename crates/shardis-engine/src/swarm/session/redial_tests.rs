@@ -272,6 +272,41 @@ async fn retries_back_off_and_rotate_past_other_failed_slots() {
 }
 
 #[tokio::test]
+async fn a_retired_public_slot_can_switch_ports_during_endpoint_backoff() {
+    // Exercise selection only. No public socket is opened.
+    let old = SocketAddr::from(([1, 1, 1, 1], 2000));
+    let new = SocketAddr::new(old.ip(), 2001);
+    let mut have = [false];
+    let mut stats = SwarmStats::default();
+    let mut s = group(&mut have, &mut stats, 2, old, 0).await;
+    s.network.scope = Scope::Public;
+    let mut meta = V1::new([1; 20], 1, BLOCK_SIZE, &[[1; 20]]).unwrap();
+    s.network.monitor = Some(Arc::new(Pool {
+        addresses: vec![new],
+        ..Default::default()
+    }));
+    assert_eq!(s.replacement_batch(&meta, 8), (vec![], 0, None));
+
+    // Expire only the IP cooldown. The previous port remains in backoff.
+    s.peers[1].redial.as_mut().unwrap().refresh = Instant::now();
+    for (addr, denied, private, retry) in [
+        (old, false, false, None),
+        (new, true, false, None),
+        (new, false, true, None),
+        (new, false, false, Some((1 + MAX_PEERS, new))),
+    ] {
+        meta.private_scope = private.then_some(Scope::Public);
+        s.network.monitor = Some(Arc::new(Pool {
+            addresses: vec![addr],
+            denied,
+            private,
+        }));
+        s.last_redial_poll = None;
+        assert_eq!(s.replacement_batch(&meta, 8), (vec![], 0, retry));
+    }
+}
+
+#[tokio::test]
 async fn reoffer_must_still_pass_quarantine_and_private_policy() {
     let mut have = [false];
     let mut stats = SwarmStats::default();
@@ -284,7 +319,7 @@ async fn reoffer_must_still_pass_quarantine_and_private_policy() {
         (vec![], false, true, None),
         (vec![addr], true, true, None),
         (vec![addr], false, false, None),
-        (vec![addr], false, true, Some(1 + MAX_PEERS)),
+        (vec![addr], false, true, Some((1 + MAX_PEERS, addr))),
     ] {
         s.network.monitor = Some(Arc::new(Pool {
             addresses,

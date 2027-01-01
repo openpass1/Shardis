@@ -9,6 +9,7 @@ use std::{
 
 use super::super::{MAX_PEERS, extend_candidates};
 use super::{Clock, Event, Peer, Session, V1, invalid, mpsc};
+use crate::network::Scope;
 
 const BATCH: usize = 8;
 const COOLDOWN: Duration = Duration::from_secs(10);
@@ -19,6 +20,7 @@ const REDIAL_INTERVAL: Duration = Duration::from_secs(2);
 mod redial_tests;
 
 pub(super) type Recent = VecDeque<(Instant, SocketAddr)>;
+type Retry = (usize, SocketAddr);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
@@ -29,6 +31,7 @@ pub(super) enum Origin {
 #[derive(Clone, Copy)]
 pub(super) struct Redial {
     due: Instant,
+    refresh: Instant,
     delay: Duration,
 }
 
@@ -69,6 +72,7 @@ impl Peer {
                 .map_or(COOLDOWN, |r| (r.delay * 2).min(Duration::from_secs(300)));
             Redial {
                 due: now + delay,
+                refresh: now + COOLDOWN,
                 delay,
             }
         });
@@ -147,9 +151,17 @@ impl Session<'_> {
         let (accepted, pex, retry) = self.replacement_batch(meta, tokens.len());
         clock.check()?;
         if accepted.is_empty() {
-            let Some(token) = retry else { return Ok(false) };
+            let Some((token, addr)) = retry else {
+                return Ok(false);
+            };
             let id = token % MAX_PEERS;
-            let backoff = self.peers[id].redial;
+            let backoff = if self.stats.addresses[id] == addr {
+                self.peers[id].redial
+            } else {
+                self.stats.addresses[id] = addr;
+                self.stats.by_peer[id] = 0;
+                None
+            };
             self.attach(token, meta, sender);
             self.peers[id].redial = backoff;
             return Ok(true);
@@ -176,8 +188,8 @@ impl Session<'_> {
         Ok(true)
     }
 
-    // Reopen at most one exclusion in the host's discovery poll. The host
-    // must still offer the exact endpoint, even for an old PEX candidate.
+    // Reopen at most one exclusion in the host's discovery poll. A public
+    // peer may restart on a different port during the old endpoint's backoff.
     // Never use a peer's inbound source port or a pending checksum as a
     // reason to trust a replacement. Rotate past withheld addresses too.
     fn redial_slot(&mut self, now: Instant) -> Option<usize> {
@@ -194,7 +206,9 @@ impl Session<'_> {
             .find(|p| {
                 p.closed
                     && !p.incoming
-                    && p.redial.is_some_and(|r| r.due <= now)
+                    && p.redial.is_some_and(|r| {
+                        r.due <= now || (self.network.scope == Scope::Public && r.refresh <= now)
+                    })
                     && p.task.is_finished()
             })?;
         self.last_redial_poll = Some(now);
@@ -216,7 +230,7 @@ impl Session<'_> {
         &mut self,
         meta: &V1<'_>,
         count: usize,
-    ) -> (Vec<SocketAddr>, usize, Option<usize>) {
+    ) -> (Vec<SocketAddr>, usize, Option<Retry>) {
         let mut exclude = self.stats.addresses.clone();
         if let Some(d) = self.deferred.as_ref().filter(|d| d.active()) {
             exclude.extend_from_slice(&d.addresses);
@@ -228,18 +242,28 @@ impl Session<'_> {
         let mut accepted = Vec::new();
         let mut retry = None;
         if let Some(monitor) = self.network.monitor.clone() {
-            let offered = if let Some(id) = self.redial_slot(Instant::now()) {
+            let now = Instant::now();
+            let offered = if let Some(id) = self.redial_slot(now) {
                 let mut attempted = exclude.clone();
                 let addr = attempted.remove(id);
                 let offers = monitor.additional_candidates(&attempted, (count + 1).min(BATCH));
-                if offers.iter().take(256).any(|&a| a == addr)
-                    && !attempted
-                        .iter()
-                        .any(|&a| self.network.scope.same_peer(a, addr))
-                    && self.network.check_peer(meta.private_scope, addr).is_ok()
-                    && monitor.allows_candidate(addr)
-                {
-                    retry = self.peers[id].token.checked_add(MAX_PEERS);
+                let due = self.peers[id].redial.is_some_and(|r| r.due <= now);
+                let scope = self.network.scope;
+                if let Some(&next) = offers.iter().take(256).find(|&&a| {
+                    let allowed = if a == addr {
+                        due
+                    } else {
+                        meta.private_scope.is_none() && scope.same_peer(a, addr)
+                    };
+                    allowed
+                        && !attempted.iter().any(|&other| scope.same_peer(other, a))
+                        && self.network.check_peer(meta.private_scope, a).is_ok()
+                        && monitor.allows_candidate(a)
+                }) {
+                    retry = self.peers[id]
+                        .token
+                        .checked_add(MAX_PEERS)
+                        .map(|token| (token, next));
                 }
                 offers
             } else {
