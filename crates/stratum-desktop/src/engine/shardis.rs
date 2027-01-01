@@ -72,7 +72,38 @@ fn listen(scope: Scope) -> io::Result<TcpListener> {
     listen_from(scope, 0)
 }
 
+// Windows can exclude different port ranges for TCP and UDP. Ask the OS
+// for an available UDP port, then try TCP while the probe still owns it.
+#[cfg(test)]
+fn loopback_listener() -> io::Result<TcpListener> {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+
+    let bind_pair = || {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let tcp = TcpListener::bind(probe.local_addr()?);
+        // The local check owns only TCP. A test may occupy UDP before seeding.
+        drop(probe);
+        tcp
+    };
+    let mut retries = 63;
+    let listener = loop {
+        match bind_pair() {
+            Ok(tcp) => break tcp,
+            Err(e) if retries > 0 && matches!(e.kind(), AddrInUse | PermissionDenied) => {
+                retries -= 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
 fn listen_from(scope: Scope, first: u16) -> io::Result<TcpListener> {
+    #[cfg(test)]
+    if scope == Scope::Loopback && first == 0 {
+        return loopback_listener();
+    }
     let bind = match scope {
         Scope::Loopback => Ipv4Addr::LOCALHOST,
         Scope::Public => Ipv4Addr::UNSPECIFIED,

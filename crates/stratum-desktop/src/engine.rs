@@ -1695,7 +1695,12 @@ mod tests {
             home.path().join("third-profile/metadata"),
         );
         let mut downstream_preview = magnet;
-        downstream_preview.peers = vec![listen_addr(&engine)];
+        let seed_addr = listen_addr(&engine);
+        ensure!(
+            seed_addr.port() != 0,
+            "{choice:?} has no loopback listener for the third peer (listen_port == 0)"
+        );
+        downstream_preview.peers = vec![seed_addr];
         let run = engine.queue.entries()[0].run_id().unwrap();
         assert_eq!(
             engine.snapshot(run).unwrap().file_progress[id as usize],
