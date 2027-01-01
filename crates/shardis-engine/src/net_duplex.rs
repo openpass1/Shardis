@@ -336,6 +336,12 @@ pub(super) async fn serve(
     let mut idle = tokio::time::Instant::now();
     let mut retry = idle;
     loop {
+        if let Some(receiver) = &policy.selective {
+            let announce = receiver.lock().unwrap().next(std::time::Instant::now());
+            if let Some(index) = announce {
+                send(&ready, Packet::control(codec::have(index))).await?;
+            }
+        }
         if interested && slot.is_none() && tokio::time::Instant::now() >= retry {
             slot = monitor.try_upload();
             if slot.is_some() {
@@ -356,7 +362,7 @@ pub(super) async fn serve(
                 send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
                 continue;
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)), if interested && slot.is_none() => continue,
+            _ = tokio::time::sleep(Duration::from_millis(250)), if policy.selective.is_some() || (interested && slot.is_none()) => continue,
         };
         match input {
             Input::Interest(yes) => {
@@ -377,6 +383,17 @@ pub(super) async fn serve(
                     while !hash_budget.allow() {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
+                }
+                // A negotiated fast allowance cannot bypass selective HAVEs.
+                if let Query::Piece(b) = query
+                    && policy.selective.as_ref().is_some_and(|receiver| {
+                        !receiver.lock().unwrap().allows(b.index)
+                    })
+                {
+                    if v2 {
+                        send(&ready, Packet::control(codec::reject(b))).await?;
+                    }
+                    continue;
                 }
                 // BEP 52 hashes may be requested even before INTERESTED.
                 let _temporary = match query {

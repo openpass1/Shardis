@@ -468,3 +468,73 @@ fn outgoing_seed_serves_exact_public_metadata_without_file_credit() -> io::Resul
         })
     })
 }
+
+#[test]
+fn public_super_seed_sends_one_have_and_withholds_other_pieces() -> io::Result<()> {
+    struct Twin;
+
+    impl Monitor for Twin {
+        fn super_seed(&self) -> bool {
+            true
+        }
+    }
+
+    impl FileIo for Twin {
+        fn read(&self, _: u32, _: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.fill(42);
+            Ok(())
+        }
+        fn write(&self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    let mut raw = format!(
+        "d4:infod6:lengthi{}e4:name1:x12:piece lengthi{BLOCK}e6:pieces40:",
+        2 * BLOCK
+    )
+    .into_bytes();
+    let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, &[42; BLOCK]);
+    raw.extend(hash.as_ref().repeat(2));
+    raw.extend(b"ee");
+    let file = TorrentFile::parse(&raw)?;
+    let meta = file.info.torrent()?;
+    let layout = Layout::new(&file.info, &[(0, (2 * BLOCK) as u64)], &[])?;
+    let mut options = SwarmOptions::default();
+    options.network.monitor = Some(Arc::new(Twin));
+    let live = LiveStorage::new(meta, &layout, &Twin, &options, TIMEOUT)?;
+    live.download(&[], |_| {})?;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut peer = TcpStream::connect_timeout(&listener.local_addr()?, TIMEOUT)?;
+    let (socket, _) = listener.accept()?;
+    peer.set_read_timeout(Some(TIMEOUT))?;
+    peer.set_write_timeout(Some(TIMEOUT))?;
+    let mut hello = codec::Geometry::from(&meta).handshake(Some([42; 20]))?;
+    hello[27] = 0;
+    peer.write_all(&hello)?;
+    peer.write_all(codec::INTERESTED)?;
+    let request = |index| Block {
+        index,
+        begin: 0,
+        len: 8,
+    };
+    peer.write_all(&codec::request(request(1)))?;
+    peer.write_all(&codec::request(request(0)))?;
+    peer.write_all(&codec::have(0))?;
+    peer.shutdown(Shutdown::Write)?;
+    assert_eq!(live.serve(socket, |_| Ok(()), |_| {})?, 8);
+    peer.read_exact(&mut hello)?;
+    let mut frames = Vec::new();
+    peer.read_to_end(&mut frames)?;
+    let expected = [
+        codec::bitfield(&[0]),
+        codec::have(0),
+        vec![0, 0, 0, 1, 1],
+        codec::padded_piece(request(0), &[42; 8]),
+        codec::have(1),
+    ]
+    .concat();
+    assert_eq!(frames, expected);
+    Ok(())
+}

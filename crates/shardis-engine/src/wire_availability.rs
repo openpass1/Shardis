@@ -17,6 +17,7 @@ struct Published {
     indices: Vec<u32>,
     bits: Vec<u8>,
     finished: bool,
+    seeder: Option<super::super_seed::Seeder>,
     readers: Vec<Weak<codec::PieceSignal>>,
 }
 
@@ -71,7 +72,23 @@ impl PieceLog {
         let published = self.0.lock().unwrap();
         published.finished
             && published.indices.len() == count
-            && published.bits.iter().map(|b| b.count_ones() as usize).sum::<usize>() == count
+            && published
+                .bits
+                .iter()
+                .map(|b| b.count_ones() as usize)
+                .sum::<usize>()
+                == count
+    }
+
+    pub(super) fn enable_super_seed(&self, count: usize) {
+        if self.complete(count) {
+            self.0.lock().unwrap().seeder = Some(super::super_seed::Seeder::new(count));
+        }
+    }
+
+    pub(super) fn receiver(&self) -> Option<super::super_seed::Peer> {
+        let seed = self.0.lock().unwrap().seeder.clone()?;
+        Some(seed.join())
     }
 
     pub(super) fn verified_at(&self, pos: usize) -> Option<u32> {

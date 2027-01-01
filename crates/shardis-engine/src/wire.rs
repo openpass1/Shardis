@@ -14,6 +14,8 @@ mod net;
 pub(crate) use net::{MetadataSocket, dial_metadata};
 #[path = "swarm.rs"]
 mod swarm;
+#[path = "super_seed.rs"]
+mod super_seed;
 #[path = "utp.rs"]
 mod utp;
 pub use utp::{PrivateConnector, UtpListener, UtpPeer};
@@ -490,6 +492,13 @@ impl WireTorrent<'_> {
         {
             peer.offer_metadata(info);
         }
+        let mut selective = match availability {
+            Availability::Live(log) if self.private_scope.is_none() => log.receiver(),
+            _ => None,
+        };
+        if selective.is_some() {
+            advertised.have.to_mut().fill(false);
+        }
         peer.advertise(&advertised.have, incoming.is_some())?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
@@ -498,6 +507,12 @@ impl WireTorrent<'_> {
         let mut budget = hashes::Budget::default();
         loop {
             let event = peer.receive_with_idle(&mut frame, |p| {
+                if let Some(receiver) = &mut selective
+                    && let Some(index) = receiver.next(std::time::Instant::now())
+                {
+                    p.announce(index)?;
+                    advertised.have.to_mut()[index as usize] = true;
+                }
                 let more = advertised.update(p)?;
                 if let Some(link) = &mut incoming {
                     link.pump(p, more)?;
@@ -524,10 +539,21 @@ impl WireTorrent<'_> {
                         observe(UploadEvent::Sent(credit));
                         sent += u64::from(credit);
                     }
-                    return Ok(link.under_pressure()? || more || p.upload_poll.is_some());
+                    return Ok(link.under_pressure()? || more || selective.is_some() || p.upload_poll.is_some());
                 }
-                Ok(more)
+                Ok(more || selective.is_some())
             })?;
+            if let Some(receiver) = &mut selective {
+                receiver.observe(&event);
+                if let Event::Request(b) = &event
+                    && !receiver.allows(b.index)
+                {
+                    if peer.is_v2() {
+                        peer.write_all(&codec::reject(*b))?;
+                    }
+                    continue;
+                }
+            }
             if let Some(link) = &mut incoming
                 && link.receive(&mut peer, &event, &advertised.have, advertised.live())?
             {
@@ -595,7 +621,9 @@ impl WireTorrent<'_> {
                 Event::Request(_) => return Err(invalid("request before unchoke")),
                 // A downloader waiting for a useful HAVE can change its
                 // mind. Disinterest does not revoke the existing unchoke.
-                Event::NotInterested if joined_while_downloading => interested = false,
+                Event::NotInterested if joined_while_downloading || selective.is_some() => {
+                    interested = false;
+                }
                 Event::NotInterested | Event::Closed => return Ok(sent),
                 Event::Block(..) | Event::Reject(_) => {
                     return Err(invalid("unsolicited data from downloader"));

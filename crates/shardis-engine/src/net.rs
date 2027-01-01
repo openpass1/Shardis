@@ -155,6 +155,7 @@ impl Receipts {
 struct Policy {
     seeding: bool,
     metadata: Option<Responder>,
+    selective: Option<std::sync::Mutex<super::super_seed::Peer>>,
     duplex: Option<Duplex>,
     upload_idle: Option<UploadIdle>,
     // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
@@ -180,6 +181,7 @@ impl Policy {
         Self {
             seeding: false,
             metadata: None,
+            selective: None,
             duplex: None,
             upload_idle: None,
             pending: Default::default(),
@@ -282,6 +284,9 @@ pub(super) fn spawn_seed(
     // Only new dials after host admission negotiate an outgoing metadata
     // service. A retained downloading socket keeps its original extensions.
     policy.metadata = meta.seed_info(&source.pieces).map(Responder::new);
+    if meta.private_scope.is_none() {
+        policy.selective = source.pieces.receiver().map(std::sync::Mutex::new);
+    }
     policy.duplex = Some(source);
     policy.seeding = true;
     spawn_peer(id, meta, events, policy)
@@ -349,7 +354,10 @@ async fn handshake(
     remote[0] = first;
     socket.read_exact(&mut remote[1..]).await?;
     geometry.negotiate(hello, &remote, true)?;
-    if let Some(frame) = policy.duplex.as_ref().and_then(Duplex::bitfield) {
+    if let Some(mut frame) = policy.duplex.as_ref().and_then(Duplex::bitfield) {
+        if policy.selective.is_some() {
+            frame[5..].fill(0);
+        }
         policy.write(socket, &frame).await?;
     }
     let exchange = if hello[25] & remote[25] & pex::EXTENDED != 0 {
@@ -473,6 +481,9 @@ async fn receive(
             continue;
         }
         let frame = geometry.decode(&mut first, &buffer[..len])?;
+        if let Some(receiver) = &policy.selective {
+            receiver.lock().unwrap().observe(&frame);
+        }
         if policy.duplex.is_some() && inbox.accept(&frame)? {
             if let Some(status) = &policy.upload_idle
                 && status.drained()

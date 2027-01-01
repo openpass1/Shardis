@@ -225,6 +225,11 @@ pub trait Monitor: Send + Sync {
     fn duplex(&self) -> bool {
         false
     }
+    /// Opt in to BEP 16 on new connections after admission of a complete
+    /// public seed. A partial selection or a private session never qualifies.
+    fn super_seed(&self) -> bool {
+        false
+    }
     /// Whether a peer can reuse its own checked copy between requests.
     /// The shared cache still requires separate proof from the storage.
     fn allow_connection_cache(&self) -> bool {

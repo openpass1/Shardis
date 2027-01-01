@@ -478,8 +478,9 @@ impl<'a, 's> LiveStorage<'a, 's> {
         if self.started.swap(true, Ordering::AcqRel) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        self.checked_download(peers, report, None)
-            .map(|done| done.stats)
+        let done = self.checked_download(peers, report, None)?;
+        self.seed_mode();
+        Ok(done.stats)
     }
 
     /// Retain useful outbound sockets and seek additional receivers after
@@ -503,10 +504,21 @@ impl<'a, 's> LiveStorage<'a, 's> {
             let mut active = super::session::Active::new(duplex.unwrap());
             let done = self.checked_download(peers, report, Some(&mut active))?;
             if !self.options.stop.load(Ordering::Acquire) && allow_seed()? {
+                self.seed_mode();
                 active.serve(&self.upload.meta, self.options, &done.verified.have)?;
             }
             Ok(())
         })
+    }
+
+    fn seed_mode(&self) {
+        let meta = self.upload.meta;
+        if meta.private_scope.is_none()
+            && self.layout.full_selection()
+            && self.options.network.monitor.as_ref().is_some_and(|m| m.super_seed())
+        {
+            self.pieces.enable_super_seed(meta.hashes.len());
+        }
     }
 
     fn checked_download(

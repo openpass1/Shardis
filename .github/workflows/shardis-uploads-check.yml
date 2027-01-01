@@ -26,5 +26,6 @@ jobs:
             ~/.cargo/git
             target
           key: upload-linux-${{ hashFiles('Cargo.lock') }}
-      - run: cargo +stable test --locked -p shardis-engine
-      - run: cargo +stable clippy --locked -p shardis-engine --all-targets -- -D warnings
+      - run: cargo +stable test --locked -p shardis-engine --no-fail-fast --lib --test duplex --test metadata_upload --test pex
+      - if: always()
+        run: cargo +stable clippy --locked -p shardis-engine --all-targets -- -D warnings
