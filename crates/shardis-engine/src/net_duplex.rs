@@ -103,6 +103,32 @@ pub(in crate::wire) struct Work {
     pub(in crate::wire) reply: oneshot::Sender<Response>,
 }
 
+impl Work {
+    pub(in crate::wire) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self.detached.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+
+    // The disk callback needs an exclusive cache lease while observing the
+    // socket, feed and cancellation flags without locking the connection.
+    pub(in crate::wire) fn read_guard<'a>(
+        &'a mut self,
+        stop: &'a AtomicBool,
+    ) -> (&'a mut PieceCache, impl Fn() -> io::Result<()> + 'a) {
+        let check = || {
+            if self.reply.is_closed()
+                || self.detached.as_ref().is_some_and(|t| t.is_cancelled())
+                || self.cancelled.load(Ordering::Acquire)
+                || stop.load(Ordering::Acquire)
+            {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        };
+        (&mut self.cache, check)
+    }
+}
+
 // A full return queue contains only block coordinates. Keep the 48-byte
 // proof requests out of line and allocate a cancellation flag only for
 // the single query actually being served. No per-request payload or task.

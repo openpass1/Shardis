@@ -528,9 +528,9 @@ impl<'a, 's> LiveStorage<'a, 's> {
         result
     }
 
-    // One bounded return queue per downloading task. A peer can have only
-    // one read in flight. Its cache follows the request back to that peer.
-    // The session owns all senders and is dropped before we join the worker.
+    // At most one outstanding frame per connection. The reader releases its
+    // file handles and piece lease before queuing a frame for pacing. Keep
+    // the second worker lazy so that idle seeds use no extra thread.
     pub(super) fn with_duplex(
         &self,
         run: impl FnOnce(Option<net::Duplex>) -> io::Result<()>,
@@ -543,64 +543,75 @@ impl<'a, 's> LiveStorage<'a, 's> {
         std::thread::scope(|scope| {
             let worker = std::thread::Builder::new()
                 .name("shardis-upload".into())
-                .spawn_scoped(scope, || {
+                .spawn_scoped(scope, move || -> io::Result<()> {
+                    let mut pacing = None;
                     while let Some(mut item) = work.blocking_recv() {
-                        let response = self.reply(&mut item);
-                        let result = match response {
-                            Ok(packet) => Ok((item.cache, Some(packet))),
-                            Err(error) if DiskVerified::is_source_error(&error) => {
-                                self.options
-                                    .network
-                                    .monitor
-                                    .as_ref()
-                                    .unwrap()
-                                    .upload_source_failed(error);
-                                self.options.stop.store(true, Ordering::Release);
-                                Err(io::ErrorKind::Interrupted.into())
+                        let (packet, charge) = match self.reply(&mut item) {
+                            Ok(prepared) => prepared,
+                            Err(error) => {
+                                self.finish(item, Err(error));
+                                continue;
                             }
-                            Err(_)
-                                if item.cancelled.load(Ordering::Acquire)
-                                    || item
-                                        .detached
-                                        .as_ref()
-                                        .is_some_and(|token| token.is_cancelled()) =>
-                            {
-                                Ok((item.cache, None))
-                            }
-                            Err(error) => Err(error),
                         };
-                        let _ = item.reply.send(result);
+                        if pacing.is_none() {
+                            // One frame for each of the host's eight slots.
+                            // Additional callers back up at this boundary.
+                            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+                            std::thread::Builder::new()
+                                .name("shardis-upload-pacing".into())
+                                .spawn_scoped(scope, move || {
+                                    for (job, frame, bytes) in rx {
+                                        let result = self.reserve(&job, bytes).map(|()| frame);
+                                        self.finish(job, result);
+                                    }
+                                })?;
+                            pacing = Some(tx);
+                        }
+                        pacing
+                            .as_ref()
+                            .unwrap()
+                            .send((item, packet, charge))
+                            .map_err(|_| io::ErrorKind::BrokenPipe)?;
                     }
+                    Ok(())
                 })?;
             let result = run(Some(source));
             worker
                 .join()
-                .map_err(|_| io::Error::other("upload worker failed"))?;
+                .map_err(|_| io::Error::other("upload worker failed"))??;
             result
         })
     }
 
-    fn reply(&self, work: &mut net::Work) -> io::Result<net::Packet> {
+    fn finish(&self, item: net::Work, response: io::Result<net::Packet>) {
+        let result = match response {
+            Ok(packet) => Ok((item.cache, Some(packet))),
+            Err(error) if DiskVerified::is_source_error(&error) => {
+                self.options
+                    .network
+                    .monitor
+                    .as_ref()
+                    .unwrap()
+                    .upload_source_failed(error);
+                self.options.stop.store(true, Ordering::Release);
+                Err(io::ErrorKind::Interrupted.into())
+            }
+            Err(_) if item.cancelled() => Ok((item.cache, None)),
+            Err(error) => Err(error),
+        };
+        let _ = item.reply.send(result);
+    }
+
+    fn reply(&self, work: &mut net::Work) -> io::Result<(net::Packet, u32)> {
         let network = &self.options.network;
         let meta = self.upload.meta;
-        let monitor = network.monitor.as_ref().unwrap();
-        let check = || {
-            if work.reply.is_closed()
-                || work
-                    .detached
-                    .as_ref()
-                    .is_some_and(|token| token.is_cancelled())
-                || work.cancelled.load(Ordering::Acquire)
-                || self.options.stop.load(Ordering::Acquire)
-            {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            Ok(())
-        };
+        let query = work.query;
+        let addr = work.addr;
+        let (cache, check) = work.read_guard(&self.options.stop);
         check()?;
-        network.check_peer(meta.private_scope, work.addr)?;
+        network.check_peer(meta.private_scope, addr)?;
         let snapshot;
-        let (upload, credit) = match &work.query {
+        let (upload, credit) = match &query {
             net::Query::Piece(b) => {
                 if !self.pieces.contains(b.index) {
                     return Err(invalid("unverified upload"));
@@ -615,22 +626,34 @@ impl<'a, 's> LiveStorage<'a, 's> {
                 (Upload::Hashes(req, &snapshot.have), 0)
             }
         };
-        let (bytes, mut charge) = self.upload.response(
-            &mut work.cache,
+        let (bytes, charge) = self.upload.response(
+            cache,
             Some(self),
             upload,
             &check,
             &mut |offset, piece| self.layout.read(self.io, offset, piece),
         )?;
+        check()?;
+        Ok((net::Packet { bytes, credit }, charge))
+    }
+
+    fn reserve(&self, work: &net::Work, mut charge: u32) -> io::Result<()> {
+        let network = &self.options.network;
+        let monitor = network.monitor.as_ref().unwrap();
+        let check = || {
+            if work.reply.is_closed() || work.cancelled() || self.options.stop.load(Ordering::Acquire)
+            {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            network.check_peer(self.upload.meta.private_scope, work.addr)
+        };
         while charge > 0 {
             check()?;
-            network.check_peer(meta.private_scope, work.addr)?;
             let n = charge.min(crate::pieces::BLOCK_SIZE);
             monitor.reserve_upload(n, &|| check().is_err())?;
             charge -= n;
         }
-        check()?;
-        Ok(net::Packet { bytes, credit })
+        check()
     }
 
     /// Report verified pieces as they become available. Outside the protected

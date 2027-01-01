@@ -269,3 +269,80 @@ fn finishing_a_file_during_a_cache_hit_rechecks_once_without_disconnect() -> io:
     }
     Ok(())
 }
+
+#[test]
+fn second_socket_reads_while_first_is_waiting_for_credit() -> io::Result<()> {
+    use std::time::Instant;
+
+    #[derive(Default)]
+    struct Gate {
+        waiting: AtomicBool,
+        release: AtomicBool,
+    }
+
+    impl Monitor for Gate {
+        fn duplex(&self) -> bool {
+            true
+        }
+
+        fn reserve_upload(&self, n: u32, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+            assert_eq!(n, BLOCK as u32);
+            self.waiting.store(true, Ordering::Release);
+            let until = Instant::now() + TIMEOUT;
+            while !self.release.load(Ordering::Acquire) {
+                if cancelled() || Instant::now() >= until {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+    }
+
+    let torrent = torrent()?;
+    let meta = torrent.info.torrent()?;
+    let layout = Layout::new(&torrent.info, &[(0, SIZE as u64)], &[])?;
+    let gate = Arc::new(Gate::default());
+    let mut options = SwarmOptions::default();
+    options.network.monitor = Some(gate.clone());
+    let file = File::new(false);
+    let live = LiveStorage::new(meta, &layout, &file, &options, TIMEOUT)?;
+    live.pieces.push(0);
+    live.with_duplex(|source| {
+        let source = source.unwrap();
+        let submit = |port| {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let work = net::Work {
+                detached: None,
+                addr: (Ipv4Addr::LOCALHOST, port).into(),
+                query: net::Query::Piece(Block {
+                    index: 0,
+                    begin: 0,
+                    len: BLOCK as u32,
+                }),
+                cache: MemoryBudget::default().cache(),
+                cancelled: cancelled.clone(),
+                reply,
+            };
+            assert!(source.work.blocking_send(work).is_ok());
+            (cancelled, result)
+        };
+        let until = Instant::now() + TIMEOUT / 2;
+        let (cancel, first) = submit(8000);
+        while !gate.waiting.load(Ordering::Acquire) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (_, second) = submit(8001);
+        while file.reads.load(Ordering::Relaxed) < 2 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(file.reads.load(Ordering::Relaxed), 2);
+        cancel.store(true, Ordering::Release);
+        assert!(first.blocking_recv().unwrap()?.1.is_none());
+        gate.release.store(true, Ordering::Release);
+        let packet = second.blocking_recv().unwrap()?.1.unwrap();
+        assert_eq!(packet.credit, BLOCK as u32);
+        Ok(())
+    })
+}
