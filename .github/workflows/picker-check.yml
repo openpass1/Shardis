@@ -1,0 +1,23 @@
+name: Check picker and Fast Extension
+on:
+  push:
+    branches: [codex/shardis-picker-fast]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: git grep -n -E '\[20\.\.28\]|\[27\]|reserved bits' -- crates/shardis-engine crates/stratum-desktop
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo +stable fmt -p shardis-engine --check
+        continue-on-error: true
+      - run: cargo +stable clippy --locked -p shardis-engine --all-targets -- -D warnings
+        continue-on-error: true
+      - run: cargo +stable test --locked -p shardis-engine --all-targets --no-fail-fast
