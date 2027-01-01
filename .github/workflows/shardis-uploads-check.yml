@@ -17,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - run: cargo +stable fmt -p shardis-engine -- --check
+      - run: cargo +stable fmt --all -- --check
         continue-on-error: true
       - uses: actions/cache@v4
         with:
@@ -26,6 +26,6 @@ jobs:
             ~/.cargo/git
             target
           key: upload-linux-${{ hashFiles('Cargo.lock') }}
-      - run: cargo +stable test --locked -p shardis-engine --no-fail-fast --lib --test duplex --test metadata_upload --test pex
+      - run: cargo +stable test --locked -p shardis-engine --no-fail-fast
       - if: always()
         run: cargo +stable clippy --locked -p shardis-engine --all-targets -- -D warnings

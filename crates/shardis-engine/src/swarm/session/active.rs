@@ -251,7 +251,10 @@ impl Active {
         monitor: &dyn Monitor,
         verified: usize,
     ) -> Duration {
-        if self.receivers.len() >= SOCKETS
+        // One choked socket can compete for the next turn even when
+        // all eight active senders are peers we dialled ourselves.
+        let standby = monitor.upload_slots().is_some() && monitor.uploads_full();
+        if self.receivers.len() >= SOCKETS + usize::from(standby)
             || verified == 0
             || (monitor.upload_slots().is_none() && monitor.uploads_full())
         {

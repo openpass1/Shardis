@@ -125,14 +125,11 @@ impl Storage for Native {
     }
     #[cfg(windows)]
     fn can_reuse_upload(&self, id: u32) -> bool {
-        // Only a writer has uninterrupted FILE_SHARE_READ protection.
-        // Reading can be closed and reopened to acquire a writer. Writing
-        // transitions only to Verified or closed, neither of which qualifies.
-        self.files.lock().is_ok_and(|guard| {
+        self.files.lock().is_ok_and(|mut guard| {
             guard
-                .as_ref()
-                .and_then(|files| files.slots.get(&id))
-                .is_some_and(|slot| matches!(slot.access, Access::Writing { .. }))
+                .as_mut()
+                .and_then(|files| files.slots.get_mut(&id))
+                .is_some_and(Slot::protected_upload)
         })
     }
     fn validate_cached(&self, stop: &AtomicBool) -> Result<()> {
@@ -300,6 +297,19 @@ pub(crate) fn open_released(path: &Path) -> Result<(File, Stamp)> {
 }
 
 impl Slot {
+    #[cfg(any(windows, test))]
+    fn protected_upload(&mut self) -> bool {
+        // A writer excludes concurrent edits. On a released file require
+        // both the original identity and the exact NTFS journal revision.
+        // checked_open disables Tracking on journal loss, so recheck it
+        // after opening and fall back to a full read when in doubt.
+        matches!(self.access, Access::Writing { .. })
+            || (matches!(self.access, Access::Verified)
+                && matches!(self.tracking, Tracking::Known(_))
+                && self.checked_open(false).is_ok()
+                && matches!(self.tracking, Tracking::Known(_)))
+    }
+
     // Joining adjacent blocks must not grow the separate original-file
     // comparison buffer. An unchanged original stays outside the write log.
     fn matches_original(&mut self, mut offset: u64, data: &[u8]) -> Result<bool> {
@@ -379,6 +389,11 @@ impl Slot {
                 .is_none_or(|s| offset + buf.len() as u64 > s.size)
         {
             return Err(Error::from(ErrorKind::UnexpectedEof).into());
+        }
+        // Shardis uses a zero-length read to revalidate an immutable
+        // per-connection snapshot without reading or hashing the payload.
+        if buf.is_empty() {
+            return self.validate_cached();
         }
         if matches!(self.access, Access::Idle) {
             let file = self.checked_open(false)?;
@@ -553,6 +568,31 @@ mod tests {
             .open(&path)?
             .set_modified(modified)?;
         assert!(slot.validate_cached().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn released_copies_require_a_current_identity_and_revision() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("part");
+        let mut slot = partial(&path)?;
+        slot.size = 2;
+        slot.tracking = Tracking::new(true);
+        slot.read(0, &mut [0; 2])?;
+        slot.finish(0, None)?;
+        assert_eq!(
+            slot.protected_upload(),
+            matches!(slot.tracking, Tracking::Known(_))
+        );
+        let modified = path.metadata()?.modified()?;
+        fs::rename(&path, home.path().join("saved"))?;
+        fs::write(&path, b"ab")?;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        assert!(!slot.protected_upload());
+        assert!(slot.read(0, &mut []).is_err());
         Ok(())
     }
 

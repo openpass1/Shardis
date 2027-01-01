@@ -4,8 +4,6 @@
 pub(crate) mod cancel;
 mod pacing;
 mod uploads;
-pub use uploads::UploadSlots;
-pub(crate) use uploads::Ticket;
 pub use pacing::RequestQueue;
 pub(crate) use pacing::Turn;
 use std::{
@@ -19,6 +17,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(crate) use uploads::Ticket;
+pub use uploads::UploadSlots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {

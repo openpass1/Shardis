@@ -133,6 +133,7 @@ pub(super) struct Limits {
     rotation: network::UploadSlots,
     handshakes: Slots<16>,
     seed_sockets: Slots<40>,
+    standby: Slots<1>,
     next_dial: Mutex<Option<Instant>>,
 }
 impl Limits {
@@ -743,9 +744,9 @@ impl Monitor for State {
     }
 
     fn allow_connection_cache(&self) -> bool {
-        // Original files stay open without write/delete sharing on Windows.
-        // On other platforms each request must recheck the source and bytes.
-        !self.original || cfg!(windows)
+        // Originals may use only the shared, continuously protected path.
+        // A failed identity check must never fall back to a private copy.
+        !self.original
     }
 
     fn ready_to_seed(&self) {
@@ -760,7 +761,13 @@ impl Monitor for State {
         {
             return None;
         }
-        let slot = self.limits.seed_sockets.acquire()?;
+        let slot = self.limits.seed_sockets.acquire().or_else(|| {
+            if dial && self.uploads_full() {
+                self.limits.standby.acquire()
+            } else {
+                None
+            }
+        })?;
         if dial {
             if !self.seed_ready.load(Ordering::Acquire)
                 || self

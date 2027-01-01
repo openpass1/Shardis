@@ -569,7 +569,10 @@ impl WireTorrent<'_> {
                 // Metadata has no dependency on INTERESTED or UNCHOKE. It
                 // uses the same reservation path but contributes no file bytes.
                 Event::Metadata(frame, data) => {
-                    if incoming.as_mut().is_some_and(|link| !link.permit_response()) {
+                    if incoming
+                        .as_mut()
+                        .is_some_and(|link| !link.permit_response())
+                    {
                         continue;
                     }
                     send(&mut peer, Upload::Metadata(frame))?;
@@ -578,7 +581,10 @@ impl WireTorrent<'_> {
                     }
                 }
                 Event::HashRequest(request) => {
-                    if incoming.as_mut().is_some_and(|link| !link.permit_response()) {
+                    if incoming
+                        .as_mut()
+                        .is_some_and(|link| !link.permit_response())
+                    {
                         peer.write_all(&hashes::reject(request))?;
                         continue;
                     }
@@ -613,7 +619,10 @@ impl WireTorrent<'_> {
                     if !advertised.available(b.index) {
                         return Err(invalid("request for an unavailable piece"));
                     }
-                    if incoming.as_mut().is_some_and(|link| !link.permit_response()) {
+                    if incoming
+                        .as_mut()
+                        .is_some_and(|link| !link.permit_response())
+                    {
                         peer.write_all(&codec::reject(b))?;
                         continue;
                     }

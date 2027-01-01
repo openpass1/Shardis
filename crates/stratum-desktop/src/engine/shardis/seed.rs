@@ -99,9 +99,9 @@ pub(super) fn serve(
             // on the exact port already announced to the trackers.
             let local = listener.local_addr()?;
             let mut utp = if state.private {
-                UtpListener::bind_private(local, scope, MAX_UPLOADS, state.clone())
+                UtpListener::bind_private(local, scope, MAX_HANDLERS, state.clone())
             } else {
-                UtpListener::bind(local, scope, MAX_UPLOADS)
+                UtpListener::bind(local, scope, MAX_HANDLERS)
             }
             .ok();
             if state.private {

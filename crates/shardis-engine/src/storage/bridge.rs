@@ -34,6 +34,13 @@ pub trait FileIo {
         false
     }
 
+    /// Revalidate a per-connection snapshot before a cache hit. The
+    /// default preserves the immutable snapshot semantics of fixed seeds.
+    /// Hosts tracking released file identities can fail on replacement.
+    fn validate_upload(&self, _id: u32) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Optional host-certified pieces for the initial LiveStorage scan only.
     /// Manual checks always read the underlying files. The host must keep
     /// the certified files protected from external changes during the run.
@@ -260,6 +267,15 @@ impl Layout {
             visit(span.id as usize, bytes as u64);
         }
         Ok(selected)
+    }
+
+    pub(crate) fn validate_upload(&self, io: &dyn FileIo, offset: u64, len: usize) -> io::Result<()> {
+        for span in self.spans(offset, len)? {
+            if !span.padding {
+                io.validate_upload(span.id)?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn protects_upload(&self, io: &dyn FileIo, offset: u64, len: usize) -> bool {
