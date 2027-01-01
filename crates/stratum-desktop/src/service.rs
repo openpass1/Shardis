@@ -591,7 +591,7 @@ impl Worker {
         }
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let finished = self.engine.finish_signal();
+        let queue_ready = self.engine.finish_signal();
         loop {
             let mut install_requested = false;
             let mut sample = false;
@@ -609,7 +609,7 @@ impl Worker {
                 periodic=async {
                     tokio::select! {
                         _ = timer.tick() => true,
-                        _ = finished.notified() => false,
+                        _ = queue_ready.notified() => false,
                     }
                 }=>{
                     if periodic

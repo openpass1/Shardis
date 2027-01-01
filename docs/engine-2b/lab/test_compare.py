@@ -135,7 +135,7 @@ class LibtorrentComparisonTests(unittest.TestCase):
         def fake_measure(binary, _, jobs, mode, engine, mib):
             self.assertEqual(engine, "Shardis")
             before = binary == self.base
-            fields = {} if before else dict(initial_finish_worker_us=850)
+            fields = {} if before else dict(initial_finish_worker_us=850, initial_finish_recheck_us=12)
             return dict(libtorrent_version="2.1.3.0", fixture_sha256=str(jobs), jobs=jobs, mode=mode,
                         initial_finish_us=900 if before else 5, **fields,
                         goodput_mbps=mib if mode == "full" else None, peak_rss_bytes=10, cpu_ms=50,
@@ -152,6 +152,27 @@ class LibtorrentComparisonTests(unittest.TestCase):
                          ["Shardis before", "Shardis after", "Shardis after", "Shardis before"])
         self.assertEqual([r["initial_finish_worker_us"] for r in full], ["", "850", "850", ""])
         self.assertEqual([r["initial_finish_us"] for r in full], ["900", "5", "5", "900"])
+        self.assertEqual([r["initial_finish_recheck_us"] for r in full], ["", "12", "12", ""])
+
+    def test_finish_probe_alternates_only_the_wait_on_a_single_binary(self):
+        def fake_measure(binary, _, jobs, mode, engine, mib, *, wake):
+            self.assertEqual((binary, mode, engine), (self.new, "full", "Shardis"))
+            return dict(libtorrent_version="2.1.3.0", fixture_sha256=str(jobs), jobs=jobs, mode=mode,
+                        initial_finish_pickup_us=7 if wake else 2000, goodput_mbps=mib,
+                        peak_rss_bytes=10, cpu_ms=50, cpu_pct=8, repeat_bytes=0, protocol_bytes=42,
+                        stop_ms=None, release_checked_ms=None, resume_first_ms=None,
+                        resume_all_ms=None, resume_complete_ms=None)
+
+        with patch("compare.measure", side_effect=fake_measure):
+            main(["--output", str(self.out), "--finish-probe", str(self.new), "--repeats", "2"])
+        with (self.out / "raw.csv").open(newline="", encoding="utf-8") as file:
+            rows = list(csv.DictReader(file))
+        self.assertEqual(len(rows), 8)
+        for jobs in ("1", "5"):
+            full = [row for row in rows if row["jobs"] == jobs]
+            self.assertEqual([row["engine"] for row in full],
+                             ["Shardis poll", "Shardis wake", "Shardis wake", "Shardis poll"])
+            self.assertEqual([row["initial_finish_pickup_us"] for row in full], ["2000", "7", "7", "2000"])
 
     def test_order_and_medians_across_both_clients(self):
         def fake_measure(binary, _, jobs, mode, engine, mib):

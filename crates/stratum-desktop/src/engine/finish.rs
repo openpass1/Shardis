@@ -1,6 +1,6 @@
 //! Finalize files off the queue thread. Each Active owns at most one
 //! outstanding snapshot, including time spent waiting for a disk slot.
-use super::{Active, Engine, Meta, Phase, Snapshot, TickMicros};
+use super::{Active, Backend, Engine, Meta, Phase, Running, Snapshot, TickMicros};
 use crate::handles::Handles;
 use anyhow::{Context, Result};
 use std::{sync::Arc, time::Instant};
@@ -11,17 +11,21 @@ pub(super) struct Pool {
     ready: Arc<Notify>,
 }
 
-impl Default for Pool {
-    fn default() -> Self {
+impl Pool {
+    pub(super) fn new(backend: &Backend) -> Self {
+        let ready = match backend {
+            Backend::Shardis(session) => session.ready_signal(),
+            _ => Arc::new(Notify::new()),
+        };
         Self {
             slots: Arc::new(Semaphore::new(4)),
-            ready: Arc::new(Notify::new()),
+            ready,
         }
     }
 }
 
 impl Engine {
-    /// Wake the desktop service as soon as file completion can be polled.
+    /// One queue consumer drains all Shardis Ready transitions and file results.
     pub fn finish_signal(&self) -> Arc<Notify> {
         self.finishes.ready.clone()
     }
@@ -29,13 +33,17 @@ impl Engine {
 
 struct Completed {
     snapshot: Snapshot,
-    micros: u128,
+    submitted: Instant,
+    started: Instant,
+    released: Instant,
+    ended: Instant,
 }
 
 pub(super) struct Job(oneshot::Receiver<Result<Completed>>);
 
 impl Pool {
     pub(super) fn submit(&self, handles: Handles, snapshot: Snapshot) -> Job {
+        let submitted = Instant::now();
         let slots = self.slots.clone();
         let ready = self.ready.clone();
         let (send, receive) = oneshot::channel();
@@ -44,8 +52,9 @@ impl Pool {
             let permit = slots.acquire_owned().await.expect("private semaphore");
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let start = Instant::now();
+                let started = Instant::now();
                 handles.finish_verified(snapshot.finished, &snapshot.file_progress)?;
+                let released = Instant::now();
                 if snapshot.finished {
                     // A long final pass may have released early files while
                     // later ones were still being flushed.
@@ -53,7 +62,10 @@ impl Pool {
                 }
                 Ok(Completed {
                     snapshot,
-                    micros: start.elapsed().as_micros(),
+                    submitted,
+                    started,
+                    released,
+                    ended: Instant::now(),
                 })
             })
             .await
@@ -91,7 +103,18 @@ impl Active {
         Some(match result {
             Ok(done) => {
                 if let Some(t) = measuring {
-                    t.finish_worker += done.micros;
+                    t.finish_pickup += done.ended.elapsed().as_micros();
+                    t.finish_dispatch += (done.started - done.submitted).as_micros();
+                    t.finish_worker += (done.ended - done.started).as_micros();
+                    if done.snapshot.finished {
+                        t.finish_recheck += (done.ended - done.released).as_micros();
+                        if let Running::Shardis(task) = &self.handle
+                            && let Some((verified, ready)) = task.finish_times()
+                        {
+                            t.finish_ready += (ready - verified).as_micros();
+                            t.finish_submit += (done.submitted - ready).as_micros();
+                        }
+                    }
                 }
                 Ok(Some(done.snapshot))
             }

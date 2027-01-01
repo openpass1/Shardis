@@ -91,6 +91,15 @@ pub struct TickMicros {
     finish_files: u128,
     // Sum across workers. Can overlap queue time and other file operations.
     finish_worker: u128,
+    // Final Shardis handoff. These two spans can overlap a partial pass.
+    finish_ready: u128,
+    finish_submit: u128,
+    // For every successful pass, including early releases of individual files.
+    finish_dispatch: u128,
+    finish_recheck: u128,
+    finish_pickup: u128,
+    // Subset of queue_apply used by the final completion reports.
+    finish_report: u128,
     queue_apply: u128,
     start_transfer: u128,
 }
@@ -149,13 +158,13 @@ impl Engine {
             ),
             default_ssd: Self::default_ssd(&queue),
             queue,
+            finishes: finish::Pool::new(&backend),
             backend,
             lookups: magnet::Lookups::local(),
             limits: None,
             cache,
             meta,
             active: HashMap::new(),
-            finishes: finish::Pool::default(),
             paused: None,
             integrity: integrity::Integrity::default(),
             swarms: crate::swarm::Swarms::new(),
@@ -737,9 +746,14 @@ impl Engine {
 
     fn queue_effects(&mut self, at: u64, input: Input) -> Result<Vec<Effect>> {
         let start = self.measuring.as_ref().map(|_| Instant::now());
+        let completing = matches!(input, Input::Report(_, Report::Completed { .. }));
         let effects = self.queue.apply(at, input);
         if let (Some(t), Some(start)) = (&mut self.measuring, start) {
-            t.queue_apply += start.elapsed().as_micros();
+            let micros = start.elapsed().as_micros();
+            t.queue_apply += micros;
+            if completing {
+                t.finish_report += micros;
+            }
         }
         Ok(effects?)
     }
