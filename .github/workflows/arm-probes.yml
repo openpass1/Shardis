@@ -1,0 +1,56 @@
+name: Shardis 1.0.1 Windows on Arm focus and installer checks
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/arm-probes.yml]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+jobs:
+  installed:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [full, installer-only]
+    runs-on: windows-11-arm
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - name: Identify Windows and verify published x64 files
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          "Windows CPU architecture = $arch"
+          if ($arch -ne 'Arm64') { throw 'Expected Arm64 host' }
+          $base = 'https://github.com/openpass1/Shardis/releases/download/v1.0.1'
+          New-Item target/installer,target/release -Type Directory
+          $setup = 'Shardis-1.0.1-Setup-x64.exe'
+          Invoke-WebRequest "$base/$setup" -OutFile "target/installer/$setup"
+          Invoke-WebRequest "$base/Shardis-1.0.1-windows-x64.exe" -OutFile target/release/shardis.exe
+          if ((Get-FileHash "target/installer/$setup").Hash -ne 'a9ca5baa071224b99d7aea1ba1a8a42774c5ad3d25bdfd7285dcfda112946266') { throw 'Setup checksum mismatch' }
+          if ((Get-FileHash target/release/shardis.exe).Hash -ne 'f21d47a82dc680fb58ff920e1dae81bf5f445f748d4f4c0f21123914f1d801b9') { throw 'Client checksum mismatch' }
+      - name: Repeat the unmodified installer and physical paste checks
+        if: matrix.suite == 'full'
+        env:
+          SHARDIS_RUNNER: ${{ runner.environment }}
+        run: ./.github/scripts/test-installer.ps1
+      - name: Independently exercise tray, upgrades and removal without the foreground keyboard test
+        if: matrix.suite == 'installer-only'
+        shell: pwsh
+        env:
+          SHARDIS_RUNNER: ${{ runner.environment }}
+        run: |
+          $smoke = Get-Content -Raw .github/scripts/test-installer.ps1
+          $call = 'Test-MagnetPaste $app'
+          if ([regex]::Matches($smoke, [regex]::Escape($call)).Count -ne 1) { throw 'Unexpected installer test format' }
+          $smoke.Replace($call, "Write-Output 'Keyboard paste excluded from the separate installer-only run'") | Set-Content -Encoding utf8 -LiteralPath .github/scripts/arm-installer-only.ps1
+          ./.github/scripts/arm-installer-only.ps1
