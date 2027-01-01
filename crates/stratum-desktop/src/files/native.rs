@@ -47,10 +47,14 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
     let mut slots = BTreeMap::new();
     let mut layout = Vec::with_capacity(meta.files.len());
     let scratch_exists = plan.scratch.try_exists()?;
+    let mut oversized = false;
     for f in &meta.files {
         layout.push((f.id, f.size));
         let (path, expected, selected) = match plan.paths.remove(&(f.id as usize)) {
-            Some((path, stamp)) => (path, Some(stamp), true),
+            Some((path, stamp)) => {
+                oversized |= stamp.size > f.size;
+                (path, Some(stamp), true)
+            }
             None => {
                 let path = plan.scratch.join(f.id.to_string());
                 let stamp = if scratch_exists {
@@ -70,6 +74,7 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
                 size: f.size,
                 access: Access::Idle,
                 tracking: Tracking::new(shardis),
+                trim: plan.pending_trims.remove(&(f.id as usize)),
             },
         );
     }
@@ -80,6 +85,7 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
             read_only: false,
             slots,
             guard: plan.guard,
+            oversized: oversized.then(|| t.clone()),
         })),
     }))
 }
@@ -96,6 +102,7 @@ struct Files {
     read_only: bool,
     slots: BTreeMap<u32, Slot>,
     guard: Option<Arc<WriteLog>>,
+    oversized: Option<Torrent>,
 }
 
 impl Native {
@@ -276,7 +283,63 @@ impl HandleControl for Native {
     }
 
     fn close(&self) {
-        self.files.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut locked = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut files) = locked.take() {
+            files.preserve_oversized();
+        }
+    }
+}
+
+impl Files {
+    fn preserve_oversized(&mut self) {
+        if let Some(t) = self.oversized.take()
+            && self.save_pending_trims(&t).is_err()
+        {
+            crate::recheck::event(&t.key, "release", "trim_unconfirmed", None, 0, None);
+        }
+    }
+
+    // Only writers admitted with a confirmed oversized original get here.
+    // Close our append log before atomically folding it into the manifest.
+    // A failed save leaves the old stamp in place and cannot authorize a trim.
+    fn save_pending_trims(&mut self, t: &Torrent) -> Result<()> {
+        self.guard = None;
+        let mut ownership = super::Ownership::load(t)?;
+        let mut changed = false;
+        for (&id, slot) in &mut self.slots {
+            if !slot.selected || ownership.reused.contains(&id) {
+                continue;
+            }
+            let Some(mut stamp) = slot.expected.clone() else {
+                continue;
+            };
+            if stamp.size <= slot.size {
+                changed |= ownership.pending_trims.remove(&id).is_some();
+                continue;
+            }
+            if !matches!(slot.access, Access::Writing { .. }) {
+                continue;
+            }
+            slot.validate_with(|_| {})?;
+            let mut tracking = slot.before_release()?;
+            slot.tracking = Tracking::Off;
+            slot.access = Access::Idle;
+            // Windows publishes our last write time on handle close.
+            let size = stamp.size;
+            let reader = stamp.update_after_write(&slot.path, Some(size))?;
+            tracking.check_released(&reader)?;
+            ownership.verify(id, &stamp, &slot.path)?;
+            slot.expected = Some(stamp.clone());
+            slot.tracking = tracking;
+            let proof = super::PendingTrim::capture(&reader, stamp, slot.size)
+                .context(crate::i18n::text("Файл изменился после проверки"))?;
+            ownership.pending_trims.insert(id, proof);
+            changed = true;
+        }
+        if changed {
+            ownership.save(t)?;
+        }
+        Ok(())
     }
 }
 
@@ -288,6 +351,7 @@ struct Slot {
     size: u64,
     access: Access,
     tracking: Tracking,
+    trim: Option<super::PendingTrim>,
 }
 
 enum Access {
@@ -452,6 +516,10 @@ impl Slot {
             active_options(write).open(&self.path)?
         };
         let stamp = read_stamp(&self.path, &file.metadata()?, Some(&file))?;
+        if write && self.trim.as_ref().is_some_and(|p| !p.matches(&file, &stamp)) {
+            log("trim_unconfirmed");
+            anyhow::bail!(crate::i18n::text("Файл изменился после проверки"));
+        }
         if self.expected.as_ref() != Some(&stamp) {
             log(self
                 .expected
@@ -664,6 +732,7 @@ mod tests {
             size: 6,
             access: Access::Idle,
             tracking: Tracking::new(false),
+            trim: None,
         })
     }
 

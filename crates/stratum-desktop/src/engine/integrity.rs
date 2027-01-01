@@ -516,7 +516,10 @@ impl Engine {
         self.drain().await?;
         let started = self.queue.entries().iter().any(|e| {
             e.torrent().key == key
-                && matches!(e.status(), Status::Downloading | Status::Queued | Status::RetryAt(_))
+                && matches!(
+                    e.status(),
+                    Status::Downloading | Status::Queued | Status::RetryAt(_)
+                )
         });
         let action = if started { "download" } else { "blocked" };
         crate::recheck::event(&key, "after_check", action, None, 0, None);

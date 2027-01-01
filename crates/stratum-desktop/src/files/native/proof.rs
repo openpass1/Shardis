@@ -415,7 +415,8 @@ impl Native {
 
     pub(crate) fn seal_available(&self, partial: bool) -> Option<FileProof> {
         let mut guard = self.files.lock().ok()?;
-        let files = guard.take()?;
+        let mut files = guard.take()?;
+        files.preserve_oversized();
         let entries = files
             .slots
             .into_iter()

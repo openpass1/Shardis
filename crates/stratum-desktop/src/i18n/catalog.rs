@@ -19,7 +19,7 @@ macro_rules! catalog {
 }
 
 catalog! {
-    "Файл больше ожидаемого. Проверьте его перед продолжением" => "The file is larger than expected. Check it before resuming.",
+    "В конце файла есть лишние данные. Сохраните копию и добавьте торрент заново, чтобы подтвердить перезапись" => "Unexpected trailing data. Keep a backup and add the torrent again to confirm overwriting this file.",
     "Проверьте файлы и разрешения перед восстановлением" => "Check the files and permissions before repairing",
     "Не удалось безопасно начать докачку" => "Could not safely resume downloading",
     "Magnet-ссылка изменилась." => "The magnet link changed.",

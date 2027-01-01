@@ -770,15 +770,11 @@ impl Engine {
         // Cancelling a check should preserve the last failure, including
         // a refusal to repair. There is no live transfer to stop in that case.
         if let Input::Stop(key) = &input
-            && self
-                .queue
-                .entries()
-                .iter()
-                .any(|e| {
-                    e.torrent().key == *key
-                        && e.run_id().is_none()
-                        && (Self::legacy_error(e) || crate::recheck::failure::failed_check(e))
-                })
+            && self.queue.entries().iter().any(|e| {
+                e.torrent().key == *key
+                    && e.run_id().is_none()
+                    && (Self::legacy_error(e) || crate::recheck::failure::failed_check(e))
+            })
         {
             return Ok(());
         }

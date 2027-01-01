@@ -635,12 +635,75 @@ impl Drop for Reservations {
     }
 }
 
+// A partial overwrite must never grant permission to discard a later edit
+// with the same length and last-write time. Prefer the NTFS revision. On
+// volumes without a journal, bound the extra work on the shutdown path.
+#[derive(Clone, Serialize, Deserialize)]
+enum TailProof {
+    Revision(u64, i128),
+    Digest(String),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingTrim {
+    stamp: Stamp,
+    offset: u64,
+    proof: TailProof,
+}
+
+impl PendingTrim {
+    fn digest(file: &fs::File, offset: u64, size: u64) -> Option<String> {
+        use librqbit::storage::filesystem::OurFileExt;
+        let len = size.checked_sub(offset)?;
+        if len > 8 * 1024 * 1024 {
+            return None;
+        }
+        let mut tail = vec![0; len as usize];
+        file.pread_exact(offset, &mut tail).ok()?;
+        Some(metadata_digest(&tail))
+    }
+
+    fn capture(file: &fs::File, stamp: Stamp, offset: u64) -> Option<Self> {
+        let proof = match native::verified_marker(file) {
+            Some((journal, revision)) => TailProof::Revision(journal, revision),
+            None => TailProof::Digest(Self::digest(file, offset, stamp.size)?),
+        };
+        Some(Self {
+            stamp,
+            offset,
+            proof,
+        })
+    }
+
+    fn matches(&self, file: &fs::File, current: &Stamp) -> bool {
+        if self.stamp != *current {
+            return false;
+        }
+        match &self.proof {
+            TailProof::Revision(journal, revision) => {
+                native::verified_marker(file) == Some((*journal, *revision))
+            }
+            TailProof::Digest(digest) => {
+                Self::digest(file, self.offset, current.size).as_ref() == Some(digest)
+            }
+        }
+    }
+
+    fn confirms(&self, path: &Path) -> bool {
+        open_released(path).is_ok_and(|(file, current)| self.matches(&file, &current))
+    }
+}
+
 // File identities are kept out of the frequently written progress row in
 // SQLite. A manifest never supplies paths or authorizes additional files.
 #[derive(Default, Serialize, Deserialize)]
 struct Ownership {
     files: BTreeMap<u32, Stamp>,
     reused: BTreeSet<u32>,
+    // A user-approved oversized target may still have its old tail on
+    // Stop. It is no longer an untouched original after the first write.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_trims: BTreeMap<u32, PendingTrim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imported: Option<Vec<Option<(u64, i128)>>>,
     owns_root: bool,
@@ -781,6 +844,7 @@ fn reserve_download(
         let stamp = create_new(&path)?;
         guard.created.push((path, stamp.clone()));
         ownership.reused.remove(&id);
+        ownership.pending_trims.remove(&id);
         ownership.files.insert(id, stamp);
     }
     ownership.save(t)?;
@@ -813,6 +877,7 @@ pub(crate) fn missing(
 /// contributes paths for skipped files, even when a piece spans both.
 #[derive(Clone)]
 struct StoragePlan {
+    pending_trims: BTreeMap<usize, PendingTrim>,
     paths: BTreeMap<usize, (PathBuf, Stamp)>,
     scratch: PathBuf,
     guard: Option<Arc<WriteLog>>,
@@ -831,6 +896,7 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
     let mut ownership = Ownership::load(t)?;
     let legacy = ownership.files.is_empty();
     let mut originals = BTreeMap::new();
+    let mut pending_trims = BTreeMap::new();
     let mut paths = BTreeMap::new();
     for f in meta.files.iter().filter(|f| selected(&t.files, f.id)) {
         let path = root.join(&f.name);
@@ -846,11 +912,18 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
                 )
             })?;
         // A file can grow after an audit while a job waits in the queue.
-        // Only a previously confirmed overwrite of this exact reused file
-        // can authorize truncation. Its stamp is checked again below.
+        // Only an untouched original (checked below) or the exact version
+        // left by our interrupted writer may keep a previously approved tail.
         if current.size > f.size && !ownership.reused.contains(&f.id) {
-            note("size");
-            bail!(crate::i18n::text("Файл больше ожидаемого. Проверьте его перед продолжением"));
+            let Some(trim) = ownership.pending_trims.get(&f.id).filter(|trim| {
+                trim.offset == f.size && trim.stamp == current && trim.confirms(&path)
+            }) else {
+                note("trim_unconfirmed");
+                bail!(crate::i18n::text(
+                    "В конце файла есть лишние данные. Сохраните копию и добавьте торрент заново, чтобы подтвердить перезапись"
+                ));
+            };
+            pending_trims.insert(f.id as usize, trim.clone());
         }
         if legacy {
             ownership.files.insert(f.id, current.clone());
@@ -911,6 +984,7 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
         }))
     };
     Ok(StoragePlan {
+        pending_trims,
         paths,
         scratch,
         guard,
@@ -1033,7 +1107,13 @@ impl StorageFactory for SelectiveStorage {
                 let current = inspect_file(path)?
                     .context(crate::i18n::text("Файл исчез до начала загрузки"))?;
                 ensure!(
-                    stamp.same_file(&current),
+                    stamp.same_file(&current)
+                        && current.size <= stamp.size
+                        && self
+                            .plan
+                            .pending_trims
+                            .get(&i)
+                            .is_none_or(|trim| trim.confirms(path)),
                     crate::i18n::text("Файл заменён до начала загрузки")
                 );
                 paths.push(Some((path.clone(), current)));
@@ -1374,6 +1454,46 @@ mod tests {
         fs::write(&path, b"ok-and-something-else")?;
         assert!(prepare_storage(&t, &preview.meta).is_err());
         assert_eq!(fs::read(path)?, b"ok-and-something-else");
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_oversize_overwrite_requires_the_exact_released_file() -> Result<()> {
+        use shardis_libtorrent::Storage;
+        for external_edit in [false, true] {
+            let home = tempfile::tempdir()?;
+            let preview = preview();
+            let path = home.path().join("first.dat");
+            fs::write(&path, b"aa-old")?;
+            let t = reserve_native(home.path(), &preview, vec![0])?;
+            let (storage, handles) = before_native_start(&t, &preview.meta)?;
+            storage.write(0, 0, b"o")?;
+            handles.close();
+            assert_eq!(fs::read(&path)?, b"oa-old");
+
+            let storage = before_shardis_start(&t, &preview.meta)?;
+            storage.write(0, 1, b"k")?;
+            let _ = storage.seal();
+            assert_eq!(fs::read(&path)?, b"ok-old");
+            if external_edit {
+                let modified = path.metadata()?.modified()?;
+                #[cfg(unix)]
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                fs::write(&path, b"ok-new")?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .set_modified(modified)?;
+                assert!(before_native_start(&t, &preview.meta).is_err());
+                assert_eq!(fs::read(&path)?, b"ok-new");
+            } else {
+                let (_, handles) = before_native_start(&t, &preview.meta)?;
+                handles.finish_verified(true, &[2])?;
+                handles.close();
+                assert_eq!(fs::read(&path)?, b"ok");
+                assert!(Ownership::load(&t)?.pending_trims.is_empty());
+            }
+        }
         Ok(())
     }
 
