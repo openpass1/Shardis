@@ -154,10 +154,13 @@ impl Store {
             )?;
             let mut remaining = MAX_TOTAL;
             for entry in &state.entries {
-                if entry.is_original() {
-                    continue;
-                }
-                let key = &entry.torrent().key;
+                let imported;
+                let key = if entry.is_original() {
+                    imported = crate::Queue::import_checkpoint_key(&entry.torrent().key);
+                    &imported
+                } else {
+                    &entry.torrent().key
+                };
                 let args = params![key, session - 1, remaining.min(MAX_CHECKPOINT) as i64];
                 if let Some(data) = read
                     .query_row(args, |r| r.get::<_, Vec<u8>>(0))
@@ -186,10 +189,13 @@ impl Store {
             )?;
             let mut remaining = MAX_TOTAL;
             for entry in &state.entries {
-                if entry.is_original() {
-                    continue;
-                }
-                let key = &entry.torrent().key;
+                let imported;
+                let key = if entry.is_original() {
+                    imported = crate::Queue::import_checkpoint_key(&entry.torrent().key);
+                    &imported
+                } else {
+                    &entry.torrent().key
+                };
                 if let Some(data) = checkpoints.get(key)
                     && data.len() <= remaining.min(MAX_CHECKPOINT)
                 {

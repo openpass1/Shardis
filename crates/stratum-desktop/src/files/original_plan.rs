@@ -151,14 +151,7 @@ impl<'a> Paths<'a> {
         ensure!(stamp == prior, CHANGED);
         let revision = revision(&file);
         let marker = super::native::verified_marker(&file);
-        Ok((
-            file,
-            Snapshot {
-                stamp,
-                revision,
-                marker,
-            },
-        ))
+        Ok((file, Snapshot { stamp, revision, marker }))
     }
 }
 
@@ -369,16 +362,12 @@ impl OriginalPlan {
     /// client's bitmap and advertised progress are never persisted.
     pub(crate) fn keep_proof(&mut self) -> Result<()> {
         let markers: Vec<_> = self.snapshots.iter().map(|s| s.marker).collect();
-        if markers.iter().any(Option::is_some) {
-            let mut ownership: Ownership = serde_json::from_slice(&self.manifest)?;
-            ownership.imported = Some(markers);
-            self.manifest = serde_json::to_vec(&ownership)?;
-            self.torrent
-                .original
-                .as_mut()
-                .context(CHANGED)?
-                .manifest_digest = metadata_digest(&self.manifest);
-        }
+        // Even a volume without a journal can be checked again after a
+        // timestamp change. Missing markers never authorize skipping a read.
+        let mut ownership: Ownership = serde_json::from_slice(&self.manifest)?;
+        ownership.imported = Some(markers);
+        self.manifest = serde_json::to_vec(&ownership)?;
+        self.torrent.original.as_mut().context(CHANGED)?.manifest_digest = metadata_digest(&self.manifest);
         Ok(())
     }
 

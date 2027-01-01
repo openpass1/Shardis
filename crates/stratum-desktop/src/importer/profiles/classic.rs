@@ -47,6 +47,7 @@ pub(super) fn scan(
             ensure!(hash.len() == 20, INVALID);
             let metadata = find_torrent(snapshot, profile, torrents, Path::new(&key))?;
             item.metadata = snapshot.read(&metadata, TorrentFile::MAX_BYTES)?;
+            super::restore_trackers(&mut item.metadata, &resume, true)?;
             let info = item.validate(hash)?;
             if let Some(priority) = resume.get(b"prio") {
                 let bytes = priority.bytes().context(INVALID)?;

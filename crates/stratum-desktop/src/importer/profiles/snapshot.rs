@@ -33,6 +33,8 @@ pub(super) fn local(path: &Path) -> Result<()> {
                     let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
                     // Removable, fixed, optical, or RAM drive. Reject network
                     // mappings and unrecognized drives before probing any file.
+                    // SAFETY: root is a NUL-terminated drive root, live until return.
+                    #[allow(unsafe_code)]
                     let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
                     ensure!(matches!(kind, 2 | 3 | 5 | 6), UNSAFE);
                 }

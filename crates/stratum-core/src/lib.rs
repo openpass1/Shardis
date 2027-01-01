@@ -52,6 +52,11 @@ impl Queue {
         })
     }
 
+    /// Separate read-only import proofs from writable piece maps.
+    pub fn import_checkpoint_key(key: &str) -> String {
+        format!("import/v1/{key}")
+    }
+
     /// Take the previous clean shutdown's opaque snapshots once at startup.
     /// The engine must validate them against the actual files before use.
     pub fn take_shardis_checkpoints(&mut self) -> HashMap<String, Vec<u8>> {

@@ -35,7 +35,8 @@ impl Checkpoints {
     }
 
     pub fn take(&mut self, key: &str) -> Option<Vec<u8>> {
-        self.maps.remove(key)
+        let imported = self.maps.remove(&Queue::import_checkpoint_key(key));
+        self.maps.remove(key).or(imported)
     }
 
     pub fn remember(&mut self, task: &super::Task) {
@@ -53,6 +54,22 @@ impl Checkpoints {
             return;
         }
         let have = task.pieces();
+        if let Some(proof) = &task.import_proof {
+            if snapshot.finished && !have.is_empty() && !have.contains(&false)
+                && proof.iter().any(|entry| entry.2.is_some())
+                && let Some(data) = task.binding.seal(proof)
+                && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
+            {
+                self.maps.insert(Queue::import_checkpoint_key(&task.key), data);
+                event("saved");
+            } else {
+                event("unavailable");
+            }
+            return;
+        }
+        if task.storage.is_none() {
+            return;
+        }
         if have.contains(&true)
             && let Some(proof) = task.storage.as_ref().and_then(|s| s.seal_available(true))
             && let Some(data) = task.binding.encode(have, proof)
@@ -68,11 +85,8 @@ impl Checkpoints {
     /// A successful offline scan can supply the next start even when the
     /// user opted to leave the verified job stopped.
     pub fn audited(&mut self, t: &Torrent, audit: &mut crate::files::Audit) {
-        let Some((digest, have, proof)) = audit.resume.take() else {
-            return;
-        };
-        if self.enabled
-            && t.original.is_none()
+        let Some((digest, have, proof)) = audit.resume.take() else { return };
+        if self.enabled && t.original.is_none()
             && let Ok(binding) = Binding::for_digest(t, digest)
             && let Some(data) = binding.encode(have, proof)
             && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
@@ -86,18 +100,8 @@ impl Checkpoints {
         if self.enabled {
             let saved = queue.save_shardis_checkpoints(&self.maps);
             for key in self.maps.keys() {
-                crate::recheck::event(
-                    key,
-                    "save",
-                    if saved.is_ok() {
-                        "committed"
-                    } else {
-                        "write_error"
-                    },
-                    None,
-                    0,
-                    None,
-                );
+                let key = key.strip_prefix("import/v1/").unwrap_or(key);
+                crate::recheck::event(key, "save", if saved.is_ok() { "committed" } else { "write_error" }, None, 0, None);
             }
             saved?;
         }
@@ -139,8 +143,23 @@ impl Binding {
     }
 
     fn encode(&self, have: Vec<bool>, files: FileProof) -> Option<Vec<u8>> {
+        self.seal(&Record { have, files })
+    }
+
+    pub(super) fn decode_import(&self, data: &[u8]) -> Option<crate::files::original::ImportProof> {
+        if !(32..=ENTRY_LIMIT).contains(&data.len()) {
+            return None;
+        }
+        let (tag, body) = data.split_at(32);
+        if tag != self.checksum(body) {
+            return None;
+        }
+        serde_json::from_slice(body).ok()
+    }
+
+    fn seal(&self, record: &impl Serialize) -> Option<Vec<u8>> {
         let mut bytes = vec![0; 32];
-        serde_json::to_writer(&mut bytes, &Record { have, files }).ok()?;
+        serde_json::to_writer(&mut bytes, record).ok()?;
         if bytes.len() > ENTRY_LIMIT {
             return None;
         }
@@ -175,9 +194,7 @@ impl Binding {
             return None;
         };
         let prior = have.iter().filter(|&&b| b).count();
-        let map = layout.resume_subset(have, |id, end| {
-            confirmed.contains(&id) && files.covers(id, end)
-        });
+        let map = layout.resume_subset(have, |id, end| confirmed.contains(&id) && files.covers(id, end));
         event(match &map {
             None => "unconfirmed",
             Some(m) if m.verified_count() < prior => "partial",

@@ -289,14 +289,20 @@ struct Opened {
     handles: Handles,
     native: Option<Arc<files::Native>>,
     verified_import: std::collections::HashSet<u32>,
+    import_proof: Option<files::original::ImportProof>,
 }
 
 impl Opened {
-    fn open(t: &Torrent, meta: &Meta) -> Result<Self> {
+    fn open(t: &Torrent, meta: &Meta, previous: Option<&files::original::ImportProof>) -> Result<Self> {
         if t.original.is_some() {
-            let original = files::original::Original::open(t, meta)?;
+            let original = if previous.is_some() {
+                files::original::Original::open_with_proof(t, meta, previous)?
+            } else {
+                files::original::Original::open(t, meta)?
+            };
             Ok(Self {
                 verified_import: original.verified_import.clone(),
+                import_proof: original.import_proof.clone(),
                 disk: original.clone(),
                 handles: original,
                 native: None,
@@ -308,6 +314,7 @@ impl Opened {
                 handles: storage.clone(),
                 native: Some(storage),
                 verified_import: Default::default(),
+                import_proof: None,
             })
         }
     }
@@ -390,38 +397,31 @@ impl Session {
         let listener = listen_from(scope, self.first_port)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
+        let binding = fast_resume::Binding::new(t, bytes)?;
+        let previous = checkpoint.as_deref().filter(|_| t.original.is_some())
+            .and_then(|data| binding.decode_import(data));
         let Opened {
             disk,
             handles,
             native,
             verified_import,
-        } = Opened::open(t, meta)?;
+            import_proof,
+        } = Opened::open(t, meta, previous.as_ref())?;
         let layout = if t.original.is_some() {
             Layout::original(&torrent.info, &disk.layout())?
         } else {
             Layout::new(&torrent.info, &disk.layout(), &t.files)?
         };
-        let binding = fast_resume::Binding::new(t, bytes)?;
         let resume = match (checkpoint.as_deref(), native.as_deref()) {
             (Some(data), Some(storage)) => binding.restore(data, &layout, storage, &t.key),
             (_, None) if !verified_import.is_empty() => {
                 let map = layout.verified_import(|id, _| verified_import.contains(&id));
-                let reason = if map.is_none() {
-                    "unconfirmed"
-                } else if verified_import.len() == meta.files.len() {
-                    "accepted"
-                } else {
-                    "partial"
-                };
+                let reason = if map.is_none() { "unconfirmed" } else if verified_import.len() == meta.files.len() { "accepted" } else { "partial" };
                 crate::recheck::event(&t.key, "restore", reason, None, 0, None);
                 map
             }
             (_, storage) => {
-                let reason = if storage.is_none() {
-                    "original"
-                } else {
-                    "no_map"
-                };
+                let reason = if storage.is_none() { "original" } else { "no_map" };
                 crate::recheck::event(&t.key, "restore", reason, None, 0, None);
                 None
             }
@@ -463,7 +463,15 @@ impl Session {
             .name("shardis-transfer".into())
             .spawn(move || {
                 let disk = Disk(disk, shared.stop.clone(), resume, scan);
-                let result = run(scope, &torrent, listener, &layout, &disk, &shared, rx);
+                let result = run(
+                    scope,
+                    &torrent,
+                    listener,
+                    &layout,
+                    &disk,
+                    &shared,
+                    rx,
+                );
                 disk.3.interrupted(requested.load(Ordering::Acquire));
                 if let Err(e) = result
                     && !(e.kind() == io::ErrorKind::Interrupted
@@ -482,6 +490,7 @@ impl Session {
             Task {
                 key: t.key.clone(),
                 storage: native,
+                import_proof,
                 binding,
                 restored,
                 stopping,
@@ -499,6 +508,7 @@ impl Session {
 pub(super) struct Task {
     key: String,
     storage: Option<Arc<files::Native>>,
+    import_proof: Option<files::original::ImportProof>,
     binding: fast_resume::Binding,
     pub(super) restored: usize,
     stopping: Arc<AtomicBool>,

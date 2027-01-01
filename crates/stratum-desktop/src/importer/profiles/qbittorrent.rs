@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 use shardis_engine::{
     bencode::{Value, parse_resume},
     metainfo::{Info, TorrentFile},
@@ -125,7 +125,7 @@ fn decode(
                 || id.eq_ignore_ascii_case(data_encoding::HEXLOWER.encode(hash).as_bytes())),
         HASH
     );
-    restore_trackers(&mut item.metadata, &resume)?;
+    super::restore_trackers(&mut item.metadata, &resume, false)?;
     let info = item.validate(hash)?;
     let defaults = Settings {
         layout: text(&resume, b"qBt-contentLayout")?.unwrap_or_else(|| {
@@ -239,47 +239,5 @@ fn selection(resume: &Value<'_>, info: &Info, version: i64) -> Result<()> {
             );
         }
     }
-    Ok(())
-}
-
-// Modern qBittorrent saves only info and creation fields in .torrent.
-// Restore BEP 12 tiers from the matching resume record, never the peers,
-// keys, progress, web seeds or any other private session state.
-fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>) -> Result<()> {
-    let tiers = list(resume, b"trackers")?;
-    if tiers.is_empty() {
-        return Ok(());
-    }
-    let fields = parse_resume(metadata).context(INVALID)?;
-    if fields.get(b"announce").is_some() || fields.get(b"announce-list").is_some() {
-        return Ok(());
-    }
-    let mut prefix = b"d13:announce-listl".to_vec();
-    let mut count = 0;
-    for tier in tiers {
-        let urls = tier.list().context(INVALID)?;
-        if urls.is_empty() {
-            continue;
-        }
-        prefix.push(b'l');
-        for value in urls {
-            count += 1;
-            let bytes = value.bytes().context(INVALID)?;
-            ensure!(
-                count <= 32 && !bytes.is_empty() && bytes.len() <= 2048,
-                INVALID
-            );
-            prefix.extend(format!("{}:", bytes.len()).bytes());
-            prefix.extend_from_slice(bytes);
-        }
-        prefix.push(b'e');
-    }
-    prefix.push(b'e');
-    ensure!(
-        metadata.len() + prefix.len() - 1 <= TorrentFile::MAX_BYTES,
-        LIMIT
-    );
-    prefix.extend_from_slice(&metadata[1..]);
-    *metadata = prefix;
     Ok(())
 }

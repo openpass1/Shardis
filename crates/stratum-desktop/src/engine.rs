@@ -491,10 +491,7 @@ impl Engine {
     async fn start(&mut self, t: &Torrent, repair: Option<u32>, seed: bool) -> Result<Active> {
         // Consume before opening or changing any file. Failed launches and
         // alternate repair scopes must never leave an old map for a retry.
-        let checkpoint = self
-            .checkpoints
-            .take(&t.key)
-            .filter(|_| t.original.is_none() && repair.is_none());
+        let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
         if t.original.is_some() {
             self.allow_original()?;
             ensure!(repair.is_none(), "Восстановление оригинала запрещено");
@@ -649,7 +646,7 @@ impl Engine {
             && active.invalidated.is_none()
             && (changed.is_none() || salvage)
             && let Running::Shardis(task) = &active.handle
-            && entry.is_some_and(|e| e.repair_file().is_none() && e.torrent().original.is_none())
+            && entry.is_some_and(|e| e.repair_file().is_none())
         {
             self.checkpoints.remember(task);
         }

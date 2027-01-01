@@ -48,7 +48,9 @@ struct Row {
 // The profile reader rejects parent components before this check. Opening
 // the payload independently rejects links and junctions in every component.
 fn allowed(source: &Path, roots: &[PathBuf]) -> bool {
-    !source.components().any(|c| c == std::path::Component::ParentDir)
+    !source
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
         && roots.iter().any(|root| source.starts_with(root))
 }
 

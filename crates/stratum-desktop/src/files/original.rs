@@ -110,7 +110,10 @@ struct Readers {
     invalidated: bool,
 }
 
+pub(crate) type ImportProof = Vec<(u32, std::time::SystemTime, Option<(u64, i128)>)>;
+
 pub(crate) struct Original {
+    pub(crate) import_proof: Option<ImportProof>,
     hash: String,
     layout: Vec<(u32, u64)>,
     pub(crate) verified_import: HashSet<u32>,
@@ -121,6 +124,10 @@ impl Original {
     // Meta::load_checked already authenticated the exact cached .torrent,
     // including the digest of the tracker fields outside of info.
     pub(crate) fn open(t: &Torrent, meta: &Meta) -> Result<Arc<Self>> {
+        Self::open_with_proof(t, meta, None)
+    }
+
+    pub(crate) fn open_with_proof(t: &Torrent, meta: &Meta, previous: Option<&ImportProof>) -> Result<Arc<Self>> {
         let original = t.original.as_ref().context(INVALID)?;
         let source = Path::new(&t.source);
         let cache = source.parent().context(INVALID)?;
@@ -144,6 +151,7 @@ impl Original {
         let mut files = Vec::with_capacity(count);
         let mut layout = Vec::with_capacity(count);
         let mut verified_import = HashSet::new();
+        let mut import_proof = map.imported.as_ref().map(|_| Vec::with_capacity(count));
         for (f, name) in meta.files.iter().zip(&original.files) {
             if meta.multi {
                 ensure!(name == &f.name, INVALID);
@@ -161,23 +169,32 @@ impl Original {
             }
             ensure!(names.insert(name.to_uppercase()), INVALID);
             let reader = Reader::open(path)?;
-            ensure!(&reader.stamp == expected, CHANGED);
-            if let Some(markers) = &map.imported {
+            if let (Some(markers), Some(proof)) = (&map.imported, &mut import_proof) {
+                ensure!(reader.stamp.same_file(expected) && reader.stamp.size == expected.size, CHANGED);
                 ensure!(markers.len() == count, INVALID);
                 // The digest of this manifest is pinned in the queue. Certify
                 // only the exact file and journal version held by this reader.
-                let saved = markers[files.len()];
+                let (modified, saved) = previous
+                    .filter(|proof| proof.len() == count)
+                    .and_then(|proof| proof.get(files.len()))
+                    .filter(|(id, _, _)| *id == f.id)
+                    .map(|&(_, time, marker)| (time, marker))
+                    .unwrap_or((expected.modified, markers[files.len()]));
                 let current = super::native::verified_marker(&reader.file);
-                if current.is_some() && current == saved {
+                proof.push((f.id, reader.stamp.modified, current));
+                if reader.stamp.modified == modified && current.is_some() && current == saved {
                     verified_import.insert(f.id);
                 } else {
                     let reason = match (saved, current) {
+                        _ if reader.stamp.modified != modified => "mtime",
                         (Some((a, _)), Some((b, _))) if a != b => "journal_changed",
                         (Some(_), Some(_)) => "usn",
                         _ => "journal_unavailable",
                     };
                     crate::recheck::event(&t.key, "restore_file", reason, Some(f.id), 0, None);
                 }
+            } else {
+                ensure!(&reader.stamp == expected, CHANGED);
             }
             files.push(reader);
             layout.push((f.id, f.size));
@@ -190,6 +207,7 @@ impl Original {
             hash: t.key.clone(),
             layout,
             verified_import,
+            import_proof,
             readers: Mutex::new(Some(readers)),
         });
         storage.validate_released()?;

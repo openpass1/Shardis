@@ -238,6 +238,78 @@ fn private_tracker_tiers_are_restored_without_transplanting_peer_state() -> Resu
     Ok(())
 }
 
+#[test]
+fn current_trackers_replace_stale_tiers_and_preserve_raw_info() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    // Deliberately unsorted info, including a field unknown to the importer.
+    let info = b"d4:name1:x6:lengthi1e12:piece lengthi16384e6:pieces20:123456789012345678901:zi1ee";
+    let stale = dict(&[
+        ("announce", blob(b"http://127.0.0.1/old")),
+        ("announce-list", b"ll20:http://127.0.0.1/oldee".to_vec()),
+        ("info", info.to_vec()),
+    ]);
+    let current = b"ll18:http://127.0.0.1/a18:http://127.0.0.1/bel18:http://127.0.0.1/cee";
+    let expected = dict(&[("announce-list", current.to_vec()), ("info", info.to_vec())]);
+    let row = backup(root, &stale, &[("trackers", current.to_vec())])?;
+    assert_eq!(row.issue, None);
+    assert_eq!(row.metadata, expected);
+    let lines = b"http://127.0.0.1/a\r\nhttp://127.0.0.1/b\r\n\r\nhttp://127.0.0.1/c";
+    let profile = dict(&[("trackers", blob(lines))]);
+    let mut copy = stale.clone();
+    restore_trackers(&mut copy, &parse_resume(&profile)?, true)?;
+    assert_eq!(copy, expected);
+    let row = backup(root, &stale, &[("trackers", b"le".to_vec())])?;
+    assert_eq!(row.issue, None);
+    assert!(TorrentFile::parse(&row.metadata)?.trackers.is_empty());
+    let row = backup(root, &stale, &[("trackers", b"l4:oopse".to_vec())])?;
+    assert_eq!(row.issue.as_deref(), Some(TRACKERS));
+    assert!(row.metadata.is_empty());
+    Ok(())
+}
+
+#[test]
+fn classic_private_trackers_are_authoritative_and_never_merged() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut old = b"d8:announce20:http://127.0.0.1/old".to_vec();
+    old.extend_from_slice(&SINGLE[1..SINGLE.len() - 2]);
+    old.extend_from_slice(b"7:privatei1eee");
+    let hash = TorrentFile::parse_for_session(&old, Scope::Loopback)?.hash;
+    fs::write(root.join("x.torrent"), &old)?;
+    for (trackers, valid) in [
+        (blob(b"http://127.0.0.1/new"), true),
+        (b"l20:http://127.0.0.1/newe".to_vec(), true),
+        (b"ll20:http://127.0.0.1/newee".to_vec(), true),
+        (b"le".to_vec(), false),
+        (b"l20:http://127.0.0.1/newlee".to_vec(), false),
+    ] {
+        let entry = dict(&[
+            ("info", blob(&hash)),
+            ("path", path_bytes(&root.join("x"))),
+            ("trackers", trackers),
+        ]);
+        fs::write(root.join("resume.dat"), dict(&[("x.torrent", entry)]))?;
+        for client in [Client::Utorrent, Client::Bittorrent] {
+            let rows = scan(client, root)?;
+            let row = &rows[0];
+            if valid {
+                assert_eq!(row.issue, None);
+                let file = TorrentFile::parse_for_session(&row.metadata, Scope::Loopback)?;
+                assert!(file.info.is_private());
+                assert_eq!(file.hash, hash);
+                assert_eq!(file.trackers.len(), 1);
+                assert_eq!(file.trackers[0].path(), "/new");
+            } else {
+                assert!(row.issue.is_some());
+                assert!(row.metadata.is_empty());
+            }
+        }
+    }
+    assert_eq!(fs::read(root.join("x.torrent"))?, old);
+    Ok(())
+}
+
 fn database(root: &Path, version: i64) -> Result<()> {
     let db = Connection::open(root.join("torrents.db"))?;
     db.execute_batch(

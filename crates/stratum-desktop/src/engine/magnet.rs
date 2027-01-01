@@ -18,7 +18,7 @@ use stratum_core::EngineKind;
 use super::{Engine, shardis};
 use crate::metainfo::{Preview, Source, inspect_file};
 
-/// A pending question, consumed only by the explicit confirmation command.
+/// A single-use lookup for the exact link the user submitted in Add.
 /// Never persist, clone or log it. In particular the URI may contain secrets.
 pub struct PublicLookup {
     uri: String,
@@ -195,7 +195,7 @@ impl Engine {
         progress: Box<dyn FnMut(DiscoveryProgress) + Send>,
     ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
         // The user may have added this hash or switched DHT off while the
-        // confirmation was visible. Consume the original URI and check again.
+        // UI callback was pending. Consume the original URI and check again.
         let question = self.lookup_question(&source, approval.is_some());
         let stop = self.lookups.register();
         let scope = self.lookups.scope;
