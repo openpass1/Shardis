@@ -1,0 +1,30 @@
+name: Check upload changes
+on:
+  push:
+    branches:
+      - codex/shardis-uploads
+permissions:
+  contents: read
+concurrency:
+  group: shardis-uploads
+  cancel-in-progress: true
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable fmt -p shardis-engine -- --check
+        continue-on-error: true
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: upload-linux-${{ hashFiles('Cargo.lock') }}
+      - run: cargo +stable test --locked -p shardis-engine
+      - run: cargo +stable clippy --locked -p shardis-engine --all-targets -- -D warnings
