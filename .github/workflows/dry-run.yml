@@ -1,26 +1,24 @@
-name: Prepare isolated Windows update verification
+name: Published upgrade on Windows
 on:
   push:
     branches: [codex/shardis-1-0-release-test]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build-upgrade-test:
+  verify-upgrade:
     runs-on: windows-latest
     timeout-minutes: 20
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v6
         with:
-          ref: 69b5534ece8dfb88bfbb2f0258b6baf439c5045d
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --no-self-update
-      - uses: ./.github/actions/libtorrent
-      - uses: Swatinem/rust-cache@v2
-      - name: Build the updater test from the previous release
+          name: isolated-updater-test
+          github-token: ${{ github.token }}
+          run-id: 53118748117
+      - name: Verify the actual release in the previous client's updater
         env:
+          EXPECTED_SHA256: "f64f062971fbabe22b23297d3be46ab01804c8022ffa9a487ed49af59be7aac9"
+          EXPECTED_TEST: "A2EDE1FCA88F6F2DFCC7E3F0EC2504034F1F0AC643EB52AA45A63E1A9D2B94AB"
           SHARDIS_RUNNER: ${{ runner.environment }}
         shell: pwsh
         run: |
@@ -32,52 +30,20 @@ jobs:
             if (Test-Path -LiteralPath (Join-Path $local $dir)) { throw 'Existing profile' }
           }
           $path = Join-Path $env:RUNNER_TEMP 'ShardisSmoke.exe'
-          @'
-          
-          #[tokio::test]
-          async fn verify_stable_from_alpha() -> Result<()> {
-              use std::{env,fs,process::Command};
-              ensure!(VERSION == "0.2.0-alpha.38" && env::var("SHARDIS_RUNNER")? == "github-hosted");
-              let dest = std::path::PathBuf::from(env::var_os("RUNNER_TEMP").unwrap()).join("ShardisSmoke.exe");
-              let current = env::current_exe()?;
-              if current.file_name() != dest.file_name() {
-                  ensure!(!dest.exists());
-                  fs::copy(current, &dest)?;
-                  let result = Command::new(&dest)
-                      .args(["--exact","update::verify_stable_from_alpha","--nocapture"])
-                      .status()?;
-                  ensure!(result.success());
-                  return Ok(());
-              }
-              ensure!(dest.canonicalize()? == current.canonicalize()?);
-              let stable = check(UpdateChannel::Stable).await?.context("no stable update")?;
-              let preview = check(UpdateChannel::PreRelease).await?.context("no update on both-channels setting")?;
-              let expected = Version::new(1,0,0);
-              ensure!(stable.version == expected && preview.version == expected);
-              ensure!(!stable.preview && !preview.preview && stable.digest == preview.digest);
-              ensure!(stable.digest == env::var("EXPECTED_SHA256")?);
-              println!("alpha.38 -> {} via both channels. {} bytes. {}", stable.version, stable.size,stable.engine_summary());
-              let package = stable.download(|_|{}).await?;
-              stable.verify_file(&package.file)?;
-              install(package)?;
-              stable.verify_file(&dest)?;
-              println!("Release checksum and in-place replacement verified");
-              Ok(())
+          $runner = Join-Path (Get-Location) 'UpgradeCheck.exe'
+          if ((Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash -ne $env:EXPECTED_TEST) { throw 'Wrong test runner' }
+          try {
+            $test = Start-Process -FilePath $runner -ArgumentList '--exact','update::verify_stable_from_alpha','--nocapture' -NoNewWindow -PassThru
+            if (!$test.WaitForExit(200000)) { throw 'Timeout checking previous updater' }
+            if ($test.ExitCode -ne 0) { throw 'Failed to run the updater test' }
+            for ($n = 0; $n -lt 100; $n++) {
+              $app = Get-Process -Name ShardisSmoke -ErrorAction SilentlyContinue | Where-Object Path -eq $path
+              if ($app.MainWindowTitle -eq 'Shardis 1.0.0') { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if ($app.MainWindowTitle -ne 'Shardis 1.0.0') { throw 'No Shardis 1.0.0 main window after upgrade' }
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $env:EXPECTED_SHA256) { throw 'Wrong EXE after restart' }
+            Write-Output "Started $($app.MainWindowTitle) with the published EXE."
+          } finally {
+            Get-Process -Name ShardisSmoke -ErrorAction SilentlyContinue | Where-Object Path -eq $path | Stop-Process
           }
-          '@ | Add-Content -LiteralPath crates/stratum-desktop/src/update.rs -Encoding utf8
-          $exe = @(cargo +stable test --locked -p shardis --lib --no-run --message-format=json-render-diagnostics | ForEach-Object {
-            $row = ConvertFrom-Json -InputObject $_
-            if ($row.reason -eq 'compiler-artifact' -and $row.target.name -eq 'shardis' -and $row.profile.test -and $row.executable) { $row.executable }
-          })
-          if ($exe.Count -ne 1) { throw "Unexpected number of test runners $($exe.Count)" }
-          Copy-Item -LiteralPath $exe[0] -Destination 'UpgradeCheck.exe'
-          $list = .\UpgradeCheck.exe --list --exact update::verify_stable_from_alpha
-          Write-Host "$list"
-          if ($list -notcontains 'update::verify_stable_from_alpha: test') { throw 'Upgrade test not present' }
-          Write-Host "UpgradeCheck.exe SHA256=$((Get-FileHash UpgradeCheck.exe -Algorithm SHA256).Hash)"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: isolated-updater-test
-          path: UpgradeCheck.exe
-          if-no-files-found: error
-          retention-days: 1
