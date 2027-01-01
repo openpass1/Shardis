@@ -16,6 +16,9 @@ use shardis_engine::{
 use super::{State, portmap};
 
 pub(super) const MAX_UPLOADS: usize = 8;
+// One additional receiver can wait while choked. The active sender
+// semaphores (8 per torrent, 40 per client) still gate every payload.
+const MAX_HANDLERS: usize = MAX_UPLOADS + 1;
 const POLL: Duration = Duration::from_millis(20);
 
 struct Upload<'scope> {
@@ -90,7 +93,7 @@ pub(super) fn serve(
         .enable_all()
         .build()?;
     thread::scope(|workers| {
-        let mut active: Vec<Upload<'_>> = Vec::with_capacity(MAX_UPLOADS);
+        let mut active: Vec<Upload<'_>> = Vec::with_capacity(MAX_HANDLERS);
         let mut result = runtime.block_on(async {
             // UDP may be unavailable on the TCP port. Keep TCP serving
             // on the exact port already announced to the trackers.
@@ -140,7 +143,7 @@ pub(super) fn serve(
                 let mut admit = |peer: Peer, addr: SocketAddr| -> io::Result<()> {
                     // Per-peer statistics are keyed by endpoint across both
                     // protocols. Do not let a duplicate replace a live entry.
-                    if active.len() == MAX_UPLOADS
+                    if active.len() == MAX_HANDLERS
                         || state.stopped()
                         || !scope.allows(addr)
                         || (state.private && !state.allows_private_peer(addr))
@@ -148,7 +151,7 @@ pub(super) fn serve(
                     {
                         return Ok(());
                     }
-                    let Some(slot) = state.try_upload() else {
+                    let Some(slot) = state.try_handler() else {
                         return Ok(());
                     };
                     let (socket, hello) = match &peer {

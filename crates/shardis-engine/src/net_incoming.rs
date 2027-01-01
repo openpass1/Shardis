@@ -196,6 +196,25 @@ impl Returns {
         self.queue.clear();
     }
 
+    fn choke(&mut self, peer: &mut Connection) -> io::Result<()> {
+        if let Some(active) = &self.active
+            && !active.cancelled.swap(true, Ordering::AcqRel)
+            && let Query::Hashes(req) = active.query
+        {
+            peer.write_all(&crate::wire::hashes::reject(&req))?;
+        }
+        // Never replay a pre-CHOKE request after a later UNCHOKE.
+        self.proofs = 0;
+        for queued in self.queue.drain(..) {
+            match queued {
+                Queued::Piece(block) if peer.is_v2() => peer.write_all(&codec::reject(block))?,
+                Queued::Piece(_) => {}
+                Queued::Hashes(req) => peer.write_all(&crate::wire::hashes::reject(&req))?,
+            }
+        }
+        Ok(())
+    }
+
     fn enqueue(&mut self, q: Query, retry: bool) -> io::Result<()> {
         // A detached worker can return its active query to the front even
         // if the queue filled in the meantime. It already occupied a slot.
@@ -287,6 +306,9 @@ impl Returns {
 
 pub(in crate::wire) struct Incoming<'a> {
     returns: Returns,
+    ticket: Option<crate::network::Ticket>,
+    slot: Option<Box<dyn Send>>,
+    control: Option<Box<dyn Send>>,
     interested: bool,
     addr: SocketAddr,
     network: &'a Network,
@@ -304,6 +326,9 @@ impl<'a> Incoming<'a> {
     pub(in crate::wire) fn new(offers: &'a Offers, addr: SocketAddr, network: &'a Network) -> Self {
         Self {
             returns: Returns::default(),
+            ticket: None,
+            slot: None,
+            control: None,
             interested: false,
             addr,
             network,
@@ -316,6 +341,56 @@ impl<'a> Incoming<'a> {
             pending: Default::default(),
             retired: Default::default(),
         }
+    }
+
+    pub(in crate::wire) fn managed(&self) -> bool {
+        self.network
+            .monitor
+            .as_ref()
+            .is_some_and(|m| m.upload_slots().is_some())
+    }
+
+    // Hashes, metadata and Fast replies can be requested while choked.
+    // Keep an ephemeral permit until the queued response is settled.
+    pub(in crate::wire) fn permit_response(&mut self) -> bool {
+        if !self.managed() || self.slot.is_some() || self.control.is_some() {
+            return true;
+        }
+        self.control = self.network.monitor.as_ref().unwrap().try_upload();
+        self.control.is_some()
+    }
+
+    pub(in crate::wire) fn update_slot(
+        &mut self,
+        peer: &mut Connection,
+        interested: bool,
+        sent: u64,
+    ) -> io::Result<bool> {
+        let monitor = self.network.monitor.as_ref().unwrap();
+        if self.returns.active.is_none() && self.returns.queue.is_empty() {
+            self.control = None;
+        }
+        if !interested {
+            self.ticket = None;
+        } else if self.ticket.is_none() {
+            self.ticket = crate::network::Ticket::new(monitor, sent);
+        }
+        let eligible = self
+            .ticket
+            .as_mut()
+            .is_some_and(|turn| turn.eligible(self.slot.is_some(), || sent));
+        if eligible && self.slot.is_none() {
+            self.slot = self.control.take().or_else(|| monitor.try_upload());
+            if self.slot.is_some() {
+                self.last_payload = std::time::Instant::now();
+                peer.unchoke()?;
+            }
+        } else if !eligible && self.slot.is_some() {
+            self.returns.choke(peer)?;
+            peer.write_all(&[0, 0, 0, 1, 0])?;
+            self.slot = None;
+        }
+        Ok(self.slot.is_some())
     }
 
     pub(in crate::wire) fn needs_worker(&self) -> bool {
@@ -419,13 +494,16 @@ impl<'a> Incoming<'a> {
             .monitor
             .as_ref()
             .is_some_and(|m| m.uploads_full());
-        if full && self.last_payload.elapsed() >= Duration::from_secs(30) {
+        // Give a choked contender at least one full review period.
+        let waiting = self.ticket.is_some() && self.slot.is_none();
+        let limit = if waiting { 65 } else { 30 };
+        if full && self.last_payload.elapsed() >= Duration::from_secs(limit) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "idle incoming handler",
             ));
         }
-        Ok(full || self.interested)
+        Ok(full || self.interested || self.ticket.is_some())
     }
 
     fn offer(&mut self, peer: &Connection) {

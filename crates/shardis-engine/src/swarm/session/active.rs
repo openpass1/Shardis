@@ -251,7 +251,10 @@ impl Active {
         monitor: &dyn Monitor,
         verified: usize,
     ) -> Duration {
-        if self.receivers.len() >= SOCKETS || verified == 0 || monitor.uploads_full() {
+        if self.receivers.len() >= SOCKETS
+            || verified == 0
+            || (monitor.upload_slots().is_none() && monitor.uploads_full())
+        {
             return DIAL_INTERVAL;
         }
         self.recent.retain(|(_, at)| at.elapsed() < RETRY);

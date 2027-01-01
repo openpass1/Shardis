@@ -304,6 +304,12 @@ impl Inbox {
         self.waiting.lock().unwrap().unchoked = yes;
     }
 
+    fn rotate(&self) {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.unchoked = false;
+        waiting.disinterest(self.v2);
+    }
+
     async fn recv(&self) -> Input {
         loop {
             if let Some(input) = self.waiting.lock().unwrap().pop(self.v2) {
@@ -332,6 +338,7 @@ pub(super) async fn serve(
     let mut interested = false;
     let mut served = false;
     let mut slot = None;
+    let mut ticket: Option<crate::network::Ticket> = None;
     let mut hash_budget = hashes::Budget::default();
     let mut idle = tokio::time::Instant::now();
     let mut retry = idle;
@@ -342,7 +349,15 @@ pub(super) async fn serve(
                 send(&ready, Packet::control(codec::have(index))).await?;
             }
         }
-        if interested && slot.is_none() && tokio::time::Instant::now() >= retry {
+        let eligible = ticket.as_mut().is_none_or(|turn| {
+            turn.eligible(slot.is_some(), || monitor.seed_uploaded(policy.addr))
+        });
+        if !eligible && slot.take().is_some() {
+            requests.rotate();
+            served = false;
+            send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
+        }
+        if interested && eligible && slot.is_none() && tokio::time::Instant::now() >= retry {
             slot = monitor.try_upload();
             if slot.is_some() {
                 requests.unchoked(true);
@@ -362,10 +377,16 @@ pub(super) async fn serve(
                 send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
                 continue;
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)), if policy.selective.is_some() || (interested && slot.is_none()) => continue,
+            _ = tokio::time::sleep(Duration::from_millis(250)),
+                if ticket.is_some() || policy.selective.is_some() || (interested && slot.is_none()) => continue,
         };
         match input {
             Input::Interest(yes) => {
+                if yes && !interested {
+                    ticket = crate::network::Ticket::new(monitor, monitor.seed_uploaded(policy.addr));
+                } else if !yes {
+                    ticket = None;
+                }
                 interested = yes;
                 if !yes && slot.take().is_some() {
                     requests.unchoked(false);
@@ -386,9 +407,10 @@ pub(super) async fn serve(
                 }
                 // A negotiated fast allowance cannot bypass selective HAVEs.
                 if let Query::Piece(b) = query
-                    && policy.selective.as_ref().is_some_and(|receiver| {
-                        !receiver.lock().unwrap().allows(b.index)
-                    })
+                    && policy
+                        .selective
+                        .as_ref()
+                        .is_some_and(|receiver| !receiver.lock().unwrap().allows(b.index))
                 {
                     if v2 {
                         send(&ready, Packet::control(codec::reject(b))).await?;

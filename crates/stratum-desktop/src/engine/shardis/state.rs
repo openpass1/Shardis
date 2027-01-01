@@ -129,6 +129,8 @@ pub(super) struct Limits {
     up: Mutex<Queue<Budget>>,
     reads: Mutex<Queue<ReadBudget>>,
     workers: Slots<40>,
+    handlers: Slots<41>,
+    rotation: network::UploadSlots,
     handshakes: Slots<16>,
     seed_sockets: Slots<40>,
     next_dial: Mutex<Option<Instant>>,
@@ -678,6 +680,10 @@ impl State {
     pub fn disconnect(&self, addr: SocketAddr) {
         self.latest.lock().unwrap().uploads.remove(&addr);
     }
+    pub(super) fn try_handler(&self) -> Option<Box<dyn Send>> {
+        Some(Box::new(self.limits.handlers.acquire()?))
+    }
+
     pub(super) fn try_handshake(&self) -> Option<Box<dyn Send>> {
         if self.stopped() {
             return None;
@@ -757,7 +763,6 @@ impl Monitor for State {
         let slot = self.limits.seed_sockets.acquire()?;
         if dial {
             if !self.seed_ready.load(Ordering::Acquire)
-                || self.uploads_full()
                 || self
                     .latest
                     .lock()
@@ -788,6 +793,10 @@ impl Monitor for State {
             .get(&address)
             .copied()
             .unwrap_or(0)
+    }
+
+    fn upload_slots(&self) -> Option<&network::UploadSlots> {
+        Some(&self.limits.rotation)
     }
 
     fn try_upload(&self) -> Option<Box<dyn Send>> {

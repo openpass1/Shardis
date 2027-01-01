@@ -3,6 +3,9 @@
 //! to local addresses, including in the presence of DNS rebinding.
 pub(crate) mod cancel;
 mod pacing;
+mod uploads;
+pub use uploads::UploadSlots;
+pub(crate) use uploads::Ticket;
 pub use pacing::RequestQueue;
 pub(crate) use pacing::Turn;
 use std::{
@@ -252,6 +255,12 @@ pub trait Monitor: Send + Sync {
     /// True if an idle incoming connection is taking the last handler.
     fn uploads_full(&self) -> bool {
         false
+    }
+    /// Share a 30-second rotation schedule across torrents. Opting in
+    /// moves incoming upload admission from accept time to INTERESTED.
+    /// Hosts must independently bound pending handshakes and handlers.
+    fn upload_slots(&self) -> Option<&UploadSlots> {
+        None
     }
     /// Short, nonblocking admission. Drop the lease when interest ends.
     fn try_upload(&self) -> Option<Box<dyn Send>> {

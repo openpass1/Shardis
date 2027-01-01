@@ -515,7 +515,12 @@ impl<'a, 's> LiveStorage<'a, 's> {
         let meta = self.upload.meta;
         if meta.private_scope.is_none()
             && self.layout.full_selection()
-            && self.options.network.monitor.as_ref().is_some_and(|m| m.super_seed())
+            && self
+                .options
+                .network
+                .monitor
+                .as_ref()
+                .is_some_and(|m| m.super_seed())
         {
             self.pieces.enable_super_seed(meta.hashes.len());
         }

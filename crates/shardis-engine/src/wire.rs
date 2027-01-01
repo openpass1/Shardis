@@ -12,10 +12,10 @@ mod memory;
 #[path = "net.rs"]
 mod net;
 pub(crate) use net::{MetadataSocket, dial_metadata};
-#[path = "swarm.rs"]
-mod swarm;
 #[path = "super_seed.rs"]
 mod super_seed;
+#[path = "swarm.rs"]
+mod swarm;
 #[path = "utp.rs"]
 mod utp;
 pub use utp::{PrivateConnector, UtpListener, UtpPeer};
@@ -515,6 +515,9 @@ impl WireTorrent<'_> {
                 }
                 let more = advertised.update(p)?;
                 if let Some(link) = &mut incoming {
+                    if link.managed() {
+                        unchoked = link.update_slot(p, interested, sent)?;
+                    }
                     link.pump(p, more)?;
                     let credit = match link.next(p, &mut budget)? {
                         Some(net::Output::Packet(packet)) => {
@@ -539,7 +542,10 @@ impl WireTorrent<'_> {
                         observe(UploadEvent::Sent(credit));
                         sent += u64::from(credit);
                     }
-                    return Ok(link.under_pressure()? || more || selective.is_some() || p.upload_poll.is_some());
+                    return Ok(link.under_pressure()?
+                        || more
+                        || selective.is_some()
+                        || p.upload_poll.is_some());
                 }
                 Ok(more || selective.is_some())
             })?;
@@ -563,12 +569,19 @@ impl WireTorrent<'_> {
                 // Metadata has no dependency on INTERESTED or UNCHOKE. It
                 // uses the same reservation path but contributes no file bytes.
                 Event::Metadata(frame, data) => {
+                    if incoming.as_mut().is_some_and(|link| !link.permit_response()) {
+                        continue;
+                    }
                     send(&mut peer, Upload::Metadata(frame))?;
                     if let Some(link) = &mut incoming {
                         link.metadata_sent(data);
                     }
                 }
                 Event::HashRequest(request) => {
+                    if incoming.as_mut().is_some_and(|link| !link.permit_response()) {
+                        peer.write_all(&hashes::reject(request))?;
+                        continue;
+                    }
                     if let Some(link) = &mut incoming
                         && link.needs_worker()
                     {
@@ -585,7 +598,7 @@ impl WireTorrent<'_> {
                 }
                 Event::Interested => {
                     interested = true;
-                    if !unchoked {
+                    if !unchoked && !incoming.as_ref().is_some_and(net::Incoming::managed) {
                         peer.unchoke()?;
                         unchoked = true;
                     }
@@ -599,6 +612,10 @@ impl WireTorrent<'_> {
                 Event::Request(b) if interested && unchoked => {
                     if !advertised.available(b.index) {
                         return Err(invalid("request for an unavailable piece"));
+                    }
+                    if incoming.as_mut().is_some_and(|link| !link.permit_response()) {
+                        peer.write_all(&codec::reject(b))?;
+                        continue;
                     }
                     if let Some(link) = &mut incoming
                         && link.needs_worker()
@@ -618,6 +635,8 @@ impl WireTorrent<'_> {
                         sent += u64::from(payload);
                     }
                 }
+                // A v1 window can already be in flight when we rotate.
+                Event::Request(_) if incoming.as_ref().is_some_and(net::Incoming::managed) => {}
                 Event::Request(_) => return Err(invalid("request before unchoke")),
                 // A downloader waiting for a useful HAVE can change its
                 // mind. Disinterest does not revoke the existing unchoke.
