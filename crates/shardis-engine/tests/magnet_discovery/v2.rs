@@ -171,7 +171,9 @@ fn tree(mut leaves: Vec<Hash>, pad: Hash) -> Vec<Vec<Hash>> {
         let row = rows
             .last()
             .unwrap()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| sha256(pair.as_flattened()))
             .collect();
         rows.push(row);

@@ -153,7 +153,7 @@ pub(super) async fn preview(
             Source::Magnet(uri) => {
                 ensure!(!stop.load(Ordering::Acquire), "Поиск отменён");
                 let magnet = Magnet::parse_in(scope, &uri)
-                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
+                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка, BTIH или BTMH"))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
                 let timeout = Duration::from_secs(60);
                 let used_dht = search.is_some();
@@ -403,12 +403,18 @@ impl Session {
         state.original = t.original.is_some();
         let policy = std::mem::take(&mut self.next_policy);
         state.rules = policy.rules;
-        if !meta.private {
-            state.web_seeds = policy
-                .web_seeds
-                .iter()
-                .filter_map(|u| validate_web_seed(scope, u).ok().map(|u| u.to_string()))
-                .collect();
+        if !meta.private && !state.original {
+            state.web_seeds = torrent.web_seeds(bytes, scope)?;
+            for url in policy.web_seeds {
+                if state.web_seeds.len() == 8 {
+                    break;
+                }
+                if let Ok(url) = validate_web_seed(scope, &url)
+                    && !state.web_seeds.iter().any(|u| u == url.as_str())
+                {
+                    state.web_seeds.push(url.to_string());
+                }
+            }
         }
         let state = Arc::new(state);
         if let Some(blocked) = self.quarantines.get(&t.key) {

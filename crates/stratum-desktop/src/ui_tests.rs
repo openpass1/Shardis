@@ -406,12 +406,38 @@ fn desktop_views() -> Result<()> {
     app.set_monitor_busy(false);
     app.set_recording(false);
     app.invoke_cancel();
+
+    assert_eq!(app.get_version().as_str(), env!("CARGO_PKG_VERSION"));
+    app.set_rules(TransferRules {
+        key: "job".into(),
+        name: "test".into(),
+        ratio: 125,
+        video: true,
+        ..Default::default()
+    });
+    app.set_rule_files(view::model(vec![RuleFile {
+        name: "video".into(),
+        id: 3,
+        high: true,
+    }]));
+    app.set_modal(15);
+    for tab in 0..3 {
+        app.set_rule_tab(tab);
+        capture(&app, &format!("rules-{tab}"))?;
+    }
+    app.invoke_action("save-rules".into());
+    app.invoke_action("save-rules".into());
+    assert!(matches!(rx.try_recv(), Ok(Command::SaveRules(key, rules))
+        if key == "job" && rules.video && rules.ratio_percent == 125 && rules.high == [3]));
+    assert!(rx.try_recv().is_err());
+    app.set_pending_action(false);
+    app.invoke_cancel();
     click(&app, 99., 620.);
     assert_eq!(app.get_modal(), 5);
     assert!(app.get_installed_engines().contains(librqbit::version()));
     app.set_update_ready(true);
-    app.set_available_version("1.0.0".into());
-    app.set_update_text("Доступна версия 1.0.0 · Stable\nlibrqbit 9.1.0 → 9.1.1   ·   libtorrent 2.0.16 → 2.0.17\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.".into());
+    app.set_available_version("1.0.1".into());
+    app.set_update_text("Доступна версия 1.0.1 · Stable\nlibrqbit 9.1.0 → 9.1.1   ·   libtorrent 2.0.16 → 2.0.17\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.".into());
     capture(&app, "engine-update")?;
     app.set_waiting_documents(true);
     app.invoke_action("install".into());
@@ -425,7 +451,7 @@ fn desktop_views() -> Result<()> {
     click(&app, 95., 357.);
     assert_eq!(app.get_modal(), 5);
     assert!(app.get_updating());
-    assert!(matches!(rx.try_recv(), Ok(Command::Install(v)) if v == "1.0.0"));
+    assert!(matches!(rx.try_recv(), Ok(Command::Install(v)) if v == "1.0.1"));
     app.invoke_action("install".into());
     assert!(rx.try_recv().is_err());
     app.set_updating(false);

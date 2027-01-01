@@ -324,12 +324,13 @@ fn duplex_charges_hybrid_padding_but_only_credits_real_bytes() -> io::Result<()>
         reply[25] = 0x10;
         peer.write_all(&reply)?;
         assert_eq!(read::<6>(&mut peer)?, [0, 0, 0, 2, 5, 128]);
-        const EXTENDED: &[u8] = b"\x14\0d1:md6:ut_pexi3ee4:reqqi2048ee";
-        assert_eq!(
-            u32::from_be_bytes(read::<4>(&mut peer)?) as usize,
-            EXTENDED.len()
-        );
-        assert_eq!(read::<{ EXTENDED.len() }>(&mut peer)?, EXTENDED);
+        let v = concat!("Shardis ", env!("CARGO_PKG_VERSION"));
+        let hello = format!("\x14\0d1:md6:ut_pexi3ee4:reqqi2048e1:v{}:{v}e", v.len());
+        let length = u32::from_be_bytes(read::<4>(&mut peer)?) as usize;
+        assert_eq!(length, hello.len());
+        let mut received = vec![0; length];
+        peer.read_exact(&mut received)?;
+        assert_eq!(received, hello.as_bytes());
         assert_eq!(read::<5>(&mut peer)?, [0, 0, 0, 1, 2]);
         peer.write_all(&[0, 0, 0, 2, 5, 64, 0, 0, 0, 1, 2])?;
         assert_eq!(read::<5>(&mut peer)?, [0, 0, 0, 1, 1]);

@@ -29,6 +29,10 @@ impl<const N: usize> Slots<N> {
         self.0.clone().try_acquire_owned().ok()
     }
 
+    pub(super) fn used(&self) -> u32 {
+        (N - self.0.available_permits()) as u32
+    }
+
     pub(super) fn is_full(&self) -> bool {
         self.0.available_permits() == 0
     }
@@ -53,6 +57,13 @@ fn upload_pressure_tracks_both_limits_and_clears_on_release() {
     }
     // The sixth job has no workers of its own.
     assert!(jobs[5].uploads_full());
+    assert!(jobs[5].try_upload().is_none());
+    let first = jobs[0].snapshot().unwrap().sources.unwrap();
+    assert_eq!(first.upload_slots_used, MAX_UPLOADS as u32);
+    assert_eq!(first.upload_grants, MAX_UPLOADS as u64);
+    let waiting = jobs[5].snapshot().unwrap().sources.unwrap();
+    assert!(waiting.session_uploads_full);
+    assert_eq!((waiting.upload_slots_used, waiting.upload_busy), (0, 1));
     drop(leases.pop());
     assert!(jobs[0].uploads_full());
     assert!(!jobs[4].uploads_full());

@@ -78,6 +78,8 @@ impl Command {
             Self::Queue(Input::Stop(_)) => "stop",
             Self::Confirm(..) | Self::Overwrite => "add",
             Self::Remove(..) => "remove",
+            Self::SeedOriginal(..) => "seed_original",
+            Self::SaveRules(..) => "rules",
             Self::Verify(_) => "verify",
             Self::Repair(..) => "repair",
             Self::ChangeFiles(..) => "selection",
@@ -200,9 +202,32 @@ impl Worker {
         });
     }
 
-    fn progress(&self, request: i32) -> Box<dyn FnMut(DiscoveryProgress) + Send> {
+    fn cancel_preview(&mut self) {
+        self.previews = JoinSet::new();
+        if let Some(recorder) = &mut self.recorder {
+            recorder.end_lookup(&self.engine, "magnet_cancelled", false);
+            if self.lookup.is_some() {
+                recorder.record(&self.engine, "magnet_declined", Duration::ZERO, false, None);
+            }
+        }
+        self.lookup = None;
+    }
+
+    fn progress(
+        &mut self,
+        request: i32,
+        dht: Option<bool>,
+    ) -> Box<dyn FnMut(DiscoveryProgress) + Send> {
         let ui = self.ui.clone();
+        let metrics = dht.and_then(|dht| {
+            self.recorder
+                .as_mut()
+                .map(|r| r.begin_lookup(&self.engine, dht))
+        });
         Box::new(move |p| {
+            if let Some(metrics) = &metrics {
+                let _ = metrics.send(p);
+            }
             let _ = ui.upgrade_in_event_loop(move |app| {
                 if app.get_modal() != 2 || app.get_preview_request() != request {
                     return;
@@ -241,6 +266,9 @@ impl Worker {
     fn preview(&mut self, request: i32, result: Result<Preview>) {
         match result {
             Ok(p) => {
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.end_lookup(&self.engine, "magnet_success", false);
+                }
                 let title = p.meta.name.clone();
                 let tree = Tree::new(&p.meta.files, Some(&p.selected));
                 let subfolder = self
@@ -264,8 +292,14 @@ impl Worker {
             }
             Err(e) => {
                 if let Some((uri, lookup)) = self.engine.retry_lookup(&e) {
+                    if let Some(recorder) = &mut self.recorder {
+                        recorder.end_lookup(&self.engine, "magnet_retry_prompt", true);
+                    }
                     self.offer_lookup(request, uri, lookup, true);
                     return;
+                }
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.end_lookup(&self.engine, "magnet_failed", true);
                 }
                 let _ = self.ui.upgrade_in_event_loop(move |app| {
                     if app.get_modal() == 2 && app.get_preview_request() == request {
@@ -417,20 +451,41 @@ impl Worker {
             Command::Inspect(source, request) => {
                 self.replacement = None;
                 self.pending = None;
-                self.previews = JoinSet::new();
-                self.lookup = None;
+                self.cancel_preview();
                 let check = self.engine.public_lookup(&source);
                 match (source, check) {
                     (Source::Magnet(uri), Ok(Some(lookup))) => {
+                        if let Some(recorder) = &mut self.recorder {
+                            recorder.record(
+                                &self.engine,
+                                "magnet_prompt",
+                                Duration::ZERO,
+                                false,
+                                None,
+                            );
+                        }
                         self.offer_lookup(request, uri, lookup, false);
                     }
                     (source, Ok(None)) => {
-                        let preview = self
-                            .engine
-                            .preview_with_progress(source, self.progress(request));
+                        let magnet = matches!(source, Source::Magnet(_));
+                        let progress = self.progress(request, magnet.then_some(false));
+                        let preview = self.engine.preview_with_progress(source, progress);
                         self.previews.spawn(async move { (request, preview.await) });
                     }
-                    (_, Err(e)) => self.preview(request, Err(e)),
+                    (source, Err(e)) => {
+                        if matches!(source, Source::Magnet(_))
+                            && let Some(recorder) = &mut self.recorder
+                        {
+                            recorder.record(
+                                &self.engine,
+                                "magnet_rejected",
+                                Duration::ZERO,
+                                true,
+                                None,
+                            );
+                        }
+                        self.preview(request, Err(e));
+                    }
                     (Source::File(_), Ok(Some(_))) => {
                         self.preview(request, Err(anyhow::anyhow!("Ожидалась magnet-ссылка")));
                     }
@@ -440,9 +495,8 @@ impl Worker {
                 let consent = take_lookup(&mut self.lookup, request, &uri);
                 match consent {
                     Ok(Some(lookup)) => {
-                        let preview = self
-                            .engine
-                            .preview_public_with_progress(lookup, self.progress(request));
+                        let progress = self.progress(request, Some(true));
+                        let preview = self.engine.preview_public_with_progress(lookup, progress);
                         self.previews.spawn(async move { (request, preview.await) });
                     }
                     Ok(None) => (),
@@ -450,10 +504,9 @@ impl Worker {
                 }
             }
             Command::Cancel => {
-                self.lookup = None;
+                self.cancel_preview();
                 self.replacement = None;
                 self.pending = None;
-                self.previews = JoinSet::new();
             }
             Command::Decline => self.replacement = None,
             Command::SaveRules(key, rules) => {

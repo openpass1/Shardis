@@ -35,7 +35,8 @@ pub(super) async fn fetch<S: AsyncRead + AsyncWrite + Unpin>(
             request[..4].copy_from_slice(&((1 + HEADER) as u32).to_be_bytes());
             request[4] = REQUEST;
             request[5..37].copy_from_slice(&root);
-            for (dst, field) in request[37..].chunks_exact_mut(4).zip(fields) {
+            let (slots, _) = request[37..].as_chunks_mut::<4>();
+            for (dst, field) in slots.iter_mut().zip(fields) {
                 dst.copy_from_slice(&field.to_be_bytes());
             }
             peer.0.write_all(&request).await?;

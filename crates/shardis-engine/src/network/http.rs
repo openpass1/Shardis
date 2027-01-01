@@ -45,6 +45,25 @@ pub fn validate_web_seed(scope: Scope, raw: &str) -> io::Result<Url> {
     Ok(url)
 }
 
+/// Keep magnet and .torrent sources subject to the same scan and socket limits.
+pub(crate) fn web_seeds<S: AsRef<str>>(
+    scope: Scope,
+    input: impl IntoIterator<Item = S>,
+) -> Vec<Url> {
+    let mut urls = Vec::new();
+    for raw in input.into_iter().take(32) {
+        if let Ok(url) = validate_web_seed(scope, raw.as_ref())
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+            if urls.len() == 8 {
+                break;
+            }
+        }
+    }
+    urls
+}
+
 // A conventional override falls back to system DNS for unexpected names.
 // This per-origin resolver has no fallback, even on a connection retry.
 pub(crate) struct Pinned {

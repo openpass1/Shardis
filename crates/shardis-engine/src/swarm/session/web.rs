@@ -21,13 +21,12 @@ use url::Url;
 
 use super::{Clock, Command, Event, Network, Peer, Session, V1};
 use crate::{
-    network::validate_web_seed,
+    network::http::web_seeds,
     pieces::Block,
     wire::{MemoryBudget, invalid, net::Payload, swarm::MAX_PEERS},
 };
 use http::{Files, Seed};
 
-const MAX_URLS: usize = 8;
 const ACTIVE: usize = 2;
 type Events = mpsc::Sender<(usize, Event)>;
 
@@ -46,17 +45,7 @@ impl Pool {
             return None;
         }
         let info = meta.web_info?;
-        let mut urls = Vec::new();
-        for raw in network.monitor.as_ref()?.web_seeds().into_iter().take(32) {
-            if let Ok(url) = validate_web_seed(network.scope, &raw)
-                && !urls.contains(&url)
-            {
-                urls.push(url);
-                if urls.len() == MAX_URLS {
-                    break;
-                }
-            }
-        }
+        let urls = web_seeds(network.scope, network.monitor.as_ref()?.web_seeds());
         if urls.is_empty() {
             return None;
         }

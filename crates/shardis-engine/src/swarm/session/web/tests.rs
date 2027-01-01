@@ -194,7 +194,10 @@ fn web_only_resume_charges_missing_ranges_and_verifies_before_publication() -> i
     let source = listen()?;
     let mut partial = data.clone();
     partial[BLOCK..].fill(0);
-    let host = Host::new(format!("http://{}/file", source.local_addr()?), vec![partial]);
+    let host = Host::new(
+        format!("http://{}/file", source.local_addr()?),
+        vec![partial],
+    );
     let options = host.options();
     thread::scope(|scope| {
         let worker = scope.spawn(|| host.download(&torrent, &options, &[], &[]));
@@ -209,7 +212,10 @@ fn web_only_resume_charges_missing_ranges_and_verifies_before_publication() -> i
         }
         let stats = worker.join().unwrap()?;
         ranges.sort_unstable();
-        assert_eq!(ranges, [(BLOCK, 2 * BLOCK - 1), (2 * BLOCK, data.len() - 1)]);
+        assert_eq!(
+            ranges,
+            [(BLOCK, 2 * BLOCK - 1), (2 * BLOCK, data.len() - 1)]
+        );
         assert_eq!(stats.network_bytes, (BLOCK + 37) as u64);
         assert_eq!(stats.reused_bytes, BLOCK as u64);
         assert_eq!(host.charged.load(Ordering::Relaxed), BLOCK + 37);
@@ -258,7 +264,10 @@ fn rejects_bad_ranges_encodings_redirects_and_wrong_payload_hashes() -> io::Resu
     for (n, headers) in [
         "206 Partial Content\r\nContent-Range: bytes 1-3/4".to_owned(),
         "206 Partial Content\r\nContent-Range: bytes 0-2/3\r\nContent-Encoding: gzip".to_owned(),
-        format!("302 Found\r\nLocation: http://{}/trap", redirected.local_addr()?),
+        format!(
+            "302 Found\r\nLocation: http://{}/trap",
+            redirected.local_addr()?
+        ),
         "206 Partial Content\r\nContent-Range: bytes 0-2/3".to_owned(),
     ]
     .into_iter()
@@ -287,7 +296,10 @@ fn rejects_bad_ranges_encodings_redirects_and_wrong_payload_hashes() -> io::Resu
             Ok(())
         })?;
     }
-    assert_eq!(redirected.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(
+        redirected.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
     Ok(())
 }
 
@@ -379,5 +391,41 @@ fn scope_validation_and_private_torrents_prevent_network_disclosure() -> io::Res
         .check_storage(&layout, host.as_ref(), &options, |_| {})?;
     assert!(!checked.verified.has_piece(0));
     assert_eq!(source.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    Ok(())
+}
+
+#[test]
+fn public_v2_and_hybrid_web_seeds_use_verified_file_paths_and_hashes() -> io::Result<()> {
+    for hybrid in [false, true] {
+        let source = listen()?;
+        let url = format!("http://{}/dir/", source.local_addr()?);
+        let mut bytes = b"d4:infod9:file treed1:xd0:d6:lengthi3e11:pieces root32:".to_vec();
+        bytes.extend(digest(&ring::digest::SHA256, b"abc").as_ref());
+        bytes.extend(b"eee");
+        if hybrid {
+            bytes.extend(b"6:lengthi3e");
+        }
+        bytes.extend(b"12:meta versioni2e4:name1:x12:piece lengthi16384e");
+        if hybrid {
+            bytes.extend(b"6:pieces20:");
+            bytes.extend(digest(&SHA1_FOR_LEGACY_USE_ONLY, b"abc").as_ref());
+        }
+        bytes.extend(format!("e12:piece layersde8:url-list{}:{url}e", url.len()).bytes());
+        let torrent = TorrentFile::parse_for_session(&bytes, Scope::Loopback)?;
+        assert_eq!(torrent.info.is_hybrid(), hybrid);
+        let mut urls = torrent.web_seeds(&bytes, Scope::Loopback)?;
+        assert_eq!(urls, [url]);
+        let host = Host::new(urls.pop().unwrap(), vec![vec![0; 3]]);
+        let options = host.options();
+        thread::scope(|scope| -> io::Result<()> {
+            let worker = scope.spawn(|| host.download(&torrent, &options, &[], &[]));
+            let (socket, range) = request(&source, "/dir/x")?;
+            assert_eq!(range, "0-2");
+            reply(socket, &range, 3, b"abc")?;
+            assert_eq!(worker.join().unwrap()?.network_bytes, 3);
+            assert_eq!(host.files.lock().unwrap()[0], b"abc");
+            Ok(())
+        })?;
+    }
     Ok(())
 }
