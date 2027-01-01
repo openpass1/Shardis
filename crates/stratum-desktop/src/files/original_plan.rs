@@ -18,7 +18,7 @@ use stratum_core::{OriginalSource, Torrent};
 
 use super::{
     Ownership, Reservations, Stamp, check_directory, inspect_file, metadata_digest, normalized,
-    open_released, output,
+    open_released, output, volumes::Volume,
 };
 use crate::{handles::revision, metainfo::Preview};
 
@@ -29,6 +29,22 @@ const CHANGED: &str = "Файлы или метаданные изменилис
 const UNSAFE: &str = "Выберите локальный путь без ссылок и переходов к родительской папке.";
 const UNAVAILABLE: &str = "нет доступа, ссылка или файл занят";
 const CACHE_ERROR: &str = "Не удалось сохранить метаданные в профиле.";
+
+// Never classify by matching the localized problem text. It can contain
+// arbitrary user file names and belongs exclusively in the local dialog.
+#[derive(Debug)]
+struct Problem {
+    code: &'static str,
+    detail: String,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for Problem {}
 
 fn running(stop: &AtomicBool) -> Result<()> {
     ensure!(
@@ -137,7 +153,10 @@ impl<'a> Paths<'a> {
         let plain = ordinary(&name);
         ensure!(
             !self.busy.contains(&name) && !self.busy.contains(plain),
-            crate::i18n::text("файл уже занят другой раздачей")
+            OriginalPlan::issue(
+                "path_conflict",
+                crate::i18n::text("файл уже занят другой раздачей")
+            )
         );
         for profile in &self.forbidden {
             let prefix = ordinary(profile).trim_end_matches('/');
@@ -145,7 +164,10 @@ impl<'a> Paths<'a> {
                 !plain
                     .strip_prefix(prefix)
                     .is_some_and(|tail| tail.is_empty() || tail.starts_with('/')),
-                crate::i18n::text("нельзя раздавать файлы профиля")
+                OriginalPlan::issue(
+                    "profile_overlap",
+                    crate::i18n::text("нельзя раздавать файлы профиля")
+                )
             );
         }
         Ok(())
@@ -157,13 +179,18 @@ impl<'a> Paths<'a> {
         // Reject links and junctions in the original spelling first.
         let prior = inspect_file(&path)
             .map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?
-            .context(crate::i18n::text("файл отсутствует"))?;
+            .ok_or_else(|| {
+                OriginalPlan::issue("file_missing", crate::i18n::text("файл отсутствует"))
+            })?;
         self.available(
             &path
                 .canonicalize()
                 .map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?,
         )?;
-        ensure!(prior.size == size, crate::i18n::text("размер не совпадает"));
+        ensure!(
+            prior.size == size,
+            OriginalPlan::issue("size_mismatch", crate::i18n::text("размер не совпадает"))
+        );
         let (file, stamp) =
             open_released(&path).map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?;
         ensure!(stamp == prior, crate::i18n::text(CHANGED));
@@ -183,11 +210,13 @@ impl<'a> Paths<'a> {
 #[derive(Default)]
 struct Problems {
     total: usize,
+    first_code: Option<&'static str>,
     details: Vec<String>,
 }
 
 impl Problems {
-    fn add(&mut self, message: String) {
+    fn add(&mut self, code: &'static str, message: String) {
+        self.first_code.get_or_insert(code);
         self.total += 1;
         if self.details.len() < 8 {
             self.details.push(message);
@@ -198,12 +227,15 @@ impl Problems {
     fn finish(self) -> Result<()> {
         ensure!(
             self.total == 0,
-            crate::tr_format!(
-                "Обнаружено проблем — {}. Показано — {}.\n{}",
-                "Problems found — {}. Shown — {}.\n{}",
-                self.total,
-                self.details.len(),
-                self.details.join("\n")
+            OriginalPlan::issue(
+                self.first_code.unwrap_or("verification_failed"),
+                crate::tr_format!(
+                    "Обнаружено проблем — {}. Показано — {}.\n{}",
+                    "Problems found — {}. Shown — {}.\n{}",
+                    self.total,
+                    self.details.len(),
+                    self.details.join("\n")
+                )
             )
         );
         Ok(())
@@ -246,17 +278,23 @@ fn verify(
         let mut reader = name.and_then(|name| match paths.open(name, spec.len) {
             Ok((file, snapshot)) => {
                 if !seen.insert(snapshot.stamp.identity) {
-                    problems.add(crate::tr_format!(
-                        "{name:.120} — файл указан дважды",
-                        "{name:.120} — file listed twice"
-                    ));
+                    problems.add(
+                        "duplicate_file",
+                        crate::tr_format!(
+                            "{name:.120} — файл указан дважды",
+                            "{name:.120} — file listed twice"
+                        ),
+                    );
                     return None;
                 }
                 snapshots.push(snapshot);
                 Some(file)
             }
             Err(error) => {
-                problems.add(format!("{name:.120} — {error}"));
+                problems.add(
+                    OriginalPlan::problem_code(&error).unwrap_or("file_access"),
+                    format!("{name:.120} — {error}"),
+                );
                 None
             }
         });
@@ -270,14 +308,29 @@ fn verify(
                 first.get_or_insert(name.as_str());
                 last = Some(name.as_str());
                 if let Some(file) = &mut reader {
-                    if file.read_exact(block).is_ok() {
-                        checked += n as u64;
-                        progress(checked);
-                    } else {
-                        problems.add(crate::tr_format!(
-                            "{name:.120} — ошибка чтения",
-                            "{name:.120} — read error"
-                        ));
+                    // A short read followed by an error still consumed bytes.
+                    let mut filled = 0;
+                    while filled < n {
+                        running(stop)?;
+                        match file.read(&mut block[filled..]) {
+                            Ok(0) => break,
+                            Ok(bytes) => {
+                                filled += bytes;
+                                checked += bytes as u64;
+                                progress(checked);
+                            }
+                            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    if filled < n {
+                        problems.add(
+                            "read_error",
+                            crate::tr_format!(
+                                "{name:.120} — ошибка чтения",
+                                "{name:.120} — read error"
+                            ),
+                        );
                         reader = None;
                     }
                 }
@@ -299,10 +352,13 @@ fn verify(
                         (Some(a), _) => format!("{a:.120}"),
                         _ => crate::i18n::text("заполнение").to_owned(),
                     };
-                    problems.add(crate::tr_format!(
-                        "Не совпадает хеш части № {part} ({files})",
-                        "Hash mismatch for piece {part} ({files})"
-                    ));
+                    problems.add(
+                        "hash_mismatch",
+                        crate::tr_format!(
+                            "Не совпадает хеш части № {part} ({files})",
+                            "Hash mismatch for piece {part} ({files})"
+                        ),
+                    );
                 }
                 index += 1;
                 first = None;
@@ -353,10 +409,82 @@ fn cache_path(cache: &Path, key: &str, digest: &str, stop: &AtomicBool) -> Resul
 pub struct OriginalPlan {
     torrent: Torrent,
     snapshots: Vec<Snapshot>,
+    volume: Volume,
     manifest: Vec<u8>,
 }
 
 impl OriginalPlan {
+    pub(crate) fn issue(code: &'static str, detail: impl Into<String>) -> anyhow::Error {
+        anyhow!(Problem {
+            code,
+            detail: detail.into()
+        })
+    }
+
+    /// Only stable reason codes may leave the offline verification dialog.
+    pub fn problem_code(error: &anyhow::Error) -> Option<&'static str> {
+        error.downcast_ref::<Problem>().map(|issue| issue.code)
+    }
+
+    pub(crate) fn reusable(&self) -> bool {
+        !self.snapshots.is_empty() && self.snapshots.iter().all(|file| file.marker.is_some())
+    }
+
+    /// Re-open each file before reusing a previous result. A timestamp and
+    /// length alone cannot establish that the previously read data is intact.
+    pub(crate) fn confirm(
+        &self,
+        preview: &Preview,
+        cache: &Path,
+        busy: &HashSet<String>,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        ensure!(self.reusable(), crate::i18n::text(CHANGED));
+        let paths = Paths::new(output(&self.torrent)?, cache, busy)?;
+        self.recheck(preview, &paths, stop)
+    }
+
+    /// Rehash unjournaled data in the import worker, never on the queue
+    /// thread. On Windows deny writes and renames until the queue replies.
+    /// Rechecking individual files would miss a v1 piece spanning two files.
+    pub(crate) fn lock_for_import(
+        &self,
+        preview: &Preview,
+        cache: &Path,
+        busy: &HashSet<String>,
+        stop: &AtomicBool,
+        progress: impl FnMut(u64),
+    ) -> Result<Vec<File>> {
+        let paths = Paths::new(output(&self.torrent)?, cache, busy)?;
+        let original = self
+            .torrent
+            .original
+            .as_ref()
+            .context(crate::i18n::text(CHANGED))?;
+        self.volume
+            .check(paths.root)
+            .map_err(|e| OriginalPlan::issue("volume_changed", e.to_string()))?;
+        let mut guards = Vec::new();
+        for (name, saved) in original.files.iter().zip(&self.snapshots) {
+            running(stop)?;
+            let (reader, snapshot) = paths.open(name, saved.stamp.size)?;
+            ensure!(
+                snapshot == *saved,
+                OriginalPlan::issue("file_changed", crate::i18n::text(CHANGED))
+            );
+            guards.push(reader);
+        }
+        if !self.reusable() {
+            let info = validate(preview)?;
+            let fresh = verify(&info, &paths, &original.files, stop, progress)?;
+            ensure!(
+                fresh == self.snapshots,
+                OriginalPlan::issue("file_changed", crate::i18n::text(CHANGED))
+            );
+        }
+        Ok(guards)
+    }
+
     /// Select the actual data directory for a multi-file torrent, or the
     /// existing file itself for a single-file torrent. Progress excludes pads.
     pub fn new(
@@ -384,8 +512,12 @@ impl OriginalPlan {
             )
         };
         let paths = Paths::new(root, cache, busy)?;
+        let volume = Volume::read(root)?;
         let snapshots = verify(&info, &paths, &files, stop, progress)?;
-        let mut ownership = Ownership::default();
+        let mut ownership = Ownership {
+            volume_guid: volume.guid.clone(),
+            ..Default::default()
+        };
         for (file, snapshot) in meta.files.iter().zip(&snapshots) {
             ownership.reused.insert(file.id);
             ownership.files.insert(file.id, snapshot.stamp.clone());
@@ -409,6 +541,7 @@ impl OriginalPlan {
                 }),
             },
             snapshots,
+            volume,
             manifest,
         };
         plan.recheck(preview, &paths, stop)?;
@@ -447,6 +580,9 @@ impl OriginalPlan {
                 && original.files.len() == preview.meta.files.len(),
             crate::i18n::text(CHANGED)
         );
+        self.volume
+            .check(paths.root)
+            .map_err(|e| OriginalPlan::issue("volume_changed", e.to_string()))?;
         for ((name, saved), file) in original
             .files
             .iter()
@@ -455,7 +591,10 @@ impl OriginalPlan {
         {
             running(stop)?;
             let (_, current) = paths.open(name, file.size)?;
-            ensure!(current == *saved, crate::i18n::text(CHANGED));
+            ensure!(
+                current == *saved,
+                OriginalPlan::issue("file_changed", crate::i18n::text(CHANGED))
+            );
         }
         running(stop)
     }

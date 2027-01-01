@@ -68,10 +68,18 @@ jobs:
       - name: Run Clippy on the workspace
         if: success() || steps.workspace_tests.outcome == 'failure'
         run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - name: Verify file boundaries and private caches on an isolated exFAT image
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./.github/scripts/test-exfat.ps1
       - name: Require verified resume after Stop and restart on journaled NTFS
         timeout-minutes: 5
         shell: pwsh
         run: ./.github/scripts/test-ntfs-resume.ps1
+      - name: Resume an active 1.0.1 queue across the Windows upgrade
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./.github/scripts/test-upgrade.ps1
       - name: Recheck concurrent TCP and µTP, Stop, failed writes and single-file recovery
         timeout-minutes: 5
         run: |

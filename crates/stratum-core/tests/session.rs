@@ -628,6 +628,53 @@ fn retrying_a_failed_audit_commit_preserves_the_file_and_the_original_selection(
 }
 
 #[test]
+fn retaining_a_verified_subset_never_reuses_its_seed_state() {
+    // Empty IDs mean all files. A replacement that drops any of the
+    // previous files must discard the previous count, even if larger.
+    for (files, retained_bytes, expected) in [
+        (vec![0, 2, 4], 20, 20),
+        (vec![], 20, 20),
+        (vec![0, 2, 4], 0, 0),
+        (vec![0, 3, 4], 20, 0),
+    ] {
+        let mut q = Queue::open(":memory:").unwrap();
+        let mut torrent = Torrent::new("one", "one.torrent");
+        torrent.files = vec![0, 2];
+        q.apply(0, Add(torrent)).unwrap();
+        let first = q.entries()[0].run_id().unwrap();
+        q.apply(1, Report(first, Completed { downloaded: 22 }))
+            .unwrap();
+        assert_eq!(q.entries()[0].status(), Status::Seeding);
+        q.apply(
+            2,
+            ChangeFiles {
+                key: "one".into(),
+                files,
+                released: Some(first),
+                retained_bytes,
+                resume: true,
+            },
+        )
+        .unwrap();
+        let run = q.entries()[0].run_id().unwrap();
+        assert_ne!(run, first);
+        q.apply(3, Report(first, Completed { downloaded: 22 }))
+            .unwrap();
+        let entry = &q.entries()[0];
+        assert_eq!(entry.status(), Status::Downloading);
+        assert!(!entry.complete());
+        assert_eq!(entry.downloaded(), expected);
+        q.apply(4, Report(run, VerifiedIncomplete { downloaded: 0 }))
+            .unwrap();
+        assert_eq!(q.entries()[0].downloaded(), 0);
+        q.apply(5, Report(run, Completed { downloaded: 30 }))
+            .unwrap();
+        assert_eq!(q.entries()[0].status(), Status::Seeding);
+        assert_eq!(q.entries()[0].downloaded(), 30);
+    }
+}
+
+#[test]
 fn replacing_files_releases_only_the_expected_run_and_preserves_intent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queue.sqlite");
@@ -639,6 +686,7 @@ fn replacing_files_releases_only_the_expected_run_and_preserves_intent() {
         key: "first".into(),
         files: vec![5, 1, 5],
         released,
+        retained_bytes: 200,
         resume: false,
     };
     q.apply(2, Report(old, Progress { downloaded: 200 }))
@@ -673,6 +721,7 @@ fn replacing_files_releases_only_the_expected_run_and_preserves_intent() {
             key: "first".into(),
             files: vec![],
             released: None,
+            retained_bytes: 0,
             resume: false,
         },
     )

@@ -3,7 +3,48 @@ import { Action, ModeTab, Label, Hint, Rule, Colors, Meter, Toggle } from "contr
 
 export struct ImportRow {
     name: string, path: string, detail: string, size: string,
-    selected: bool, available: bool, verified: bool,
+    selected: bool, available: bool, verified: bool, has-message: bool,
+}
+
+component ImportButton inherits Action {
+    in property <string> explanation;
+    accessible-label: root.explanation;
+    border-color: keyboard.has-focus ? Colors.ink : Colors.muted;
+    border-width: keyboard.has-focus ? 2px : 1px;
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            if event.text != Key.Return && event.text != Key.Space { return reject; }
+            if !event.repeat && root.enabled { root.clicked(); }
+            return accept;
+        }
+    }
+    Tooltip { text: @markdown("\{root.explanation}"); }
+}
+
+// Prevent Ctrl+A in a copyable field from reaching the list. Also support
+// the corresponding physical keys when Windows is using a Russian layout.
+component ImportText inherits TextInput {
+    read-only: true;
+    font-size: 12px;
+    color: Colors.muted;
+    key-pressed(event) => {
+        if !event.modifiers.control || event.modifiers.shift || event.modifiers.alt || event.modifiers.meta {
+            return reject;
+        }
+        if event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф" {
+            self.select-all();
+            return accept;
+        }
+        if event.text == "с" || event.text == "С" {
+            self.copy();
+            return accept;
+        }
+        return reject;
+    }
 }
 
 export component Importer inherits VerticalLayout {
@@ -11,7 +52,9 @@ export component Importer inherits VerticalLayout {
     in property <int> client;
     in property <string> profile;
     in property <string> torrents;
+    in property <string> storage;
     in property <[ImportRow]> rows;
+    in property <int> available-count;
     in property <int> selected-count;
     in property <int> ready-count;
     in property <string> status;
@@ -22,18 +65,20 @@ export component Importer inherits VerticalLayout {
     in-out property <bool> keep-proof;
     callback request(string, int);
     private property <bool> idle: work == 0;
+    private property <bool> can-select-all: idle && selected-count < available-count;
+    private property <string> select-all-hint: @tr("Select all available torrents in this list, including those off screen (Ctrl+A)");
     private property <bool> manual: false;
     spacing: 9px;
     HorizontalLayout {
         height: 34px; spacing: 6px;
         for title[i] in ["qBittorrent", "µTorrent Classic", "BitTorrent Classic"]: ModeTab {
             label: title; selected: root.client == i;
-            enabled: root.work < 2; width: 156px;
+            enabled: root.work < 2; width: 135px;
             clicked => { if root.client != i { root.request("client", i); } }
         }
-        Hint { text: @tr("Keep the other client closed during import."); horizontal-stretch: 1; min-width: 0px; horizontal-alignment: right; wrap: word-wrap; }
+        Hint { text: @tr("Keep the other client closed during import."); horizontal-stretch: 1; min-width: 0px; horizontal-alignment: center; wrap: word-wrap; }
         ModeTab {
-            label: @tr("Manual setup"); width: 166px; selected: root.manual;
+            label: @tr("Manual setup"); width: 154px; selected: root.manual;
             enabled: root.idle; clicked => { root.manual = !root.manual; }
         }
     }
@@ -48,6 +93,9 @@ export component Importer inherits VerticalLayout {
             enabled: root.idle; clicked => { root.request("profile", 0); }
         }
         Label { text: root.profile == "" ? @tr("Choose the client’s profile folder") : root.profile; min-width: 0px; horizontal-stretch: 1; }
+        if root.client == 0 && root.storage != "": Label {
+            color: Colors.ink; font-weight: 600; text: @tr("Reading from ") + root.storage;
+        }
         Action { label: @tr("Auto"); has-icon: false; width: 64px; enabled: root.idle; clicked => { root.request("auto", 0); } }
     }
     if root.manual && root.client != 0: HorizontalLayout {
@@ -60,48 +108,92 @@ export component Importer inherits VerticalLayout {
     }
     HorizontalLayout {
         height: 30px; spacing: 6px;
-        Label { font-weight: 600; horizontal-stretch: 1; text: @tr("Found ") + root.rows.length + @tr("    ·    Selected ") + root.selected-count + @tr("    ·    Verified ") + root.ready-count; }
-        Action { label: @tr("All"); width: 56px; has-icon: false; enabled: root.idle && root.rows.length > 0; clicked => { root.request("all", 0); } }
-        Action { label: @tr("Deselect all"); width: 93px; has-icon: false; enabled: root.idle && root.rows.length > 0; clicked => { root.request("none", 0); } }
+        ImportButton {
+            label: @tr("All"); width: 64px; height: 30px; has-icon: false;
+            enabled: root.can-select-all; explanation: root.select-all-hint;
+            clicked => { keys.focus(); root.request("all", 0); }
+        }
+        ImportButton {
+            label: @tr("Deselect all"); width: 108px; height: 30px; has-icon: false;
+            enabled: root.idle && root.selected-count > 0;
+            explanation: @tr("Deselect all torrents in this list");
+            clicked => { keys.focus(); root.request("none", 0); }
+        }
+        Label {
+            font-weight: 600; horizontal-stretch: 1; horizontal-alignment: right;
+            text: @tr("Found ") + root.rows.length + @tr("    ·    Selected ") + root.selected-count + @tr("    ·    Verified ") + root.ready-count;
+        }
     }
     Rule {}
-    Rectangle {
+    keys := FocusScope {
         vertical-stretch: 1; min-height: 66px;
+        key-pressed(event) => {
+            if !event.modifiers.control || event.modifiers.shift || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф" {
+                if !event.repeat && root.can-select-all { root.request("all", 0); }
+                return accept;
+            }
+            return reject;
+        }
         if root.rows.length == 0: VerticalLayout {
             alignment: center; spacing: 7px;
             Label { horizontal-alignment: center; font-weight: 600; text: @tr("Import completed v1 torrents"); }
             Hint { horizontal-alignment: center; text: @tr("Shardis scans the selected profile automatically. Your files stay in place."); }
         }
         ListView {
+            width: parent.width; height: parent.height;
+            accessible-item-count: root.rows.length;
+            accessible-description: root.select-all-hint;
             for row[i] in root.rows: Rectangle {
-                height: 65px; border-radius: 6px;
+                height: row.has-message ? 86px : 65px; border-radius: 6px;
                 background: row.selected ? Colors.selected : transparent;
+                TouchArea { clicked => { keys.focus(); } }
                 HorizontalLayout {
                     padding: 5px; padding-right: 22px; spacing: 10px;
                     CheckBox {
                         cross-axis-self-alignment: center; accessible-label: row.name;
+                        accessible-description: row.detail;
                         enabled: root.idle && row.available; checked: row.selected;
-                        toggled => { root.request("toggle", i); }
+                        toggled => { keys.focus(); root.request("toggle", i); }
                     }
                     VerticalLayout {
                         horizontal-stretch: 1; min-width: 0px;
-                        Label { text: row.name; font-weight: 600; min-width: 0px; }
+                        Label { text: row.name; font-weight: 600; min-width: 0px; height: 19px; }
                         Rectangle {
                             height: 17px; min-width: 0px; clip: true;
-                            TextInput {
+                            ImportText {
                                 width: parent.width; height: parent.height;
-                                text: row.path; read-only: true; single-line: true;
-                                font-size: 12px; color: Colors.muted;
+                                text: row.path; single-line: true;
                             }
                         }
-                        Hint { text: row.detail; min-width: 0px; color: row.verified ? Colors.green : row.available ? Colors.text : Colors.muted; }
+                        Rectangle {
+                            vertical-stretch: 1; min-width: 0px; clip: true;
+                            detail := ImportText {
+                                width: parent.width; height: parent.height;
+                                text: row.detail; single-line: false; wrap: word-wrap;
+                                color: row.verified ? Colors.green : row.has-message ? Colors.text : Colors.muted;
+                            }
+                        }
                     }
-                    Label { width: 90px; horizontal-alignment: right; text: row.size; }
+                    VerticalLayout {
+                        width: 90px; alignment: center; spacing: 5px;
+                        if row.size != "": Label { horizontal-alignment: right; text: row.size; }
+                        if row.has-message: ImportButton {
+                            width: 32px; height: 28px; cross-axis-self-alignment: end;
+                            glyph: @image-url("icons/copy.svg"); explanation: @tr("Copy explanation");
+                            clicked => { detail.focus(); detail.select-all(); detail.copy(); }
+                        }
+                    }
                 }
             }
         }
+        if keys.has-focus: Rectangle {
+            border-width: 1px; border-color: Colors.ink; border-radius: 6px;
+        }
     }
-    Meter { tone: Colors.ink; progress: root.progress; live: root.work == 2 && !root.paused; }
+    Meter { tone: Colors.ink; progress: root.progress; live: root.work >= 2 && !root.paused; }
     Label { height: 40px; wrap: word-wrap; text: root.status; }
     HorizontalLayout {
         height: 27px; spacing: 24px;
@@ -111,8 +203,11 @@ export component Importer inherits VerticalLayout {
     }
     HorizontalLayout {
         height: 37px; spacing: 8px;
-        if root.work == 2: Action { label: root.paused ? @tr("Resume") : @tr("Pause"); width: 136px; has-icon: false; clicked => { root.request("pause", 0); } }
-        Action { label: root.work < 2 ? @tr("Close") : @tr("import" => "Cancel"); enabled: root.work != 3; has-icon: false; width: 114px; clicked => { root.request("cancel", 0); } }
+        if root.work >= 2: Action { label: root.paused ? @tr("Resume") : @tr("Pause"); width: 136px; has-icon: false; clicked => { root.request("pause", 0); } }
+        Action {
+            label: root.work == 3 ? @tr("import" => "Stop") : root.work == 2 ? @tr("import" => "Cancel") : @tr("Close");
+            has-icon: false; width: 114px; clicked => { root.request("cancel", 0); }
+        }
         Rectangle { horizontal-stretch: 1; }
         Action { label: @tr("Verify files"); width: 174px; glyph: @image-url("icons/verify.svg"); enabled: root.idle && root.configured && root.selected-count > 0; clicked => { root.request("verify", 0); } }
         Action { primary: true; label: @tr("Import"); width: 164px; glyph: @image-url("icons/plus.svg"); enabled: root.idle && root.configured && root.ready-count > 0 && root.ready-count == root.selected-count; clicked => { root.request("commit", 0); } }

@@ -7,7 +7,7 @@ use crate::files::OriginalPlan;
 
 pub struct OriginalContext {
     cache: PathBuf,
-    busy: HashSet<String>,
+    busy: Result<HashSet<String>>,
     keys: HashSet<String>,
 }
 
@@ -20,19 +20,43 @@ impl CheckedOriginal {
     pub fn key(&self) -> &str {
         &self.preview.meta.key
     }
+
+    pub fn reusable(&self) -> bool {
+        self.plan.reusable()
+    }
+
+    pub fn saved(error: &anyhow::Error) -> bool {
+        matches!(
+            OriginalPlan::problem_code(error),
+            Some("start_failed" | "post_save_failed")
+        )
+    }
 }
 
 impl OriginalContext {
+    // An unresolved queue entry must prevent a new path reservation.
+    // Its known swarm IDs still explain exact duplicates in the wizard.
+    fn busy(&self) -> Result<&HashSet<String>> {
+        self.busy
+            .as_ref()
+            .map_err(|error| OriginalPlan::issue("unverified_paths", error.to_string()))
+    }
+
     pub fn contains(&self, key: &str) -> bool {
-        self.keys.contains(key)
+        self.keys
+            .contains(&key.get(..40).unwrap_or(key).to_ascii_lowercase())
     }
 
     /// Check queue reservations without opening any data from a foreign profile.
     pub fn preview_import(&self, preview: &Preview, path: &Path) -> Result<()> {
         ensure!(
-            !self.contains(&preview.meta.key),
-            crate::i18n::text("Уже есть в Shardis")
+            !self.contains(&preview.meta.key)
+                && !preview
+                    .hybrid_btih
+                    .is_some_and(|alias| self.contains(&data_encoding::HEXLOWER.encode(&alias))),
+            OriginalPlan::issue("already_added", crate::i18n::text("Уже есть в Shardis"))
         );
+        let busy = self.busy()?;
         for file in &preview.meta.files {
             let target = if preview.meta.multi {
                 path.join(&file.name)
@@ -40,11 +64,31 @@ impl OriginalContext {
                 path.to_owned()
             };
             ensure!(
-                !self.busy.contains(&files::normalized(&target)),
-                crate::i18n::text("Путь занят другой раздачей")
+                !busy.contains(&files::normalized(&target)),
+                OriginalPlan::issue(
+                    "path_conflict",
+                    crate::i18n::text("Путь занят другой раздачей")
+                )
             );
         }
         Ok(())
+    }
+
+    pub fn confirm_import(&self, checked: &CheckedOriginal, stop: &AtomicBool) -> Result<()> {
+        checked
+            .plan
+            .confirm(&checked.preview, &self.cache, self.busy()?, stop)
+    }
+
+    pub fn lock_for_import(
+        &self,
+        checked: &CheckedOriginal,
+        stop: &AtomicBool,
+        progress: impl FnMut(u64),
+    ) -> Result<Vec<std::fs::File>> {
+        checked
+            .plan
+            .lock_for_import(&checked.preview, &self.cache, self.busy()?, stop, progress)
     }
 
     /// Run on the creator's background thread, without a live session.
@@ -59,7 +103,7 @@ impl OriginalContext {
             preview.hybrid_btih.is_none() && !(preview.meta.is_v2() && preview.meta.private),
             crate::i18n::text("Выберите .torrent v1 или публичный v2 без гибридной разметки")
         );
-        let plan = OriginalPlan::new(&preview, path, &self.cache, &self.busy, stop, progress)?;
+        let plan = OriginalPlan::new(&preview, path, &self.cache, self.busy()?, stop, progress)?;
         Ok(CheckedOriginal { preview, plan })
     }
 }
@@ -104,18 +148,27 @@ impl Engine {
 
     pub fn original_context(&self) -> Result<OriginalContext> {
         self.allow_original()?;
-        let mut busy = HashSet::new();
+        let busy = self
+            .queue
+            .entries()
+            .iter()
+            .try_fold(HashSet::new(), |mut busy, entry| {
+                let t = entry.torrent();
+                files::mark_busy(&mut busy, t, self.meta.get(&t.key).map(Arc::as_ref))?;
+                Ok(busy)
+            });
+        let mut keys = HashSet::new();
         for entry in self.queue.entries() {
             let t = entry.torrent();
-            files::mark_busy(&mut busy, t, self.meta.get(&t.key).map(Arc::as_ref))?;
+            // Same identities as check_identity, including a hybrid's
+            // independent v1 alias when its .torrent is unavailable.
+            keys.insert(t.key.get(..40).unwrap_or(&t.key).to_ascii_lowercase());
+            if let Some(alias) = cache_binding(t).and_then(|binding| binding.btih) {
+                keys.insert(alias.to_ascii_lowercase());
+            }
         }
         Ok(OriginalContext {
-            keys: self
-                .queue
-                .entries()
-                .iter()
-                .map(|e| e.torrent().key.clone())
-                .collect(),
+            keys,
             cache: self.cache.clone(),
             busy,
         })
@@ -137,13 +190,30 @@ impl Engine {
         if fast {
             checked.plan.keep_proof()?;
         }
-        self.commit_original(checked, start).await
+        let key = checked.key().to_owned();
+        self.commit_original(checked, start).await?;
+        if start {
+            self.check_import_start(&key)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_import_start(&self, key: &str) -> Result<()> {
+        // effects() converts an unsuccessful open to a report. drain()
+        // commits that report even though both calls may return Ok(()).
+        if let Some(entry) = self.queue.entries().iter().find(|e| e.torrent().key == key)
+            && let Status::Failed(reason) = entry.status()
+        {
+            return Err(OriginalPlan::issue("start_failed", reason));
+        }
+        Ok(())
     }
 
     async fn commit_original(&mut self, checked: CheckedOriginal, start: bool) -> Result<()> {
         self.drain().await?;
         let CheckedOriginal { preview, plan } = checked;
-        self.ensure_new(&preview)?;
+        self.ensure_new(&preview)
+            .map_err(|error| OriginalPlan::issue("already_added", error.to_string()))?;
         let context = self.original_context()?;
         self.backend.validate(
             &preview.meta,
@@ -156,7 +226,7 @@ impl Engine {
             torrent.key == key && torrent.original.is_some() && torrent.files.is_empty(),
             crate::i18n::text("Проверьте исходные файлы повторно")
         );
-        let mut guard = plan.reserve(&preview, &context.cache, &context.busy)?;
+        let mut guard = plan.reserve(&preview, &context.cache, context.busy()?)?;
         self.checkpoints.take(&key);
         let input = if start {
             Input::Add(torrent.clone())
@@ -169,7 +239,11 @@ impl Engine {
         guard.committed = true;
         self.invalidate_lookups();
         self.meta.insert(key, preview.meta);
-        self.effects(effects).await?;
-        self.drain().await
+        // Never allow an error *after* queue.apply() to make a durable
+        // original look like an eligible row for a second import.
+        let saved =
+            |error: anyhow::Error| OriginalPlan::issue("post_save_failed", error.to_string());
+        self.effects(effects).await.map_err(saved)?;
+        self.drain().await.map_err(saved)
     }
 }

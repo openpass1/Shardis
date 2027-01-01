@@ -5,7 +5,9 @@ pub mod creator;
 mod native;
 pub(crate) mod original;
 mod original_plan;
+pub(crate) mod scratch;
 mod selection;
+pub(crate) mod volumes;
 pub use audit::Audit;
 pub(crate) use audit::verify;
 pub(crate) use native::{
@@ -14,6 +16,7 @@ pub(crate) use native::{
 };
 pub use original_plan::OriginalPlan;
 pub(crate) use selection::Selection;
+pub use volumes::{Space, estimate};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -55,7 +58,7 @@ fn display_path(path: &Path) -> std::path::Display<'_> {
 pub(crate) struct Stamp {
     identity: [u64; 2],
     created: Option<SystemTime>,
-    size: u64,
+    pub(crate) size: u64,
     modified: SystemTime,
 }
 
@@ -367,6 +370,7 @@ pub struct Plan {
     pub(crate) subfolder: bool,
     existing: BTreeMap<u32, Stamp>,
     owns_root: bool,
+    volume: volumes::Volume,
 }
 
 impl Plan {
@@ -444,6 +448,7 @@ impl Plan {
             subfolder,
             existing,
             owns_root,
+            volume: volumes::Volume::read(parent)?,
         })
     }
 
@@ -458,10 +463,19 @@ impl Plan {
             crate::i18n::text("Метаданные или папка кэша изменились. Повторите добавление")
         );
         check_directory(cache)?;
+        self.volume.check(root)?;
+        volumes::check_space(
+            &self.torrent,
+            &preview.meta,
+            &self.torrent.files,
+            preview.bytes.len() as u64,
+        )?;
+        self.volume.check(root)?;
         fs::create_dir_all(cache)?;
         let mut guard = Reservations::default();
         let mut ownership = Ownership {
             owns_root: self.owns_root,
+            volume_guid: self.volume.guid.clone(),
             ..Default::default()
         };
         if self.owns_root {
@@ -705,6 +719,8 @@ impl PendingTrim {
 struct Ownership {
     files: BTreeMap<u32, Stamp>,
     reused: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_guid: Option<String>,
     // A user-approved oversized target may still have its old tail on
     // Stop. It is no longer an untouched original after the first write.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -734,6 +750,7 @@ impl Ownership {
                     !index.files.is_empty(),
                     crate::i18n::text("Пустой список файлов. Данные сохранены")
                 );
+                index.volume(t)?;
                 Ok(index)
             }
             // Alpha 1 created all files exclusively, before this index existed.
@@ -840,7 +857,12 @@ fn reserve_download(
             missing.push((f.id, path));
         }
     }
+    let scope = file.as_slice();
+    volumes::check_space(t, meta, if scope.is_empty() { &t.files } else { scope }, 0)?;
+    let volume = ownership.volume(t)?;
+    ownership.volume_guid.clone_from(&volume.guid);
     for (id, path) in missing {
+        volume.check(root)?;
         let parent = path
             .parent()
             .context(crate::i18n::text("Нет папки файла"))?;
@@ -885,6 +907,7 @@ struct StoragePlan {
     pending_trims: BTreeMap<usize, PendingTrim>,
     paths: BTreeMap<usize, (PathBuf, Stamp)>,
     scratch: PathBuf,
+    packed: BTreeMap<usize, scratch::Packed>,
     guard: Option<Arc<WriteLog>>,
 }
 
@@ -992,6 +1015,12 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
         pending_trims,
         paths,
         scratch,
+        packed: meta
+            .files
+            .iter()
+            .filter(|f| !selected(&t.files, f.id))
+            .filter_map(|f| Some((f.id as usize, scratch::Packed::new(meta, f)?)))
+            .collect(),
         guard,
     })
 }
@@ -1014,6 +1043,22 @@ pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactor
 }
 
 pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Result<()> {
+    plan_removal(t, meta, busy, false)?.delete()
+}
+
+pub(crate) struct Removal {
+    victims: Vec<(PathBuf, Stamp)>,
+    dirs: BTreeSet<PathBuf>,
+    pub(crate) bytes: u64,
+    writing: bool,
+}
+
+pub(crate) fn plan_removal(
+    t: &Torrent,
+    meta: &Meta,
+    busy: &HashSet<String>,
+    writing: bool,
+) -> Result<Removal> {
     writable(t)?;
     let root = output(t)?;
     check_directory(root)?;
@@ -1024,6 +1069,7 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
     );
     let mut victims = vec![];
     let mut dirs = BTreeSet::new();
+    let mut bytes = 0u64;
     // Validate the entire selection before removing even the first file.
     for f in meta.files.iter().filter(|f| selected(&t.files, f.id)) {
         let path = root.join(&f.name);
@@ -1050,25 +1096,57 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
                     .map(Path::to_owned),
             );
         }
+        // A live download can grow while the confirmation is visible.
+        // Include only owned files, up to their possible final size.
+        let size = if writing {
+            current.size.max(f.size)
+        } else {
+            current.size
+        };
+        bytes = bytes.saturating_add(size);
         victims.push((path, current));
     }
-    for (path, expected) in victims {
-        ensure!(
-            inspect_file(&path)?.as_ref() == Some(&expected),
-            crate::i18n::text("Файлы изменились, удаление остановлено")
-        );
-        fs::remove_file(&path).with_context(|| {
-            crate::tr_format!(
-                "Не удалось удалить {}",
-                "Could not delete {}",
-                path.display()
-            )
-        })?;
+    Ok(Removal {
+        victims,
+        dirs,
+        bytes,
+        writing,
+    })
+}
+
+impl Removal {
+    pub(crate) fn matches(&self, confirmed: &Self) -> bool {
+        self.bytes <= confirmed.bytes
+            && self.dirs == confirmed.dirs
+            && self.victims.len() == confirmed.victims.len()
+            && self
+                .victims
+                .iter()
+                .zip(&confirmed.victims)
+                .all(|((path, now), (name, old))| {
+                    path == name && (now == old || (confirmed.writing && now.same_file(old)))
+                })
     }
-    for dir in dirs.into_iter().rev() {
-        let _ = fs::remove_dir(dir);
+
+    pub(crate) fn delete(self) -> Result<()> {
+        for (path, expected) in self.victims {
+            ensure!(
+                inspect_file(&path)?.as_ref() == Some(&expected),
+                crate::i18n::text("Файлы изменились, удаление остановлено")
+            );
+            fs::remove_file(&path).with_context(|| {
+                crate::tr_format!(
+                    "Не удалось удалить {}",
+                    "Could not delete {}",
+                    path.display()
+                )
+            })?;
+        }
+        for dir in self.dirs.into_iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// librqbit opens *all* files, because a selected piece can span multiple
@@ -1131,6 +1209,7 @@ impl StorageFactory for SelectiveStorage {
             metadata,
             paths,
             |id| self.plan.paths.contains_key(&id),
+            &self.plan.packed,
             |id, file, stamp| {
                 self.plan
                     .pending_trims
@@ -1198,6 +1277,11 @@ impl TorrentStorage for CheckedStorage {
         self.inner.pread_exact(id, offset, buf)
     }
     fn pwrite_all(&self, id: usize, offset: u64, data: &[u8]) -> Result<()> {
+        // An empty slice at EOF must not reopen an already released
+        // original, compare its contents or append a write authorization.
+        if data.is_empty() {
+            return self.inner.pwrite_all(id, offset, data);
+        }
         let Some(file) = self.log.original(id) else {
             return self.inner.pwrite_all(id, offset, data);
         };
@@ -1272,6 +1356,7 @@ mod tests {
             peers: vec![],
             selected: vec![0, 1],
             meta: Meta {
+                v1_layout: None,
                 name: "collection".into(),
                 private: false,
                 key: "a".repeat(40),

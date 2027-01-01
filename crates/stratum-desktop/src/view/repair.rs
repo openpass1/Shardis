@@ -96,6 +96,7 @@ async fn stopped_and_failed_repairs_display_file_progress_after_reopening() -> R
         engine.meta.insert(
             KEY.into(),
             Meta {
+                v1_layout: None,
                 private: false,
                 key: KEY.into(),
                 name: "fixture".into(),
@@ -111,7 +112,8 @@ async fn stopped_and_failed_repairs_display_file_progress_after_reopening() -> R
         };
         let snapshot = view.snapshot(&engine, false);
         let row = &snapshot.current;
-        assert_eq!(row.size, "500 Б");
+        assert_eq!(row.size, "900 Б");
+        assert_eq!(row.selected_size, "500 Б");
         assert_eq!(row.downloaded, "500 Б");
         assert_eq!(row.percent, "99%");
         assert!(row.progress < 1.0);

@@ -220,6 +220,10 @@ async fn aligned_selection_audit_and_repair_survive_reopen() -> Result<()> {
     assert_eq!(preview.selected, [0, 2, 4]);
     assert_eq!(preview.meta.files[1].name, "d/b");
     assert_eq!(preview.meta.selected_size(&[]), (PIECE + 6) as u64);
+    assert_eq!(
+        preview.meta.payload_sizes(&[2, 4]),
+        ((PIECE + 6) as u64, (PIECE + 3) as u64)
+    );
     assert!(engine.plan(&preview, home, vec![1], false).is_err());
     // A skipped user path must not be inspected, even if it is not a file.
     fs::create_dir(home.join("a"))?;

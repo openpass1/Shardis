@@ -115,6 +115,8 @@ async fn shutdown_signals_all_readers_before_joining_and_can_be_retried() -> Res
     }));
     interrupt(engine.shutdown()).await;
     assert_eq!(engine.integrity.checks.len(), 2);
+    assert!(engine.apply(Input::Resume("a".into())).await.is_err());
+    assert!(engine.active.is_empty());
     assert!(
         engine
             .integrity
@@ -173,5 +175,37 @@ async fn stop_commits_a_pending_check_without_starting_a_seed() -> Result<()> {
     assert_eq!(entry.status(), Status::Stopped);
     assert_eq!(entry.downloaded(), 100);
     assert!(entry.complete());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_commit_failure_preserves_pending_reports_and_blocks_restart() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("queue.db");
+    drop(Queue::open(&path)?);
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER no_space BEFORE UPDATE OF outcome ON queue_session
+         WHEN NEW.outcome = 'clean' BEGIN SELECT RAISE(ABORT, 'out of disk space'); END;",
+    )?;
+    let mut engine = open(home.path()).await?;
+    engine.pending.push_back(Input::Checked {
+        key: "a".into(),
+        downloaded: 200,
+        problem: None,
+        seed: true,
+    });
+    let error = engine.shutdown().await.unwrap_err();
+    assert!(error.to_string().contains("out of disk space"));
+    assert_eq!(engine.pending.len(), 1);
+    assert!(engine.active.is_empty());
+    assert!(engine.apply(Input::Tick).await.is_err());
+    drop(engine);
+    let queue = Queue::open(&path)?;
+    assert_eq!(
+        queue.previous_session(),
+        stratum_core::SessionOutcome::Interrupted
+    );
+    assert_eq!(queue.entries()[0].downloaded(), 0);
+    assert_eq!(queue.entries()[0].status(), Status::Stopped);
     Ok(())
 }

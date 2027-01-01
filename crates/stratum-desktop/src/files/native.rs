@@ -24,6 +24,7 @@ use librqbit::storage::filesystem::OurFileExt;
 use shardis_libtorrent::Storage;
 use stratum_core::Torrent;
 
+use super::scratch::Packed;
 use super::{
     Stamp, WriteLog, attributes, check_directory, display_path, inspect_file, prepare_storage,
     read_stamp,
@@ -65,12 +66,16 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
                 (path, stamp, false)
             }
         };
+        let packed = plan.packed.remove(&(f.id as usize)).filter(|layout| {
+            layout.compatible(f.size, expected.as_ref().map_or(0, |stamp| stamp.size))
+        });
         slots.insert(
             f.id,
             Slot {
                 path,
                 expected,
                 selected,
+                packed,
                 size: f.size,
                 access: Access::Idle,
                 tracking: Tracking::new(shardis),
@@ -228,6 +233,20 @@ fn record(guard: Option<&WriteLog>, id: u32) -> Result<()> {
 }
 
 impl HandleControl for Native {
+    fn flush_writers(&self) -> Result<bool> {
+        let slots = self
+            .files
+            .lock()
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("Ошибка дискового потока")))?;
+        let Some(files) = slots.as_ref() else {
+            return Ok(false);
+        };
+        crate::handles::flush_files(files.slots.values().filter_map(|slot| match &slot.access {
+            Access::Writing { file, .. } => Some(file),
+            _ => None,
+        }))
+    }
+
     fn guard_seed(&self, read_only: bool) -> Result<()> {
         self.protect_seed()?;
         self.with_files(|files| {
@@ -359,6 +378,7 @@ struct Slot {
     // None is permitted only for an unallocated scratch file.
     expected: Option<Stamp>,
     selected: bool,
+    packed: Option<Packed>,
     size: u64,
     access: Access,
     tracking: Tracking,
@@ -568,13 +588,19 @@ impl Slot {
     }
 
     fn read_with(&mut self, offset: u64, buf: &mut [u8], log: impl Fn(&'static str)) -> Result<()> {
+        let offset = match self.packed {
+            Some(packed) => {
+                packed.read(offset, buf, self.expected.as_ref().map_or(0, |s| s.size))?
+            }
+            None => Some(offset),
+        };
         // A short read during libtorrent's initial check means a missing
         // piece. Do not invent bytes by sizing a new file to its final length.
         if !matches!(self.access, Access::Writing { .. })
             && self
                 .expected
                 .as_ref()
-                .is_none_or(|s| offset + buf.len() as u64 > s.size)
+                .is_none_or(|s| offset.is_some_and(|pos| pos + buf.len() as u64 > s.size))
         {
             return Err(Error::from(ErrorKind::UnexpectedEof).into());
         }
@@ -588,6 +614,13 @@ impl Slot {
             self.tracking.opened(&file);
             self.access = Access::Reading(file);
         }
+        let Some(offset) = offset else {
+            // A virtual hole cannot bypass the normal handle checks.
+            if matches!(self.access, Access::Verified) {
+                self.checked_open_with(false, log)?;
+            }
+            return Ok(());
+        };
         match &self.access {
             Access::Reading(file) | Access::Writing { file, .. } => file.pread_exact(offset, buf),
             // Do not keep a handle between requests while seeding.
@@ -597,6 +630,13 @@ impl Slot {
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        let offset = if let Some(layout) = self.packed {
+            layout
+                .physical(offset, data.len() as u64)
+                .context(crate::i18n::text("Запрос за границей файла"))?
+        } else {
+            offset
+        };
         let file = self.writer(offset)?;
         file.pwrite_all(offset, data)?;
         #[cfg(not(windows))]
@@ -652,7 +692,7 @@ impl Slot {
         // A skipped multi-GB file may contribute just a few trailing bytes.
         // Never allocate its entire prefix on a volume without sparse holes.
         ensure!(
-            *sparse || self.selected || offset <= file.metadata()?.len(),
+            *sparse || self.selected || self.packed.is_some() || offset <= file.metadata()?.len(),
             crate::i18n::text("Файловая система не поддерживает разреженные служебные файлы")
         );
         Ok(file)
@@ -745,6 +785,7 @@ mod tests {
             expected: inspect_file(path)?,
             path: path.into(),
             selected: true,
+            packed: None,
             size: 6,
             access: Access::Idle,
             tracking: Tracking::new(false),

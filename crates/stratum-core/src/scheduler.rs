@@ -135,10 +135,30 @@ impl State {
                     forced: false,
                 });
             }
+            Input::Reconnect {
+                key,
+                directory,
+                clear_volume_error,
+            } => {
+                let i = self.index(&key)?;
+                let entry = &mut self.entries[i];
+                if entry.run.is_some()
+                    || !matches!(entry.job.intent, Intent::Stopped | Intent::Failed(_))
+                {
+                    return Err(Error::Busy);
+                }
+                let target = std::sync::Arc::make_mut(&mut entry.job.torrent);
+                target.directory = Some(directory);
+                target.validate()?;
+                if clear_volume_error {
+                    entry.job.intent = Intent::Stopped;
+                }
+            }
             Input::ChangeFiles {
                 key,
                 mut files,
                 released,
+                retained_bytes,
                 resume,
             } => {
                 let entry = self.ordinary(&key)?;
@@ -149,10 +169,17 @@ impl State {
                 files.dedup();
                 entry.finish_run();
                 let job = &mut entry.job;
+                let old = &job.torrent.files;
+                let expanded = resume
+                    && job.complete
+                    && !old.is_empty()
+                    && (files.is_empty()
+                        || (files.len() > old.len()
+                            && old.iter().all(|id| files.binary_search(id).is_ok())));
                 std::sync::Arc::make_mut(&mut job.torrent).files = files;
-                // Counters from a previous selection or scoped repair cannot
-                // authorize seeding. A scheduled start will verify the new set.
-                job.downloaded = 0;
+                // Preserve only the display count of a verified subset. The
+                // next verification can lower it and alone can enable seeding.
+                job.downloaded = if expanded { retained_bytes } else { 0 };
                 job.complete = false;
                 job.rechecking = false;
                 job.last_known_downloaded = None;

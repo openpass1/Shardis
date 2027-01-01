@@ -63,12 +63,13 @@ impl Selection {
             );
             added.insert(f.id, stamp);
         }
+        volumes::check_space(t, meta, &ids, 0)?;
         Ok(Self { files: ids, added })
     }
 
     /// The caller has stopped the previous run. Reload the write journal now,
     /// after all modification records for the old selection are final.
-    pub fn reserve(&self, t: &Torrent, meta: &Meta, bytes: &[u8]) -> Result<Reservations> {
+    pub fn reserve(&self, t: &Torrent, meta: &Meta) -> Result<Reservations> {
         super::writable(t)?;
         let root = output(t)?;
         let mut ownership = Ownership::load(t)?;
@@ -104,16 +105,11 @@ impl Selection {
         // A v1 piece can straddle a newly excluded file. Retain just the
         // edges needed by the remaining files, never the entire neighbour.
         // Missing bytes will be fetched normally after the backend recheck.
-        let edges = if meta.is_v2() {
-            // BEP 52 aligns every non-empty file to its own piece boundary.
-            Edges::default()
-        } else {
-            Edges::new(t, bytes, &self.files)?
-        };
+        let edges = Edges::new(t, meta, &self.files);
         for f in &meta.files {
             if let Some(&index) = created.get(&f.id) {
                 let (path, stamp) = &mut guard.created[index];
-                let copied = edges.copy(f.id, path, stamp, true);
+                let copied = edges.copy(f, path, stamp, true);
                 // Even a failed copy may update the rollback reservation.
                 if let Some(after) = inspect_file(path)?
                     && stamp.same_file(&after)
@@ -128,7 +124,7 @@ impl Selection {
                 && !selected(&self.files, f.id)
                 && let Some(stamp) = ownership.files.get(&f.id)
             {
-                edges.copy(f.id, &root.join(&f.name), stamp, false)?;
+                edges.copy(f, &root.join(&f.name), stamp, false)?;
             }
         }
         // This is a superset: the old SQLite selection still works if its
@@ -138,67 +134,36 @@ impl Selection {
     }
 }
 
-/// A shared piece always includes the first or last byte of a selected
-/// file. Track those piece indices instead of allocating a full piece map.
-#[derive(Default)]
-struct Edges {
+struct Edges<'a> {
+    meta: &'a Meta,
     scratch: PathBuf,
     ranges: BTreeMap<u32, Vec<std::ops::Range<u64>>>,
 }
 
-impl Edges {
-    fn new(t: &Torrent, bytes: &[u8], files: &[u32]) -> Result<Self> {
-        let raw = librqbit::torrent_from_bytes(bytes)?;
-        let info = raw.info.data.validate()?;
-        let size = u64::from(info.info().piece_length);
-        let mut old_edges = HashSet::new();
-        let mut new_edges = HashSet::new();
-        let mut changes = vec![];
-        for (i, f) in info.iter_file_details_ext().enumerate() {
-            if f.details.attrs().padding || f.details.len == 0 {
-                continue;
-            }
-            let id = i as u32;
-            let start = f.offset;
-            let end = start + f.details.len;
-            let first = start / size;
-            let last = (end - 1) / size;
-            let old = selected(&t.files, id);
-            let new = selected(files, id);
-            if old {
-                old_edges.extend([first, last]);
-            }
-            if new {
-                new_edges.extend([first, last]);
-            }
-            if old != new {
-                changes.push((id, start, end, new, first, last));
-            }
-        }
-        let mut ranges: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (id, start, end, added, first, last) in changes {
-            let edges = if added { &old_edges } else { &new_edges };
-            for piece in [Some(first), (first != last).then_some(last)]
-                .into_iter()
-                .flatten()
-            {
-                if edges.contains(&piece) {
-                    let offset = (piece * size).saturating_sub(start);
-                    let limit = end.min((piece + 1).saturating_mul(size)) - start;
-                    ranges.entry(id).or_default().push(offset..limit);
-                }
-            }
-        }
-        Ok(Self {
+impl<'a> Edges<'a> {
+    fn new(t: &Torrent, meta: &'a Meta, files: &[u32]) -> Self {
+        // A newly selected file can reuse fragments of the old selection.
+        // A newly skipped file contributes fragments to the new selection.
+        let mut ranges = scratch::ranges(meta, &t.files);
+        ranges.extend(scratch::ranges(meta, files));
+        Self {
+            meta,
             scratch: Path::new(&t.source).with_extension("parts"),
             ranges,
-        })
+        }
     }
 
     /// Writes only to private scratch or a newly reserved, empty file.
     /// No bytes become verified until the backend checks the entire piece.
-    fn copy(&self, id: u32, path: &Path, stamp: &Stamp, added: bool) -> Result<()> {
+    fn copy(
+        &self,
+        file: &crate::metainfo::File,
+        path: &Path,
+        stamp: &Stamp,
+        added: bool,
+    ) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
+        let id = file.id;
         let Some(ranges) = self.ranges.get(&id) else {
             return Ok(());
         };
@@ -231,19 +196,38 @@ impl Edges {
             crate::i18n::text("Изменился файл назначения")
         );
         let sparse = mark_sparse(&target);
+        let disk_len = if added { current.size } else { actual.size };
+        let packed = scratch::Packed::new(self.meta, file)
+            .filter(|layout| layout.compatible(file.size, disk_len));
         for span in ranges {
-            let offset = span.start;
-            if offset >= current.size || (!sparse && offset > target.metadata()?.len()) {
+            let len = span.end - span.start;
+            let position = if let Some(layout) = packed {
+                layout
+                    .physical(span.start, len)
+                    .context(crate::i18n::text("Запрос за границей файла"))?
+            } else {
+                span.start
+            };
+            let (src, dst) = if added {
+                (position, span.start)
+            } else {
+                (span.start, position)
+            };
+            if src >= current.size
+                || (!sparse && (added || packed.is_none()) && dst > target.metadata()?.len())
+            {
                 continue;
             }
-            source.seek(SeekFrom::Start(offset))?;
-            target.seek(SeekFrom::Start(offset))?;
-            let count = span.end.min(current.size) - offset;
+            source.seek(SeekFrom::Start(src))?;
+            target.seek(SeekFrom::Start(dst))?;
+            let count = len.min(current.size - src);
             ensure!(
                 std::io::copy(&mut Read::by_ref(&mut source).take(count), &mut target)? == count,
                 crate::i18n::text("Изменился размер файла")
             );
         }
+        // Preserve the boundary before the durable selection can change.
+        target.sync_all()?;
         Ok(())
     }
 }

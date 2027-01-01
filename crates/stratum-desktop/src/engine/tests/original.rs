@@ -487,3 +487,84 @@ async fn original_seeds_the_full_padding_piece_without_counting_it_as_user_data(
     assert_eq!(fs::read(root.join(".pad"))?, b"untouched");
     engine.shutdown().await
 }
+
+#[tokio::test]
+async fn import_preflight_matches_wire_prefix_and_hybrid_alias_without_metadata() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let file = home.join("data");
+    fs::write(&file, b"abc")?;
+    let preview = create(&file, &[0], &home.join("data.torrent"))?;
+    let id = &preview.meta.key;
+    let mut engine = open(home)?;
+    let mut settings = engine.queue.settings().clone();
+    settings.auto_start = false;
+    engine.apply(Input::Configure(settings)).await?;
+    let hybrid = "ab".repeat(32);
+    let source = format!("{hybrid}.{id}.hybrid.torrent");
+    engine
+        .apply(Input::Add(Torrent::new(&hybrid, source)))
+        .await?;
+    let context = engine.original_context()?;
+    for key in [
+        id.to_ascii_uppercase(),
+        hybrid[..40].to_string(),
+        format!("{id}{}", "00".repeat(12)),
+    ] {
+        assert!(context.contains(&key));
+        assert!(engine.check_identity(&key, None, false).is_err());
+    }
+    let failure = context.preview_import(&preview, &file).unwrap_err();
+    assert_eq!(
+        files::OriginalPlan::problem_code(&failure),
+        Some("already_added")
+    );
+    assert!(!CheckedOriginal::saved(&failure));
+    // Missing metadata must not let an unrelated path bypass reservations.
+    let other = home.join("other");
+    fs::write(&other, b"def")?;
+    let different = create(&other, &[0], &home.join("other.torrent"))?;
+    let failure = context.preview_import(&different, &other).unwrap_err();
+    assert_eq!(
+        files::OriginalPlan::problem_code(&failure),
+        Some("unverified_paths")
+    );
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn saved_original_with_a_failed_start_cannot_be_imported_twice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let file = home.join("data");
+    fs::write(&file, b"abc")?;
+    let preview = create(&file, &[0], &home.join("data.torrent"))?;
+    let key = preview.meta.key.clone();
+    let mut engine = open(home)?;
+    let checked = engine.original_context()?.check(
+        preview.clone(),
+        &file,
+        &AtomicBool::new(false),
+        |_| {},
+    )?;
+    engine.import_original(checked, false, false).await?;
+    // Force the same start/report/drain path as an immediate launch. The
+    // service sees Ok from apply even though opening the task has failed.
+    fs::remove_file(&engine.queue.entries()[0].torrent().source)?;
+    engine.apply(Input::Resume(key.clone())).await?;
+    let error = engine.check_import_start(&key).unwrap_err();
+    assert!(CheckedOriginal::saved(&error));
+    assert_eq!(
+        files::OriginalPlan::problem_code(&error),
+        Some("start_failed")
+    );
+    assert!(
+        engine
+            .original_context()?
+            .preview_import(&preview, &file)
+            .is_err()
+    );
+    assert_eq!(engine.queue.entries().len(), 1);
+    assert_eq!(fs::read(&file)?, b"abc");
+    engine.shutdown().await
+}

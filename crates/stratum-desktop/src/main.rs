@@ -9,6 +9,7 @@ mod monitor;
 mod paste;
 mod selection;
 mod service;
+mod table_rows;
 mod view;
 
 use anyhow::{Context, Result, ensure};
@@ -78,6 +79,32 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
         "stop" => Input::Stop(key),
         "up" => Input::Move(key, Direction::Up),
         "down" => Input::Move(key, Direction::Down),
+        "reconnect" => {
+            let Some(folder) = rfd::FileDialog::new()
+                .set_title(crate::i18n::text(
+                    "Выберите прежнюю папку раздачи на подключённом диске",
+                ))
+                .pick_folder()
+            else {
+                return Ok(());
+            };
+            let confirmation = crate::tr_format!(
+                "Использовать эту папку для «{}»?\n\n{}\n\nShardis проверит диск и файлы. Ничего перемещать не нужно. После проверки нажмите «Продолжить».",
+                "Use this folder for “{}”?\n\n{}\n\nShardis will check the drive and files. No files will be moved. Click Resume after the check.",
+                row.name,
+                folder.display()
+            );
+            if rfd::MessageDialog::new()
+                .set_title("Shardis")
+                .set_description(confirmation)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes
+            {
+                let _ = tx.send(Command::Reconnect(key, folder));
+            }
+            return Ok(());
+        }
         "verify" | "repair" | "repair-file" => {
             let cmd = if name == "verify" {
                 Command::Verify(key)
@@ -121,39 +148,33 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
 fn delete_shortcut(app: &App, modifiers: ModifiersState) -> bool {
     if app.get_modal() != 0
         || app.get_pending_action()
-        || (app.get_menu() == 0
-            && app.get_tab() == 1
-            && app.get_file_marks().cursor >= 0
-            && !app.get_file_marks().key.is_empty())
+        || (app.get_menu() != 1 && !app.get_table_focused())
         || modifiers
             .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
     {
         return false;
     }
-    let row = if app.get_menu() == 1 {
-        app.get_menu_row()
-    } else {
-        app.get_current()
-    };
-    if row.key.is_empty() || app.get_menu() > 1 {
+    let marks = app.get_task_marks();
+    if marks.count == 0 || app.get_menu() > 1 || (modifiers.shift_key() && !marks.can_purge) {
         return false;
     }
-    app.invoke_request_remove(row, modifiers.shift_key());
+    app.invoke_request_remove(modifiers.shift_key());
     true
 }
 
 fn action(app: &App, tx: &Sender, name: &str) {
     app.set_error_message("".into());
-    let key = app.get_current().key.to_string();
     let cmd = match name {
-        "verify" => Command::Verify(key),
+        "resume" | "stop" | "verify" | "up" | "down" => return table_rows::dispatch(app, tx, name),
         "suspect" if app.get_suspect_count() > 0 => Command::VerifySuspect,
-        "resume" => Command::Queue(Input::Resume(key)),
-        "stop" => Command::Queue(Input::Stop(key)),
-        "up" => Command::Queue(Input::Move(key, Direction::Up)),
-        "down" => Command::Queue(Input::Move(key, Direction::Down)),
         "remove" => {
             if app.get_pending_action() || app.get_modal() != 6 {
+                return;
+            }
+            if app.get_batch_remove() {
+                if let Err(e) = service::batch::confirm(app, tx) {
+                    app.set_error_message(format!("{e:#}").into());
+                }
                 return;
             }
             app.set_pending_action(true);
@@ -325,6 +346,7 @@ fn bind(app: &App, tx: Sender) {
     creator::bind(app, tx.clone());
     importer::bind(app, tx.clone());
     file_rows::bind(app, tx.clone());
+    table_rows::bind(app, tx.clone());
     let send = tx.clone();
     app.on_set_limit(move |n| {
         let _ = send.send(Command::Limit(n));

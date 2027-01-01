@@ -57,6 +57,7 @@ struct Host {
     map: Option<ResumeMap>,
     // Count physical calls and successfully read bytes, including scratch.
     reads: Mutex<(usize, usize)>,
+    scans: Mutex<Vec<Option<u32>>>,
 }
 
 impl Host {
@@ -65,6 +66,7 @@ impl Host {
             files: Mutex::new([vec![b'x'; P + 2], vec![], vec![b'y'; P + 4]]),
             map,
             reads: Mutex::default(),
+            scans: Mutex::default(),
         }
     }
 
@@ -74,6 +76,10 @@ impl Host {
 }
 
 impl FileIo for Host {
+    fn scanned_piece(&self, restored_bytes: Option<u32>) {
+        self.scans.lock().unwrap().push(restored_bytes);
+    }
+
     fn resume_map(&self) -> Option<&ResumeMap> {
         self.map.as_ref()
     }
@@ -113,6 +119,7 @@ fn live_scan_skips_only_certified_reads_and_counts_only_selected_bytes() -> io::
     let mut reports = Vec::new();
     let stats = live.download(&[], |p| reports.push(p.clone()))?;
     assert_eq!(host.take_reads(), (1, 7));
+    assert_eq!(*host.scans.lock().unwrap(), [Some(P as u32 - 1), None]);
     assert_eq!(stats.network_bytes, 0);
     assert_eq!(stats.reused_bytes, (P + 4) as u64);
     assert_eq!(stats.selected_bytes, stats.reused_bytes);
@@ -290,6 +297,7 @@ fn revoked_scratch_rereads_only_the_crossing_piece() -> io::Result<()> {
     let stats = live.download(&[], |_| {})?;
     // Two physical scratch bytes and P - 3 selected bytes. Padding is virtual.
     assert_eq!(host.take_reads(), (2, P - 1));
+    assert_eq!(*host.scans.lock().unwrap(), [None, Some(7)]);
     assert_eq!(stats.network_bytes, 0);
     assert_eq!(stats.selected_bytes, stats.reused_bytes);
     assert!(

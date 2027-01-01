@@ -33,6 +33,15 @@ fn scan(client: Client, path: &Path) -> Result<Vec<Candidate>> {
     scan_with_torrents(client, path, None, &AtomicBool::new(false))
 }
 
+fn scan_with_torrents(
+    client: Client,
+    profile: &Path,
+    torrents: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Candidate>> {
+    Ok(scan_profile(client, profile, torrents, cancel)?.rows)
+}
+
 fn classic_resume(key: &str, path: Vec<u8>, priority: u8) -> Result<Vec<u8>> {
     let hash = TorrentFile::parse(SINGLE)?.hash;
     let entry = dict(&[
@@ -264,7 +273,7 @@ fn classic_can_replace_disconnected_metadata_and_data_drives() -> Result<()> {
         ] {
             fs::write(&resume, invalid)?;
             let rows = scan(client, root)?;
-            assert_eq!(rows[0].issue.as_deref(), Some(UNSAFE));
+            assert_eq!(rows[0].issue.as_deref(), Some(UNSAFE.message));
             assert!(rows[0].metadata.is_empty());
         }
     }
@@ -304,13 +313,13 @@ fn classic_priority_and_path_checks_and_cp1251() -> Result<()> {
         let bytes = classic_resume("x.torrent", path_bytes(&root.join(path)), priority)?;
         fs::write(root.join("resume.dat"), bytes)?;
         let rows = scan(Client::Utorrent, root)?;
-        assert_eq!(rows[0].issue.as_deref(), Some(issue));
+        assert_eq!(rows[0].issue.as_deref(), Some(issue.message));
         assert!(rows[0].metadata.is_empty());
     }
     let bytes = classic_resume("magnet:?xt=private-key", path_bytes(&root.join("x")), 4)?;
     fs::write(root.join("resume.dat"), bytes)?;
     let rows = scan(Client::Utorrent, root)?;
-    assert_eq!(rows[0].issue.as_deref(), Some(MAGNET));
+    assert_eq!(rows[0].issue.as_deref(), Some(MAGNET.message));
     assert!(!rows[0].name.contains("private-key"));
     Ok(())
 }
@@ -364,7 +373,7 @@ fn fastresume_honors_mapping_layout_and_selection() -> Result<()> {
         ("pieces", blob(&[0]), PARTIAL),
     ] {
         let row = backup(root, MULTI, &[(key, value)])?;
-        assert_eq!(row.issue.as_deref(), Some(issue));
+        assert_eq!(row.issue.as_deref(), Some(issue.message));
     }
     Ok(())
 }
@@ -382,12 +391,12 @@ fn fastresume_requires_id_resume_and_torrent_to_agree() -> Result<()> {
     fs::write(&metadata, MULTI)?;
     assert_eq!(
         scan(Client::Qbittorrent, &backup)?[0].issue.as_deref(),
-        Some(HASH)
+        Some(HASH.message)
     );
     fs::remove_file(metadata)?;
     assert_eq!(
         scan(Client::Qbittorrent, &backup)?[0].issue.as_deref(),
-        Some(MAGNET)
+        Some(MAGNET.message)
     );
     Ok(())
 }
@@ -447,7 +456,7 @@ fn current_trackers_replace_stale_tiers_and_preserve_raw_info() -> Result<()> {
     assert_eq!(row.issue, None);
     assert!(TorrentFile::parse(&row.metadata)?.trackers.is_empty());
     let row = backup(root, &stale, &[("trackers", b"l4:oopse".to_vec())])?;
-    assert_eq!(row.issue.as_deref(), Some(TRACKERS));
+    assert_eq!(row.issue.as_deref(), Some(TRACKERS.message));
     assert!(row.metadata.is_empty());
     Ok(())
 }
@@ -549,7 +558,7 @@ fn classic_public_hints_never_restore_removed_urls_or_change_identity() -> Resul
         row.validate(&[0; 20])?;
         Ok(())
     });
-    assert_eq!(row.issue.as_deref(), Some(HASH));
+    assert_eq!(row.issue.as_deref(), Some(HASH.message));
     assert!(row.metadata.is_empty());
     Ok(())
 }
@@ -593,7 +602,7 @@ fn classic_private_trackers_are_authoritative_and_never_merged() -> Result<()> {
                 assert_eq!(file.trackers[0].path(), "/new");
                 assert!(!String::from_utf8_lossy(&row.metadata).contains("/old"));
             } else {
-                assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS));
+                assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS.message));
                 assert!(row.metadata.is_empty());
             }
         }
@@ -680,7 +689,7 @@ fn qb_trackers_distinguish_absent_empty_and_sparse_tiers_in_both_stores() -> Res
         for trackers in [b"le".as_slice(), b"llelee"] {
             for row in qb_trackers(&metadata, Some(trackers))? {
                 if private {
-                    assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS));
+                    assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS.message));
                     assert!(row.metadata.is_empty());
                 } else {
                     assert_eq!(row.issue, None);
@@ -735,13 +744,13 @@ fn qb_skips_only_unsupported_public_urls_and_limits_unique_trackers() -> Result<
         assert_eq!(file.trackers[31].path(), "/31");
     }
     for row in qb_trackers(&old, Some(b"lli0eee"))? {
-        assert_eq!(row.issue.as_deref(), Some(TRACKERS));
+        assert_eq!(row.issue.as_deref(), Some(TRACKERS.message));
         assert!(row.metadata.is_empty());
     }
     old.truncate(old.len() - 2);
     old.extend_from_slice(b"7:privatei1eee");
     for row in qb_trackers(&old, Some(&mixed))? {
-        assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS));
+        assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS.message));
         assert!(row.metadata.is_empty());
     }
     Ok(())
@@ -799,5 +808,237 @@ fn symlink_in_profile_is_never_followed() -> Result<()> {
     assert!(scan(Client::Utorrent, root).is_err());
     assert!(!present(Client::Bittorrent, root));
     assert!(check_source(root, &root.join("resume.dat"), false).is_err());
+    Ok(())
+}
+
+#[test]
+fn classic_path_hint_does_not_blame_payload_or_expose_record() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = profile.path();
+    let path = root.join("SECRET-video.mkv");
+    let key = "SECRET-entry.torrent";
+    let hash = TorrentFile::parse(SINGLE)?.hash;
+    for (field, torrent, stage, code) in [
+        (None, SINGLE, "profile", "missing_info_hash"),
+        (Some(blob(b"bad")), SINGLE, "profile", "invalid_info_hash"),
+        (Some(blob(&hash)), b"broken", "metadata", "invalid_bencode"),
+        (Some(blob(&hash)), b"de", "metadata", "invalid_info"),
+        (
+            Some(blob(&hash)),
+            b"d4:infod7:privatei2eee",
+            "metadata",
+            "invalid_private",
+        ),
+        (
+            Some(blob(&hash)),
+            b"d4:infod12:meta versioni2eee",
+            "metadata",
+            "unsupported_format",
+        ),
+        (Some(blob(&hash)), MULTI, "metadata", "hash_mismatch"),
+    ] {
+        let mut fields = vec![
+            ("path", path_bytes(&path)),
+            ("trackers", blob(b"http://127.0.0.1/SECRET")),
+        ];
+        if let Some(value) = field {
+            fields.push(("info", value));
+        }
+        fs::write(root.join(key), torrent)?;
+        fs::write(root.join("resume.dat"), dict(&[(key, dict(&fields))]))?;
+        for client in [Client::Utorrent, Client::Bittorrent] {
+            let rows = scan(client, root)?;
+            let row = &rows[0];
+            assert_eq!(row.source, path);
+            assert!(row.metadata.is_empty());
+            assert_eq!((row.stage, row.code), (stage, code));
+            assert!(!row.name.contains("SECRET"));
+            assert!(!row.issue.as_deref().unwrap().contains("SECRET"));
+        }
+    }
+    assert!(!path.exists());
+    Ok(())
+}
+
+fn replace_preserving_mtime(path: &Path, bytes: &[u8]) -> Result<()> {
+    let original = path.metadata()?;
+    assert_eq!(original.len(), bytes.len() as u64);
+    fs::write(path, bytes)?;
+    fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(original.modified()?)?;
+    Ok(())
+}
+
+#[test]
+fn classic_revalidates_status_path_trackers_and_metadata_before_each_phase() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = profile.path();
+    let resume = root.join("resume.dat");
+    let torrent = root.join("x.torrent");
+    let cancel = AtomicBool::new(false);
+    let hash = TorrentFile::parse(SINGLE)?.hash;
+    let record = |name: &str, started: u8, tracker: &str| {
+        dict(&[(
+            "x.torrent",
+            dict(&[
+                ("info", blob(&hash)),
+                ("path", path_bytes(&root.join(name))),
+                ("started", vec![b'i', started, b'e']),
+                ("trackers", blob(tracker.as_bytes())),
+            ]),
+        )])
+    };
+    fs::write(&torrent, SINGLE)?;
+    let original = record("x", b'0', "http://127.0.0.1/a");
+    for changed in [
+        record("x", b'1', "http://127.0.0.1/a"),
+        record("y", b'0', "http://127.0.0.1/a"),
+        record("x", b'0', "http://127.0.0.1/b"),
+    ] {
+        fs::write(&resume, &original)?;
+        let scan = scan_profile(Client::Utorrent, root, None, &cancel)?;
+        assert_eq!(scan.source, "resume.dat");
+        assert_eq!(scan.rows[0].code, "ok");
+        let verify = scan.stamp.begin(&cancel)?;
+        assert_eq!(verify.check(0)?.held(), 1);
+        drop(verify);
+        replace_preserving_mtime(&resume, &changed)?;
+        let error = scan.stamp.begin(&cancel).err().unwrap();
+        assert_eq!(diagnostic(&error), ("profile", "profile_changed"));
+    }
+
+    fs::write(&resume, &original)?;
+    let scan = scan_profile(Client::Bittorrent, root, None, &cancel)?;
+    let session = scan.stamp.begin(&cancel)?;
+    assert!(session.check(1).is_err());
+    let mut stale = SINGLE.to_vec();
+    let name = stale.iter().position(|&b| b == b'x').unwrap();
+    stale[name] = b'y';
+    replace_preserving_mtime(&torrent, &stale)?;
+    let error = session.check(0).err().unwrap();
+    assert_eq!(diagnostic(&error), ("profile", "profile_changed"));
+    Ok(())
+}
+
+#[test]
+fn qbit_store_priority_and_pair_freshness_cover_both_phases() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = profile.path();
+    let cancel = AtomicBool::new(false);
+    let scan_store = |path| scan_profile(Client::Qbittorrent, path, None, &cancel);
+    backup(root, SINGLE, &[])?;
+    let files = scan_store(root)?;
+    assert_eq!(files.source, "BT_backup");
+    assert_eq!(files.stamp.begin(&cancel)?.check(0)?.held(), 2);
+    let hash = TorrentFile::parse(SINGLE)?.hash;
+    let id = data_encoding::HEXLOWER.encode(&hash);
+    let backup_dir = root.join("BT_backup");
+    let fast = backup_dir.join(format!("{id}.fastresume"));
+    fs::write(
+        &fast,
+        resume(root, &hash, &[("auto_managed", b"i1e".to_vec())]),
+    )?;
+    assert!(
+        files
+            .stamp
+            .begin(&cancel)
+            .and_then(|session| session.check(0).map(|_| ()))
+            .is_err()
+    );
+
+    let files = scan_store(root)?;
+    let commit = files.stamp.begin(&cancel)?;
+    let row = commit.check(0)?;
+    row.confirm()?;
+    database(root, 11)?;
+    assert_eq!(
+        diagnostic(&row.confirm().unwrap_err()),
+        ("profile", "profile_changed")
+    );
+    drop(row);
+    drop(commit);
+    assert!(files.stamp.begin(&cancel).is_err());
+    let db = scan_store(root)?;
+    assert_eq!(db.source, "torrents.db");
+    assert_eq!(db.rows.len(), 1);
+    assert_eq!(db.stamp.begin(&cancel)?.check(0)?.held(), 0);
+    assert_eq!(scan_store(&backup_dir)?.source, "BT_backup");
+    let commit = db.stamp.begin(&cancel)?;
+    let row = commit.check(0)?;
+    fs::write(root.join("torrents.db-wal"), b"open")?;
+    assert_eq!(
+        diagnostic(&row.confirm().unwrap_err()),
+        ("profile", "profile_changed")
+    );
+    drop(row);
+    drop(commit);
+    assert!(db.stamp.begin(&cancel).is_err());
+    let error = scan_store(root).err().unwrap();
+    assert_eq!(diagnostic(&error), ("profile", "database_open"));
+    assert_eq!(source_on_error(Client::Qbittorrent, &error), "torrents.db");
+    fs::remove_file(root.join("torrents.db-wal"))?;
+    fs::write(root.join("torrents.db"), b"broken")?;
+    let error = scan_store(root).err().unwrap();
+    assert_eq!(diagnostic(&error), ("profile", "database_read"));
+    assert_eq!(source_on_error(Client::Qbittorrent, &error), "torrents.db");
+    assert_eq!(scan_store(&backup_dir)?.source, "BT_backup");
+    Ok(())
+}
+
+#[test]
+fn source_checks_distinguish_missing_unsafe_and_conflicting_paths() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = profile.path();
+    for (path, code) in [
+        (root.join("missing"), "unavailable"),
+        (root.join("../file"), "unsafe_path"),
+        (root.to_owned(), "profile_overlap"),
+    ] {
+        let error = check_source(root, &path, true).unwrap_err();
+        assert_eq!(diagnostic(&error), ("path", code));
+    }
+    Ok(())
+}
+
+#[test]
+fn thousand_classic_rows_share_a_single_resume_file_per_phase() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let root = profile.path();
+    let cancel = AtomicBool::new(false);
+    let mut records = vec![b'd'];
+    for i in 0..1000 {
+        let name = format!("file-{i:04}");
+        let key = format!("{name}.torrent");
+        let torrent = dict(&[(
+            "info",
+            dict(&[
+                ("length", b"i1e".to_vec()),
+                ("name", blob(name.as_bytes())),
+                ("piece length", b"i16384e".to_vec()),
+                ("pieces", blob(b"12345678901234567890")),
+            ]),
+        )]);
+        let hash = TorrentFile::parse(&torrent)?.hash;
+        fs::write(root.join(&key), torrent)?;
+        records.extend(blob(key.as_bytes()));
+        records.extend(dict(&[
+            ("info", blob(&hash)),
+            ("path", path_bytes(&root.join(name))),
+        ]));
+    }
+    records.push(b'e');
+    fs::write(root.join("resume.dat"), &records)?;
+    let scan = scan_profile(Client::Utorrent, root, None, &cancel)?;
+    assert_eq!(scan.rows.len(), 1000);
+    for _ in 0..2 {
+        let phase = scan.stamp.begin(&cancel)?;
+        for (i, row) in scan.rows.iter().enumerate() {
+            assert_eq!(row.code, "ok");
+            assert_eq!(phase.check(i)?.held(), 1);
+        }
+    }
+    assert_eq!(fs::read(root.join("resume.dat"))?, records);
     Ok(())
 }

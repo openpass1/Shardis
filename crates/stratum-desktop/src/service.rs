@@ -25,6 +25,8 @@ use crate::{
     view::{self, View},
 };
 
+pub mod batch;
+
 pub type Sender = UnboundedSender<Command>;
 
 pub enum Exit {
@@ -59,8 +61,10 @@ pub enum Command {
     Sort(i32),
     Verify(String),
     Repair(String, Option<u32>),
+    Reconnect(String, PathBuf),
     Overwrite,
     Decline,
+    Batch(batch::Request),
     Remove(String, bool),
     Column(i32),
     Locks(PathBuf, i32),
@@ -84,6 +88,7 @@ impl Command {
             Self::Queue(Input::SetForced { enabled: false, .. }) => "unforce",
             Self::Queue(Input::Stop(_)) => "stop",
             Self::Confirm(..) | Self::Overwrite => "add",
+            Self::Batch(request) => return request.event(),
             Self::Remove(..) => "remove",
             Self::SeedOriginal(..) => "seed_original",
             Self::ImportOriginal(..) => "import_original",
@@ -91,6 +96,7 @@ impl Command {
             Self::Verify(_) => "verify",
             Self::VerifySuspect => "verify_suspect",
             Self::Repair(..) => "repair",
+            Self::Reconnect(..) => "reconnect",
             Self::SetFiles(..) => "selection",
             Self::Save(_) | Self::Limit(_) => "settings",
             Self::Quit => "quit",
@@ -106,6 +112,7 @@ struct Worker {
     pending: Option<Preview>,
     lookup: Option<(i32, PublicLookup)>,
     replacement: Option<Plan>,
+    batch: Option<batch::Group>,
     previews: JoinSet<(i32, Result<Preview>)>,
     checks: JoinSet<Result<Option<Update>>>,
     last_check: Instant,
@@ -382,7 +389,7 @@ impl Worker {
             Command::ImportOriginal(checked, start, fast, reply) => {
                 let key = checked.key().to_owned();
                 let result = self.engine.import_original(*checked, start, fast).await;
-                if result.is_ok() {
+                if result.as_ref().err().is_none_or(CheckedOriginal::saved) {
                     self.view.key = key;
                     self.view.filter = 0;
                 }
@@ -450,6 +457,7 @@ impl Worker {
                     path.is_some(),
                 )?;
             }
+            Command::Batch(request) => self.batch_command(request).await,
             Command::Remove(key, files) => {
                 self.engine.remove(key, files).await?;
                 close = true;
@@ -489,6 +497,11 @@ impl Worker {
             }
             Command::Repair(key, file) => {
                 self.engine.repair(key, file).await?;
+            }
+            Command::Reconnect(key, folder) => {
+                self.engine.reconnect(key.clone(), folder).await?;
+                self.view.key = key;
+                self.view.filter = 0;
             }
             Command::Column(index) => {
                 if index == -1 {
@@ -584,6 +597,7 @@ impl Worker {
                 }
             }
             Command::Cancel => {
+                self.batch = None;
                 self.cancel_preview();
                 self.replacement = None;
                 self.pending = None;
@@ -930,6 +944,7 @@ pub async fn start(
         pending: None,
         lookup: None,
         replacement: None,
+        batch: None,
         previews: JoinSet::new(),
         checks: JoinSet::new(),
         last_check: Instant::now(),
@@ -956,18 +971,6 @@ pub async fn start(
     } else {
         worker.engine.shutdown_after_error().await
     };
-    shardis::recheck::event(
-        "",
-        "shutdown",
-        if saved.is_ok() {
-            "queue_saved"
-        } else {
-            "save_failed"
-        },
-        None,
-        0,
-        None,
-    );
     worker.stop_recording(true);
     // Saving a diagnostic file must never delay stopping transfers or saving the queue.
     while let Some(log) = worker.closing_logs.join_next().await {
@@ -975,6 +978,12 @@ pub async fn start(
             error(&worker.ui, e);
         }
     }
-    saved?;
+    if matches!(result, Ok(Exit::Install(_))) {
+        saved.context(crate::i18n::text(
+            "Установка обновления отменена из-за ошибки завершения работы",
+        ))?;
+    } else {
+        saved?;
+    }
     result
 }
