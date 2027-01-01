@@ -496,8 +496,8 @@ fn a_tracker_winner_does_not_replace_the_original_direct_hints() -> io::Result<(
         uri(INFO),
         tracker.local_addr()?
     ))?;
+    let stop = AtomicBool::new(false);
     thread::scope(|scope| {
-        let stop = AtomicBool::new(false);
         let worker = scope.spawn(|| link.resolve_with_hints(6881, TIMEOUT, &stop, |_| {}));
         let _silent = accept(&silent)?;
         tracker_reply(tracker_request(&tracker, "started")?, &[winner])?;
