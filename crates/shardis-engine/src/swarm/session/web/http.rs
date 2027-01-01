@@ -170,7 +170,11 @@ impl Seed {
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {
                 let expected = format!("bytes {start}-{end}/{total}");
-                if !ranges.iter().map(|h| h.as_bytes()).eq([expected.as_bytes()]) {
+                if !ranges
+                    .iter()
+                    .map(|h| h.as_bytes())
+                    .eq([expected.as_bytes()])
+                {
                     return Err(invalid("unexpected web seed content range"));
                 }
             }

@@ -417,8 +417,15 @@ pub fn discover(
     stop: &AtomicBool,
     enabled: &AtomicBool,
 ) -> io::Result<Vec<SocketAddr>> {
-    let result =
-        discover_with_status(scope, torrent, bootstrap, announce_v4, timeout, stop, enabled)?;
+    let result = discover_with_status(
+        scope,
+        torrent,
+        bootstrap,
+        announce_v4,
+        timeout,
+        stop,
+        enabled,
+    )?;
     if announce_v4.is_some() && !result.announced {
         return Err(io::Error::other("no DHT announcement sent"));
     }
