@@ -1,4 +1,4 @@
-name: Check missing boundary bytes and torrent geometry with matched NTFS controls
+name: Trace rqbit writes at aligned file boundaries on NTFS and exFAT
 on:
   push:
     branches: [codex/shardis-101-platform-study]
@@ -50,11 +50,8 @@ jobs:
                   tokio::time::timeout(Duration::from_secs(40), exercise(kind))''')
           s = once(s, 'let cache = home.join("profile/torrents");','''
               let c = tempfile::tempdir_in(std::env::var_os("PROBE_CACHE_ROOT").unwrap())?;
-              let cache = c.path().join("profile/torrents");
-              let layout = std::env::var("PROBE_LAYOUT")?;
-              let aligned = !layout.ends_with("-restore");''')
-          s = once(s,'32768 + 55','32768 + if aligned {0} else {55}')
-          s = once(s,'65536 + 77','65536 + if layout.ends_with("-exact") {0} else {77}')
+              let cache = c.path().join("profile/torrents");''')
+          s = once(s,'32768 + 55','32768')
           begin,end = s.index('async fn exercise('),s.index('async fn expanding_shared_piece')
           body=s[begin:end]
           wait='wait_for_seed(&mut engine).await?;'
@@ -77,20 +74,6 @@ jobs:
               let total = fs::metadata(seed.join("a.bin"))?.len() + fs::metadata(seed.join("b.bin"))?.len();
               eprintln!("GEOMETRY bytes={total} expected={} hashes={} metadata_bytes={hash_bytes}", total.div_ceil(32768),hash_bytes/20);
               fs::write(&path, raw)?;''')
-          body=once(body,'drop(engine);','''
-              drop(engine);
-              // Control on synthetic test files. Supply exactly the omitted 55 bytes to the private cache after shutdown.
-              if layout.ends_with("-restore") {
-                  use std::io::{Seek,SeekFrom,Write};
-                  assert_eq!(one.len(),32823);
-                  assert!(scratch.starts_with(&cache));
-                  let mut part = fs::OpenOptions::new().write(true).open(&scratch)?;
-                  assert_eq!(part.metadata()?.len(),0);
-                  part.seek(SeekFrom::Start(32768))?;
-                  part.write_all(&one[32768..])?;
-                  part.sync_all()?;
-                  eprintln!("RESTORED {} synthetic bytes at offset 32768",one[32768..].len());
-              }''')
           file.write_text(s[:begin]+body+s[end:],encoding="utf-8",newline="\n")
           # One diagnostic print in the temporary copy. Keep the condition and control flow intact.
           helper=base.parent/'files/selection.rs'
@@ -98,6 +81,14 @@ jobs:
           cond='if offset >= current.size || (!sparse && offset > target.metadata()?.len()) {'
           s=once(s,cond,cond+'\n                eprintln!("SKIP_EDGE file={id} offset={offset} sparse={sparse} added={added}");')
           helper.write_text(s,encoding="utf-8",newline="\n")
+          handles=base.parent/'handles.rs'
+          s=handles.read_text(encoding="utf-8")
+          call="slot.write(|f| f.pwrite_all_vectored(offset, bufs))"
+          s=once(s,call,'''let n = bufs[0].len() + bufs[1].len();
+                      let r = slot.write(|f| f.pwrite_all_vectored(offset, bufs));
+                      eprintln!("TRACE file={id} offset={offset} size={} bytes={n} writer={} result={r:?}",slot.size,slot.writer.is_some());
+                      r''')
+          handles.write_text(s,encoding="utf-8",newline="\n")
       - name: Build the v1.0.1 client tests with all three production engines
         shell: pwsh
         run: |
@@ -177,17 +168,18 @@ jobs:
               $ntfs = (New-Item -ItemType Directory -Path "$root\profiles").FullName
               $cache = (New-Item -ItemType Directory -Path "$drive\profiles").FullName
               $ntfsData = (New-Item -ItemType Directory -Path "$root\fixture-data").FullName
-              foreach ($layout in @('ntfs-exact','ntfs-first','exfat-first','exfat-restore')) {
+              foreach ($layout in @('ntfs-first','mixed-first','exfat-first')) {
                   $env:PROBE_LAYOUT = $layout
-                  $env:PROBE_CACHE_ROOT = if ($layout -like 'ntfs-*') { $ntfs } else { $cache }
+                  $env:PROBE_CACHE_ROOT = if ($layout -eq 'exfat-first') { $cache } else { $ntfs }
                   $env:SHARDIS_TEST_TARGET = if ($layout -like 'ntfs-*') { $ntfsData } else { $dest }
-                  foreach ($backend in @('Shardis','Libtorrent','Rqbit')) {
+                  $engines = if ($layout -eq 'mixed-first') { @('Rqbit','Shardis','Libtorrent') } else { 'Rqbit' }
+                  foreach ($backend in $engines) {
                       $env:PROBE_ENGINE = $backend
                       Invoke-VolumeScenario 'edit_selection_across_engines' "$layout-$backend"
                   }
               }
               $results | ForEach-Object { Write-Host $_ }
-              if ($results.Count -ne 12) { throw 'Missing results' }
+              if ($results.Count -ne 5) { throw 'Missing results' }
               if (@($results | Where-Object { $_ -notmatch ' 0$' }).Count -gt 0) { throw 'See the per-backend comparison for failed cases' }
           } finally {
               $env:TEMP = $baseTemp
