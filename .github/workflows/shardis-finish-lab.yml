@@ -1,0 +1,80 @@
+name: Windows Shardis finish lab
+on:
+  push:
+    branches: [codex/shardis-finish-lab]
+    paths: ['.github/workflows/shardis-finish-lab.yml']
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - label: before
+            sha: 69b5534ece8dfb88bfbb2f0258b6baf439c5045d
+          - label: after
+            sha: b49ae59ad7ecb1b0ec57e2c5dc7e4bac945bdffc
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: ./.github/actions/libtorrent
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: finish-lab
+      - name: Build release lab client
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version --verbose
+          python -B docs/engine-2b/lab/compare.py --build-only "$env:RUNNER_TEMP/${{ matrix.label }}.exe"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: client-${{ matrix.label }}
+          path: ${{ runner.temp }}/${{ matrix.label }}.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  compare:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: b49ae59ad7ecb1b0ec57e2c5dc7e4bac945bdffc
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v6
+        with:
+          path: ${{ runner.temp }}/clients
+          pattern: client-*
+          merge-multiple: true
+      - name: Alternate order on one Windows runner and verify every file
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $out = "$env:RUNNER_TEMP/results"
+          $clients = "$env:RUNNER_TEMP/clients"
+          python -B docs/engine-2b/lab/compare.py --adapter Shardis --desktop-pair "$clients/before.exe" "$clients/after.exe" `
+            --output $out --mib 32 --repeats 20 --storage github-hosted-windows
+          Get-Content "$out/environment.json"
+          Get-Content "$out/raw.csv"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Shardis-finish-paired-Windows-x64
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+          retention-days: 30
