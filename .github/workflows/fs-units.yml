@@ -1,0 +1,104 @@
+name: Compare filesystem units with buffered writes
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/fs-units.yml]
+permissions: {}
+jobs:
+  temporary-files:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 8
+    steps:
+      - name: Write a synthetic file on a fresh runner and compare the resulting extents
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then py=python; else py=python3; fi
+          "$py" - <<'PY'
+          import ctypes, hashlib, os, platform, random, re, shutil, statistics, subprocess, sys, tempfile, time
+          from pathlib import Path
+          from collections import defaultdict
+          def output(*args):
+              return subprocess.run(args,capture_output=True,text=True,errors="replace").stdout.strip()
+          def extents(path):
+              if sys.platform == "win32":
+                  # Query only files created during this experiment. Keep physical offsets out of the report.
+                  out=output("fsutil","file","queryextents",str(path))
+                  return len(re.findall(r"(?im)^\s*VCN\s*:",out)) or None
+              if sys.platform.startswith("linux") and shutil.which("filefrag"):
+                  out=output("filefrag","-v",str(path))
+                  m=re.search(r"(\d+) extents? found",out)
+                  return int(m[1]) if m else None
+              return None
+          def units(path):
+              if sys.platform == "win32":
+                  sectors, size = ctypes.c_uint(), ctypes.c_uint()
+                  root = path.anchor
+                  assert ctypes.windll.kernel32.GetDiskFreeSpaceW(root,ctypes.byref(sectors),ctypes.byref(size),ctypes.byref(ctypes.c_uint()),ctypes.byref(ctypes.c_uint()))
+                  print("sector", size.value, "cluster", sectors.value*size.value)
+                  return sectors.value*size.value
+              v = os.statvfs(path)
+              print("f_frsize",v.f_frsize,"st_blksize",path.stat().st_blksize)
+              return v.f_frsize
+          print(platform.system(),platform.release(),platform.machine())
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+              root=Path(folder)
+              if sys.platform.startswith("linux"):
+                  print("Filesystem", output("stat", "-f", "-c", "%T", str(root)))
+              if sys.platform == "darwin":
+                  import plistlib
+                  dev=output("df","-P",str(root)).splitlines()[-1].split()[0]
+                  info = subprocess.run(["diskutil","info","-plist",dev],capture_output=True)
+                  print("Filesystem",plistlib.loads(info.stdout).get("FilesystemType","unknown") if info.returncode == 0 else "unknown")
+              if sys.platform == "win32":
+                  fs=ctypes.create_unicode_buffer(256)
+                  if ctypes.windll.kernel32.GetVolumeInformationW(root.anchor,None,0,None,None,None,fs,256):
+                      print("Filesystem",fs.value)
+              unit=units(root)
+              assert 512 <= unit <= 1024*1024
+              data=random.Random(310).randbytes(16*1024**2+12345)
+              expected=hashlib.sha256(data).digest()
+              payload=memoryview(data)
+              block=16*1024
+              group=block*16
+              methods=["one-unit","16-KiB","256-KiB","ordered-16-KiB"]
+              results=defaultdict(list)
+              for repeat in range(6):
+                  rng=random.Random(77+repeat)
+                  order=list(range(0,len(data),group))
+                  rng.shuffle(order)
+                  rng.shuffle(methods)
+                  for mode in methods:
+                      path=root/(mode+str(repeat)+".bin")
+                      chunk={"one-unit":unit,"16-KiB":block,"256-KiB":group,"ordered-16-KiB":block}[mode]
+                      sequence=sorted(order) if mode.startswith("ordered") else order
+                      path.touch(exist_ok=False)
+                      if sys.platform == "win32":
+                          subprocess.run(["fsutil","sparse","setflag",str(path)],check=True,stdout=subprocess.DEVNULL)
+                      calls=0
+                      with path.open("r+b",buffering=0) as f:
+                          start=time.perf_counter()
+                          for base in sequence:
+                              # All modes place the exact same bytes. Shuffled runs are identical except for the ordered control.
+                              f.seek(base)
+                              stop=min(len(data),base+group)
+                              for offset in range(base,stop,chunk):
+                                  buf=payload[offset:min(offset+chunk,stop)]
+                                  assert f.write(buf)==len(buf)
+                                  calls+=1
+                          os.fsync(f.fileno())
+                          dt=round(1000*(time.perf_counter()-start),3)
+                      assert path.stat().st_size==len(data)
+                      n=extents(path)
+                      assert hashlib.sha256(path.read_bytes()).digest()==expected
+                      print("sample",repeat,mode,calls,dt,n)
+                      results[mode].append((calls,dt,n))
+              for mode in sorted(results):
+                  samples=results[mode]
+                  counts=[item[2] for item in samples if item[2] is not None]
+                  print("RESULT",mode,"calls",samples[0][0],"median_ms",round(statistics.median(item[1] for item in samples),2),"extents",counts or "unavailable")
+              print("Verified",len(data),"bytes each in 24 files. Timed OS-buffered writes plus fsync. No NAND or endurance measurements.")
+          PY
