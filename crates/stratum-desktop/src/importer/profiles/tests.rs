@@ -264,20 +264,29 @@ fn classic_can_replace_disconnected_metadata_and_data_drives() -> Result<()> {
         assert_eq!(manual[0].source, data);
 
         let remote = Path::new(r"\\server\share\x");
-        for (invalid, expected) in [
-            (record(&key, &old, Path::new("x"), true), DRIVE_UNAVAILABLE),
-            (record(&key, &data, &old, true), DRIVE_UNAVAILABLE),
-            (record(&key, &data, remote, true), UNSAFE),
-            (record(&key, remote, &data, true), UNSAFE),
+        for (invalid, expected, code) in [
+            (
+                record(&key, &old, Path::new("x"), true),
+                DRIVE_UNAVAILABLE,
+                "drive_unavailable",
+            ),
+            (
+                record(&key, &data, &old, true),
+                DRIVE_UNAVAILABLE,
+                "drive_unavailable",
+            ),
+            (record(&key, &data, remote, true), UNSAFE, "unsafe_path"),
+            (record(&key, remote, &data, true), UNSAFE, "unsafe_path"),
             (
                 record(r"\\server\share\x.torrent", &old, &data, true),
                 UNSAFE,
+                "unsafe_path",
             ),
         ] {
             fs::write(&resume, invalid)?;
             let rows = scan(client, root)?;
             assert_eq!(rows[0].issue.as_deref(), Some(expected.message));
-            assert_eq!((rows[0].stage, rows[0].code), ("path", expected.code));
+            assert_eq!((rows[0].stage, rows[0].code), ("path", code));
             assert!(rows[0].metadata.is_empty());
         }
     }
