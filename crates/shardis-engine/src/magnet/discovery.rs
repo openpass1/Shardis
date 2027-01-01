@@ -60,12 +60,32 @@ pub fn can_retry_public(error: &io::Error) -> bool {
 #[derive(Default)]
 struct Candidates {
     seen: HashSet<SocketAddr>,
+    direct: Vec<SocketAddr>,
     // Each tracker contributes at most 32 entries. New replies get a turn
     // before more addresses from a single early response are considered.
     groups: Vec<(Vec<SocketAddr>, usize)>,
 }
 
 impl Candidates {
+    fn add_direct(&mut self, addresses: Vec<SocketAddr>) {
+        // Preserve provenance even if a tracker reported this endpoint first.
+        // Each of the 32 x.pe hosts resolves to at most 16 scoped addresses.
+        for &peer in &addresses {
+            if !self.direct.contains(&peer) {
+                self.direct.push(peer);
+            }
+        }
+        self.add(addresses);
+    }
+
+    fn into_hints(mut self, winner: SocketAddr) -> Vec<SocketAddr> {
+        if let Some(index) = self.direct.iter().position(|&peer| peer == winner) {
+            self.direct.swap(0, index);
+        }
+        self.direct.truncate(MAX_PEERS);
+        self.direct
+    }
+
     fn add(&mut self, addresses: Vec<SocketAddr>) {
         let fresh: Vec<_> = addresses
             .into_iter()
@@ -268,7 +288,7 @@ impl<'a> Search<'a> {
                 sources.names.push_back((host.clone(), *port));
             }
         }
-        peers.add(direct);
+        peers.add_direct(direct);
         // At most one result per tracker. A worker can always finish even
         // while shutdown waits for blocking tasks and no receiver is polled.
         let (tx, updates) = mpsc::channel(MAX_TRACKERS);
@@ -310,7 +330,7 @@ impl<'a> Search<'a> {
         mut self,
         guard: cancel::Guard<'_>,
         mut report: impl FnMut(DiscoveryProgress) + Send,
-    ) -> io::Result<Resolved> {
+    ) -> io::Result<(Resolved, Vec<SocketAddr>)> {
         let mut stats = DiscoveryProgress {
             trackers_total: self.sources.trackers.len(),
             dht: self.request.is_none(),
@@ -330,7 +350,9 @@ impl<'a> Search<'a> {
         }
         report(stats);
         guard.check()?;
-        result
+        let resolved = result?;
+        let hints = self.peers.into_hints(resolved.peers[0]);
+        Ok((resolved, hints))
     }
 
     fn exhausted(&self, timeout: bool, cause: ErrorKind) -> io::Error {
@@ -420,6 +442,14 @@ impl<'a> Search<'a> {
                             // This hash already matched. Invalid or private metadata
                             // is terminal and must never offer a public retry.
                             guard.check()?;
+                            // A ready DNS reply may have lost this select! turn.
+                            // Drain only finished lookups, without waiting or resolving again.
+                            while let Some(done) = self.sources.dns.try_join_next() {
+                                if let Ok(Ok(addresses)) = done {
+                                    self.peers.add_direct(addresses);
+                                }
+                            }
+                            stats.peers_found = self.peers.seen.len();
                             *stats = downloads.snapshot(*stats);
                             let peers = self.peers.handoff(self.magnet.scope, peer);
                             return self.magnet.verified(peers, fetched, guard);
@@ -430,7 +460,7 @@ impl<'a> Search<'a> {
                 }
                 Some(done) = self.sources.dns.join_next(), if !self.sources.dns.is_empty() => {
                     if let Ok(addresses) = done.map_err(io::Error::other)? {
-                        self.peers.add(addresses);
+                        self.peers.add_direct(addresses);
                     }
                 }
                 Some(done) = self.sources.announces.join_next(), if !self.sources.announces.is_empty() => {
@@ -465,4 +495,25 @@ fn handoff_preserves_the_working_port_of_a_public_peer() {
     peers.add(vec![a, b, c]);
     assert_eq!(peers.handoff(Scope::Public, b), [b, c]);
     assert_eq!(peers.handoff(Scope::Loopback, a), [a, b, c]);
+}
+
+#[test]
+fn direct_dns_answers_keep_provenance_after_tracker_deduplication() {
+    let tracker_only = SocketAddr::from(([1, 1, 1, 1], 5000));
+    let shared = SocketAddr::from(([8, 8, 8, 8], 6000));
+    let mut peers = Candidates::default();
+    peers.add(vec![tracker_only, shared]);
+    peers.add_direct(vec![shared, shared]);
+    assert_eq!(peers.into_hints(tracker_only), [shared]);
+
+    let mut peers = Candidates::default();
+    let addresses: Vec<_> = (1..=48)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .collect();
+    for answer in addresses.chunks(16) {
+        peers.add_direct(answer.to_vec());
+    }
+    let hints = peers.into_hints(addresses[47]);
+    assert_eq!(hints.len(), MAX_PEERS);
+    assert_eq!(hints[0], addresses[47]);
 }
