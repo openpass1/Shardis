@@ -293,6 +293,9 @@ fn discover_with(
                         Discovery::Dht,
                         peers.as_ref().ok().map(|result| result.peers.as_slice()),
                     );
+                    if publish {
+                        state.dht_announce_failed(!peers.as_ref().is_ok_and(|r| r.announced));
+                    }
                 }
                 // A successful lookup on a new seed can return zero peers.
                 let interval = match peers {

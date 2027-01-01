@@ -46,6 +46,13 @@ pub struct Sources {
     /// Connections in the current group, including closed positions.
     pub group_slots: u32,
     pub incoming: u32,
+    pub incoming_handshakes: u64,
+    pub seed_ready: bool,
+    /// Upload slot leases, including brief interest between samples.
+    pub upload_grants: u64,
+    pub upload_busy: u64,
+    pub upload_slots_used: u32,
+    pub session_uploads_full: bool,
     pub seed_uploaded_bytes: u64,
     pub seed_dials: u64,
     pub seed_outgoing: u32,
@@ -73,6 +80,9 @@ pub struct Sources {
     pub pex: u32,
     pub tracker_failed: bool,
     pub dht_failed: bool,
+    /// Sent datagrams are not acknowledgements by the DHT.
+    pub dht_announce_attempts: u32,
+    pub dht_announce_failed: bool,
 }
 
 #[derive(Clone)]

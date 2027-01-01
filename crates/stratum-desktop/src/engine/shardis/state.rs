@@ -201,6 +201,7 @@ impl Limits {
 }
 
 struct Latest {
+    incoming_handshakes: u64,
     seed_uploaded_bytes: u64,
     stats: Snapshot,
     have: Vec<bool>,
@@ -339,6 +340,8 @@ pub(super) struct State {
     requests: Mutex<Requests>,
     pub uploaded: AtomicU64,
     seed_dials: AtomicU64,
+    upload_grants: AtomicU64,
+    upload_busy: AtomicU64,
     pub left: AtomicU64,
     activity: Mutex<Activity>,
     scope: Scope,
@@ -403,6 +406,8 @@ impl State {
             requests: Mutex::default(),
             uploaded: 0.into(),
             seed_dials: 0.into(),
+            upload_grants: 0.into(),
+            upload_busy: 0.into(),
             left: length.into(),
             activity: Mutex::default(),
             scope,
@@ -414,6 +419,7 @@ impl State {
             upload_service: Arc::default(),
             read_service: Arc::default(),
             latest: Mutex::new(Latest {
+                incoming_handshakes: 0,
                 seed_uploaded_bytes: 0,
                 stats: Snapshot {
                     phase: Phase::Checking,
@@ -525,13 +531,20 @@ impl State {
         let pool = self.pool.lock().unwrap();
         stats.discovered = pool.addresses.len() as u32;
         let requests = *self.requests.lock().unwrap();
+        let seed_ready = self.seed_ready.load(Ordering::Acquire);
         stats.sources = Some(Sources {
             private: self.private,
             group_slots: last.outgoing.len() as u32,
             incoming: last.uploads.len() as u32,
+            incoming_handshakes: last.incoming_handshakes,
+            seed_ready,
+            upload_grants: self.upload_grants.load(Ordering::Relaxed),
+            upload_busy: self.upload_busy.load(Ordering::Relaxed),
+            upload_slots_used: self.workers.used(),
+            session_uploads_full: self.limits.workers.is_full(),
             seed_uploaded_bytes: last.seed_uploaded_bytes,
             seed_dials: self.seed_dials.load(Ordering::Relaxed),
-            seed_outgoing: if self.seed_ready.load(Ordering::Acquire) {
+            seed_outgoing: if seed_ready {
                 last.outgoing.iter().filter(|p| p.connected).count() as u32
             } else {
                 0
@@ -680,6 +693,13 @@ impl State {
             pool.remember(self.scope, peers, true);
         }
     }
+    pub(super) fn dht_announce_failed(&self, failed: bool) {
+        let mut pool = self.pool.lock().unwrap();
+        let sources = &mut pool.sources;
+        sources.dht_announce_attempts = sources.dht_announce_attempts.saturating_add(1);
+        sources.dht_announce_failed = failed;
+    }
+
     pub fn wait_candidates(&self, incoming: impl Fn() -> bool) {
         while !self.stopped() && !incoming() {
             let mut pool = self.pool.lock().unwrap();
@@ -696,7 +716,9 @@ impl State {
         }
     }
     pub fn connect(&self, addr: SocketAddr) {
-        self.latest.lock().unwrap().uploads.insert(addr, 0);
+        let mut last = self.latest.lock().unwrap();
+        last.incoming_handshakes = last.incoming_handshakes.saturating_add(1);
+        last.uploads.insert(addr, 0);
     }
     pub fn disconnect(&self, addr: SocketAddr) {
         self.latest.lock().unwrap().uploads.remove(&addr);
@@ -821,10 +843,16 @@ impl Monitor for State {
         if self.stopped() {
             return None;
         }
-        Some(Box::new((
-            self.workers.acquire()?,
-            self.limits.workers.acquire()?,
-        )))
+        let slots = self
+            .workers
+            .acquire()
+            .and_then(|local| self.limits.workers.acquire().map(|global| (local, global)));
+        let Some(slots) = slots else {
+            self.upload_busy.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        self.upload_grants.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(slots))
     }
 
     fn uploads_full(&self) -> bool {
@@ -1256,6 +1284,14 @@ fn source_reports_preserve_the_last_success_and_deduplicate_the_pool() {
             ..Default::default()
         }
     );
+    state.discovery(Discovery::Dht, Some(&[first]));
+    state.dht_announce_failed(true);
+    assert!(!sources().dht_failed);
+    assert!(sources().dht_announce_failed);
+    assert_eq!(sources().dht, Some(1));
+    state.dht_announce_failed(false);
+    assert_eq!(sources().dht_announce_attempts, 2);
+    assert!(!sources().dht_announce_failed);
     state.pex_added(2);
     state.pex_added(3);
     assert_eq!(sources().pex, 5);
@@ -1363,6 +1399,7 @@ fn peer_rows_stay_consistent_with_the_tick_that_counted_them() {
     let next = state.snapshot().unwrap();
     assert_eq!((next.seeds, next.peers), (0, 0));
     assert!(next.peer_rows.unwrap().is_empty());
+    assert_eq!(next.sources.unwrap().incoming_handshakes, 1);
 }
 
 #[test]
