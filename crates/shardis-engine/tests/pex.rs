@@ -87,6 +87,7 @@ fn serve(
     let mut hello = [0; 68];
     socket.read_exact(&mut hello)?;
     assert_eq!(hello[25], 0x10);
+    hello[27] = 0; // BEP 10 only
     assert_eq!(hello[28..48], HASH);
     assert_eq!(hello[48..], PEER_ID);
     hello[48..].fill(42 + index);

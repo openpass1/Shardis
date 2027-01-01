@@ -118,9 +118,9 @@ impl Peer {
     }
 
     fn focus_on(&mut self, index: u32) {
-        let continuing = self.focus.is_some_and(|last| {
-            last == index || last.checked_add(1) == Some(index)
-        });
+        let continuing = self
+            .focus
+            .is_some_and(|last| last == index || last.checked_add(1) == Some(index));
         if !continuing || self.adjacent == 0 {
             self.adjacent = self.pipeline.run_blocks();
         }
@@ -628,10 +628,11 @@ impl Picker {
     fn has_sendable_work(&mut self) -> bool {
         self.refresh();
         !self.ready.is_empty()
-            && self
-                .peers
-                .values_mut()
-                .any(|p| p.flights.len() < p.window() && p.next_rank(&self.ready, &self.priorities, &self.availability).is_some())
+            && self.peers.values_mut().any(|p| {
+                p.flights.len() < p.window()
+                    && p.next_rank(&self.ready, &self.priorities, &self.availability)
+                        .is_some()
+            })
     }
 
     // Even with fresh work, a proven fast peer may finish a stalled

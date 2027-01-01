@@ -186,6 +186,7 @@ async fn open(peer: &mut (impl AsyncRead + AsyncWrite + Unpin), mask: u8) -> io:
     let mut hello = [0; 68];
     peer.read_exact(&mut hello).await?;
     assert_eq!(hello[25], 0x10);
+    hello[27] = 0; // BEP 10 only
     hello[48..].fill(42);
     peer.write_all(&hello).await?;
     assert_eq!(frame(peer).await?, [5, 0x80]);

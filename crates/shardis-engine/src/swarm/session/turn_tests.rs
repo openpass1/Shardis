@@ -1050,11 +1050,9 @@ async fn five_full_windows_share_each_new_grant_after_a_rate_cut() {
 }
 #[tokio::test]
 async fn saturated_peer_leaves_exactly_one_probe_inside_the_hard_limit() {
-    use crate::picker::{MAX_REQUESTS, WINDOW};
+    use crate::picker::MAX_REQUESTS;
 
-    // Double the first peer's measured window each round, leaving
-    // exactly one fewer than a full window of missing blocks.
-    let mut have = vec![false; 2 * MAX_REQUESTS - WINDOW - 1];
+    let mut have = vec![false; 16_384];
     let mut stats = SwarmStats::default();
     let mut pair = Pair::with_blocks(&mut have, &mut stats, 1);
     pair.choke(1);
@@ -1080,6 +1078,14 @@ async fn saturated_peer_leaves_exactly_one_probe_inside_the_hard_limit() {
             answer(&mut pair, block, now);
         }
     };
+    // Both peers now offer exactly the remaining window of work.
+    let mut offered = vec![false; 16_384];
+    for block in &pending {
+        offered[block.index as usize] = true;
+    }
+    for id in 0..2 {
+        pair.session.picker.update(id, &offered);
+    }
     pair.session.picker.unchoke(1);
     pair.session.peers[1].unchoked = true;
     pair.session.assign(now + 749, 25_000, &mut pair.turn);

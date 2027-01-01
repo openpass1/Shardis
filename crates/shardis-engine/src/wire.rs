@@ -554,12 +554,15 @@ impl WireTorrent<'_> {
                     }
                 }
                 Event::Request(b)
-                    if peer.is_v2()
-                        && (!interested || !unchoked || !advertised.available(b.index)) =>
+                    if peer.geometry.requires_replies()
+                        && (((!interested || !unchoked) && !peer.geometry.allowed_fast(b.index))
+                            || !advertised.available(b.index)) =>
                 {
                     peer.write_all(&codec::reject(b))?;
                 }
-                Event::Request(b) if interested && unchoked => {
+                Event::Request(b)
+                    if (interested && unchoked) || peer.geometry.allowed_fast(b.index) =>
+                {
                     if !advertised.available(b.index) {
                         return Err(invalid("request for an unavailable piece"));
                     }

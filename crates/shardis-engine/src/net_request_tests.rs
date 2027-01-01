@@ -354,7 +354,7 @@ fn start(addr: SocketAddr, transport: PeerTransport) -> Client {
 async fn exercise(mut peer: impl AsyncRead + AsyncWrite + Unpin, mut c: Client) -> io::Result<()> {
     let mut hello = [0; 68];
     peer.read_exact(&mut hello).await?;
-    hello[25] = 0;
+    hello[20..28].fill(0);
     hello[48..].fill(7);
     peer.write_all(&hello).await?;
     let mut interested = [0; 5];

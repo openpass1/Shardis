@@ -863,7 +863,10 @@ impl<'a> Session<'a> {
         // Reserve one of the 2,048 requests even before a second source
         // joins. An entirely stalled saturated connection cannot otherwise
         // free a slot for its first recovery probe before the deadline.
-        let mut ceiling = self.picker.request_budget().min(crate::picker::MAX_REQUESTS - 1);
+        let mut ceiling = self
+            .picker
+            .request_budget()
+            .min(crate::picker::MAX_REQUESTS - 1);
         // Responses in transit do not own receive buffers. Keep at least a
         // quarter of the shared pool free for bursts before growing past
         // the base window. When congested, drain existing requests without
@@ -1027,6 +1030,18 @@ impl<'a> Session<'a> {
     fn receive(&mut self, id: usize, event: Event, disk: &mut Queue, now: u64) -> io::Result<()> {
         match event {
             Event::Connected(_) | Event::Peers(_) => return Ok(()),
+            Event::Fast => {
+                self.picker.require_replies(id);
+                return Ok(());
+            }
+            Event::AllowedFast(i) => {
+                self.picker.allow_fast(id, i);
+                return Ok(());
+            }
+            Event::Suggest(i) => {
+                self.picker.suggest(id, i);
+                return Ok(());
+            }
             Event::Reject(block) => {
                 self.rejected(id, block, now);
                 return Ok(());

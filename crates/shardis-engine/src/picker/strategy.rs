@@ -71,9 +71,7 @@ fn authorized_files_then_edges_then_rarity_then_suggestions() {
     p.unchoke(0);
     p.announce(1, 2);
     p.suggest(0, 2);
-    let order: Vec<_> = (0..5)
-        .map(|_| p.next(0, 0, 5000).unwrap().index)
-        .collect();
+    let order: Vec<_> = (0..5).map(|_| p.next(0, 0, 5000).unwrap().index).collect();
     assert_eq!(order, [3, 2, 1, 4, 0]);
 }
 

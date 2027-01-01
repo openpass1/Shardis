@@ -1,6 +1,10 @@
 //! Base BEP 3 framing. Extension negotiation is opt-in. Both the idle timeout
 //! and the total transfer deadline apply even to partially received frames.
 
+#[path = "wire_fast.rs"]
+mod fast;
+pub(super) use fast::{FAST, Hints};
+
 use std::{
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -36,6 +40,8 @@ pub(super) enum Event<'a> {
     Interested,
     NotInterested,
     Have(u32),
+    AllowedFast(u32),
+    Suggest(u32),
     Bitfield(Vec<bool>),
     Request(Block),
     Cancel(Block),
@@ -187,6 +193,8 @@ impl Authorization {
 pub(super) struct Connection {
     socket: Socket,
     pub(super) geometry: Geometry,
+    pub(super) hints: Hints,
+    remote: std::net::IpAddr,
     authorization: Authorization,
     deadline: Instant,
     frame_idle: Duration,
@@ -383,6 +391,8 @@ impl Protocol {
 // the list of hashes, which stays with the piece verifier.
 #[derive(Clone)]
 pub(super) struct Geometry {
+    pub(super) fast: bool,
+    pub(super) granted: Vec<u32>,
     info_hash: [u8; 20],
     hybrid_v2: Option<[u8; 20]>,
     count: usize,
@@ -396,6 +406,8 @@ pub(super) struct Geometry {
 impl From<&V1<'_>> for Geometry {
     fn from(meta: &V1<'_>) -> Self {
         Self {
+            fast: false,
+            granted: Vec::new(),
             info_hash: meta.info_hash,
             hybrid_v2: match meta.hashes {
                 super::Hashes::V2 { full, pieces } if pieces.v1_hash().is_some() => {
@@ -462,6 +474,7 @@ impl Geometry {
         if &remote[..20] != HEADER || remote[48..] == hello[48..] {
             return Err(invalid("unexpected BitTorrent handshake"));
         }
+        self.fast = hello[27] & remote[27] & FAST != 0;
         let id = &remote[28..48];
         if let Some(prefix) = self.hybrid_v2
             && (id == prefix || (id == self.info_hash && !outgoing && remote[27] & V2_UPGRADE != 0))
@@ -637,6 +650,8 @@ impl Connection {
         let mut peer = Self {
             socket,
             geometry: Geometry::from(meta),
+            hints: Hints::default(),
+            remote: address.ip(),
             authorization: Authorization(meta.private_scope.map(|_| (network.clone(), address))),
             deadline: Instant::now()
                 .checked_add(limit)
@@ -664,6 +679,11 @@ impl Connection {
             peer.before(Instant::now() + IDLE, |p| p.read_exact(&mut remote))?;
             remote
         };
+        // Only offer Fast on the full swarm and upload paths. The simple
+        // blocking downloader and private torrents keep their legacy flags.
+        if !outgoing && meta.private_scope.is_none() {
+            hello[27] |= remote[27] & FAST;
+        }
         peer.geometry.negotiate(&hello, &remote, outgoing)?;
         if !outgoing {
             // Accepted sockets can join the download scheduler, but never
@@ -702,6 +722,15 @@ impl Connection {
     }
 
     pub(super) fn advertise(&mut self, have: &[bool], duplex: bool) -> io::Result<()> {
+        self.advertise_limited(have, duplex, false)
+    }
+
+    pub(super) fn advertise_limited(
+        &mut self,
+        have: &[bool],
+        duplex: bool,
+        super_seed: bool,
+    ) -> io::Result<()> {
         if have.len() != self.have.len() {
             return Err(invalid("wrong number of pieces in local bitfield"));
         }
@@ -711,7 +740,12 @@ impl Connection {
                 bitfield[index / 8] |= 0x80 >> (index % 8);
             }
         }
-        self.write_all(&frame(5, &[], &bitfield))?;
+        let initial = self.geometry.initial_map(
+            Some(frame(5, &[], &bitfield)),
+            self.remote,
+            super_seed,
+        );
+        self.write_all(&initial)?;
         if self.extensions.is_some() {
             let hello = match &self.metadata {
                 Some(responder) => responder.handshake(duplex),
@@ -794,6 +828,9 @@ impl Connection {
             return Ok(Event::Control);
         }
         let event = self.geometry.decode(&mut self.first, frame)?;
+        if !self.hints.accept(&event)? {
+            return Ok(Event::Control);
+        }
         match &event {
             Event::Choke => self.choked = true,
             Event::Unchoke => self.choked = false,
@@ -1011,6 +1048,22 @@ impl Geometry {
         Ok(block)
     }
 
+    // REJECT and PIECE both refer to the full on-wire request. Normalize
+    // the same validated hybrid range before matching a receipt.
+    fn reply_range(&self, body: &[u8], len: u32) -> io::Result<Block> {
+        let legacy = matches!(self.protocol(), Protocol::HybridV1 { .. });
+        let mut b = self.range(body, len, legacy)?;
+        if legacy {
+            let length = self.lengths.as_ref().unwrap()[b.index as usize];
+            let real = length.saturating_sub(b.begin).min(b.len);
+            if !b.begin.is_multiple_of(BLOCK_SIZE) || self.protocol().on_wire(b) != b || real == 0 {
+                return Err(invalid("invalid hybrid v1 block"));
+            }
+            b.len = real;
+        }
+        Ok(b)
+    }
+
     // Both blocking and Tokio connections decode only complete frames. A
     // keepalive doesn't consume the optional initial BITFIELD position.
     pub(super) fn decode<'a>(&self, first: &mut bool, frame: &'a [u8]) -> io::Result<Event<'a>> {
@@ -1018,7 +1071,22 @@ impl Geometry {
             return Ok(Event::Control);
         }
         let first = std::mem::take(first);
+        if self.fast && first && !matches!(frame[0], 5 | 14 | 15) {
+            return Err(invalid("missing initial Fast Extension availability"));
+        }
         match frame {
+            [id @ (14 | 15)] if self.fast && first => {
+                Ok(Event::Bitfield(vec![*id == 14; self.count]))
+            }
+            [id @ (13 | 17), index @ ..] if self.fast && index.len() == 4 => {
+                let piece = number(index);
+                self.validate_piece(piece)?;
+                if *id == 13 {
+                    Ok(Event::Suggest(piece))
+                } else {
+                    Ok(Event::AllowedFast(piece))
+                }
+            }
             [0] => Ok(Event::Choke),
             [1] => Ok(Event::Unchoke),
             [2] => Ok(Event::Interested),
@@ -1050,30 +1118,18 @@ impl Geometry {
             }
             [7, body @ ..] if body.len() > 8 => {
                 let bytes = &body[8..];
-                let legacy = matches!(self.protocol(), Protocol::HybridV1 { .. });
-                let mut b = self.range(body, bytes.len() as u32, legacy)?;
-                if legacy {
-                    let length = self.lengths.as_ref().unwrap()[b.index as usize];
-                    let real = length.saturating_sub(b.begin).min(b.len);
-                    if !b.begin.is_multiple_of(BLOCK_SIZE)
-                        || self.protocol().on_wire(b) != b
-                        || real == 0
-                        || bytes[real as usize..].iter().any(|&byte| byte != 0)
-                    {
-                        return Err(invalid("invalid hybrid v1 block or padding"));
-                    }
-                    b.len = real;
+                let b = self.reply_range(body, bytes.len() as u32)?;
+                if bytes[b.len as usize..].iter().any(|&byte| byte != 0) {
+                    return Err(invalid("invalid hybrid v1 padding"));
                 }
                 Ok(Event::Block(b, &bytes[..b.len as usize]))
             }
             [21, body @ ..] if self.is_v2() && body.len() == 48 => {
                 Ok(Event::HashRequest(body.try_into().unwrap()))
             }
-            [16, body @ ..] if self.is_v2() && body.len() == 12 => Ok(Event::Reject(self.range(
-                body,
-                number(&body[8..]),
-                false,
-            )?)),
+            [16, body @ ..] if self.requires_replies() && body.len() == 12 => {
+                Ok(Event::Reject(self.reply_range(body, number(&body[8..]))?))
+            }
             _ => Err(invalid("unsupported or malformed message")),
         }
     }

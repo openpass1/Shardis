@@ -30,7 +30,7 @@ impl UploadIdle {
 
     async fn after_choke(&self, ready: &mpsc::Sender<Packet>, requests: &Inbox) -> io::Result<()> {
         // Capacity is one. Once the writer takes CHOKE, every preceding
-        // PIECE or REJECT has finished writing, including v2 cancellations.
+        // PIECE or REJECT has finished writing, including strict cancellations.
         let slot = ready.reserve().await;
         let _slot = slot.map_err(|_| io::ErrorKind::BrokenPipe)?;
         if requests.waiting.lock().unwrap().queue.is_empty() {
@@ -128,7 +128,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn cancel(&mut self, b: Block, v2: bool) {
+    fn cancel(&mut self, b: Block, strict: bool) {
         if let Some((active, flag)) = &self.active
             && *active == b
             && let Some(flag) = flag.upgrade()
@@ -141,8 +141,8 @@ impl Waiting {
             .iter()
             .position(|q| matches!(q, Queued::Piece(p) if *p == b))
         {
-            if v2 {
-                // BEP 52 still requires exactly one terminal response.
+            if strict {
+                // BEP 6 and BEP 52 require one terminal response.
                 self.queue[i] = Queued::Cancelled(b);
             } else {
                 // BEP 3 allows the sender to reuse the slot immediately.
@@ -151,7 +151,7 @@ impl Waiting {
         }
     }
 
-    fn disinterest(&mut self, v2: bool) {
+    fn disinterest(&mut self, strict: bool) {
         if let Some((_, flag)) = &self.active
             && let Some(flag) = flag.upgrade()
         {
@@ -159,7 +159,7 @@ impl Waiting {
         }
         self.queue.retain_mut(|queued| {
             if let Queued::Piece(b) = *queued {
-                if !v2 {
+                if !strict {
                     return false;
                 }
                 *queued = Queued::Cancelled(b);
@@ -168,7 +168,7 @@ impl Waiting {
         });
     }
 
-    fn pop(&mut self, v2: bool) -> Option<Input> {
+    fn pop(&mut self, strict: bool) -> Option<Input> {
         self.active = None;
         Some(match self.queue.pop_front()? {
             Queued::Interest(mut yes) => {
@@ -176,7 +176,7 @@ impl Waiting {
                 // If v1 interest returned before the paced operation ended,
                 // avoid briefly choking a peer with a new window in flight.
                 // Each frame still consumed a control slot on admission.
-                while !v2 && let Some(&Queued::Interest(current)) = self.queue.front() {
+                while !strict && let Some(&Queued::Interest(current)) = self.queue.front() {
                     yes = current;
                     self.queue.pop_front();
                     self.controls -= 1;
@@ -200,15 +200,24 @@ impl Waiting {
 // Single producer and single consumer on the same socket task. No lock
 // spans an await, a socket write, a policy callback or a disk operation.
 pub(super) struct Inbox {
-    v2: bool,
+    strict: bool,
+    granted: Vec<u32>,
     waiting: Mutex<Waiting>,
     ready: Notify,
 }
 
 impl Inbox {
-    pub(super) fn new(v2: bool) -> Self {
+    pub(super) fn for_peer(geometry: &codec::Geometry) -> Self {
         Self {
-            v2,
+            granted: geometry.granted.clone(),
+            ..Self::new(geometry.requires_replies())
+        }
+    }
+
+    pub(super) fn new(strict: bool) -> Self {
+        Self {
+            strict,
+            granted: Vec::new(),
             waiting: Mutex::default(),
             ready: Notify::new(),
         }
@@ -221,7 +230,7 @@ impl Inbox {
             codec::Event::Cancel(block) => {
                 let mut waiting = self.waiting.lock().unwrap();
                 waiting.cancels.cancel()?;
-                waiting.cancel(*block, self.v2);
+                waiting.cancel(*block, self.strict);
                 return Ok(true);
             }
             codec::Event::Request(block) => Queued::Piece(*block),
@@ -230,7 +239,7 @@ impl Inbox {
         };
         let mut waiting = self.waiting.lock().unwrap();
         if matches!(item, Queued::Interest(false)) {
-            waiting.disinterest(self.v2);
+            waiting.disinterest(self.strict);
         }
         let limit = if waiting.unchoked {
             super::RETURN_QUEUE
@@ -261,7 +270,7 @@ impl Inbox {
 
     async fn recv(&self) -> Input {
         loop {
-            if let Some(input) = self.waiting.lock().unwrap().pop(self.v2) {
+            if let Some(input) = self.waiting.lock().unwrap().pop(self.strict) {
                 return input;
             }
             self.ready.notified().await;
@@ -277,7 +286,7 @@ pub(super) async fn serve(
     let Some(source) = &policy.duplex else {
         return std::future::pending().await;
     };
-    let v2 = requests.v2;
+    let strict = requests.strict;
     let monitor = policy
         .network
         .monitor
@@ -336,14 +345,23 @@ pub(super) async fn serve(
                 // BEP 52 hashes may be requested even before INTERESTED.
                 let _temporary = match query {
                     Query::Piece(b)
-                        if slot.is_none()
+                        if (slot.is_none() && !requests.granted.contains(&b.index))
                             || !source.pieces.contains(b.index)
                             || cancelled.load(Ordering::Acquire) =>
                     {
-                        if v2 {
+                        if strict {
                             send(&ready, Packet::control(codec::reject(b))).await?;
                         }
                         continue;
+                    }
+                    // Allowed Fast is only an exception to CHOKE. It
+                    // never bypasses host slot, memory or pacing limits.
+                    Query::Piece(b) if slot.is_none() => {
+                        let Some(lease) = monitor.try_upload() else {
+                            send(&ready, Packet::control(codec::reject(b))).await?;
+                            continue;
+                        };
+                        Some(lease)
                     }
                     Query::Hashes(req) if slot.is_none() => {
                         let Some(lease) = monitor.try_upload() else {
@@ -375,7 +393,7 @@ pub(super) async fn serve(
                 if let Query::Piece(b) = query
                     && cancelled.load(Ordering::Acquire)
                 {
-                    if v2 {
+                    if strict {
                         send(&ready, Packet::control(codec::reject(b))).await?;
                     }
                 } else if let Some(packet) = response {

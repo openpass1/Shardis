@@ -132,7 +132,7 @@ impl Peer {
         socket.read_exact(&mut hello)?;
         assert_eq!(&hello[..20], b"\x13BitTorrent protocol");
         assert_eq!(hello[28..48], HASH);
-        hello[25] = 0; // BEP 3 only
+        hello[20..28].fill(0); // BEP 3 only
         hello[48..].fill(id);
         Ok(Self { socket, hello })
     }
