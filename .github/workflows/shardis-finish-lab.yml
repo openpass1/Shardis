@@ -50,7 +50,7 @@ jobs:
           python -B docs/engine-2b/lab/compare.py --build-only "$env:RUNNER_TEMP/${{ matrix.label }}.exe"
       - name: Check the real queue and blocked file completion without polling
         if: matrix.label == 'after'
-        run: cargo +stable test --release --locked -p shardis --lib --features engine-lab -- engine::tests::finish_jobs engine::finish::
+        run: cargo +stable test --release --locked -p shardis --lib --features engine-lab -- engine::tests::finish_jobs engine::finish
       - uses: actions/upload-artifact@v6
         with:
           name: client-${{ matrix.label }}
