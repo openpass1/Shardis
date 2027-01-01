@@ -308,7 +308,10 @@ fn rejects_bad_ranges_encodings_redirects_and_wrong_payload_hashes() -> io::Resu
             let error = worker.join().unwrap().unwrap_err();
             assert!(!format!("{error:?}").contains("secret"));
             assert_eq!(host.failures.load(Ordering::Relaxed), usize::from(n == 3));
-            assert_eq!(host.web_failures.load(Ordering::Relaxed), usize::from(n != 3));
+            assert_eq!(
+                host.web_failures.load(Ordering::Relaxed),
+                usize::from(n != 3)
+            );
             if n != 3 {
                 assert_eq!(host.files.lock().unwrap()[0], [0; 3]);
             }
