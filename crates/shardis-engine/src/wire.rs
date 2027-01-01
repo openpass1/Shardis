@@ -106,14 +106,26 @@ impl Hashes<'_> {
 
 /// Verified metadata for one swarm. The 20-byte identifier is only used
 /// on the wire. Storage and resume maps bind the entire info hash.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct WireTorrent<'a> {
     pub(crate) info_hash: [u8; 20],
     pub(crate) private_scope: Option<Scope>,
     pub(crate) public_v1: Option<&'a crate::metadata::PublicInfo>,
+    pub(crate) web_info: Option<&'a crate::metainfo::Info>,
     length: u64,
     pub(crate) piece_size: u32,
     hashes: Hashes<'a>,
+}
+
+// A web seed can use the original file names. Keep them out of diagnostics.
+impl std::fmt::Debug for WireTorrent<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("WireTorrent")
+            .field("length", &self.length)
+            .field("piece_size", &self.piece_size)
+            .field("pieces", &self.hashes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Backwards-compatible name for callers that supply SHA-1 hashes directly.
@@ -152,6 +164,7 @@ impl<'a> WireTorrent<'a> {
             info_hash,
             private_scope: None,
             public_v1: None,
+            web_info: None,
             length,
             piece_size,
             hashes: Hashes::V1(hashes),
@@ -180,6 +193,7 @@ impl<'a> WireTorrent<'a> {
             info_hash: pieces.v1_hash().unwrap_or(prefix),
             private_scope: None,
             public_v1: None,
+            web_info: None,
             length,
             piece_size,
             hashes: Hashes::V2 { full, pieces },

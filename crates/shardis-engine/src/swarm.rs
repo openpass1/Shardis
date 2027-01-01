@@ -437,7 +437,12 @@ impl<'a> V1<'a> {
             // The only inbound candidate may have disconnected after
             // discovery. A duplex host can retry via the normal backoff.
             let duplex = live.filter(|host| host.source.duplex_enabled());
-            if peers.is_empty() && duplex.is_none() {
+            let web = if matches!(storage, disk::Target::Host { .. }) {
+                session::web::Pool::new(self, &options.network)
+            } else {
+                None
+            };
+            if peers.is_empty() && duplex.is_none() && web.is_none() {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "missing data and no peers",
@@ -447,6 +452,7 @@ impl<'a> V1<'a> {
                 let mut session = session::Session::new(Picker::new(pieces), &mut have, &mut stats);
                 session.duplex = source;
                 session.active = active;
+                session.web = web;
                 disk::run(*self, &clock, peers, &mut session, &mut storage, buffer)
             };
             match duplex {

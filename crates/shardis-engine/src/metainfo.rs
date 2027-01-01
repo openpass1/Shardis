@@ -150,6 +150,9 @@ impl Info {
             }
         };
         meta.private_scope = self.private_scope;
+        if !self.is_private() {
+            meta.web_info = Some(self);
+        }
         Ok(meta)
     }
 

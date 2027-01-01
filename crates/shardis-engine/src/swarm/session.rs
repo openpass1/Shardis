@@ -32,6 +32,8 @@ mod active;
 pub(super) use active::Active;
 #[path = "session/rotation.rs"]
 mod rotation;
+#[path = "session/web.rs"]
+pub(super) mod web;
 use rotation::{Origin, Recent, Redial};
 
 const NETWORK_QUEUE: usize = 32;
@@ -203,6 +205,7 @@ pub(super) struct Session<'a> {
     network: Network,
     pub(super) duplex: Option<net::Duplex>,
     pub(super) active: Option<&'a mut Active>,
+    pub(super) web: Option<web::Pool>,
     changed: bool,
     attempts_changed: bool,
     last_block: Instant,
@@ -229,6 +232,7 @@ impl<'a> Session<'a> {
             network: Network::default(),
             duplex: None,
             active: None,
+            web: None,
             changed: false,
             attempts_changed: false,
             last_block: Instant::now(),
@@ -402,6 +406,7 @@ impl<'a> Session<'a> {
         let result = self
             .groups(meta, clock, addresses.to_vec(), &mut disk)
             .await;
+        self.web = None;
         self.picker.stop();
         result
     }
@@ -501,7 +506,10 @@ impl<'a> Session<'a> {
                         });
                     }
                 }
-                if !unique.is_empty() || self.duplex.as_ref().is_some_and(|d| d.offers.pending()) {
+                if !unique.is_empty()
+                    || (!early && self.web.is_some())
+                    || self.duplex.as_ref().is_some_and(|d| d.offers.pending())
+                {
                     break unique;
                 }
                 time::sleep(Duration::from_millis(25)).await;
@@ -521,6 +529,9 @@ impl<'a> Session<'a> {
         disk: &mut Queue,
     ) -> io::Result<Outcome> {
         let (sender, mut events) = mpsc::channel(NETWORK_QUEUE);
+        if let Some(web) = &mut self.web {
+            web.restart();
+        }
         self.stats.addresses = addresses;
         self.stats.by_peer = vec![0; self.stats.addresses.len()];
         self.cursor = 0;
@@ -681,7 +692,8 @@ impl<'a> Session<'a> {
                 published = Instant::now();
             }
             self.admit_incoming(meta, sender);
-            let mut active = self.peers.iter().any(|p| !p.closed);
+            let resolving = self.poll_web(clock, sender);
+            let mut active = resolving || self.peers.iter().any(|p| !p.closed);
             let pending = disk.pending();
             self.stats.peak_disk_jobs = self.stats.peak_disk_jobs.max(pending);
             // A prolonged stall still rotates the entire group and

@@ -2,7 +2,9 @@
 //! The default is still a self-contained lab. Public mode never falls back
 //! to local addresses, including in the presence of DNS rebinding.
 pub(crate) mod cancel;
+pub(crate) mod http;
 mod pacing;
+pub use http::validate_web_seed;
 pub use pacing::RequestQueue;
 pub(crate) use pacing::Turn;
 use std::{
@@ -299,6 +301,12 @@ pub trait Monitor: Send + Sync {
     /// Number of new PEX candidates admitted to this group after filtering.
     /// Empty batches and offers from other discovery sources are not reported.
     fn pex_added(&self, _count: usize) {}
+    /// Explicit BEP 19 URLs from a public magnet. Never forward these
+    /// strings to other peers, logs or diagnostics. Private sessions and
+    /// local checks never consult this method.
+    fn web_seeds(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Additional candidates since the last call, subject to the same scope and capacity checks.
     fn candidates(&self) -> Vec<SocketAddr> {
         Vec::new()
