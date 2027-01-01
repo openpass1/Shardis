@@ -136,7 +136,10 @@ fn next_tracker(
 // An empty public response is valid. Respect its interval but let a
 // different, eligible tracker supply peers if there is no useful traffic.
 fn try_alternative(sources: &mut [Source], now: Instant) {
-    if let Some(index) = sources.iter().enumerate().skip(1)
+    if let Some(index) = sources
+        .iter()
+        .enumerate()
+        .skip(1)
         .find_map(|(i, s)| (s.due <= now).then_some(i))
     {
         sources.rotate_left(index);
@@ -235,7 +238,8 @@ fn discover_with(
         // rate. Avoid extra discovery while the user is throttling reception.
         if !private && request.left > 0 && now.duration_since(sample.0) >= Duration::from_secs(30) {
             let bytes = state.downloaded.load(Ordering::Relaxed);
-            let low = state.needs_sources(bytes.saturating_sub(sample.1), now.duration_since(sample.0));
+            let low =
+                state.needs_sources(bytes.saturating_sub(sample.1), now.duration_since(sample.0));
             if low && !completion_pending {
                 try_alternative(&mut sources, now);
                 if last_extra.elapsed() >= Duration::from_secs(300)
@@ -285,7 +289,10 @@ fn discover_with(
                 // The lookup preceding a public announcement can also
                 // return potential downloaders for outgoing seed sockets.
                 if enabled.load(Ordering::Acquire) && !state.stopped() {
-                    state.discovery(Discovery::Dht, peers.as_ref().ok().map(|result| result.peers.as_slice()));
+                    state.discovery(
+                        Discovery::Dht,
+                        peers.as_ref().ok().map(|result| result.peers.as_slice()),
+                    );
                 }
                 // A successful lookup on a new seed can return zero peers.
                 let interval = match peers {

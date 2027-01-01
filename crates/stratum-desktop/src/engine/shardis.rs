@@ -277,6 +277,9 @@ impl Session {
             cleanup_at: Instant::now(),
         }
     }
+    pub(super) fn ready_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.limits.ready.clone()
+    }
     pub(super) fn remember_quarantine(&mut self, task: &Task) {
         // The worker has joined. Preserve the original Instant deadlines,
         // even if a queue retry or interrupted start happens immediately.
@@ -425,6 +428,11 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub(super) fn finish_times(&self) -> Option<(Instant, Instant)> {
+        let verified = *self.state.verified_at.get()?;
+        Some((verified, *self.state.ready_at.get()?))
+    }
+
     pub(super) fn failure(&self) -> Option<super::Failure> {
         self.state.failure()
     }

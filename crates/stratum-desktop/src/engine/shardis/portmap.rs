@@ -128,7 +128,9 @@ pub(super) fn start(port: u16, udp: bool) -> Lease {
         runtime.spawn(async move {
             // Waiting listeners do not contact the gateway. Dropping the
             // receiver removes the request from the semaphore's FIFO.
-            let Some(_permit) = admission(&LEASES, &tx).await else { return };
+            let Some(_permit) = admission(&LEASES, &tx).await else {
+                return;
+            };
             if !tx.is_closed() {
                 manage(port, udp, tx).await;
             }

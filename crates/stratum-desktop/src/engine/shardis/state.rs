@@ -115,6 +115,7 @@ impl Default for DhtPermission {
 
 #[derive(Default)]
 pub(super) struct Limits {
+    pub(super) ready: Arc<tokio::sync::Notify>,
     dht: DhtPermission,
     pub(super) map_ports: AtomicBool,
     #[cfg(test)]
@@ -326,6 +327,8 @@ pub(super) struct State {
     pub stop: Arc<AtomicBool>,
     pub started: AtomicBool,
     pub seed_ready: AtomicBool,
+    pub(super) verified_at: OnceLock<Instant>,
+    pub(super) ready_at: OnceLock<Instant>,
     // At completion the scheduler must authorize seeding again, after
     // closing writers and applying the user's seed-after-completion option.
     awaiting_seed: AtomicBool,
@@ -384,6 +387,8 @@ impl State {
             stop: Arc::default(),
             started: false.into(),
             seed_ready: false.into(),
+            verified_at: OnceLock::new(),
+            ready_at: OnceLock::new(),
             awaiting_seed: false.into(),
             #[cfg(all(test, feature = "engine-lab"))]
             seed_wait_observed: false.into(),
@@ -559,6 +564,12 @@ impl State {
         let mut last = self.latest.lock().unwrap();
         last.stats.finished = finished;
         last.stats.phase = phase;
+        drop(last);
+        if phase == Phase::Ready {
+            // The transfer thread is about to wait for queue permission.
+            // Keep a permit even if the desktop is still handling a command.
+            self.limits.ready.notify_one();
+        }
     }
     pub(super) fn offer_seeding(&self) {
         let mut last = self.latest.lock().unwrap();
@@ -567,6 +578,9 @@ impl State {
         if !last.stats.finished && !self.stopped() {
             last.stats.finished = true;
             last.stats.phase = Phase::Ready;
+            self.ready_at.get_or_init(Instant::now);
+            drop(last);
+            self.limits.ready.notify_one();
         }
     }
 
@@ -598,6 +612,9 @@ impl State {
         } else {
             last.stats.file_progress.clone_from(&p.file_progress);
             last.have.clone_from(&p.have);
+        }
+        if !p.checking && p.verified_bytes == p.selected_bytes {
+            self.verified_at.get_or_init(Instant::now);
         }
     }
     pub(super) fn quarantine(&self) -> Quarantine {

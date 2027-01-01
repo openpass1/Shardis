@@ -463,7 +463,11 @@ async fn waiting_listener_acquires_freed_slot_and_stop_cancels_wait() {
     let (tx, rx) = super::watch::channel(super::Report::both(super::State::Pending, true));
     let wait = super::admission(&semaphore, &tx);
     tokio::pin!(wait);
-    assert!(tokio::time::timeout(std::time::Duration::from_millis(5), &mut wait).await.is_err());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(5), &mut wait)
+            .await
+            .is_err()
+    );
     drop(all);
     let slot = wait.await.unwrap();
     assert_eq!(semaphore.available_permits(), 31);

@@ -14,6 +14,7 @@ use std::{
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
+use tokio::sync::mpsc;
 
 use crate::{
     metainfo::TorrentFile,
@@ -49,12 +50,19 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 struct Policy<'a> {
     scope: Scope,
     guard: Guard<'a>,
+    updates: Option<&'a mpsc::Sender<io::Result<Vec<SocketAddr>>>>,
     ipv4_only: bool,
 }
 
 impl Policy<'_> {
     fn check(&self) -> io::Result<()> {
-        self.guard.check()
+        self.guard.check()?;
+        // Closing the bounded stream stops traversal as soon as a metadata
+        // peer wins, while retaining the caller's independent consent guard.
+        if self.updates.is_some_and(mpsc::Sender::is_closed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        Ok(())
     }
 
     fn allows(&self, addr: SocketAddr) -> bool {
@@ -261,7 +269,15 @@ impl Search<'_> {
                     idle = false;
                     received += 1;
                     if len <= protocol::MAX_PACKET && family == usize::from(source.is_ipv6()) {
+                        let before = self.peers.len();
                         self.receive(channel, source, &buffer[..len]);
+                        if let Some(tx) = self.policy.updates
+                            && before < self.peers.len()
+                        {
+                            self.policy.check()?;
+                            tx.blocking_send(Ok(self.peers[before..].to_vec()))
+                                .map_err(|_| ErrorKind::Interrupted)?;
+                        }
                     }
                 }
             }
@@ -355,12 +371,13 @@ pub fn lookup(
     let policy = Policy {
         scope,
         guard: Guard::new(stop),
+        updates: None,
         ipv4_only: false,
     };
     traverse(policy, hash, bootstrap, announce_port, timeout).map(|result| result.peers)
 }
 
-// Only for the explicitly authorized bare-BTIH import path. The hash may
+// Only for the explicitly authorized magnet import path. The hash may
 // still be private, so never publish a listener even if a node sends a token.
 pub(crate) fn lookup_magnet(
     scope: Scope,
@@ -368,13 +385,17 @@ pub(crate) fn lookup_magnet(
     bootstrap: &[SocketAddr],
     timeout: Duration,
     guard: Guard<'_>,
-) -> io::Result<Vec<SocketAddr>> {
+    updates: mpsc::Sender<io::Result<Vec<SocketAddr>>>,
+) {
     let policy = Policy {
         scope,
         guard,
+        updates: Some(&updates),
         ipv4_only: false,
     };
-    traverse(policy, hash, bootstrap, None, timeout).map(|result| result.peers)
+    if let Err(error) = traverse(policy, hash, bootstrap, None, timeout) {
+        let _ = updates.blocking_send(Err(error));
+    }
 }
 
 /// Keep lookup results even when none of the closest nodes supply a token.
@@ -396,8 +417,15 @@ pub fn discover(
     stop: &AtomicBool,
     enabled: &AtomicBool,
 ) -> io::Result<Vec<SocketAddr>> {
-    let result =
-        discover_with_status(scope, torrent, bootstrap, announce_v4, timeout, stop, enabled)?;
+    let result = discover_with_status(
+        scope,
+        torrent,
+        bootstrap,
+        announce_v4,
+        timeout,
+        stop,
+        enabled,
+    )?;
     if announce_v4.is_some() && !result.announced {
         return Err(io::Error::other("no DHT announcement sent"));
     }
@@ -423,6 +451,7 @@ pub fn discover_with_status(
     let policy = Policy {
         scope,
         guard: Guard::permitted(stop, enabled),
+        updates: None,
         ipv4_only: announce_v4.is_some(),
     };
     policy.check()?;

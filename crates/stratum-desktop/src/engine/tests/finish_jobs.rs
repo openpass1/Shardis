@@ -95,7 +95,16 @@ async fn blocked(root: &Path) -> Result<Blocked> {
         release: Mutex::new(wait),
         closed,
     });
-    poll_until(&mut engine, |_| entered.try_recv().is_ok()).await?;
+    // Do not poll for the initial Ready. The permit must survive a completed
+    // local scan, and the next wake must be the result of the blocked pass.
+    timeout(Duration::from_secs(5), engine.finish_signal().notified()).await?;
+    engine.tick().await?;
+    timeout(Duration::from_secs(5), async {
+        while entered.try_recv().is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     assert!(engine.active[&run].finishing.is_some());
     Ok(Blocked {
         engine,
@@ -130,18 +139,25 @@ async fn delayed_finish_hides_completion_but_a_neighbour_can_download_and_seed()
     preview.peers.push(seed.listen_addr().unwrap());
     engine.add(&preview, &root.join("out"), vec![0]).await?;
 
-    poll_until(engine, |e| {
-        let entries = e.queue.entries();
-        assert_eq!(entries[0].status(), Status::Downloading);
-        assert!(!entries[0].complete());
-        assert!(e.snapshot(job.run).is_none_or(|s| !s.finished));
-        match entries[1].status() {
-            Status::Seeding => true,
-            Status::Failed(reason) => panic!("{reason}"),
-            _ => false,
+    // Only real notifications drive the second task through a successful
+    // check, network transfer and finalization. No periodic fallback.
+    let signal = engine.finish_signal();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            signal.notified().await;
+            engine.tick().await?;
+            let entries = engine.queue.entries();
+            assert_eq!(entries[0].status(), Status::Downloading);
+            assert!(!entries[0].complete());
+            assert!(engine.snapshot(job.run).is_none_or(|s| !s.finished));
+            match entries[1].status() {
+                Status::Seeding => break Ok::<_, anyhow::Error>(()),
+                Status::Failed(reason) => panic!("{reason}"),
+                _ => {}
+            }
         }
     })
-    .await?;
+    .await??;
     assert_eq!(fs::read(root.join("out/two"))?, fs::read(file)?);
     job.release.send(Outcome::Success).unwrap();
     timeout(Duration::from_secs(5), wait_for_seed(engine)).await??;
