@@ -394,6 +394,17 @@ mod tests {
     }
 
     #[test]
+    fn first_stable_release_is_offered_to_both_alpha_channels() {
+        let current = Version::parse("0.2.0-alpha.38").unwrap();
+        for channel in [UpdateChannel::Stable, UpdateChannel::PreRelease] {
+            let update = select(vec![release("1.0.0")], channel, &current).unwrap();
+            assert_eq!(update.version, Version::new(1, 0, 0));
+            assert!(!update.preview);
+            assert!(select(vec![release("1.0.0")], channel, &update.version).is_none());
+        }
+    }
+
+    #[test]
     fn channels_filter_drafts_and_compare_numerically_without_downgrades() {
         client().expect("TLS backend is available");
         let feed = || {

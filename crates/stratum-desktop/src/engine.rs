@@ -1869,6 +1869,26 @@ mod tests {
         wait_for_seed(&mut restored).await?;
         assert_eq!(fs::read(&one)?, data);
         assert_eq!(fs::read(&two)?, fs::read(seed.join("other.bin"))?);
+        // Stop after a recheck, before the next UI poll. The denominator
+        // must not keep the previous 100% once the backend found bad data.
+        restored.apply(Input::Stop(key.clone())).await?;
+        let sent = restored.queue.entries()[0].uploaded();
+        fs::write(&one, &corrupt)?;
+        restored.apply(Input::Resume(key.clone())).await?;
+        let run = restored.queue.entries()[0].run_id().context("no run")?;
+        loop {
+            let stats = restored.active[&run].handle.snapshot()?;
+            if stats.phase == Phase::Ready {
+                assert!(!stats.finished);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        restored.apply(Input::Stop(key.clone())).await?;
+        let entry = &restored.queue.entries()[0];
+        assert!(!entry.complete());
+        assert_eq!(entry.downloaded(), 0);
+        assert_eq!(entry.uploaded(), sent);
         restored.remove(key, true).await?;
         assert!(both.is_dir());
         assert_eq!(fs::read(extra)?, b"keep me");
