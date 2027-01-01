@@ -1,4 +1,7 @@
-//! Opt-in bare-BTIH lookup. All sockets and peers are local.
+//! Opt-in magnet lookup. All sockets and peers are local.
+
+#[path = "magnet_discovery/v2.rs"]
+mod v2;
 
 use std::{
     io::{self, ErrorKind, Read, Write},
