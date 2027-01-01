@@ -113,6 +113,7 @@ pub struct Engine {
     cache: PathBuf,
     pending: VecDeque<Input>,
     measuring: Option<TickMicros>,
+    last_upload_save: Instant,
 }
 
 impl Engine {
@@ -161,6 +162,7 @@ impl Engine {
             peers: HashMap::new(),
             pending: VecDeque::new(),
             measuring: None,
+            last_upload_save: Instant::now(),
             log: VecDeque::new(),
         };
         engine.sync_dht();
@@ -280,6 +282,7 @@ impl Engine {
             self.queue.apply(now(), input.clone())?;
             self.pending.pop_front();
         }
+        self.queue.flush_uploads()?;
         // Optional cache only. Failure leaves the next session with a full scan.
         if let Err(error) = self.checkpoints.save(&mut self.queue) {
             self.record(format!(
@@ -539,14 +542,25 @@ impl Engine {
         let active = &self.active[&run];
         // The integrated backends remove the torrent on stop. Their last
         // available verified counters must be sampled before that boundary.
+        let rqbit_live = self.handle(run).and_then(|handle| handle.live());
         let verified = match &active.handle {
             Running::Shardis(_) => None,
-            handle => self.integrated_checkpoint(run, handle),
+            handle => {
+                let (verified, uploaded) = self.integrated_checkpoint(run, handle);
+                self.queue.note_uploaded(run, uploaded);
+                verified
+            }
         };
         active.handle.stop().await?;
+        if let Some(live) = rqbit_live {
+            self.queue.note_uploaded(run, live.get_uploaded_bytes());
+        }
         if let (Backend::Shardis(session), Running::Shardis(task)) =
             (&mut self.backend, &active.handle)
         {
+            // The final send may have completed while Stop was joining the
+            // workers. The counter remains readable even after invalidation.
+            self.queue.note_uploaded(run, task.uploaded_bytes());
             session.remember_quarantine(task);
         }
         // The disk worker may already have finished the last piece before
@@ -881,6 +895,7 @@ impl Engine {
                 }
                 Ok(result)
             });
+            let prior_upload = active.latest.as_ref().map_or(0, |s| s.uploaded_bytes);
             let (stats, downloaded) = match stats {
                 Ok(None) => continue,
                 Ok(Some((stats, downloaded))) => (active.latest.insert(stats), downloaded),
@@ -896,14 +911,18 @@ impl Engine {
                     .await?;
                 continue;
             }
+            let already_complete = entry.complete();
+            if stats.uploaded_bytes > prior_upload {
+                self.queue.note_uploaded(run, stats.uploaded_bytes);
+            }
             let report = match stats.phase {
                 Phase::Checking => Report::Checking,
-                Phase::Ready if entry.complete() && !stats.finished => {
+                Phase::Ready if already_complete && !stats.finished => {
                     Report::VerifiedIncomplete { downloaded }
                 }
                 Phase::Ready
                     if stats.finished
-                        && !entry.complete()
+                        && !already_complete
                         && !self.queue.settings().seed_after_completion =>
                 {
                     Report::Completed { downloaded }
@@ -911,13 +930,13 @@ impl Engine {
                 Phase::Ready => match active.handle.resume().await {
                     Err(e) => Report::Failed(format!("{e:#}")),
                     Ok(()) if !stats.finished => Report::VerifiedIncomplete { downloaded },
-                    Ok(()) if !entry.complete() => Report::Completed { downloaded },
+                    Ok(()) if !already_complete => Report::Completed { downloaded },
                     Ok(()) => continue,
                 },
-                Phase::Live if stats.finished && !entry.complete() => {
+                Phase::Live if stats.finished && !already_complete => {
                     Report::Completed { downloaded }
                 }
-                Phase::Live if !entry.complete() => Report::Progress { downloaded },
+                Phase::Live if !already_complete => Report::Progress { downloaded },
                 Phase::Live => continue,
             };
             match report {
@@ -926,7 +945,12 @@ impl Engine {
             }
             self.drain().await?;
         }
-        self.apply(Input::Tick).await
+        self.apply(Input::Tick).await?;
+        if self.last_upload_save.elapsed().as_secs() >= 60 {
+            self.queue.flush_uploads()?;
+            self.last_upload_save = Instant::now();
+        }
+        Ok(())
     }
 }
 
@@ -1306,7 +1330,17 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        engine.shutdown().await
+        for entry in engine.queue.entries() {
+            assert_eq!(entry.uploaded(), 131072);
+        }
+        engine.shutdown().await?;
+        drop(engine);
+        let reopened = Queue::open(home.path().join("queue.sqlite"))?;
+        assert_eq!(reopened.entries().len(), 2);
+        for entry in reopened.entries() {
+            assert_eq!(entry.uploaded(), 131072);
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1643,21 +1677,22 @@ mod tests {
             }
         }
         assert_eq!(fs::read(third_dir.join("seed/test.bin"))?, data);
-        assert!(
-            engine
-                .active
-                .values()
-                .any(|a| a.handle.snapshot().is_ok_and(|s| s.uploaded_bytes > 0))
-        );
+        // No UI tick on the seed since this peer joined. Stop must sample
+        // the backend even though the download has already been completed.
+        let sent = engine.active[&run].handle.snapshot()?.uploaded_bytes;
+        assert!(sent > 0);
         downstream.remove(key.clone(), true).await?;
         third.stop().await;
         assert_available(&dest)?;
         engine.apply(Input::Stop(key.clone())).await?;
+        let uploaded = engine.queue.entries()[0].uploaded();
+        assert!(uploaded >= sent);
         assert_available(&dest)?;
         drop(engine);
         let mut restored = client(&db, &receiver, cache.clone(), choice)?;
         restored.tick().await?;
         assert_eq!(restored.queue.entries()[0].status(), Status::Stopped);
+        assert_eq!(restored.queue.entries()[0].uploaded(), uploaded);
         assert_eq!(
             restored.queue.settings().default_directory.as_deref(),
             target.to_str()
@@ -1768,6 +1803,7 @@ mod tests {
         fs::write(&dest, &data)?;
         let matching = restored.plan(&preview, &target, vec![id], true)?;
         restored.commit(&preview, matching).await?;
+        assert_eq!(restored.queue.entries()[0].uploaded(), 0);
         loop {
             restored.tick().await?;
             match restored.queue.entries()[0].status() {

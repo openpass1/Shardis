@@ -62,6 +62,25 @@ fn sources(s: Sources) -> String {
     text
 }
 
+fn connections(s: Sources) -> SharedString {
+    if s.listen_port == 0 {
+        return SharedString::default();
+    }
+    let protocols = if s.utp_listening { "TCP и µTP" } else { "TCP" };
+    let mapping = match s.port_mapping {
+        Some("pending") => "проброс запрошен",
+        Some("mapped") => "порт проброшен",
+        Some("partial") => "частичный проброс",
+        Some(_) => "проброс не удался",
+        None => "автопроброс выключен",
+    };
+    format!(
+        "{protocols} {} · {mapping} · входящих {} · исходящих на раздаче {} · попыток {}",
+        s.listen_port, s.incoming, s.seed_outgoing, s.seed_dials
+    )
+    .into()
+}
+
 fn integrity(s: Sources) -> SharedString {
     if s.hash_failures == 0 {
         return SharedString::default();
@@ -167,6 +186,10 @@ pub(super) fn describe(
     } else {
         status(state, stats, now).into()
     };
+    row.connections = live
+        .and_then(|s| s.sources)
+        .map(connections)
+        .unwrap_or_default();
     row.peer_integrity = SharedString::default();
     row.peer_sources = match live {
         None => SharedString::default(),
@@ -185,6 +208,24 @@ pub(super) fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_does_not_imply_reachability_or_incoming_traffic() {
+        assert!(connections(Sources::default()).is_empty());
+        let mut s = Sources {
+            listen_port: 48001,
+            seed_outgoing: 2,
+            seed_dials: 6,
+            ..Default::default()
+        };
+        let row = connections(s);
+        assert!(row.contains("TCP 48001") && row.contains("входящих 0"));
+        assert!(row.contains("исходящих на раздаче 2"));
+        assert!(row.contains("автопроброс выключен"));
+        s.port_mapping = Some("partial");
+        s.utp_listening = true;
+        assert!(connections(s).contains("µTP 48001 · частичный проброс"));
+    }
 
     #[test]
     fn long_counts_and_control_characters_cannot_overrun_a_peer_row() {

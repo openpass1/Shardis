@@ -71,9 +71,7 @@ impl Report {
     }
 
     fn refresh(self) -> Duration {
-        self.tcp
-            .refresh()
-            .min(self.udp.map_or(RETRY, State::refresh))
+        self.tcp.refresh().min(self.udp.map_or(RETRY, State::refresh))
     }
 }
 
@@ -146,20 +144,16 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn map(&self, protocol: Protocol, tx: &watch::Sender<Report>) -> State {
+    async fn map(&self, protocol: Protocol, tx: &watch::Sender<Report>, unused: &mut nat_pmp::UnusedGrants) -> State {
         if tx.is_closed() {
             return State::Failed(Failure::NoWorker);
         }
         let result = if let Some(igd) = &self.igd {
             // A conflict or a refusal must never trigger a second attempt
             // via a protocol which cannot inspect the existing rule.
-            igd.renew(&self.binding, protocol, tx)
-                .await
-                .map(State::Upnp)
+            igd.renew(&self.binding, protocol, tx).await.map(State::Upnp)
         } else {
-            nat_pmp::renew(&self.binding, protocol, tx)
-                .await
-                .map(State::NatPmp)
+            nat_pmp::renew(&self.binding, protocol, tx, unused).await.map(State::NatPmp)
         };
         result.unwrap_or_else(State::Failed)
     }
@@ -175,12 +169,13 @@ impl Gateway {
         }
         // NAT-PMP identifies a mapping only by source address, protocol
         // and private port. A delayed delete can close a reused socket.
-        // Leave that short lease to expire without sending lifetime zero.
+        // Leave the lease to expire without sending lifetime zero.
     }
 }
 
 async fn refresh(
     gateway: &mut Option<Gateway>,
+    unused: &mut nat_pmp::UnusedGrants,
     port: u16,
     udp: bool,
     tag: &str,
@@ -201,18 +196,14 @@ async fn refresh(
             return Err(Failure::NoGateway);
         }
         *gateway = Some(Gateway {
-            binding: Binding {
-                route,
-                port,
-                tag: tag.to_owned(),
-            },
+            binding: Binding { route, port, tag: tag.to_owned() },
             igd,
         });
     }
     let active = gateway.as_ref().expect("initialized above");
-    let tcp = active.map(Protocol::Tcp, tx).await;
+    let tcp = active.map(Protocol::Tcp, tx, unused).await;
     let udp = if udp {
-        Some(active.map(Protocol::Udp, tx).await)
+        Some(active.map(Protocol::Udp, tx, unused).await)
     } else {
         None
     };
@@ -222,6 +213,9 @@ async fn refresh(
 async fn manage(port: u16, udp: bool, tx: watch::Sender<Report>) {
     static SLOTS: Semaphore = Semaphore::const_new(8);
     let mut gateway: Option<Gateway> = None;
+    // Keep these per listener, even if a timeout on the other protocol
+    // discards the cached gateway and triggers a new discovery.
+    let mut unused = nat_pmp::UnusedGrants::default();
     // A unique description prevents a delayed cleanup from removing the
     // lease of another instance, even at the same address and port.
     let tag = format!("Shardis-{:016x}", RandomState::new().hash_one(port));
@@ -231,7 +225,7 @@ async fn manage(port: u16, udp: bool, tx: watch::Sender<Report>) {
             _ = tx.closed() => break,
             permit = SLOTS.acquire() => permit.expect("static semaphore"),
         };
-        let report = refresh(&mut gateway, port, udp, &tag, &tx)
+        let report = refresh(&mut gateway, &mut unused, port, udp, &tag, &tx)
             .await
             .unwrap_or_else(|e| Report::both(State::Failed(e), udp));
         drop(permit);

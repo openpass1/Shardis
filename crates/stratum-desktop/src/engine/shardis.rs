@@ -429,6 +429,10 @@ impl Task {
         self.state.failure()
     }
 
+    pub(super) fn uploaded_bytes(&self) -> u64 {
+        self.state.uploaded.load(Ordering::Relaxed)
+    }
+
     pub(super) fn last_verified(&self) -> Option<u64> {
         self.state.last_verified()
     }

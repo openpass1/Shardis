@@ -4,18 +4,22 @@ use super::{Engine, Meta, Phase, RunId, Running, Snapshot, files};
 use stratum_core::Entry;
 
 impl Engine {
-    pub(super) fn integrated_checkpoint(&self, run: RunId, handle: &Running) -> Option<u64> {
-        let entry = self
+    /// A failed snapshot must never prevent Stop. Even a complete seed
+    /// still needs its last upload count before the handle is destroyed.
+    pub(super) fn integrated_checkpoint(&self, run: RunId, handle: &Running) -> (Option<u64>, u64) {
+        let Ok(stats) = handle.snapshot() else {
+            return (None, 0);
+        };
+        let verified = self
             .queue
             .entries()
             .iter()
-            .find(|e| e.run_id() == Some(run))?;
-        if entry.complete() {
-            return None;
-        }
-        let meta = self.meta.get(&entry.torrent().key)?;
-        // A failed or unavailable snapshot must never prevent Stop.
-        selected_bytes(meta, entry, &handle.snapshot().ok()?)
+            .find(|e| e.run_id() == Some(run) && !e.complete())
+            .and_then(|entry| {
+                let meta = self.meta.get(&entry.torrent().key)?;
+                selected_bytes(meta, entry, &stats)
+            });
+        (verified, stats.uploaded_bytes)
     }
 }
 

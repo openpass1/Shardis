@@ -178,6 +178,15 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
+fn upload_summary(uploaded: u64, verified: u64) -> SharedString {
+    let ratio = if verified == 0 {
+        "—".to_owned()
+    } else {
+        format!("{:.2}", uploaded as f64 / verified as f64).replace('.', ",")
+    };
+    format!("Отдано {}   ·   Коэффициент {ratio}", bytes(uploaded)).into()
+}
+
 fn speed(n: u64) -> SharedString {
     if n == 0 {
         "—".into()
@@ -444,6 +453,7 @@ impl View {
                     name: name.into(),
                     size: bytes(total).into(),
                     downloaded: bytes(stored).into(),
+                    upload_summary: upload_summary(entry.uploaded(), stored),
                     progress: if entry.repair_file().is_some() || verifying {
                         progress.min(0.99) as f32
                     } else {
@@ -791,6 +801,13 @@ pub fn graph(history: ModelRc<Sample>, down: slint::Color, up: slint::Color) -> 
     }
     svg.push_str("</svg>");
     slint::Image::load_from_svg_data(svg.as_bytes()).unwrap_or_default()
+}
+
+#[test]
+fn upload_ratio_uses_verified_bytes_and_handles_an_empty_selection() {
+    assert!(upload_summary(1536, 1024).ends_with("1,50"));
+    assert!(upload_summary(0, 0).ends_with('—'));
+    assert!(upload_summary(1, 0).ends_with('—'));
 }
 
 #[test]

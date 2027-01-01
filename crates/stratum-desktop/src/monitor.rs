@@ -352,7 +352,12 @@ impl Recorder {
         tick_us: Option<TickMicros>,
     ) {
         let periodic = event == "tick" && !error && duration < Duration::from_secs(1);
-        if periodic && self.last.as_ref().is_some_and(|(t, _)| t.elapsed() < PERIOD) {
+        if periodic
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(t, _)| t.elapsed() < PERIOD)
+        {
             return;
         }
         // The worker is the sole producer. Reserve the last slot for the final

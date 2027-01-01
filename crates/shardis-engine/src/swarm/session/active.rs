@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     io,
     net::SocketAddr,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -16,13 +16,25 @@ use tokio::{
 };
 
 use super::super::SwarmOptions;
-use super::{Event, NETWORK_QUEUE, Peer, Session, V1, net};
+use super::{Command, Event, NETWORK_QUEUE, Peer, Session, V1, net};
 use crate::network::{self, Monitor, Network};
 
 const SOCKETS: usize = 8;
 const IDLE: Duration = Duration::from_secs(45);
 const RETRY: Duration = Duration::from_secs(300);
 const DIAL_INTERVAL: Duration = Duration::from_secs(2);
+const LATE_BLOCKS: u8 = 8;
+
+// After a shared slot denial, avoid synchronizing every busy seed to
+// exactly the same two-second deadline. No stored permits or dial burst.
+fn retry_delay() -> Duration {
+    static OFFSET: AtomicU64 = AtomicU64::new(0);
+    Duration::from_millis(300 + OFFSET.fetch_add(37, Ordering::Relaxed) % 101)
+}
+
+fn exchange(meta: &V1<'_>, network: &Network) -> bool {
+    network.pex && meta.private_scope.is_none()
+}
 
 struct Receiver {
     peer: Peer,
@@ -31,6 +43,7 @@ struct Receiver {
     uploaded: u64,
     progress: Instant,
     missing: usize,
+    late: u8,
     _lease: Box<dyn Send>,
 }
 
@@ -54,9 +67,14 @@ impl Receiver {
                     self.missing -= 1;
                 }
             }
-            // Never reopen the download side of a completed transfer.
+            // A reply already in flight at CANCEL can arrive after the
+            // handoff. Its buffer wait and payload count as one late block.
+            // Drop it without touching the disk, counters or idle timer.
+            Event::WaitingForBuffer(_) if self.late > 0 => {}
+            Event::Block(..) if self.late > 0 => self.late -= 1,
             Event::Closed(_) | Event::Block(..) | Event::WaitingForBuffer(_) => {
                 self.peer.closed = true;
+                self.peer.task.abort();
             }
             _ => {}
         }
@@ -67,9 +85,7 @@ impl Receiver {
             || self.peer.task.is_finished()
             || self.missing == 0
             || !monitor.allows_candidate(self.address)
-            || network
-                .check_peer(meta.private_scope, self.address)
-                .is_err()
+            || network.check_peer(meta.private_scope, self.address).is_err()
         {
             return false;
         }
@@ -97,6 +113,8 @@ pub(in crate::wire::swarm) struct Active {
     receivers: Vec<Receiver>,
     recent: VecDeque<(SocketAddr, Instant)>,
     token: usize,
+    hints: Vec<SocketAddr>,
+    prefer_pex: bool,
 }
 
 impl Active {
@@ -110,6 +128,8 @@ impl Active {
             receivers: Vec::new(),
             recent: VecDeque::new(),
             token: 0,
+            hints: Vec::new(),
+            prefer_pex: true,
         }
     }
 
@@ -157,6 +177,7 @@ impl Active {
                     uploaded: monitor.seed_uploaded(address),
                     progress: Instant::now(),
                     missing: needed,
+                    late: LATE_BLOCKS,
                     _lease: lease,
                 });
             } else {
@@ -184,29 +205,81 @@ impl Active {
         monitor.peers(&peers);
     }
 
-    fn dial(&mut self, meta: &V1<'_>, network: &Network, monitor: &dyn Monitor, verified: usize) {
-        if self.receivers.len() >= SOCKETS || verified == 0 || monitor.uploads_full() {
-            return;
-        }
-        self.recent.retain(|(_, at)| at.elapsed() < RETRY);
-        let excluded: Vec<_> = self
-            .recent
+    fn excluded(&self) -> Vec<SocketAddr> {
+        self.recent
             .iter()
             .map(|&(a, _)| a)
             .chain(self.receivers.iter().map(|r| r.address))
+            .collect()
+    }
+
+    fn discover(&mut self, meta: &V1<'_>, network: &Network, offers: Vec<SocketAddr>) {
+        if exchange(meta, network) {
+            // The common admission gate keeps at most 32 hints, adding up
+            // to eight per validated PEX message. Never forward a raw hint.
+            let excluded = self.excluded();
+            super::super::extend_candidates(meta, network, &mut self.hints, offers, 8, &excluded);
+        }
+    }
+
+    fn publish_pex(&self) {
+        let peers: Vec<_> = self
+            .receivers
+            .iter()
+            .filter(|r| r.peer.connected && !r.peer.closed && !r.peer.task.is_finished())
+            .map(|r| r.address)
             .collect();
-        let offers = monitor.additional_candidates(&excluded, 1);
+        for r in &self.receivers {
+            if r.peer.connected && !r.peer.closed {
+                // The socket's BEP 11 publisher applies its own address
+                // filter and rate limit to each complete contact snapshot.
+                let _ = r.peer.commands.try_send(Command::Peers(peers.clone()));
+            }
+        }
+    }
+
+    fn dial(
+        &mut self,
+        meta: &V1<'_>,
+        network: &Network,
+        monitor: &dyn Monitor,
+        verified: usize,
+    ) -> Duration {
+        if self.receivers.len() >= SOCKETS || verified == 0 || monitor.uploads_full() {
+            return DIAL_INTERVAL;
+        }
+        self.recent.retain(|(_, at)| at.elapsed() < RETRY);
+        let excluded = self.excluded();
+        self.hints.retain(|&addr| {
+            exchange(meta, network)
+                && network.check_peer(meta.private_scope, addr).is_ok()
+                && monitor.allows_candidate(addr)
+                && !excluded.iter().any(|&a| network.scope.same_peer(a, addr))
+        });
+        // Alternate discovery sources, with a fallback if either is empty.
         let mut candidates = Vec::new();
-        super::super::extend_candidates(meta, network, &mut candidates, offers, 1, &excluded);
-        let Some(address) = candidates.pop() else {
-            return;
+        if !self.prefer_pex || self.hints.is_empty() {
+            let offers = monitor.additional_candidates(&excluded, 1);
+            super::super::extend_candidates(meta, network, &mut candidates, offers, 1, &excluded);
+        }
+        let via_pex = candidates.is_empty();
+        let Some(address) = candidates.pop().or_else(|| self.hints.first().copied()) else {
+            return DIAL_INTERVAL;
         };
         let Some(token) = self.token.checked_add(1) else {
-            return;
+            return DIAL_INTERVAL;
         };
+        self.prefer_pex = !via_pex;
         let Some(lease) = monitor.try_seed_socket(address, true) else {
-            return;
+            if via_pex {
+                self.hints.rotate_left(1);
+            }
+            return retry_delay();
         };
+        if via_pex {
+            monitor.pex_added(1);
+        }
+        self.hints.retain(|&a| !network.scope.same_peer(a, address));
         self.token = token;
         self.remember(address);
         let (commands, task) = net::spawn_seed(
@@ -226,8 +299,10 @@ impl Active {
             uploaded: 0,
             progress: Instant::now(),
             missing: verified,
+            late: 0,
             _lease: lease,
         });
+        DIAL_INTERVAL
     }
 
     pub(in crate::wire::swarm) fn serve(
@@ -251,8 +326,10 @@ impl Active {
         let verified = have.iter().filter(|&&b| b).count();
         let mut poll = time::interval(Duration::from_millis(100));
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut dial = Instant::now() + DIAL_INTERVAL;
-        let mut dirty = false;
+        let dial = time::sleep(DIAL_INTERVAL);
+        tokio::pin!(dial);
+        let mut refresh = Instant::now();
+        let mut dirty = true;
         for r in &mut self.receivers {
             r.progress = Instant::now();
         }
@@ -271,22 +348,35 @@ impl Active {
                         true
                     });
                     dirty |= before != self.receivers.len();
-                    if Instant::now() >= dial {
-                        dial = Instant::now() + DIAL_INTERVAL;
-                        let count = self.receivers.len();
-                        self.dial(meta, network, monitor, verified);
-                        dirty |= count != self.receivers.len();
+                    if exchange(meta, network) && (dirty || Instant::now() >= refresh) {
+                        self.publish_pex();
+                        refresh = Instant::now() + Duration::from_secs(5);
                     }
                     if dirty {
                         self.publish(monitor);
                         dirty = false;
                     }
                 }
+                _ = &mut dial => {
+                    let before = self.receivers.len();
+                    let delay = self.dial(meta, network, monitor, verified);
+                    dial.as_mut().reset(time::Instant::now() + delay);
+                    dirty |= before != self.receivers.len();
+                }
                 Some((token, event)) = self.rx.recv() => {
-                    if let Some(r) = self.receivers.iter_mut().find(|r| r.peer.token == token) {
+                    let Some(r) = self.receivers.iter_mut().find(|r| r.peer.token == token)
+                    else { continue };
+                    if let Event::Peers(list) = event {
+                        if r.peer.connected && !r.peer.closed {
+                            self.discover(meta, network, list);
+                        }
+                    } else {
                         let connected = r.peer.connected;
                         r.event(event, have);
-                        dirty |= connected != r.peer.connected;
+                        if !connected && r.peer.connected {
+                            monitor.peer_connected(r.address);
+                            dirty = true;
+                        }
                     }
                 }
             }
@@ -296,5 +386,82 @@ impl Active {
             let _ = r.peer.task.await;
         }
         monitor.peers(&[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{network::Scope, pieces::Block};
+
+    #[tokio::test]
+    async fn only_handed_off_sockets_may_discard_a_bounded_number_of_late_replies() {
+        let block = Block {
+            index: 0,
+            begin: 0,
+            len: 1,
+        };
+        let reply = || Event::Block(block, net::Payload::copy(&[42], None));
+        for late in [0, LATE_BLOCKS] {
+            let (commands, _) = mpsc::channel(1);
+            let task = tokio::spawn(std::future::pending());
+            let mut receiver = Receiver {
+                peer: Peer::new(1, commands, task, false),
+                address: SocketAddr::from(([127, 0, 0, 1], 1111)),
+                received: 7,
+                uploaded: 0,
+                progress: Instant::now(),
+                missing: 1,
+                late,
+                _lease: Box::new(()),
+            };
+            let before = receiver.progress;
+            for _ in 0..late {
+                receiver.event(Event::WaitingForBuffer(block), &[true]);
+                receiver.event(reply(), &[true]);
+                assert!(!receiver.peer.closed);
+            }
+            assert_eq!(receiver.received, 7);
+            assert_eq!(receiver.progress, before);
+            receiver.event(reply(), &[true]);
+            assert!(receiver.peer.closed);
+            assert!(receiver.peer.task.await.unwrap_err().is_cancelled());
+        }
+    }
+
+    #[test]
+    fn pex_queue_is_bounded_filtered_and_disabled_for_private_seeds() {
+        let mut meta = V1::new([1; 20], 16384, 16384, &[[2; 20]]).unwrap();
+        let mut network = Network::default();
+        let (source, _) = net::Duplex::channel(Default::default(), 1, Default::default());
+        let mut active = Active::new(source);
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        active.discover(&meta, &network, vec![addr(1)]);
+        assert!(active.hints.is_empty());
+        network.pex = true;
+        meta.private_scope = Some(Scope::Loopback);
+        assert!(!exchange(&meta, &network));
+        active.discover(&meta, &network, vec![addr(1)]);
+        assert!(active.hints.is_empty());
+        meta.private_scope = None;
+        active.remember(addr(1));
+        active.discover(&meta, &network, vec![addr(0), addr(1), addr(2), addr(2)]);
+        assert_eq!(active.hints, [addr(2)]);
+        for _ in 0..10 {
+            let before = active.hints.len();
+            active.discover(&meta, &network, (3..100).map(addr).collect());
+            assert!(active.hints.len() <= before + 8);
+        }
+        assert_eq!(active.hints.len(), 32);
+    }
+
+    #[test]
+    fn busy_seeds_retry_at_staggered_intervals() {
+        let mut delays = [Duration::ZERO; 8];
+        for delay in &mut delays {
+            *delay = retry_delay();
+            assert!((300..=400).contains(&delay.as_millis()));
+        }
+        assert!(delays.iter().any(|delay| *delay != delays[0]));
     }
 }

@@ -14,7 +14,7 @@ use shardis_engine::network::{Monitor, Scope};
 use stratum_core::{Input, Queue, Status, UploadLimit};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     time::{sleep, timeout},
 };
 
@@ -84,7 +84,12 @@ async fn exercise(ready: bool) -> Result<()> {
         assert_eq!(frame(&mut peer).await?, [5, 0xc0]);
         peer
     } else {
-        let (peer, ()) = tokio::try_join!(supply_tail(&job), seed(&mut engine))?;
+        let (mut peer, ()) = tokio::try_join!(supply_tail(&job), seed(&mut engine))?;
+        // Crossed endgame replies after cancellation must neither change
+        // the verified tail on disk nor close this useful connection.
+        for _ in 0..8 {
+            send_piece(&mut peer, 1, &[0; TAIL]).await?;
+        }
         // Past the old two-second deadline. Only this very same connection
         // can deliver the first piece to the complementary peer.
         sleep(Duration::from_millis(2300)).await;
@@ -107,6 +112,7 @@ async fn exercise(ready: bool) -> Result<()> {
         let stats = state.snapshot()?;
         let sources = stats.sources.unwrap();
         assert_eq!(sources.incoming, 0);
+        assert_eq!(sources.accepted_bytes, if ready { 0 } else { TAIL as u64 });
         assert_eq!(sources.seed_dials, u64::from(ready));
         if sources.seed_outgoing == 1 && stats.uploaded_bytes == (2 * BLOCK) as u64 {
             assert_eq!(sources.seed_uploaded_bytes, stats.uploaded_bytes);
@@ -167,4 +173,78 @@ fn active_seed_requires_host_approval_and_private_tracker_permission() {
     assert!(state.try_seed_socket(address, false).is_none());
     state.stop.store(true, Ordering::Release);
     assert!(state.try_seed_socket(address, true).is_none());
+}
+
+async fn extension(peer: &mut TcpStream, id: u8, data: &[u8]) -> Result<()> {
+    peer.write_u32(2 + data.len() as u32).await?;
+    peer.write_all(&[20, id]).await?;
+    peer.write_all(data).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_uses_pex_and_publishes_only_after_the_second_handshake() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut engine = Engine::with_backend(
+        Queue::open(home.path().join("queue.sqlite"))?,
+        Backend::Shardis(Session::new(true)),
+        home.path().join("profile/torrents"),
+    )?;
+    let mut settings = engine.queue.settings().clone();
+    settings.auto_start = false;
+    settings.seed_after_completion = true;
+    engine.apply(Input::Configure(settings)).await?;
+    let job = add_fixture(&mut engine, home.path(), "pex.bin", 73).await?;
+    fs::write(&job.path, &job.data)?;
+    engine.apply(Input::Resume(job.key.clone())).await?;
+    let result = timeout(Duration::from_secs(15), async {
+        seed(&mut engine).await?;
+        let (mut first, _) = job.listener.accept().await?;
+        let mut hello = [0; 68];
+        hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
+        hello[25] = 0x10;
+        hello[28..48].copy_from_slice(&job.hash);
+        hello[48..].fill(46);
+        first.write_all(&hello).await?;
+        first.read_exact(&mut hello).await?;
+        assert_eq!(hello[25] & 0x10, 0x10);
+        assert_eq!(frame(&mut first).await?, [5, 0xc0]);
+        assert!(frame(&mut first).await?.starts_with(b"\x14\0d1:md6:ut_pexi3e"));
+        extension(&mut first, 0, b"d1:md6:ut_pexi7eee").await?;
+
+        // The only source for the second address is the first peer's PEX.
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let port = listener.local_addr()?.port().to_be_bytes();
+        let mut hint = b"d5:added6:\x7f\0\0\x01".to_vec();
+        hint.extend_from_slice(&port);
+        hint.push(b'e');
+        extension(&mut first, 3, &hint).await?;
+        let (mut second, _) = listener.accept().await?;
+        assert!(
+            timeout(Duration::from_millis(250), first.peek(&mut [0]))
+                .await
+                .is_err()
+        );
+        handshake(&mut second, job.hash, 47).await?;
+        assert_eq!(frame(&mut second).await?, [5, 0xc0]);
+        let mut expected = b"\x14\x07d5:added6:\x7f\0\0\x01".to_vec();
+        expected.extend_from_slice(&port);
+        expected.extend_from_slice(b"7:added.f1:\x10e");
+        assert_eq!(frame(&mut first).await?, expected);
+        second.write_all(&[0, 0, 0, 1, 2]).await?;
+        assert_eq!(frame(&mut second).await?, [1]);
+        ask(&mut second, 0, BLOCK).await?;
+        expect_piece(&mut second, 0, &job.data[..BLOCK]).await?;
+        let run = engine.queue.entries()[0].run_id().context("missing run")?;
+        let Running::Shardis(task) = &engine.active[&run].handle else {
+            unreachable!()
+        };
+        let sources = task.state.snapshot()?.sources.unwrap();
+        assert_eq!(sources.pex, 1);
+        assert_eq!(sources.seed_dials, 2);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    engine.shutdown().await?;
+    result.context("active seed PEX timed out")?
 }
