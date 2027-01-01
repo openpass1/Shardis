@@ -1,0 +1,140 @@
+name: Shardis Windows exFAT and NTFS volume comparison
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/exfat-host.yml]
+permissions:
+  contents: read
+jobs:
+  volume:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - uses: ./.github/actions/libtorrent
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Point only loopback test fixtures at a separate payload folder
+        shell: python
+        run: |
+          from pathlib import Path
+          base = Path('crates/stratum-desktop/src/engine')
+          def patch(path, test, before, after):
+              text=path.read_text(encoding="utf-8")
+              i=text.index('async fn '+test+'(')
+              j=text.index(before,i)
+              assert j-i < 1200
+              path.write_text(text[:j]+after+text[j+len(before):],encoding="utf-8",newline="\n")
+          def target(path,test,var,name):
+              prefix='let '+var+' = '
+              old=prefix+('home.' if test=='exercise' else 'home.path().')+'join("'+name+'");'
+              decl='let dest_root = tempfile::tempdir_in(std::env::var_os("SHARDIS_TEST_TARGET").unwrap())?;'
+              patch(path,test,old,decl+'\n        '+prefix+'dest_root.path().join("'+name+'");')
+          target(base.with_suffix('.rs'),'transfer','target','downloads')
+          target(base.with_suffix('.rs'),'switch_backends','output','выбрано')
+          target(base/'tests/selection.rs','exercise','target','downloads')
+          patch(base/'tests/selection.rs','exercise','let dir = tempfile::tempdir()?;', 'eprintln!("selection backend {kind:?}"); let dir = tempfile::tempdir()?;')
+          patch(base/'shardis/inbound/interrupted/fast_resume.rs','partial','let job = add(&mut engine, home, 0).await?;', '''
+              let out = std::path::PathBuf::from(std::env::var_os("SHARDIS_TEST_TARGET").unwrap()).join(home.file_name().unwrap());
+              fs::create_dir(&out)?;
+              let job = add(&mut engine, &out, 0).await?;''')
+      - name: Build the v1.0.1 client tests with all three production engines
+        shell: pwsh
+        run: |
+          git diff --stat
+          $tests = @(cargo +stable test --locked -p shardis --lib --no-run --message-format=json |
+              Where-Object { $_ -like '*"executable":"*' } |
+              ConvertFrom-Json |
+              Where-Object { $_.target.name -eq 'shardis' -and $_.profile.test })
+          if ($LASTEXITCODE -ne 0 -or $tests.Count -ne 1) { throw 'Expected one Shardis library test executable' }
+          Set-Content -LiteralPath 'binary-path.txt' -Value $tests[0].executable -Encoding utf8
+      - name: Test real loopback transfers on a new temporary exFAT image and NTFS
+        timeout-minutes: 14
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+              throw 'Only a disposable GitHub-hosted Windows runner is supported'
+          }
+          $mounted = $false
+          $baseTemp = $env:TEMP
+          $baseTmp = $env:TMP
+          $tests = @(Get-Content -LiteralPath 'binary-path.txt' -Encoding utf8)
+          if ($tests.Count -ne 1 -or !(Test-Path -LiteralPath $tests[0] -PathType Leaf)) { throw 'Test binary missing' }
+          $exe = $tests[0]
+          $allTests = @(& $exe --list | ForEach-Object { $_ -replace ': test$', '' })
+          if ($LASTEXITCODE) { throw 'Failed to list tests' }
+          $testProfileVolume = Get-Volume -DriveLetter ([IO.Path]::GetPathRoot([IO.Path]::GetTempPath())[0])
+          Write-Host "PROFILE filesystem=$($testProfileVolume.FileSystem) bytes_per_unit=$($testProfileVolume.AllocationUnitSize)"
+          if ($testProfileVolume.FileSystem -ne 'NTFS') { throw 'Expected an NTFS temp folder' }
+          $results = [Collections.Generic.List[string]]::new()
+          function Invoke-VolumeScenario([string]$name,[string]$layout) {
+              $cases = @($allTests | Where-Object { $_.EndsWith("::$name") })
+              if ($cases.Count -ne 1) { throw "No unique test for $name" }
+              Write-Host "BEGIN $layout $name"
+              & $exe --nocapture --test-threads=1 --exact $cases[0]
+              $code = $LASTEXITCODE
+              $results.Add("RESULT $layout $name $code")
+          }
+          try {
+              $root = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+              $null = New-Item -ItemType Directory -Path $root
+              $image = Join-Path $root 'test.vhdx'
+              $create = Join-Path $root 'create.txt'
+              Set-Content -LiteralPath $create -Encoding ascii -Value "create vdisk file=`"$image`" maximum=1024 type=expandable"
+              diskpart.exe /s $create
+              if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $image -PathType Leaf)) {
+                  throw 'Could not create the empty test image'
+              }
+              $attached = Mount-DiskImage -ImagePath $image -PassThru
+              $mounted = $true
+              $disk = @($attached | Get-Disk)
+              if ($disk.Count -ne 1 -or $disk[0].IsBoot -or $disk[0].IsSystem -or
+                  $disk[0].PartitionStyle -ne 'RAW' -or $disk[0].Size -ne 1024MB -or
+                  $attached.ImagePath -ne $image -or $disk[0].BusType -ne 'File Backed Virtual') {
+                  throw 'Unexpected test image identity or geometry'
+              }
+              $partition = $disk[0] | Initialize-Disk -PartitionStyle GPT -PassThru |
+                  New-Partition -UseMaximumSize -AssignDriveLetter
+              if (!$partition.DriveLetter -or $partition.DiskNumber -ne $disk[0].Number) {
+                  throw 'Expected a fresh partition on the new image'
+              }
+              $volume = $partition | Format-Volume -FileSystem exFAT -AllocationUnitSize 131072 -NewFileSystemLabel 'ShardisTest' -Confirm:$false
+              if ($volume.DriveLetter -ne $partition.DriveLetter -or $volume.FileSystemLabel -ne 'ShardisTest' -or $volume.FileSystem -ne 'exFAT') {
+                  throw 'Unexpected test volume'
+              }
+              $drive = "$($partition.DriveLetter):"
+              Write-Host "TEST VOLUME filesystem=$($volume.FileSystem) bytes_per_unit=$($volume.AllocationUnitSize)"
+              fsutil.exe fsinfo volumeinfo $drive
+              $dest = (New-Item -ItemType Directory -Path "$drive\download").FullName
+              $sample = New-Item -ItemType File -Path "$dest\marker.bin"
+              fsutil.exe sparse setflag $sample.FullName
+              Write-Host "Sparse command exit $LASTEXITCODE"
+              fsutil.exe usn queryjournal $drive
+              Write-Host "Journal command exit $LASTEXITCODE"
+              $env:SHARDIS_TEST_TARGET = $dest
+              $cases = 'shardis_swarm','local_swarm','libtorrent_swarm','edit_selection_across_engines','stop_then_clean_restart_reuses_only_confirmed_pieces','switch_backends_keeps_the_saved_queue_and_rechecks_data'
+              foreach ($case in $cases) { Invoke-VolumeScenario $case 'profile-ntfs_data-exfat' }
+              $env:SHARDIS_TEST_TARGET = (New-Item -ItemType Directory -Path "$root\ntfs").FullName
+              foreach ($case in $cases) { Invoke-VolumeScenario $case 'control-ntfs' }
+              $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path "$drive\profile").FullName
+              $env:SHARDIS_TEST_TARGET = $dest
+              foreach ($case in $cases) { Invoke-VolumeScenario $case 'all-exfat' }
+              Invoke-VolumeScenario 'abrupt_exit_rechecks_the_writer_but_reuses_unchanged_seeds' 'all-exfat'
+              Invoke-VolumeScenario 'write_failure_preserves_verified_parts_and_frees_a_slot' 'all-exfat'
+              $results | ForEach-Object { Write-Host $_ }
+              if ($results.Count -ne 20) { throw 'Missing results' }
+              if (@($results | Where-Object { $_ -notmatch ' 0$' }).Count -gt 0) { throw 'See the per-volume comparison for failed cases' }
+          } finally {
+              $env:TEMP = $baseTemp
+              $env:TMP = $baseTmp
+              if ($mounted) { Dismount-DiskImage -ImagePath $image }
+          }
