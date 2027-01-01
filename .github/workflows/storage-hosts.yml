@@ -1,0 +1,35 @@
+name: Check actual adaptive writes in the Shardis storage lab
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/storage-hosts.yml]
+permissions:
+  contents: read
+jobs:
+  storage-lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Compile the release storage lab
+        run: cargo +stable build --locked --release -p shardis-engine --example storage_lab
+      - name: Compare ordinary and adaptive writes on loopback with verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "Linux" ]; then findmnt -no FSTYPE --target "$RUNNER_TEMP"; fi
+          exe=target/release/examples/storage_lab
+          if [ "$RUNNER_OS" = "Windows" ]; then exe="$exe.exe"; fi
+          python -B docs/engine-2b/lab/storage_io.py --binary "$exe" --dir "$RUNNER_TEMP" --storage hosted --mib 8 --repeats 4 --output compared
+          cat compared/environment.json
+          cat compared/medians.csv
+          cat compared/raw.csv
