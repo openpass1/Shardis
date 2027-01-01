@@ -18,6 +18,7 @@ pub(super) use duplex::{Duplex, Packet, Query, UploadIdle, Work};
 
 pub(super) use super::memory::Payload;
 use peer::Connection;
+pub(crate) use peer::{Connection as MetadataSocket, dial_metadata};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     io,
@@ -37,6 +38,7 @@ use super::{
     invalid,
 };
 use crate::{
+    metadata::Responder,
     network::{Network, Scope},
     pex,
 };
@@ -59,6 +61,9 @@ pub(super) enum Event {
     Decline(Block),
     HashRequest(super::hashes::Request),
     Connected(Protocol),
+    Fast,
+    AllowedFast(u32),
+    Suggest(u32),
     RequestLimit(usize),
     Peers(Vec<SocketAddr>),
     Bitfield(Vec<bool>),
@@ -151,9 +156,12 @@ impl Receipts {
 }
 
 struct Policy {
+    seeding: bool,
+    metadata: Option<Responder>,
+    selective: Option<std::sync::Mutex<super::super_seed::Peer>>,
     duplex: Option<Duplex>,
     upload_idle: Option<UploadIdle>,
-    // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
+    // BEP 6 and 52 require one PIECE or REJECT, even after CANCEL or
     // CHOKE. Keep these receipts independent of picker reservations.
     pending: std::sync::Mutex<Receipts>,
     network: Network,
@@ -169,11 +177,14 @@ impl Policy {
             .unwrap()
             .remove(block)
             .then_some(())
-            .ok_or_else(|| invalid("unsolicited v2 reply"))
+            .ok_or_else(|| invalid("unsolicited block or rejection"))
     }
 
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
         Self {
+            seeding: false,
+            metadata: None,
+            selective: None,
             duplex: None,
             upload_idle: None,
             pending: Default::default(),
@@ -255,12 +266,42 @@ pub(super) fn spawn_with(
     network: &Network,
     duplex: Option<(Duplex, UploadIdle)>,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
-    let mut geometry = Geometry::from(meta);
     let mut policy = Policy::new(network, addr, meta.private_scope);
     if let Some((source, idle)) = duplex {
         policy.duplex = Some(source);
         policy.upload_idle = Some(idle);
     }
+    spawn_peer(id, meta, events, policy)
+}
+
+// A dial by a seed announces verified pieces without asking for data.
+pub(super) fn spawn_seed(
+    id: usize,
+    addr: SocketAddr,
+    meta: &V1<'_>,
+    events: Events,
+    network: &Network,
+    source: Duplex,
+) -> (mpsc::Sender<Command>, JoinHandle<()>) {
+    let mut policy = Policy::new(network, addr, meta.private_scope);
+    // Only new dials after host admission negotiate an outgoing metadata
+    // service. A retained downloading socket keeps its original extensions.
+    policy.metadata = meta.seed_info(&source.pieces).map(Responder::new);
+    if meta.private_scope.is_none() {
+        policy.selective = source.pieces.receiver().map(std::sync::Mutex::new);
+    }
+    policy.duplex = Some(source);
+    policy.seeding = true;
+    spawn_peer(id, meta, events, policy)
+}
+
+fn spawn_peer(
+    id: usize,
+    meta: &V1<'_>,
+    events: Events,
+    policy: Policy,
+) -> (mpsc::Sender<Command>, JoinHandle<()>) {
+    let mut geometry = Geometry::from(meta);
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         let connection = async {
@@ -268,6 +309,9 @@ pub(super) fn spawn_with(
             let (socket, exchange) = timeout(IDLE, connect).await??;
             let event = Event::Connected(geometry.protocol());
             if events.send((id, event)).await.is_err() {
+                return Ok(());
+            }
+            if geometry.fast && events.send((id, Event::Fast)).await.is_err() {
                 return Ok(());
             }
             match socket {
@@ -295,6 +339,7 @@ async fn connect(
     let mut hello = geometry.handshake(policy.network.peer_id)?;
     if policy.private.is_none() {
         hello[25] |= pex::EXTENDED;
+        hello[27] |= codec::FAST;
     }
     let (mut connection, local, first) = peer::start(policy, &hello).await?;
     let exchange = match &mut connection {
@@ -316,11 +361,20 @@ async fn handshake(
     remote[0] = first;
     socket.read_exact(&mut remote[1..]).await?;
     geometry.negotiate(hello, &remote, true)?;
-    if let Some(frame) = policy.duplex.as_ref().and_then(Duplex::bitfield) {
-        policy.write(socket, &frame).await?;
+    let mut field = policy.duplex.as_ref().and_then(Duplex::bitfield);
+    let selective = policy.selective.is_some();
+    if selective && let Some(map) = &mut field {
+        map[5..].fill(0);
+    }
+    let initial = geometry.initial_map(field, policy.addr.ip(), selective);
+    if !initial.is_empty() {
+        policy.write(socket, &initial).await?;
     }
     let exchange = if hello[25] & remote[25] & pex::EXTENDED != 0 {
-        let hello = pex::handshake(policy.network.pex, policy.duplex.is_some());
+        let hello = match &policy.metadata {
+            Some(server) => server.handshake_with_pex(policy.network.pex, true),
+            None => pex::handshake(policy.network.pex, policy.duplex.is_some()),
+        };
         policy
             .write(socket, &codec::extension(0, hello.as_bytes()))
             .await?;
@@ -333,7 +387,9 @@ async fn handshake(
     } else {
         None
     };
-    policy.write(socket, codec::INTERESTED).await?;
+    if !policy.seeding {
+        policy.write(socket, codec::INTERESTED).await?;
+    }
     Ok(exchange)
 }
 
@@ -344,11 +400,12 @@ async fn session(
     events: &Events,
     commands: mpsc::Receiver<Command>,
     exchange: Option<Exchange>,
-    policy: Policy,
+    mut policy: Policy,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
+    let receiver = receiver.map(|receiver| (receiver, policy.metadata.take()));
     let publisher = publisher.flatten();
-    let inbox = duplex::Inbox::new(geometry.is_v2());
+    let inbox = duplex::Inbox::for_peer(&geometry);
     let (ready, replies) = mpsc::channel(1);
     let upload = duplex::serve(&policy, &inbox, ready);
     // Keep a single continuous reader. Selecting on each read_exact separately
@@ -386,12 +443,13 @@ async fn receive(
     geometry: Geometry,
     id: usize,
     events: &Events,
-    mut pex: Option<pex::Receiver>,
+    mut pex: Option<(pex::Receiver, Option<Responder>)>,
     policy: &Policy,
     inbox: &duplex::Inbox,
 ) -> io::Result<()> {
     let mut buffer = vec![0; FRAME_CAPACITY];
     let mut first = true;
+    let mut hints = codec::Hints::default();
     let mut hash_budget = super::hashes::Budget::default();
     loop {
         // A rate-limited public connection may wait for a keepalive. Once a
@@ -415,9 +473,14 @@ async fn receive(
         // An extended handshake may precede the initial bitfield. It must
         // not consume the optional first BEP 3 message slot.
         if let [20, data @ ..] = &buffer[..len]
-            && let Some(receiver) = &mut pex
+            && let Some((receiver, metadata)) = &mut pex
         {
             let peers = receiver.receive(data, Instant::now())?;
+            if let Some(server) = metadata
+                && let Some(request) = server.prepare(data)?
+            {
+                inbox.metadata(request)?;
+            }
             if let Some(limit) = receiver.take_request_limit()
                 && events.send((id, Event::RequestLimit(limit))).await.is_err()
             {
@@ -429,6 +492,15 @@ async fn receive(
             continue;
         }
         let frame = geometry.decode(&mut first, &buffer[..len])?;
+        if !hints.accept(&frame)? {
+            continue;
+        }
+        if let Some(receiver) = &policy.selective {
+            receiver.lock().unwrap().observe(&frame);
+        }
+        if policy.duplex.is_some() {
+            super::UploadObserver(policy.network.monitor.as_deref()).received(&frame);
+        }
         if policy.duplex.is_some() && inbox.accept(&frame)? {
             if let Some(status) = &policy.upload_idle
                 && status.drained()
@@ -446,6 +518,8 @@ async fn receive(
             codec::Event::HashRequest(request) => Event::HashRequest(*request),
             codec::Event::Bitfield(bits) => Event::Bitfield(bits),
             codec::Event::Have(index) => Event::Have(index),
+            codec::Event::AllowedFast(i) => Event::AllowedFast(i),
+            codec::Event::Suggest(i) => Event::Suggest(i),
             codec::Event::Choke => Event::Choke,
             codec::Event::Unchoke => Event::Unchoke,
             codec::Event::Reject(b) => {
@@ -453,7 +527,7 @@ async fn receive(
                 Event::Reject(b)
             }
             codec::Event::Block(b, data) => {
-                if geometry.is_v2() {
+                if geometry.requires_replies() {
                     policy.reply(b)?;
                 }
                 // A slow peer cannot hold a slot with an incomplete frame.
@@ -485,7 +559,7 @@ async fn receive(
                 Event::Block(b, Payload::copy(data, slot))
             }
             // Download-only APIs have never unchoked the remote peer.
-            codec::Event::Request(b) if geometry.is_v2() => Event::Decline(b),
+            codec::Event::Request(b) if geometry.requires_replies() => Event::Decline(b),
             codec::Event::Request(_) => return Err(invalid("request from a choked peer")),
             _ => continue,
         };
@@ -497,7 +571,7 @@ async fn receive(
 
 async fn transmit(
     mut writer: impl AsyncWrite + Unpin,
-    geometry: Geometry,
+    mut geometry: Geometry,
     mut commands: mpsc::Receiver<Command>,
     mut pex: Option<pex::Publisher>,
     policy: &Policy,
@@ -557,10 +631,12 @@ async fn transmit(
             }
             Command::Have(index) => {
                 geometry.validate_piece(index)?;
-                if geometry.is_v2() && policy.duplex.is_none() {
+                if geometry.requires_replies() && policy.duplex.is_none() {
                     continue;
                 }
-                codec::have(index)
+                let mut frame = codec::have(index);
+                geometry.suggest_verified(index, &mut frame);
+                frame
             }
             Command::Peers(peers) => {
                 if let Some(publisher) = &mut pex {
@@ -662,7 +738,8 @@ mod tests {
             let mut hello = [0; 68];
             peer.read_exact(&mut hello).await?;
             assert_eq!(hello[28..48], spec.info_hash);
-            assert_eq!(hello[20..28], [0, 0, 0, 0, 0, 0x10, 0, 0]);
+            assert_eq!(hello[20..28], [0, 0, 0, 0, 0, 0x10, 0, codec::FAST]);
+            hello[27] = 0; // exercise the unnegotiated path
             if !extended {
                 hello[25] = 0;
             }
@@ -671,7 +748,7 @@ mod tests {
             peer.write_all(&hello[7..]).await?;
             if extended {
                 // This socket does not upload and PEX is off.
-                let expected = codec::extension(0, b"d1:mdee");
+                let expected = codec::extension(0, crate::pex::handshake(false, false).as_bytes());
                 let mut reply = vec![0; expected.len()];
                 peer.read_exact(&mut reply).await?;
                 assert_eq!(reply, expected);

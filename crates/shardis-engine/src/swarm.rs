@@ -223,6 +223,11 @@ impl Buffer<'_> {
     }
 }
 
+struct Host<'a> {
+    source: &'a LiveStorage<'a, 'a>,
+    active: Option<&'a mut session::Active>,
+}
+
 impl<'a> V1<'a> {
     /// Recheck the selected pieces first, then download only what is missing.
     /// Each unselected file needs separate scratch storage for boundary bytes.
@@ -317,12 +322,12 @@ impl<'a> V1<'a> {
         layout: &Layout,
         io: &dyn FileIo,
         options: &SwarmOptions,
-        live: Option<&LiveStorage<'_, '_>>,
+        live: Option<Host<'_>>,
         mut report: impl FnMut(&Progress),
     ) -> io::Result<DiskResult<'a>> {
         layout.validate(self.full_hash(), self.length, io)?;
         let target = disk::Target::Host {
-            live: live.map(|source| &source.pieces),
+            live: live.as_ref().map(|host| &host.source.pieces),
             layout,
             io,
             progress: Progress {
@@ -352,7 +357,7 @@ impl<'a> V1<'a> {
         mut storage: disk::Target<'_>,
         options: &SwarmOptions,
         buffer: &mut Buffer<'_>,
-        live: Option<&LiveStorage<'_, '_>>,
+        live: Option<Host<'_>>,
     ) -> io::Result<(Vec<bool>, SwarmStats)> {
         let clock = Clock {
             options,
@@ -431,23 +436,41 @@ impl<'a> V1<'a> {
             };
             // The only inbound candidate may have disconnected after
             // discovery. A duplex host can retry via the normal backoff.
-            if peers.is_empty() && !live.is_some_and(LiveStorage::duplex_enabled) {
+            let duplex = live.filter(|host| host.source.duplex_enabled());
+            let web = if matches!(storage, disk::Target::Host { .. }) {
+                session::web::Pool::new(self, &options.network)
+            } else {
+                None
+            };
+            if peers.is_empty() && duplex.is_none() && web.is_none() {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
                     "missing data and no peers",
                 ));
             }
-            let run = |duplex| {
-                let mut session = session::Session::new(Picker::new(pieces), &mut have, &mut stats);
-                session.duplex = duplex;
+            let run = |source, active: Option<&mut session::Active>| {
+                let mut picker = Picker::new(pieces);
+                if let disk::Target::Host { layout, .. } = &storage
+                    && let Some(monitor) = &options.network.monitor
+                {
+                    let (files, edges) = monitor.download_priorities();
+                    if !files.is_empty() || edges {
+                        picker.prioritize(layout.priorities(files, edges));
+                    }
+                }
+                let mut session = session::Session::new(picker, &mut have, &mut stats);
+                session.duplex = source;
+                session.active = active;
+                session.web = web;
                 disk::run(*self, &clock, peers, &mut session, &mut storage, buffer)
             };
-            if let Some(source) = live
-                && source.duplex_enabled()
-            {
-                source.with_duplex(run)?;
-            } else {
-                run(None)?;
+            match duplex {
+                Some(Host {
+                    active: Some(active),
+                    ..
+                }) => run(Some(active.duplex.clone()), Some(active))?,
+                Some(host) => host.source.with_duplex(|source| run(source, None))?,
+                None => run(None, None)?,
             }
         }
         clock.check()?;

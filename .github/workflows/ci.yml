@@ -14,6 +14,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  formatting:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+      - run: cargo +stable fmt --all --check
+
   interoperability:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -29,7 +39,7 @@ jobs:
           -r crates/shardis-engine/tests/requirements-linux.txt
       - name: Check bounded µTP queues and replies to SYN
         run: cargo +stable test --locked --manifest-path vendor/librqbit-utp/Cargo.toml --target-dir target --lib
-      - run: cargo +stable test --locked -p shardis-engine --all-targets -- --include-ignored
+      - run: cargo +stable test --locked -p shardis-engine --all-targets --no-fail-fast -- --include-ignored
       - run: python -B -W error -m unittest discover -s docs/engine-2b/lab
       - run: python -B -W error -m unittest discover -s .github/scripts
 
@@ -45,16 +55,19 @@ jobs:
           persist-credentials: false
           # Include the PR merge commit's first parent for the wire comparison.
           fetch-depth: 2
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
-      - run: cargo +stable fmt --all --check
+      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
       - uses: ./.github/actions/libtorrent
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
       - run: cargo +stable test --locked --workspace --all-targets --no-run
       - name: Run workspace tests on Windows
+        id: workspace_tests
         timeout-minutes: 10
-        run: cargo +stable test --locked --workspace --all-targets
+        run: cargo +stable test --locked --workspace --all-targets --no-fail-fast
+      - name: Run Clippy on the workspace
+        if: success() || steps.workspace_tests.outcome == 'failure'
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - name: Require verified resume after Stop and restart on journaled NTFS
         timeout-minutes: 5
         shell: pwsh
@@ -76,7 +89,6 @@ jobs:
       - name: Measure rate changes and Stop with no window and a minimized window
         shell: pwsh
         run: ./.github/scripts/measure-limits.ps1
-      - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable run --locked --example queue_demo
       - name: Recheck files, repair two pieces and stop one or five concurrent storage jobs
         timeout-minutes: 10
@@ -197,8 +209,10 @@ jobs:
           $env:CARGO_TARGET_DIR = "$env:GITHUB_WORKSPACE/target"
           python -B $driver --build-only "$env:RUNNER_TEMP/after.exe"
           python -B $driver --adapter Shardis --desktop-pair "$env:RUNNER_TEMP/before.exe" "$env:RUNNER_TEMP/after.exe" `
-            --output $out --mib 32 --repeats 4 --storage github-hosted-windows
+            --output $out --mib 32 --repeats 20 --storage github-hosted-windows
           Get-Content "$out/raw.csv"
+          python -B $driver --finish-probe "$env:RUNNER_TEMP/after.exe" --output "$out/finish" --mib 32 --repeats 20 --storage github-hosted-windows
+          Get-Content "$out/finish/raw.csv"
           $env:BASE_SHA | Set-Content "$out/base.txt"
           "measured=true" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v6
@@ -208,3 +222,27 @@ jobs:
           path: ${{ runner.temp }}/wire-results/
           if-no-files-found: error
           retention-days: 30
+
+  stable_setup:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.0 (#71)')
+    uses: ./.github/workflows/installer.yml
+
+  publish_stable:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.0 (#71)')
+    needs: [formatting, interoperability, windows, stable_setup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: Shardis-Stable-Windows-x64
+          path: dist
+      - name: Verify the assets and publish Shardis 1.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-stable.sh

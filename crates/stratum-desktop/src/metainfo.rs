@@ -134,6 +134,8 @@ pub struct Preview {
     pub meta: Arc<Meta>,
     pub selected: Vec<u32>,
     pub peers: Vec<SocketAddr>,
+    pub(crate) direct: Vec<SocketAddr>,
+    pub(crate) web_seeds: Vec<String>,
     pub(crate) bytes: Vec<u8>,
     pub(crate) hybrid_btih: Option<[u8; 20]>,
 }
@@ -230,6 +232,7 @@ pub(crate) fn check_metadata_size(bytes: &[u8], limit: u64) -> Result<()> {
 
 fn check_magnet_query(
     url: &str,
+    allow_v2: bool,
     mut select: impl FnMut(std::ops::RangeInclusive<usize>),
 ) -> Result<()> {
     // librqbit expands each BEP 53 range into a Vec before looking up
@@ -239,7 +242,8 @@ fn check_magnet_query(
     let mut remaining = 65_536usize;
     for (key, value) in parsed.query_pairs() {
         // librqbit can ignore differently cased v2 topics and resolve only the BTIH.
-        if key.eq_ignore_ascii_case("xt")
+        if !allow_v2
+            && key.eq_ignore_ascii_case("xt")
             && value
                 .get(..9)
                 .is_some_and(|s| s.eq_ignore_ascii_case("urn:btmh:"))
@@ -270,7 +274,7 @@ fn check_magnet_query(
 // BEP 53 only controls the initial selection in the local preview.
 pub(crate) fn shardis_magnet_files(url: &str) -> Result<Option<Vec<usize>>> {
     let mut ids = Vec::new();
-    check_magnet_query(url, |range| ids.extend(range))?;
+    check_magnet_query(url, true, |range| ids.extend(range))?;
     Ok((!ids.is_empty()).then_some(ids))
 }
 
@@ -280,7 +284,7 @@ fn parse_magnet(url: &str) -> Result<Magnet> {
         url.starts_with("magnet:?") && url.len() <= 65536,
         "Нужна ссылка magnet:?xt=urn:btih:…"
     );
-    check_magnet_query(url, |_| {})?;
+    check_magnet_query(url, false, |_| {})?;
     // librqbit includes the supplied base32 text in some parsing errors.
     let magnet =
         Magnet::parse(url).map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
@@ -341,13 +345,21 @@ pub(crate) fn inspect_file(path: &Path) -> Result<Preview> {
 
 pub(crate) fn inspect_shardis_file(path: &Path) -> Result<Preview> {
     let bytes = read(path, TorrentFile::MAX_BYTES as u64)?;
+    shardis_preview(bytes, Vec::new(), None)
+}
+
+pub(crate) fn shardis_preview(
+    bytes: Vec<u8>,
+    peers: Vec<SocketAddr>,
+    only: Option<Vec<usize>>,
+) -> Result<Preview> {
     let torrent = parse_offline(&bytes, Admission::New)?;
     let meta = if torrent.info.is_v2() {
         Meta::from_v2(&torrent)?
     } else {
         Meta::parse_v1(&bytes, true, Admission::New)?
     };
-    let mut preview = make_preview(meta, bytes, vec![], None);
+    let mut preview = make_preview(meta, bytes, peers, only);
     if torrent.info.is_hybrid() {
         preview.hybrid_btih = Some(
             torrent
@@ -464,6 +476,8 @@ fn make_preview(
         bytes,
         peers,
         selected,
+        direct: Vec::new(),
+        web_seeds: Vec::new(),
         hybrid_btih: None,
     }
 }
@@ -833,13 +847,26 @@ impl Meta {
     }
 
     pub fn magnet(&self) -> String {
-        if self.private || self.is_v2() {
+        if self.private {
             return String::new();
         }
-        let mut uri = reqwest::Url::parse(&format!("magnet:?xt=urn:btih:{}", self.key))
-            .expect("validated v1 hash");
+        let topic = if self.is_v2() { "btmh:1220" } else { "btih:" };
+        let mut uri = reqwest::Url::parse(&format!("magnet:?xt=urn:{topic}{}", self.key))
+            .expect("validated torrent hash");
         uri.query_pairs_mut().append_pair("dn", &self.name);
         uri.to_string()
+    }
+
+    pub fn magnet_for(&self, torrent: &Torrent) -> String {
+        let mut uri = self.magnet();
+        if !uri.is_empty()
+            && self.is_v2()
+            && let Some(alias) = cache_binding(torrent).and_then(|b| b.btih)
+        {
+            uri.push_str("&xt=urn:btih:");
+            uri.push_str(alias);
+        }
+        uri
     }
 }
 

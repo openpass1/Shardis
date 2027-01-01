@@ -34,6 +34,13 @@ pub trait FileIo {
         false
     }
 
+    /// Revalidate a per-connection snapshot before a cache hit. The
+    /// default preserves the immutable snapshot semantics of fixed seeds.
+    /// Hosts tracking released file identities can fail on replacement.
+    fn validate_upload(&self, _id: u32) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Optional host-certified pieces for the initial LiveStorage scan only.
     /// Manual checks always read the underlying files. The host must keep
     /// the certified files protected from external changes during the run.
@@ -211,8 +218,40 @@ impl Layout {
         io.check_torrent(&data_encoding::HEXLOWER.encode(&self.hash))
     }
 
+    pub(crate) fn full_selection(&self) -> bool {
+        self.entries.iter().all(|e| e.padding || e.selected)
+    }
+
     pub fn selected_bytes(&self) -> u64 {
         self.selected
+    }
+
+    // Rank lower numbers first. A shared piece inherits the highest
+    // priority of its selected files, including unaligned v1 boundaries.
+    pub(crate) fn priorities(&self, mut files: Vec<u32>, edges: bool) -> Vec<u8> {
+        files.sort_unstable();
+        let size = u64::from(self.piece_size);
+        let mut ranks = vec![3; self.length.div_ceil(size) as usize];
+        for (id, file) in self.entries.iter().enumerate() {
+            if !file.selected || file.start == file.end {
+                continue;
+            }
+            let first = (file.start / size) as usize;
+            let last = ((file.end - 1) / size) as usize;
+            let normal = if files.binary_search(&(id as u32)).is_ok() {
+                1
+            } else {
+                3
+            };
+            for rank in &mut ranks[first..=last] {
+                *rank = (*rank).min(normal);
+            }
+            if edges {
+                ranks[first] = ranks[first].min(normal - 1);
+                ranks[last] = ranks[last].min(normal - 1);
+            }
+        }
+        ranks
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -258,6 +297,20 @@ impl Layout {
         Ok(selected)
     }
 
+    pub(crate) fn validate_upload(
+        &self,
+        io: &dyn FileIo,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<()> {
+        for span in self.spans(offset, len)? {
+            if !span.padding {
+                io.validate_upload(span.id)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn protects_upload(&self, io: &dyn FileIo, offset: u64, len: usize) -> bool {
         self.spans(offset, len)
             .is_ok_and(|mut spans| spans.all(|span| span.padding || io.can_reuse_upload(span.id)))
@@ -284,4 +337,27 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+#[test]
+fn file_priorities_follow_unaligned_selection_and_ignore_skipped_spans() {
+    let layout = Layout {
+        hash: Box::default(),
+        piece_size: 16,
+        piece_fingerprint: [0; 32],
+        length: 112,
+        selected: 100,
+        original: false,
+        entries: [(0, 49, true), (49, 61, false), (61, 112, true)]
+            .map(|(start, end, selected)| Entry {
+                start,
+                end,
+                selected,
+                padding: false,
+            })
+            .into(),
+    };
+    assert_eq!(layout.priorities(vec![2], true), [2, 3, 3, 0, 1, 1, 0]);
+    assert_eq!(layout.priorities(vec![1], false), [3; 7]);
+    assert_eq!(layout.priorities(vec![0], false), [1, 1, 1, 1, 3, 3, 3]);
 }

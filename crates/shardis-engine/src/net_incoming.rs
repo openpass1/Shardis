@@ -196,6 +196,27 @@ impl Returns {
         self.queue.clear();
     }
 
+    fn choke(&mut self, peer: &mut Connection) -> io::Result<()> {
+        if let Some(active) = &self.active
+            && !active.cancelled.swap(true, Ordering::AcqRel)
+            && let Query::Hashes(req) = active.query
+        {
+            peer.write_all(&crate::wire::hashes::reject(&req))?;
+        }
+        // Never replay a pre-CHOKE request after a later UNCHOKE.
+        self.proofs = 0;
+        for queued in self.queue.drain(..) {
+            match queued {
+                Queued::Piece(block) if peer.geometry.requires_replies() => {
+                    peer.write_all(&codec::reject(block))?
+                }
+                Queued::Piece(_) => {}
+                Queued::Hashes(req) => peer.write_all(&crate::wire::hashes::reject(&req))?,
+            }
+        }
+        Ok(())
+    }
+
     fn enqueue(&mut self, q: Query, retry: bool) -> io::Result<()> {
         // A detached worker can return its active query to the front even
         // if the queue filled in the meantime. It already occupied a slot.
@@ -204,6 +225,7 @@ impl Returns {
         }
         let item = match q {
             Query::Piece(b) => Queued::Piece(b),
+            Query::Metadata(_) => return Err(invalid("metadata handled by the listener")),
             Query::Hashes(req) => {
                 if !retry && self.proofs >= super::CONTROL_QUEUE {
                     return Err(invalid("upload proof queue full"));
@@ -247,7 +269,7 @@ impl Returns {
             .position(|q| matches!(q, Queued::Piece(p) if *p == b))
         {
             self.queue.remove(i);
-            if peer.is_v2() {
+            if peer.geometry.requires_replies() {
                 peer.write_all(&codec::reject(b))?;
             }
         }
@@ -268,7 +290,7 @@ impl Returns {
         let done = self.active.take().unwrap();
         self.cache = Some(response.0);
         if done.cancelled.load(Ordering::Acquire) {
-            if peer.is_v2()
+            if peer.geometry.requires_replies()
                 && let Query::Piece(block) = done.query
             {
                 peer.write_all(&codec::reject(block))?;
@@ -286,6 +308,9 @@ impl Returns {
 
 pub(in crate::wire) struct Incoming<'a> {
     returns: Returns,
+    ticket: Option<crate::network::Ticket>,
+    slot: Option<Box<dyn Send>>,
+    control: Option<Box<dyn Send>>,
     interested: bool,
     addr: SocketAddr,
     network: &'a Network,
@@ -303,6 +328,9 @@ impl<'a> Incoming<'a> {
     pub(in crate::wire) fn new(offers: &'a Offers, addr: SocketAddr, network: &'a Network) -> Self {
         Self {
             returns: Returns::default(),
+            ticket: None,
+            slot: None,
+            control: None,
             interested: false,
             addr,
             network,
@@ -315,6 +343,60 @@ impl<'a> Incoming<'a> {
             pending: Default::default(),
             retired: Default::default(),
         }
+    }
+
+    pub(in crate::wire) fn observer(&self) -> crate::wire::UploadObserver<'a> {
+        crate::wire::UploadObserver(self.network.monitor.as_deref())
+    }
+
+    pub(in crate::wire) fn managed(&self) -> bool {
+        self.network
+            .monitor
+            .as_ref()
+            .is_some_and(|m| m.upload_slots().is_some())
+    }
+
+    // Hashes, metadata and Fast replies can be requested while choked.
+    // Keep an ephemeral permit until the queued response is settled.
+    pub(in crate::wire) fn permit_response(&mut self) -> bool {
+        if !self.managed() || self.slot.is_some() || self.control.is_some() {
+            return true;
+        }
+        self.control = self.network.monitor.as_ref().unwrap().try_upload();
+        self.control.is_some()
+    }
+
+    pub(in crate::wire) fn update_slot(
+        &mut self,
+        peer: &mut Connection,
+        interested: bool,
+        sent: u64,
+    ) -> io::Result<bool> {
+        let monitor = self.network.monitor.as_ref().unwrap();
+        if self.returns.active.is_none() && self.returns.queue.is_empty() {
+            self.control = None;
+        }
+        if !interested {
+            self.ticket = None;
+        } else if self.ticket.is_none() {
+            self.ticket = crate::network::Ticket::new(monitor, sent);
+        }
+        let eligible = self
+            .ticket
+            .as_mut()
+            .is_some_and(|turn| turn.eligible(self.slot.is_some(), || sent));
+        if eligible && self.slot.is_none() {
+            self.slot = self.control.take().or_else(|| monitor.try_upload());
+            if self.slot.is_some() {
+                self.last_payload = std::time::Instant::now();
+                peer.unchoke()?;
+            }
+        } else if !eligible && self.slot.is_some() {
+            self.returns.choke(peer)?;
+            peer.write_all(&[0, 0, 0, 1, 0])?;
+            self.slot = None;
+        }
+        Ok(self.slot.is_some())
     }
 
     pub(in crate::wire) fn needs_worker(&self) -> bool {
@@ -417,14 +499,17 @@ impl<'a> Incoming<'a> {
             .network
             .monitor
             .as_ref()
-            .is_some_and(|m| m.uploads_full());
-        if full && self.last_payload.elapsed() >= Duration::from_secs(30) {
+            .is_some_and(|m| m.incoming_full());
+        // Give a choked contender at least one full review period.
+        let waiting = self.ticket.is_some() && self.slot.is_none();
+        let limit = if waiting { 65 } else { 30 };
+        if full && self.last_payload.elapsed() >= Duration::from_secs(limit) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "idle incoming handler",
             ));
         }
-        Ok(full || self.interested)
+        Ok(full || self.interested || self.ticket.is_some())
     }
 
     fn offer(&mut self, peer: &Connection) {
@@ -457,6 +542,15 @@ impl<'a> Incoming<'a> {
             // first request, including when the peer already unchoked us.
             if let Some(limit) = peer.take_request_limit() {
                 feed.post(peer, Event::RequestLimit(limit))?;
+            }
+            if peer.geometry.fast {
+                feed.post(peer, Event::Fast)?;
+                for &index in &peer.hints.suggested {
+                    feed.post(peer, Event::Suggest(index))?;
+                }
+                for &index in &peer.hints.allowed {
+                    feed.post(peer, Event::AllowedFast(index))?;
+                }
             }
             feed.post(peer, Event::Bitfield(peer.have.clone()))?;
             if !peer.choked {
@@ -521,8 +615,8 @@ impl<'a> Incoming<'a> {
                     vec![0, 0, 0, 1, if yes { 2 } else { 3 }]
                 }
                 Command::Cancel(b) => {
-                    // v1 permits silence after CANCEL. v2 still owes a reply.
-                    if !peer.is_v2() && self.pending.remove(b) {
+                    // Only legacy BEP 3 permits silence after CANCEL.
+                    if !peer.geometry.requires_replies() && self.pending.remove(b) {
                         self.retired.push_back(b);
                         Self::trim(&mut self.retired);
                     }
@@ -550,7 +644,7 @@ impl<'a> Incoming<'a> {
         live: bool,
     ) -> io::Result<bool> {
         use codec::Event as Wire;
-        if matches!(frame, Wire::NotInterested) && !peer.is_v2() {
+        if matches!(frame, Wire::NotInterested) && !peer.geometry.requires_replies() {
             self.returns.disinterest_v1();
         }
         if let Wire::Request(_) = frame {
@@ -576,7 +670,7 @@ impl<'a> Incoming<'a> {
             self.retry.get_or_insert(std::time::Instant::now());
             self.offer(peer);
         }
-        if matches!(frame, Wire::Choke) && !peer.is_v2() {
+        if matches!(frame, Wire::Choke) && !peer.geometry.requires_replies() {
             self.retired.extend(self.pending.drain());
             Self::trim(&mut self.retired);
         }
@@ -590,6 +684,8 @@ impl<'a> Incoming<'a> {
             Wire::Choke => Event::Choke,
             Wire::Unchoke => Event::Unchoke,
             Wire::Have(i) => Event::Have(*i),
+            Wire::Suggest(i) => Event::Suggest(*i),
+            Wire::AllowedFast(i) => Event::AllowedFast(*i),
             Wire::Block(b, _) | Wire::Reject(b) => {
                 if !self.pending.remove(*b) {
                     let Some(i) = self.retired.iter().position(|p| p == b) else {
@@ -633,7 +729,7 @@ async fn accepted_socket_preserves_early_reqq_and_forwards_changes_without_pex()
     assert_eq!(hello[25], 0x10);
     let expected = [
         codec::bitfield(&[0]),
-        codec::extension(0, b"d1:mde4:reqqi2048ee"),
+        codec::extension(0, crate::pex::handshake(false, true).as_bytes()),
     ]
     .concat();
     let mut response = vec![0; expected.len()];
@@ -885,5 +981,56 @@ fn metadata_only_return_queue_bounds_pieces_and_proofs_during_pacing() -> io::Re
     assert!(matches!(replies.front(), Some(Query::Hashes(_))));
     replies.pop();
     assert!(matches!(replies.front(),Some(Query::Piece(p)) if p==b));
+    Ok(())
+}
+
+#[test]
+fn managed_incoming_waits_for_a_permit_and_releases_it_on_choke() -> io::Result<()> {
+    use crate::network::{Monitor, UploadSlots};
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+    };
+    use tokio::sync::Semaphore;
+
+    struct Host(UploadSlots, Arc<Semaphore>);
+    impl Monitor for Host {
+        fn upload_slots(&self) -> Option<&UploadSlots> {
+            Some(&self.0)
+        }
+
+        fn try_upload(&self) -> Option<Box<dyn Send>> {
+            Some(Box::new(self.1.clone().try_acquire_owned().ok()?))
+        }
+    }
+
+    let host = Arc::new(Host(UploadSlots::default(), Arc::new(Semaphore::new(1))));
+    let network = Network {
+        monitor: Some(host.clone()),
+        ..Network::default()
+    };
+    let spec = super::V1::new([3; 20], 64, 16384, &[[1; 20]])?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let (socket, addr) = listener.accept()?;
+    let mut hello = codec::Geometry::from(&spec).handshake(Some([42; 20]))?;
+    hello[27] = 0;
+    client.write_all(&hello)?;
+    let mut peer = Connection::accept(socket, &spec, codec::IDLE, &network, None)?;
+    client.read_exact(&mut hello)?;
+    let offers = Offers::default();
+    let mut link = Incoming::new(&offers, addr, &network);
+    let competitor = host.try_upload().unwrap();
+    assert!(!link.update_slot(&mut peer, true, 0)?);
+    assert!(!link.permit_response());
+    drop(competitor);
+    assert!(link.update_slot(&mut peer, true, 0)?);
+    assert!(host.try_upload().is_none());
+    assert!(!link.update_slot(&mut peer, false, 42)?);
+    assert!(host.try_upload().is_some());
+    let mut frames = [0; 10];
+    client.read_exact(&mut frames)?;
+    assert_eq!(frames, [0, 0, 0, 1, 1, 0, 0, 0, 1, 0]);
     Ok(())
 }

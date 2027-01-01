@@ -116,9 +116,8 @@ impl Source {
     }
 }
 
-// Keep the successful endpoint at the front for every event. Waiting for
-// its interval is not a failure. Only advance after an actual error, skipping
-// endpoints whose retry delay has not elapsed.
+// Stick to the selected endpoint between refreshes. An error, an empty
+// public response or a sustained stall can select another eligible source.
 fn next_tracker(
     sources: &mut [Source],
     now: Instant,
@@ -131,6 +130,19 @@ fn next_tracker(
     let active = sources.first_mut()?;
     let event = active.event(now, completion_pending)?;
     Some((active, event))
+}
+
+// An empty public response is valid. Respect its interval but let a
+// different, eligible tracker supply peers if there is no useful traffic.
+fn try_alternative(sources: &mut [Source], now: Instant) {
+    if let Some(index) = sources
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, s)| (s.due <= now).then_some(i))
+    {
+        sources.rotate_left(index);
+    }
 }
 
 fn totals(sources: &[Source], now: Instant) -> Totals {
@@ -204,10 +216,12 @@ fn discover_with(
         dht_at = Some(start);
     }
     let mut enabled = state.dht_permission();
-    let mut publishing = false;
+    let mut was_seed = false;
     let mut had_left = false;
     let mut completed = false;
     let mut previous = None;
+    let mut sample = (start, 0u64);
+    let mut last_extra = start;
     while !state.stop.load(Ordering::Acquire) {
         let now = Instant::now();
         counters(&mut request, state);
@@ -217,6 +231,24 @@ fn discover_with(
         if previous != Some(current) {
             state.totals(current);
             previous = Some(current);
+        }
+        // A successful announce can return stale addresses. Probe another
+        // source when a public download stalls or runs well below its recent
+        // rate. Avoid extra discovery while the user is throttling reception.
+        if !private && request.left > 0 && now.duration_since(sample.0) >= Duration::from_secs(30) {
+            let bytes = state.downloaded.load(Ordering::Relaxed);
+            let low =
+                state.needs_sources(bytes.saturating_sub(sample.1), now.duration_since(sample.0));
+            if low && !completion_pending {
+                try_alternative(&mut sources, now);
+                if last_extra.elapsed() >= Duration::from_secs(300)
+                    && let Some(due) = dht_at.as_mut()
+                {
+                    *due = now;
+                    last_extra = now;
+                }
+            }
+            sample = (now, bytes);
         }
         let allow_fallback = private && sources.len() > 1;
         let next = next_tracker(&mut sources, now, completion_pending);
@@ -228,13 +260,15 @@ fn discover_with(
                 enabled = state.dht_permission();
                 dht_at = Some(now);
             }
-            if publish && !publishing {
+            if seed && !was_seed {
                 // Don't inherit a download lookup's 15-minute deadline.
                 dht_at = Some(now);
             }
-            publishing = publish;
+            was_seed = seed;
         }
-        let query_dht = (publish || (!seed && request.left > 0))
+        // Selected subsets and v2 seeds can look up receivers without
+        // advertising a complete v1 copy to DHT.
+        let query_dht = (seed || request.left > 0)
             && dht_at.is_some_and(|due| now >= due)
             && enabled.load(Ordering::Acquire)
             && !matches!(next, Some((_, Event::Completed)));
@@ -242,7 +276,7 @@ fn discover_with(
             && let Some(_slot) = Permit::take(false)
         {
             if query_dht {
-                let peers = dht::discover(
+                let peers = dht::discover_with_status(
                     scope,
                     torrent,
                     bootstrap,
@@ -251,13 +285,21 @@ fn discover_with(
                     &state.stop,
                     &enabled,
                 );
-                if !publish && enabled.load(Ordering::Acquire) && !state.stopped() {
-                    state.discovery(Discovery::Dht, peers.as_deref().ok());
+                // The lookup preceding a public announcement can also
+                // return potential downloaders for outgoing seed sockets.
+                if enabled.load(Ordering::Acquire) && !state.stopped() {
+                    state.discovery(
+                        Discovery::Dht,
+                        peers.as_ref().ok().map(|result| result.peers.as_slice()),
+                    );
+                    if publish {
+                        state.dht_announce_failed(!peers.as_ref().is_ok_and(|r| r.announced));
+                    }
                 }
                 // A successful lookup on a new seed can return zero peers.
                 let interval = match peers {
-                    Ok(_) if publish => refresh,
-                    Ok(peers) if !peers.is_empty() => DHT_INTERVAL,
+                    Ok(result) if publish && result.announced => refresh,
+                    Ok(result) if !publish && !result.peers.is_empty() => DHT_INTERVAL,
                     _ => Duration::from_secs(300),
                 };
                 dht_at = Some(Instant::now() + interval);
@@ -281,6 +323,9 @@ fn discover_with(
                         }
                         completed |= event == Event::Completed;
                         state.discovery(Discovery::Tracker, Some(&reply.peers));
+                        if !private && reply.peers.is_empty() && state.connected().is_empty() {
+                            try_alternative(&mut sources, Instant::now());
+                        }
                     }
                     Err(error) if private && tracker::is_rejection(&error) => {
                         // A tracker explicitly denied this client. Revoke
@@ -465,6 +510,22 @@ mod tests {
     }
 
     #[test]
+    fn public_alternative_respects_empty_tracker_interval() {
+        let now = Instant::now();
+        let mut sources = [Source::new(0, now), Source::new(1, now)];
+        sources[0].success(now, Scope::Public, &report(300, None, None));
+        try_alternative(&mut sources, now);
+        let (second, event) = next_tracker(&mut sources, now, false).unwrap();
+        assert_eq!((second.index, event), (1, Event::Started));
+        second.success(now, Scope::Public, &report(600, None, None));
+        try_alternative(&mut sources, now);
+        assert!(next_tracker(&mut sources, now, false).is_none());
+        let later = now + Duration::from_secs(300);
+        try_alternative(&mut sources, later);
+        assert_eq!(next_tracker(&mut sources, later, false).unwrap().0.index, 0);
+    }
+
+    #[test]
     fn a_recovered_primary_does_not_displace_a_working_fallback() {
         let now = Instant::now();
         let mut sources = [Source::new(0, now), Source::new(1, now)];
@@ -479,6 +540,26 @@ mod tests {
         selected.failure(later);
         let (primary, event) = next_tracker(&mut sources, later, true).unwrap();
         assert_eq!((primary.index, event), (0, Event::Started));
+    }
+
+    #[test]
+    fn empty_public_reply_can_try_another_tracker_without_skipping_its_deadline() {
+        let now = Instant::now();
+        let mut sources = [
+            Source::new(0, now),
+            Source::new(1, now),
+            Source::new(2, now),
+        ];
+        sources[0].success(now, Scope::Public, &report(300, None, None));
+        sources[1].failure(now);
+        try_alternative(&mut sources, now);
+        let (active, event) = next_tracker(&mut sources, now, false).unwrap();
+        assert_eq!((active.index, event), (2, Event::Started));
+        active.success(now, Scope::Public, &report(300, None, None));
+        try_alternative(&mut sources, now);
+        assert!(next_tracker(&mut sources, now, false).is_none());
+        try_alternative(&mut sources, now + Duration::from_secs(60));
+        assert_eq!(sources[0].index, 1);
     }
 
     #[test]
@@ -522,7 +603,7 @@ mod tests {
             if path == "/second" && event == Some("started") {
                 // The fallback is in flight after a failed primary announce.
                 let info = state.snapshot().unwrap().sources.unwrap();
-                assert_eq!(info.tracker, Some(0));
+                assert_eq!(info.tracker, Some(1));
                 assert!(info.tracker_failed);
             }
             let body = match count {
@@ -530,7 +611,8 @@ mod tests {
                     // Only the primary needs a short interval. Completion
                     // must reach the fallback without waiting five minutes.
                     let interval = if path == "/first" { 1 } else { 300 };
-                    format!("d8:completei{n}e8:intervali{interval}e5:peers0:e")
+                    // A nonempty response keeps the working endpoint selected.
+                    format!("d8:completei{n}e8:intervali{interval}e5:peers6:\x7f\0\0\x01\x12\x34e")
                 }
                 None => "d14:failure reason4:busye".to_owned(),
             };
@@ -558,7 +640,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             let info = state.snapshot().unwrap().sources.unwrap();
-            assert_eq!(info.tracker, Some(0));
+            assert_eq!(info.tracker, Some(1));
             assert!(!info.tracker_failed);
             assert_eq!(info.dht, None);
             drop(stop);

@@ -4,6 +4,10 @@ $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:SHARDIS_RUNNER -ne 'github-hosted') {
     throw 'Installer smoke test requires a GitHub-hosted Windows runner'
 }
+$packages = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages
+$version = ($packages | Where-Object name -eq 'shardis').version
+if (!$version) { throw 'Missing Shardis workspace version' }
+$mainTitle = "Shardis $version"
 $local = [Environment]::GetFolderPath('LocalApplicationData')
 $homeDir = Join-Path $local 'Shardis'
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Shardis.lnk'
@@ -52,16 +56,19 @@ function Assert-InstalledNotices {
 }
 
 function Assert-Registration([bool]$Enabled) {
+    $magnet = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\URLAssociations", 'magnet', $null)
+    $magnetCommand = [Microsoft.Win32.Registry]::GetValue("$classes\Shardis.Magnet.1\shell\open\command", '', $null)
     $command = [Microsoft.Win32.Registry]::GetValue("$classes\$progId\shell\open\command", '', $null)
     $handler = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\FileAssociations", '.torrent', $null)
     $registeredApp = [Microsoft.Win32.Registry]::GetValue($registered, 'Shardis', $null)
     $entry = [Microsoft.Win32.Registry]::GetValue($openWith, $progId, $null)
     if ($Enabled) {
         if ($command -ne ('"' + $exe + '" "%1"')) { throw 'Incorrect Open command' }
+        if ($magnet -ne 'Shardis.Magnet.1' -or $magnetCommand -ne ('"' + $exe + '" "%1"')) { throw 'Incorrect magnet registration' }
         if ($handler -ne $progId) { throw 'Missing Capabilities association' }
         if ($registeredApp -ne $capabilities) { throw 'Missing RegisteredApplications entry' }
         if ($null -eq $entry) { throw 'Missing OpenWithProgids registration' }
-    } elseif ($command -or $handler -or $registeredApp -or $null -ne $entry) {
+    } elseif ($magnet -or $magnetCommand -or $command -or $handler -or $registeredApp -or $null -ne $entry) {
         throw 'Unexpected Shardis registration'
     }
     if ([Microsoft.Win32.Registry]::GetValue($choice, 'ProgId', $null) -ne $initialChoice -or
@@ -171,12 +178,12 @@ $null = $app.Handle # Keep a process handle for the exit status after closing.
 Wait-ShardisTitle $app 'Добавить торрент — Shardis'
 if ($app.Path -ne $exe) { throw 'Shell opened the wrong binary' }
 [ShardisShell]::Escape($app.MainWindowHandle)
-Wait-ShardisTitle $app 'Shardis'
+Wait-ShardisTitle $app $mainTitle
 $forwarder = [ShardisShell]::Open($second, $progId, $true)
 if ($forwarder -eq $app.Id) { throw 'Expected a separate forwarding process' }
 Wait-ShardisTitle $app 'Добавить торрент — Shardis'
 [ShardisShell]::Escape($app.MainWindowHandle)
-Wait-ShardisTitle $app 'Shardis'
+Wait-ShardisTitle $app $mainTitle
 Write-Output 'Shell previews passed for cold launch and forwarding to the same window'
 
 # Track the specific document window. Process.MainWindowHandle can select

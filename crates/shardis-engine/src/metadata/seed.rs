@@ -1,16 +1,22 @@
 use std::{
     io::{self, ErrorKind},
     net::TcpStream,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
 
+use tokio::io::AsyncReadExt;
+
 use super::{
     BLOCK, EXTENDED, LOCAL_ID, MAX_FRAME, MAX_MESSAGES, Peer, integer, invalid, parse, prefix,
     remote_id,
 };
-use crate::{metainfo::Info, network::Scope};
+use crate::{
+    metainfo::Info,
+    network::{Scope, cancel},
+};
 
 /// Serve authenticated v1 metadata on one accepted loopback connection.
 /// A client may fetch a subset, request pieces out of order or retry them.
@@ -24,19 +30,40 @@ pub fn serve_one(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ErrorKind::InvalidInput)?;
-    let mut peer = Peer::new(Scope::Loopback, stream, deadline, None)?;
+    Scope::Loopback.check(stream.local_addr()?)?;
+    Scope::Loopback.check(stream.peer_addr()?)?;
+    stream.set_nonblocking(true)?;
+    stream.set_nodelay(true)?;
     Info::parse(hash, raw)?;
     let mut id = *b"-SH0001-000000000000";
     SystemRandom::new()
         .fill(&mut id[8..])
         .map_err(|_| io::Error::other("metadata peer ID generation failed"))?;
-    peer.handshake(hash, id, Some(raw.len()))?;
+    cancel::run(&AtomicBool::new(false), async move {
+        let stream = tokio::net::TcpStream::from_std(stream)?;
+        tokio::time::timeout(
+            super::remaining(deadline)?,
+            serve(Peer(stream), hash, id, raw),
+        )
+        .await?
+    })
+}
+
+pub(super) async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut peer: Peer<S>,
+    hash: [u8; 20],
+    id: [u8; 20],
+    raw: &[u8],
+) -> io::Result<()> {
+    let first = peer.0.read_u8().await?;
+    peer.handshake(&super::hello(hash, id), first, Some(raw.len()))
+        .await?;
     let mut remote = None;
     let mut buffer = vec![0; MAX_FRAME];
     let mut sent = vec![false; raw.len().div_ceil(BLOCK)];
     let mut requests = 0;
     for _ in 0..MAX_MESSAGES {
-        let Some(frame) = peer.frame(&mut buffer)? else {
+        let Some(frame) = peer.frame(&mut buffer).await? else {
             return Ok(());
         };
         let body = match frame {
@@ -58,14 +85,15 @@ pub fn serve_one(
         }
         let piece = integer(&header, b"piece")?;
         if !(0..sent.len() as i64).contains(&piece) {
-            peer.send(id, format!("d8:msg_typei2e5:piecei{piece}ee"))?;
+            peer.send(id, format!("d8:msg_typei2e5:piecei{piece}ee"))
+                .await?;
             continue;
         }
         let start = piece as usize * BLOCK;
         let data = &raw[start..(start + BLOCK).min(raw.len())];
         let size = raw.len();
         let header = format!("d8:msg_typei1e5:piecei{piece}e10:total_sizei{size}ee");
-        peer.send_data(id, &header, data)?;
+        peer.send_data(id, &header, data).await?;
         sent[piece as usize] = true;
         if sent.iter().all(|&done| done) {
             return Ok(());

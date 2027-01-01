@@ -27,8 +27,13 @@ use crate::{
     picker::{BASE_REQUESTS, Picker},
 };
 
+#[path = "session/active.rs"]
+mod active;
+pub(super) use active::Active;
 #[path = "session/rotation.rs"]
 mod rotation;
+#[path = "session/web.rs"]
+pub(super) mod web;
 use rotation::{Origin, Recent, Redial};
 
 const NETWORK_QUEUE: usize = 32;
@@ -59,6 +64,7 @@ struct Peer {
     // generation that produced a queued event, including after abort().
     token: usize,
     incoming: bool,
+    useful: bool,
     protocol: Protocol,
     commands: mpsc::Sender<Command>,
     task: JoinHandle<()>,
@@ -87,6 +93,7 @@ impl Peer {
     ) -> Self {
         Self {
             incoming,
+            useful: false,
             token,
             protocol: Protocol::default(),
             commands,
@@ -199,6 +206,8 @@ pub(super) struct Session<'a> {
     deferred: Option<Deferred>,
     network: Network,
     pub(super) duplex: Option<net::Duplex>,
+    pub(super) active: Option<&'a mut Active>,
+    pub(super) web: Option<web::Pool>,
     changed: bool,
     attempts_changed: bool,
     last_block: Instant,
@@ -224,6 +233,8 @@ impl<'a> Session<'a> {
             deferred: None,
             network: Network::default(),
             duplex: None,
+            active: None,
+            web: None,
             changed: false,
             attempts_changed: false,
             last_block: Instant::now(),
@@ -397,6 +408,7 @@ impl<'a> Session<'a> {
         let result = self
             .groups(meta, clock, addresses.to_vec(), &mut disk)
             .await;
+        self.web = None;
         self.picker.stop();
         result
     }
@@ -480,14 +492,12 @@ impl<'a> Session<'a> {
                         deferred,
                     );
                 } else if self.deferred.is_none() {
-                    super::extend_candidates(
-                        meta,
-                        &self.network,
-                        &mut unique,
-                        monitor.fresh_candidates(),
-                        8,
-                        &self.stats.addresses,
-                    );
+                    // The previous group is drained. Accept a genuinely new
+                    // port once during backoff. The normal admission gate
+                    // still checks quarantine and deduplicates by public IP.
+                    let mut fresh = monitor.fresh_candidates();
+                    fresh.retain(|a| !self.stats.addresses.contains(a));
+                    super::extend_candidates(meta, &self.network, &mut unique, fresh, 8, &[]);
                     if !unique.is_empty() {
                         self.deferred = Some(Deferred {
                             started,
@@ -496,7 +506,10 @@ impl<'a> Session<'a> {
                         });
                     }
                 }
-                if !unique.is_empty() || self.duplex.as_ref().is_some_and(|d| d.offers.pending()) {
+                if !unique.is_empty()
+                    || (!early && self.web.is_some())
+                    || self.duplex.as_ref().is_some_and(|d| d.offers.pending())
+                {
                     break unique;
                 }
                 time::sleep(Duration::from_millis(25)).await;
@@ -516,6 +529,9 @@ impl<'a> Session<'a> {
         disk: &mut Queue,
     ) -> io::Result<Outcome> {
         let (sender, mut events) = mpsc::channel(NETWORK_QUEUE);
+        if let Some(web) = &mut self.web {
+            web.restart();
+        }
         self.stats.addresses = addresses;
         self.stats.by_peer = vec![0; self.stats.addresses.len()];
         self.cursor = 0;
@@ -529,11 +545,18 @@ impl<'a> Session<'a> {
             self.attach(i, meta, &sender);
         }
         let result = self.transfer(clock, disk, &mut events, meta, &sender).await;
-        drop(sender);
         if let Some(monitor) = &self.network.monitor {
             monitor.request_window(0, 0);
             monitor.request_activity(self.picker.totals());
         }
+        if matches!(result, Ok(Outcome::Complete))
+            && let Some(active) = self.active.take()
+        {
+            active.capture(self, sender, events).await;
+            self.active = Some(active);
+            return result;
+        }
+        drop(sender);
         if matches!(result, Ok(Outcome::Complete)) {
             self.finish_returns(clock, &mut events).await;
         }
@@ -669,7 +692,8 @@ impl<'a> Session<'a> {
                 published = Instant::now();
             }
             self.admit_incoming(meta, sender);
-            let mut active = self.peers.iter().any(|p| !p.closed);
+            let resolving = self.poll_web(clock, sender);
+            let mut active = resolving || self.peers.iter().any(|p| !p.closed);
             let pending = disk.pending();
             self.stats.peak_disk_jobs = self.stats.peak_disk_jobs.max(pending);
             // A prolonged stall still rotates the entire group and
@@ -769,7 +793,7 @@ impl<'a> Session<'a> {
                                 }
                                 self.peers[id].connected=true;
                                 self.changed=true;
-                                if let Some(m)=&self.network.monitor {
+                                if !self.peers[id].incoming && let Some(m)=&self.network.monitor {
                                     m.peer_connected(self.stats.addresses[id]);
                                 }
                             }
@@ -836,11 +860,13 @@ impl<'a> Session<'a> {
 
     fn choke(&mut self, id: usize) {
         let peer = &mut self.peers[id];
-        if self.picker.in_flight(id) != 0 {
-            peer.refusals = peer.refusals.saturating_add(1);
-        }
+        let before = self.picker.in_flight(id);
         peer.unchoked = false;
         self.picker.choke(id);
+        // CHOKE leaves allowed-fast reservations intact.
+        if self.picker.in_flight(id) < before {
+            peer.refusals = peer.refusals.saturating_add(1);
+        }
     }
 
     // One reservation per peer per pass. Both the total number of requests
@@ -848,7 +874,13 @@ impl<'a> Session<'a> {
     fn assign(&mut self, now: u64, timeout: u64, turn: &mut network::Turn) {
         let n = self.peers.len();
         let in_flight = (0..n).map(|id| self.picker.in_flight(id)).sum::<usize>();
-        let mut ceiling = self.picker.request_budget();
+        // Reserve one of the 2,048 requests even before a second source
+        // joins. An entirely stalled saturated connection cannot otherwise
+        // free a slot for its first recovery probe before the deadline.
+        let mut ceiling = self
+            .picker
+            .request_budget()
+            .min(crate::picker::MAX_REQUESTS - 1);
         // Responses in transit do not own receive buffers. Keep at least a
         // quarter of the shared pool free for bursts before growing past
         // the base window. When congested, drain existing requests without
@@ -861,10 +893,7 @@ impl<'a> Session<'a> {
             .is_some_and(|memory| memory.blocks.available_permits() < BASE_REQUESTS)
         {
             ceiling = BASE_REQUESTS;
-        } else if in_flight == ceiling
-            && ceiling < crate::picker::MAX_REQUESTS
-            && self.picker.needs_probe_slot(now)
-        {
+        } else if in_flight == ceiling && self.picker.needs_probe_slot(now) {
             ceiling += 1;
         }
         let budget = ceiling.saturating_sub(in_flight);
@@ -893,7 +922,7 @@ impl<'a> Session<'a> {
                 let id = self.cursor;
                 self.cursor = (id + 1) % n;
                 let p = &self.peers[id];
-                if p.closed || !p.unchoked || !p.interested || now < p.retry_after {
+                if p.closed || !p.interested || now < p.retry_after {
                     continue;
                 }
                 if !retry_refused && p.refusals >= 2 {
@@ -1015,6 +1044,18 @@ impl<'a> Session<'a> {
     fn receive(&mut self, id: usize, event: Event, disk: &mut Queue, now: u64) -> io::Result<()> {
         match event {
             Event::Connected(_) | Event::Peers(_) => return Ok(()),
+            Event::Fast => {
+                self.picker.require_replies(id);
+                return Ok(());
+            }
+            Event::AllowedFast(i) => {
+                self.picker.allow_fast(id, i);
+                return Ok(());
+            }
+            Event::Suggest(i) => {
+                self.picker.suggest(id, i);
+                return Ok(());
+            }
             Event::Reject(block) => {
                 self.rejected(id, block, now);
                 return Ok(());
@@ -1088,6 +1129,11 @@ impl<'a> Session<'a> {
                     disk.write(ticket, data)?;
                     self.last_block = Instant::now();
                     if let Some(m) = &self.network.monitor {
+                        let peer = &mut self.peers[id];
+                        if !peer.incoming && !peer.useful {
+                            peer.useful = true;
+                            m.useful_peer(self.stats.addresses[id]);
+                        }
                         m.downloaded(b);
                     }
                 }

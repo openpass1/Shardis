@@ -115,7 +115,9 @@ impl Default for DhtPermission {
 
 #[derive(Default)]
 pub(super) struct Limits {
+    pub(super) ready: Arc<tokio::sync::Notify>,
     dht: DhtPermission,
+    pub(super) map_ports: AtomicBool,
     #[cfg(test)]
     pub(super) test_node: OnceLock<SocketAddr>,
     memory: MemoryBudget,
@@ -127,7 +129,12 @@ pub(super) struct Limits {
     up: Mutex<Queue<Budget>>,
     reads: Mutex<Queue<ReadBudget>>,
     workers: Slots<40>,
+    handlers: Slots<41>,
+    rotation: network::UploadSlots,
     handshakes: Slots<16>,
+    seed_sockets: Slots<40>,
+    standby: Slots<1>,
+    next_dial: Mutex<Option<Instant>>,
 }
 impl Limits {
     pub(super) fn set_dht(&self, enabled: bool) {
@@ -197,12 +204,15 @@ impl Limits {
 }
 
 struct Latest {
+    incoming_handshakes: u64,
+    seed_uploaded_bytes: u64,
     stats: Snapshot,
     have: Vec<bool>,
     hash_failures: u32,
     unrecovered: HashSet<u32>,
     outgoing: Vec<network::Peer>,
     reverse_uploads: HashMap<SocketAddr, u64>,
+    useful: Vec<SocketAddr>,
     uploads: HashMap<SocketAddr, u64>,
     error: Option<Failure>,
     since: Instant,
@@ -271,17 +281,25 @@ impl Pool {
             if !scope.allows(addr) {
                 continue;
             }
-            if let Some(previous) = self
+            if let Some(index) = self
                 .addresses
-                .iter_mut()
-                .find(|old| scope.same_peer(**old, addr))
+                .iter()
+                .position(|old| scope.same_peer(*old, addr))
             {
-                // A tracker or DHT can report a restarted peer's new port.
-                // A late handshake from an earlier group must not undo it.
-                if refresh {
-                    *previous = addr;
+                if !refresh || self.addresses[index] == addr {
+                    continue;
                 }
-                continue;
+                // During retry, only a new endpoint may interrupt backoff.
+                // A stale handshake must never replace a newer discovery.
+                if self.retry_at.is_none() || index >= self.fresh_from {
+                    self.addresses[index] = addr;
+                    continue;
+                }
+                self.addresses.remove(index);
+                if index < self.cursor {
+                    self.cursor -= 1;
+                }
+                self.fresh_from -= 1;
             }
             if self.addresses.len() == 256 {
                 self.addresses.remove(0);
@@ -292,11 +310,19 @@ impl Pool {
         }
     }
 
+    fn blocked(&self, addr: SocketAddr, now: Instant) -> bool {
+        if self.quarantine.is_empty() {
+            return false;
+        }
+        let current = |a| self.quarantine.get(&a).is_some_and(|until| *until > now);
+        current(addr) || current(SocketAddr::new(addr.ip(), 0))
+    }
+
     fn snapshot(&self, now: Instant) -> Sources {
         let quarantined = self
             .addresses
             .iter()
-            .filter(|&addr| self.quarantine.get(addr).is_some_and(|until| *until > now))
+            .filter(|&&addr| self.blocked(addr, now))
             .count() as u32;
         let retry_in = self.retry_at.map(|due| {
             let left = due.saturating_duration_since(now);
@@ -322,19 +348,36 @@ pub(super) struct State {
     pub stop: Arc<AtomicBool>,
     pub started: AtomicBool,
     pub seed_ready: AtomicBool,
+    pub(super) verified_at: OnceLock<Instant>,
+    pub(super) ready_at: OnceLock<Instant>,
     // At completion the scheduler must authorize seeding again, after
     // closing writers and applying the user's seed-after-completion option.
     awaiting_seed: AtomicBool,
     #[cfg(all(test, feature = "engine-lab"))]
     pub(super) seed_wait_observed: AtomicBool,
     pub downloaded: AtomicU64,
+    recent_rate: AtomicU64,
     requests: Mutex<Requests>,
     pub uploaded: AtomicU64,
+    seed_dials: AtomicU64,
+    upload_grants: AtomicU64,
+    upload_busy: AtomicU64,
+    upload_interested: AtomicU64,
+    early_requests: AtomicU64,
+    seed_requests: AtomicU64,
+    upload_cancels: AtomicU64,
+    upload_refused: AtomicU64,
+    web_attempts: AtomicU64,
+    web_failures: AtomicU64,
+    web_bytes: AtomicU64,
     pub left: AtomicU64,
     activity: Mutex<Activity>,
     scope: Scope,
     pub(super) private: bool,
     pub(super) original: bool,
+    pub(super) rules: crate::engine::Rules,
+    pub(super) web_seeds: Vec<String>,
+    rare_swarm: AtomicBool,
     // Initialized before discovery. None if our UDP port was busy.
     pub(super) connector: OnceLock<Option<PrivateConnector>>,
     pool: Mutex<Pool>,
@@ -343,6 +386,7 @@ pub(super) struct State {
     received: Mutex<HashMap<u32, [u64; BLOCK_WORDS]>>,
     limits: Arc<Limits>,
     workers: Slots<{ seed::MAX_UPLOADS }>,
+    handlers: Slots<{ seed::MAX_HANDLERS }>,
     handshakes: Slots<{ seed::MAX_UPLOADS }>,
     upload_service: Arc<AtomicU64>,
     read_service: Arc<AtomicU64>,
@@ -374,16 +418,33 @@ impl State {
         Self {
             private,
             original: false,
+            rules: Default::default(),
+            web_seeds: Vec::new(),
+            rare_swarm: false.into(),
             connector: OnceLock::new(),
             stop: Arc::default(),
             started: false.into(),
             seed_ready: false.into(),
+            verified_at: OnceLock::new(),
+            ready_at: OnceLock::new(),
             awaiting_seed: false.into(),
             #[cfg(all(test, feature = "engine-lab"))]
             seed_wait_observed: false.into(),
             downloaded: 0.into(),
+            recent_rate: 0.into(),
             requests: Mutex::default(),
             uploaded: 0.into(),
+            seed_dials: 0.into(),
+            upload_grants: 0.into(),
+            upload_busy: 0.into(),
+            upload_interested: 0.into(),
+            early_requests: 0.into(),
+            seed_requests: 0.into(),
+            upload_cancels: 0.into(),
+            upload_refused: 0.into(),
+            web_attempts: 0.into(),
+            web_failures: 0.into(),
+            web_bytes: 0.into(),
             left: length.into(),
             activity: Mutex::default(),
             scope,
@@ -391,10 +452,13 @@ impl State {
             received: Mutex::default(),
             limits,
             workers: Slots::default(),
+            handlers: Slots::default(),
             handshakes: Slots::default(),
             upload_service: Arc::default(),
             read_service: Arc::default(),
             latest: Mutex::new(Latest {
+                incoming_handshakes: 0,
+                seed_uploaded_bytes: 0,
                 stats: Snapshot {
                     phase: Phase::Checking,
                     progress_bytes: 0,
@@ -415,6 +479,7 @@ impl State {
                 unrecovered: HashSet::new(),
                 outgoing: vec![],
                 reverse_uploads: HashMap::new(),
+                useful: Vec::new(),
                 uploads: HashMap::new(),
                 error: None,
                 since: Instant::now(),
@@ -434,6 +499,24 @@ impl State {
     pub(super) fn dht_permission(&self) -> Arc<AtomicBool> {
         self.limits.dht_permission()
     }
+    pub(super) fn mapping_enabled(&self) -> bool {
+        self.scope == Scope::Public && self.limits.map_ports.load(Ordering::Acquire)
+    }
+
+    pub(super) fn listening(
+        &self,
+        port: u16,
+        utp: bool,
+        utp_error: Option<&'static str>,
+        mapping: Option<&'static str>,
+    ) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.sources.listen_port = port;
+        pool.sources.utp_listening = utp;
+        pool.sources.utp_error = utp_error;
+        pool.sources.port_mapping = mapping;
+    }
+
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -494,10 +577,47 @@ impl State {
         let pool = self.pool.lock().unwrap();
         stats.discovered = pool.addresses.len() as u32;
         let requests = *self.requests.lock().unwrap();
+        let seed_ready = self.seed_ready.load(Ordering::Acquire);
+        // Use the same sample for the subset and the total, even as a
+        // network worker processes more requests during this snapshot.
+        let seed_requests = if seed_ready {
+            self.seed_requests.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let rare = self.rules.rare;
         stats.sources = Some(Sources {
             private: self.private,
+            video: self.rules.video,
+            high_priority_files: self.rules.high.len(),
+            super_seed: self.super_seed(),
+            remember_peers: self.rules.remember && !self.private,
+            rare,
+            rare_priority: rare && seed_ready && self.rare_swarm.load(Ordering::Relaxed),
+            web_seeds: self.web_seeds.len(),
+            web_attempts: self.web_attempts.load(Ordering::Relaxed),
+            web_failures: self.web_failures.load(Ordering::Relaxed),
+            web_bytes: self.web_bytes.load(Ordering::Relaxed),
             group_slots: last.outgoing.len() as u32,
             incoming: last.uploads.len() as u32,
+            incoming_handshakes: last.incoming_handshakes,
+            seed_ready,
+            upload_grants: self.upload_grants.load(Ordering::Relaxed),
+            upload_busy: self.upload_busy.load(Ordering::Relaxed),
+            upload_interested: self.upload_interested.load(Ordering::Relaxed),
+            upload_requests: self.early_requests.load(Ordering::Relaxed) + seed_requests,
+            seed_requests,
+            upload_cancels: self.upload_cancels.load(Ordering::Relaxed),
+            upload_refused: self.upload_refused.load(Ordering::Relaxed),
+            upload_slots_used: self.workers.used(),
+            session_uploads_full: self.limits.workers.is_full(),
+            seed_uploaded_bytes: last.seed_uploaded_bytes,
+            seed_dials: self.seed_dials.load(Ordering::Relaxed),
+            seed_outgoing: if seed_ready {
+                last.outgoing.iter().filter(|p| p.connected).count() as u32
+            } else {
+                0
+            },
             accepted_bytes: self.downloaded.load(Ordering::Relaxed),
             request_window: requests.target,
             requests_in_flight: requests.active,
@@ -517,16 +637,45 @@ impl State {
     pub fn pieces(&self) -> Vec<bool> {
         self.latest.lock().unwrap().have.clone()
     }
+    pub(super) fn needs_sources(&self, bytes: u64, elapsed: Duration) -> bool {
+        let rate = bytes / elapsed.as_secs().max(1);
+        let previous = self.recent_rate.swap(rate, Ordering::Relaxed);
+        rate == 0 || (!self.limits.download_limited() && rate < (previous / 2).max(64 * 1024))
+    }
     pub fn connected(&self) -> Vec<Peer> {
         self.latest.lock().unwrap().connected()
     }
+    pub(super) fn useful(&self) -> Vec<SocketAddr> {
+        let mut useful = std::mem::take(&mut self.latest.lock().unwrap().useful);
+        useful.retain(|a| self.allows_candidate(*a));
+        useful
+    }
+
+    fn note_useful(&self, last: &mut Latest, address: SocketAddr) {
+        if self.private || !self.rules.remember || self.scope != Scope::Public {
+            return;
+        }
+        last.useful.retain(|a| a.ip() != address.ip());
+        if last.useful.len() == 32 {
+            last.useful.remove(0);
+        }
+        last.useful.push(address);
+    }
+
     pub fn totals(&self, totals: Totals) {
+        self.rare_swarm.store(matches!((totals.seeds, totals.peers), (Some(n), Some(m)) if m > 0 && (n <= 2 || n.saturating_mul(4) < m)), Ordering::Relaxed);
         self.latest.lock().unwrap().stats.totals = totals;
     }
     pub fn phase(&self, phase: Phase, finished: bool) {
         let mut last = self.latest.lock().unwrap();
         last.stats.finished = finished;
         last.stats.phase = phase;
+        drop(last);
+        if phase == Phase::Ready {
+            // The transfer thread is about to wait for queue permission.
+            // Keep a permit even if the desktop is still handling a command.
+            self.limits.ready.notify_one();
+        }
     }
     pub(super) fn offer_seeding(&self) {
         let mut last = self.latest.lock().unwrap();
@@ -535,6 +684,9 @@ impl State {
         if !last.stats.finished && !self.stopped() {
             last.stats.finished = true;
             last.stats.phase = Phase::Ready;
+            self.ready_at.get_or_init(Instant::now);
+            drop(last);
+            self.limits.ready.notify_one();
         }
     }
 
@@ -566,6 +718,9 @@ impl State {
         } else {
             last.stats.file_progress.clone_from(&p.file_progress);
             last.have.clone_from(&p.have);
+        }
+        if !p.checking && p.verified_bytes == p.selected_bytes {
+            self.verified_at.get_or_init(Instant::now);
         }
     }
     pub(super) fn quarantine(&self) -> Quarantine {
@@ -608,14 +763,21 @@ impl State {
             pool.remember(self.scope, peers, true);
         }
     }
+    pub(super) fn dht_announce_failed(&self, failed: bool) {
+        let mut pool = self.pool.lock().unwrap();
+        let sources = &mut pool.sources;
+        sources.dht_announce_attempts = sources.dht_announce_attempts.saturating_add(1);
+        sources.dht_announce_failed = failed;
+    }
+
     pub fn wait_candidates(&self, incoming: impl Fn() -> bool) {
-        while !self.stopped() && !incoming() {
+        while self.web_seeds.is_empty() && !self.stopped() && !incoming() {
             let mut pool = self.pool.lock().unwrap();
             pool.quarantine.retain(|_, until| *until > Instant::now());
             if pool
                 .addresses
                 .iter()
-                .any(|a| !pool.quarantine.contains_key(a))
+                .any(|&a| !pool.blocked(a, Instant::now()))
             {
                 break;
             }
@@ -624,11 +786,20 @@ impl State {
         }
     }
     pub fn connect(&self, addr: SocketAddr) {
-        self.latest.lock().unwrap().uploads.insert(addr, 0);
+        let mut last = self.latest.lock().unwrap();
+        last.incoming_handshakes = last.incoming_handshakes.saturating_add(1);
+        last.uploads.insert(addr, 0);
     }
     pub fn disconnect(&self, addr: SocketAddr) {
         self.latest.lock().unwrap().uploads.remove(&addr);
     }
+    pub(super) fn try_handler(&self) -> Option<Box<dyn Send>> {
+        Some(Box::new((
+            self.handlers.acquire()?,
+            self.limits.handlers.acquire()?,
+        )))
+    }
+
     pub(super) fn try_handshake(&self) -> Option<Box<dyn Send>> {
         if self.stopped() {
             return None;
@@ -645,9 +816,16 @@ impl State {
     pub fn reserve(&self, bytes: u32) -> io::Result<()> {
         self.reserve_upload(bytes, &|| false)
     }
+    fn account_upload(&self, latest: &mut Latest, bytes: u32) {
+        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        if latest.stats.finished && latest.stats.phase == Phase::Live {
+            latest.seed_uploaded_bytes += u64::from(bytes);
+        }
+    }
+
     pub fn sent(&self, addr: SocketAddr, bytes: u32) {
         let mut latest = self.latest.lock().unwrap();
-        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        self.account_upload(&mut latest, bytes);
         if let Some(sent) = latest.uploads.get_mut(&addr) {
             *sent += u64::from(bytes);
         }
@@ -655,6 +833,28 @@ impl State {
 }
 
 impl Monitor for State {
+    fn super_seed(&self) -> bool {
+        self.rules.super_seed && !self.private
+    }
+
+    fn web_seeds(&self) -> Vec<String> {
+        self.web_seeds.clone()
+    }
+
+    fn web_seed_event(&self, event: network::WebSeedEvent) {
+        use network::WebSeedEvent;
+        let (counter, value) = match event {
+            WebSeedEvent::Attempt => (&self.web_attempts, 1),
+            WebSeedEvent::Failed => (&self.web_failures, 1),
+            WebSeedEvent::Block(bytes) => (&self.web_bytes, u64::from(bytes)),
+        };
+        counter.fetch_add(value, Ordering::Relaxed);
+    }
+
+    fn download_priorities(&self) -> (Vec<u32>, bool) {
+        (self.rules.high.clone(), self.rules.video)
+    }
+
     fn private_connector(&self) -> Option<PrivateConnector> {
         self.connector
             .get()
@@ -681,27 +881,90 @@ impl Monitor for State {
     }
 
     fn allow_connection_cache(&self) -> bool {
-        // Original files stay open without write/delete sharing on Windows.
-        // On other platforms each request must recheck the source and bytes.
-        !self.original || cfg!(windows)
+        // Originals may use only the shared, continuously protected path.
+        // A failed identity check must never fall back to a private copy.
+        !self.original
     }
 
     fn ready_to_seed(&self) {
         self.offer_seeding();
     }
 
+    fn try_seed_socket(&self, address: SocketAddr, dial: bool) -> Option<Box<dyn Send>> {
+        if self.stopped()
+            || !self.scope.allows(address)
+            || !self.allows_candidate(address)
+            || (self.private && !self.allows_private_peer(address))
+        {
+            return None;
+        }
+        let slot = self.limits.seed_sockets.acquire().or_else(|| {
+            if dial && self.uploads_full() {
+                self.limits.standby.acquire()
+            } else {
+                None
+            }
+        })?;
+        if dial {
+            if !self.seed_ready.load(Ordering::Acquire)
+                || self
+                    .latest
+                    .lock()
+                    .unwrap()
+                    .uploads
+                    .keys()
+                    .any(|&a| self.scope.same_peer(a, address))
+            {
+                return None;
+            }
+            // One clock across the entire client, no stored burst credits.
+            let now = Instant::now();
+            let mut next = self.limits.next_dial.lock().unwrap();
+            if next.is_some_and(|at| now < at) {
+                return None;
+            }
+            *next = Some(now + Duration::from_millis(250));
+            self.seed_dials.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Box::new(slot))
+    }
+
+    fn seed_uploaded(&self, address: SocketAddr) -> u64 {
+        self.latest
+            .lock()
+            .unwrap()
+            .reverse_uploads
+            .get(&address)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn upload_slots(&self) -> Option<&network::UploadSlots> {
+        Some(&self.limits.rotation)
+    }
+
     fn try_upload(&self) -> Option<Box<dyn Send>> {
         if self.stopped() {
             return None;
         }
-        Some(Box::new((
-            self.workers.acquire()?,
-            self.limits.workers.acquire()?,
-        )))
+        let slots = self
+            .workers
+            .acquire()
+            .and_then(|local| self.limits.workers.acquire().map(|global| (local, global)));
+        let Some(slots) = slots else {
+            self.upload_busy.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        self.upload_grants.fetch_add(1, Ordering::Relaxed);
+        Some(Box::new(slots))
     }
 
     fn uploads_full(&self) -> bool {
         self.workers.is_full() || self.limits.workers.is_full()
+    }
+
+    fn incoming_full(&self) -> bool {
+        self.uploads_full() || self.limits.handlers.is_full() || self.handlers.is_full()
     }
 
     fn before_upload_read(&self, bytes: u32, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
@@ -712,9 +975,28 @@ impl Monitor for State {
         self.reserve_send(bytes, cancelled)
     }
 
+    fn upload_activity(&self, activity: network::UploadActivity) {
+        use network::UploadActivity;
+        let counter = match activity {
+            UploadActivity::Interested => &self.upload_interested,
+            UploadActivity::Request if self.seed_ready.load(Ordering::Acquire) => {
+                &self.seed_requests
+            }
+            UploadActivity::Request => &self.early_requests,
+            UploadActivity::Cancel => &self.upload_cancels,
+            UploadActivity::Refused => &self.upload_refused,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn uploaded(&self, address: SocketAddr, bytes: u32) {
         let mut last = self.latest.lock().unwrap();
-        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        self.account_upload(&mut last, bytes);
+        // Only outbound sockets use Monitor::uploaded. Inbound writes
+        // are credited by the listener, without recording the remote port.
+        if bytes != 0 && !last.reverse_uploads.contains_key(&address) {
+            self.note_useful(&mut last, address);
+        }
         *last.reverse_uploads.entry(address).or_default() += u64::from(bytes);
     }
 
@@ -755,7 +1037,7 @@ impl Monitor for State {
             }
             let addr = pool.addresses[pool.cursor];
             pool.cursor += 1;
-            if pool.quarantine.contains_key(&addr)
+            if pool.blocked(addr, Instant::now())
                 || attempted.iter().any(|old| self.scope.same_peer(*old, addr))
             {
                 continue;
@@ -778,7 +1060,7 @@ impl Monitor for State {
             while pool.fresh_from < pool.addresses.len() && result.len() < 8 {
                 let addr = pool.addresses[pool.fresh_from];
                 pool.fresh_from += 1;
-                if pool.quarantine.get(&addr).is_none_or(|until| *until <= now) {
+                if !pool.blocked(addr, now) {
                     result.push(addr);
                 }
             }
@@ -788,18 +1070,19 @@ impl Monitor for State {
     fn allows_candidate(&self, addr: SocketAddr) -> bool {
         let pool = self.pool.lock().unwrap();
         // A shared public IP does not authorize another source port.
-        (!self.private || pool.addresses.contains(&addr))
-            && pool
-                .quarantine
-                .get(&addr)
-                .is_none_or(|until| *until <= Instant::now())
+        (!self.private || pool.addresses.contains(&addr)) && !pool.blocked(addr, Instant::now())
     }
     fn hash_failed(&self, index: u32) {
         let mut last = self.latest.lock().unwrap();
         last.hash_failures = last.hash_failures.saturating_add(1);
         last.unrecovered.insert(index);
     }
-    fn corrupt(&self, source: SocketAddr) {
+    fn corrupt(&self, mut source: SocketAddr) {
+        // Public discovery identifies a peer by IP. Keep the same scope
+        // for its quarantine even when a tracker advertises a new port.
+        if self.scope == Scope::Public && !self.private {
+            source.set_port(0);
+        }
         let mut pool = self.pool.lock().unwrap();
         let bad = &mut pool.quarantine;
         if bad.len() >= 256
@@ -817,6 +1100,12 @@ impl Monitor for State {
         pool.retry_at = Some(Instant::now() + delay);
         Some(delay)
     }
+    fn useful_peer(&self, address: SocketAddr) {
+        if self.rules.remember && !self.private {
+            self.note_useful(&mut self.latest.lock().unwrap(), address);
+        }
+    }
+
     fn peer_connected(&self, address: SocketAddr) {
         if self.private {
             return;
@@ -891,6 +1180,26 @@ impl Monitor for State {
             self.activity.lock().unwrap().new_block = true;
         }
     }
+}
+
+#[test]
+fn demand_before_and_after_seed_admission_is_counted_once() {
+    use network::UploadActivity::{Cancel, Interested, Refused, Request};
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    for event in [Interested, Request, Cancel] {
+        state.upload_activity(event);
+    }
+    let before = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!((before.upload_requests, before.seed_requests), (1, 0));
+    state.seed_ready.store(true, Ordering::Release);
+    for event in [Request, Refused, Request] {
+        state.upload_activity(event);
+    }
+    let after = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!((after.upload_requests, after.seed_requests), (3, 2));
+    assert_eq!(after.upload_cancels, 1);
+    assert_eq!(after.upload_interested, 1);
+    assert_eq!(after.upload_refused, 1);
 }
 
 #[test]
@@ -1129,11 +1438,45 @@ fn source_reports_preserve_the_last_success_and_deduplicate_the_pool() {
             ..Default::default()
         }
     );
+    state.discovery(Discovery::Dht, Some(&[first]));
+    state.dht_announce_failed(true);
+    assert!(!sources().dht_failed);
+    assert!(sources().dht_announce_failed);
+    assert_eq!(sources().dht, Some(1));
+    state.dht_announce_failed(false);
+    assert_eq!(sources().dht_announce_attempts, 2);
+    assert!(!sources().dht_announce_failed);
     state.pex_added(2);
     state.pex_added(3);
     assert_eq!(sources().pex, 5);
     state.pex_added(usize::MAX);
     assert_eq!(sources().pex, u32::MAX);
+}
+
+#[test]
+fn web_counters_and_run_modes_survive_group_rotation() {
+    use network::WebSeedEvent;
+    let mut state = State::new(Scope::Loopback, Arc::default(), 64);
+    state.web_seeds.push("https://example.test/SECRET".into());
+    state.rules.high.push(42);
+    state.rules.rare = true;
+    state.totals(Totals {
+        seeds: Some(1),
+        peers: Some(3),
+    });
+    state.web_seed_event(WebSeedEvent::Attempt);
+    state.web_seed_event(WebSeedEvent::Block(32));
+    state.web_seed_event(WebSeedEvent::Failed);
+    state.group_started();
+    let sources = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!(sources.web_seeds, 1);
+    assert_eq!((sources.web_attempts, sources.web_failures), (1, 1));
+    assert_eq!(sources.web_bytes, 32);
+    assert_eq!(sources.accepted_bytes, 0);
+    assert_eq!(sources.high_priority_files, 1);
+    assert!(sources.rare && !sources.rare_priority);
+    state.seed_ready.store(true, Ordering::Release);
+    assert!(state.snapshot().unwrap().sources.unwrap().rare_priority);
 }
 
 #[test]
@@ -1236,6 +1579,7 @@ fn peer_rows_stay_consistent_with_the_tick_that_counted_them() {
     let next = state.snapshot().unwrap();
     assert_eq!((next.seeds, next.peers), (0, 0));
     assert!(next.peer_rows.unwrap().is_empty());
+    assert_eq!(next.sources.unwrap().incoming_handshakes, 1);
 }
 
 #[test]
@@ -1335,6 +1679,35 @@ fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
 }
 
 #[test]
+fn only_successful_outbound_transfers_supply_cache_hints() {
+    let mut state = State::new(Scope::Public, Arc::default(), 64);
+    let first = SocketAddr::from(([1, 1, 1, 1], 8080));
+    let other = SocketAddr::from(([8, 8, 8, 8], 8080));
+    state.useful_peer(first);
+    assert!(state.useful().is_empty());
+    state.rules.remember = true;
+    state.connect(first);
+    state.disconnect(first);
+    state.peer_connected(first);
+    assert!(state.useful().is_empty());
+    state.useful_peer(first);
+    state.uploaded(other, 1024);
+    state.peers(&[]);
+    assert_eq!(state.useful(), [first, other]);
+    assert!(state.useful().is_empty());
+    state.useful_peer(first);
+    state.corrupt(first);
+    assert!(state.useful().is_empty());
+    let changed = SocketAddr::new(first.ip(), 8181);
+    state.retry_delay(1);
+    state.extend(&[changed]);
+    assert!(!state.allows_candidate(changed));
+    assert!(state.candidates().is_empty());
+    assert!(state.fresh_candidates().is_empty());
+    assert_eq!(state.snapshot().unwrap().sources.unwrap().quarantined, 1);
+}
+
+#[test]
 fn refreshed_ports_and_connected_pex_peers_survive_group_rotation() {
     // No sockets or DNS are opened here.
     let state = State::new(Scope::Public, Arc::default(), 64);
@@ -1345,12 +1718,14 @@ fn refreshed_ports_and_connected_pex_peers_survive_group_rotation() {
     state.peer_connected(pex);
     state.retry_delay(5);
     state.extend(&[changed]);
+    assert_eq!(state.fresh_candidates(), [changed]);
+    state.extend(&[changed]);
     assert!(state.fresh_candidates().is_empty());
     state.group_started();
     state.peer_connected(first);
     state.peer_connected(SocketAddr::from(([127, 0, 0, 1], 22)));
     state.peers(&[]);
-    assert_eq!(state.candidates(), [changed, pex]);
+    assert_eq!(state.candidates(), [pex, changed]);
     state.corrupt(pex);
     state.peer_connected(pex);
     assert_eq!(state.candidates(), [changed]);

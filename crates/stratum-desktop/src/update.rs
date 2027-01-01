@@ -251,7 +251,7 @@ impl Update {
 
 /// The Windows self-replace implementation relocates the running exe before
 /// copying its successor. Preserve a second copy until the new process starts.
-pub fn install(package: Package) -> Result<()> {
+pub fn install(package: Package, guard: std::fs::File) -> Result<()> {
     package.release.verify_file(&package.file)?;
     let exe = std::env::current_exe()?;
     let folder = exe.parent().context("Не найдена папка приложения")?;
@@ -265,6 +265,10 @@ pub fn install(package: Package) -> Result<()> {
     let swap = || -> Result<()> {
         self_replace::self_replace(&package.file).context("Не удалось заменить программу")?;
         package.release.verify_file(&exe)?;
+        // Keep the profile locked through verification and replacement.
+        // On Windows closing a handle may release the lock asynchronously.
+        fs2::FileExt::unlock(&guard).context("Не удалось освободить профиль для перезапуска")?;
+        drop(guard);
         std::process::Command::new(&exe)
             .spawn()
             .context("Не удалось запустить новую версию")?;
@@ -390,6 +394,17 @@ mod tests {
     }
 
     #[test]
+    fn first_stable_release_is_offered_to_both_alpha_channels() {
+        let current = Version::parse("0.2.0-alpha.38").unwrap();
+        for channel in [UpdateChannel::Stable, UpdateChannel::PreRelease] {
+            let update = select(vec![release("1.0.0")], channel, &current).unwrap();
+            assert_eq!(update.version, Version::new(1, 0, 0));
+            assert!(!update.preview);
+            assert!(select(vec![release("1.0.0")], channel, &update.version).is_none());
+        }
+    }
+
+    #[test]
     fn channels_filter_drafts_and_compare_numerically_without_downgrades() {
         client().expect("TLS backend is available");
         let feed = || {
@@ -448,10 +463,15 @@ mod tests {
                 size: bytes.len() as u64,
                 engines: None,
             };
-            return install(Package {
-                file: tempfile::TempPath::try_from_path(candidate)?,
-                release,
-            });
+            let guard = fs::File::create(exe.with_file_name("session.lock"))?;
+            fs2::FileExt::try_lock_exclusive(&guard)?;
+            return install(
+                Package {
+                    file: tempfile::TempPath::try_from_path(candidate)?,
+                    release,
+                },
+                guard,
+            );
         }
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();

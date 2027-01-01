@@ -35,6 +35,8 @@ fn pasted_magnet(text: &str) -> Option<&str> {
 fn inspect(app: &App, tx: &Sender, source: Source) {
     app.invoke_clear_lookup();
     app.set_error_message("".into());
+    app.set_lookup_status("".into());
+    app.set_lookup_progress(0.);
     app.set_modal(2);
     let request = app.get_preview_request().wrapping_add(1);
     app.set_preview_request(request);
@@ -81,6 +83,10 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
                 Command::Repair(key, (name == "repair-file").then_some(file.id as u32))
             };
             let _ = tx.send(cmd);
+            return Ok(());
+        }
+        "rules" => {
+            let _ = tx.send(Command::Rules(key));
             return Ok(());
         }
         "folder" => return show_in_explorer(&row.path, false),
@@ -183,6 +189,8 @@ fn action(app: &App, tx: &Sender, name: &str) {
                 return;
             }
             // Leave the confirmation dialog before another click can fire.
+            app.set_lookup_status("Публичный поиск в DHT…".into());
+            app.set_lookup_progress(0.);
             app.set_modal(2);
             app.invoke_clear_lookup();
             Command::AllowLookup(request, app.get_magnet().to_string())
@@ -221,12 +229,45 @@ fn action(app: &App, tx: &Sender, name: &str) {
                 Command::ChangeFiles(key.to_string(), ids)
             }
         }
+        "save-rules" if app.get_modal() == 15 && !app.get_pending_action() => {
+            use slint::Model;
+            let draft = app.get_rules();
+            app.set_pending_action(true);
+            Command::SaveRules(
+                draft.key.to_string(),
+                shardis::engine::Rules {
+                    ratio_percent: draft.ratio.max(0) as u32,
+                    seed_minutes: draft.seed.max(0) as u32,
+                    idle_minutes: draft.idle.max(0) as u32,
+                    video: draft.video,
+                    rare: draft.rare,
+                    super_seed: draft.super_seed,
+                    remember: draft.remember,
+                    high: app
+                        .get_rule_files()
+                        .iter()
+                        .filter(|row| row.high)
+                        .map(|row| row.id as u32)
+                        .collect(),
+                },
+            )
+        }
         "cancel" => Command::Cancel,
         "auto" => Command::Auto,
         "stable" => Command::Channel(UpdateChannel::Stable),
         "preview" => Command::Channel(UpdateChannel::PreRelease),
         "check" => Command::Check,
-        "install" => Command::Install,
+        "install" if app.get_update_ready() && !app.get_updating() && !app.get_checking() => {
+            if app.get_waiting_documents() {
+                app.set_error_message("Сначала просмотрите торренты из Проводника.".into());
+                return;
+            }
+            // Lock the button synchronously, including a possible second click.
+            app.set_updating(true);
+            app.set_update_progress(0.);
+            app.set_modal(5);
+            Command::Install(app.get_available_version().to_string())
+        }
         _ => return,
     };
     let _ = tx.send(cmd);
@@ -390,6 +431,15 @@ fn restore(app: &App) {
     });
 }
 
+fn open_document(app: &App, tx: &Sender, path: std::path::PathBuf) {
+    if let Some(uri) = path.to_str().and_then(pasted_magnet) {
+        app.set_magnet(uri.into());
+        app.set_modal(1);
+    } else {
+        inspect(app, tx, Source::File(path));
+    }
+}
+
 fn bind_documents(app: &App, tx: Sender) {
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
     let waiting = Rc::new(RefCell::new(VecDeque::<std::path::PathBuf>::new()));
@@ -423,7 +473,7 @@ fn bind_documents(app: &App, tx: Sender) {
         app.set_waiting_documents(!waiting.borrow().is_empty());
         if let Some(path) = path {
             app.set_menu(0);
-            inspect(&app, &tx, Source::File(path));
+            open_document(&app, &tx, path);
         }
     });
 }
@@ -458,12 +508,15 @@ mod tray {
         });
         let weak = app.as_weak();
         app.window().on_close_requested(move || {
-            if weak
-                .upgrade()
-                .is_none_or(|app| !app.get_prefs().tray || app.get_updating())
-            {
-                let _ = slint::quit_event_loop();
+            if let Some(app) = weak.upgrade() {
+                if app.get_prefs().tray {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                if app.get_updating() {
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
             }
+            let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         });
         Ok(tray)
@@ -518,7 +571,7 @@ fn run() -> Result<()> {
     let _tray = tray::setup(&app)?;
     app.show()?;
     if let Some(path) = document {
-        inspect(&app, &tx, Source::File(path));
+        open_document(&app, &tx, path);
     }
     let ui = app.as_weak();
     let worker = std::thread::spawn(move || {
@@ -547,8 +600,7 @@ fn run() -> Result<()> {
             restart(guard, std::process::Command::new(exe))?;
         }
         service::Exit::Install(package) => {
-            drop(guard);
-            update::install(package)?;
+            update::install(package, guard)?;
         }
     }
     Ok(())

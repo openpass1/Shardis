@@ -1,6 +1,8 @@
 //! Return traffic on a downloading connection. The socket reader and writer
 //! must stay runnable even when the host throttles a disk read or an upload.
 use super::{Block, Policy, codec, invalid};
+use crate::metadata::MetadataRequest;
+use crate::network::UploadActivity;
 use crate::wire::{PieceLog, hashes, memory::PieceCache};
 use std::{
     collections::VecDeque,
@@ -30,7 +32,7 @@ impl UploadIdle {
 
     async fn after_choke(&self, ready: &mpsc::Sender<Packet>, requests: &Inbox) -> io::Result<()> {
         // Capacity is one. Once the writer takes CHOKE, every preceding
-        // PIECE or REJECT has finished writing, including v2 cancellations.
+        // PIECE or REJECT has finished writing, including strict cancellations.
         let slot = ready.reserve().await;
         let _slot = slot.map_err(|_| io::ErrorKind::BrokenPipe)?;
         if requests.waiting.lock().unwrap().queue.is_empty() {
@@ -43,7 +45,7 @@ impl UploadIdle {
 #[derive(Clone)]
 pub(in crate::wire) struct Duplex {
     pub(in crate::wire) offers: super::Offers,
-    pieces: PieceLog,
+    pub(super) pieces: PieceLog,
     count: usize,
     pub(in crate::wire) work: mpsc::Sender<Work>,
 }
@@ -78,6 +80,7 @@ impl Duplex {
 #[derive(Clone, Copy)]
 pub(in crate::wire) enum Query {
     Piece(Block),
+    Metadata(MetadataRequest),
     Hashes(hashes::Request),
 }
 
@@ -103,6 +106,32 @@ pub(in crate::wire) struct Work {
     pub(in crate::wire) reply: oneshot::Sender<Response>,
 }
 
+impl Work {
+    pub(in crate::wire) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self.detached.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+
+    // The disk callback needs an exclusive cache lease while observing the
+    // socket, feed and cancellation flags without locking the connection.
+    pub(in crate::wire) fn read_guard<'a>(
+        &'a mut self,
+        stop: &'a AtomicBool,
+    ) -> (&'a mut PieceCache, impl Fn() -> io::Result<()> + 'a) {
+        let check = || {
+            if self.reply.is_closed()
+                || self.detached.as_ref().is_some_and(|t| t.is_cancelled())
+                || self.cancelled.load(Ordering::Acquire)
+                || stop.load(Ordering::Acquire)
+            {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        };
+        (&mut self.cache, check)
+    }
+}
+
 // A full return queue contains only block coordinates. Keep the 48-byte
 // proof requests out of line and allocate a cancellation flag only for
 // the single query actually being served. No per-request payload or task.
@@ -111,6 +140,7 @@ enum Queued {
     Piece(Block),
     Cancelled(Block),
     Hashes(Box<hashes::Request>),
+    Metadata(Box<MetadataRequest>),
 }
 
 enum Input {
@@ -128,7 +158,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn cancel(&mut self, b: Block, v2: bool) {
+    fn cancel(&mut self, b: Block, strict: bool) {
         if let Some((active, flag)) = &self.active
             && *active == b
             && let Some(flag) = flag.upgrade()
@@ -141,8 +171,8 @@ impl Waiting {
             .iter()
             .position(|q| matches!(q, Queued::Piece(p) if *p == b))
         {
-            if v2 {
-                // BEP 52 still requires exactly one terminal response.
+            if strict {
+                // BEP 6 and BEP 52 require one terminal response.
                 self.queue[i] = Queued::Cancelled(b);
             } else {
                 // BEP 3 allows the sender to reuse the slot immediately.
@@ -151,7 +181,7 @@ impl Waiting {
         }
     }
 
-    fn disinterest(&mut self, v2: bool) {
+    fn disinterest(&mut self, strict: bool) {
         if let Some((_, flag)) = &self.active
             && let Some(flag) = flag.upgrade()
         {
@@ -159,7 +189,7 @@ impl Waiting {
         }
         self.queue.retain_mut(|queued| {
             if let Queued::Piece(b) = *queued {
-                if !v2 {
+                if !strict {
                     return false;
                 }
                 *queued = Queued::Cancelled(b);
@@ -168,7 +198,7 @@ impl Waiting {
         });
     }
 
-    fn pop(&mut self, v2: bool) -> Option<Input> {
+    fn pop(&mut self, strict: bool) -> Option<Input> {
         self.active = None;
         Some(match self.queue.pop_front()? {
             Queued::Interest(mut yes) => {
@@ -176,12 +206,16 @@ impl Waiting {
                 // If v1 interest returned before the paced operation ended,
                 // avoid briefly choking a peer with a new window in flight.
                 // Each frame still consumed a control slot on admission.
-                while !v2 && let Some(&Queued::Interest(current)) = self.queue.front() {
+                while !strict && let Some(&Queued::Interest(current)) = self.queue.front() {
                     yes = current;
                     self.queue.pop_front();
                     self.controls -= 1;
                 }
                 Input::Interest(yes)
+            }
+            Queued::Metadata(request) => {
+                self.controls -= 1;
+                Input::Query(Query::Metadata(*request), Arc::new(AtomicBool::new(false)))
             }
             Queued::Hashes(request) => {
                 self.controls -= 1;
@@ -200,15 +234,24 @@ impl Waiting {
 // Single producer and single consumer on the same socket task. No lock
 // spans an await, a socket write, a policy callback or a disk operation.
 pub(super) struct Inbox {
-    v2: bool,
+    strict: bool,
+    granted: Vec<u32>,
     waiting: Mutex<Waiting>,
     ready: Notify,
 }
 
 impl Inbox {
-    pub(super) fn new(v2: bool) -> Self {
+    pub(super) fn for_peer(geometry: &codec::Geometry) -> Self {
         Self {
-            v2,
+            granted: geometry.granted.clone(),
+            ..Self::new(geometry.requires_replies())
+        }
+    }
+
+    pub(super) fn new(strict: bool) -> Self {
+        Self {
+            strict,
+            granted: Vec::new(),
             waiting: Mutex::default(),
             ready: Notify::new(),
         }
@@ -221,16 +264,25 @@ impl Inbox {
             codec::Event::Cancel(block) => {
                 let mut waiting = self.waiting.lock().unwrap();
                 waiting.cancels.cancel()?;
-                waiting.cancel(*block, self.v2);
+                waiting.cancel(*block, self.strict);
                 return Ok(true);
             }
             codec::Event::Request(block) => Queued::Piece(*block),
             codec::Event::HashRequest(request) => Queued::Hashes(Box::new(**request)),
             _ => return Ok(false),
         };
+        self.enqueue(item)?;
+        Ok(true)
+    }
+
+    pub(super) fn metadata(&self, request: MetadataRequest) -> io::Result<()> {
+        self.enqueue(Queued::Metadata(Box::new(request)))
+    }
+
+    fn enqueue(&self, item: Queued) -> io::Result<()> {
         let mut waiting = self.waiting.lock().unwrap();
         if matches!(item, Queued::Interest(false)) {
-            waiting.disinterest(self.v2);
+            waiting.disinterest(self.strict);
         }
         let limit = if waiting.unchoked {
             super::RETURN_QUEUE
@@ -240,7 +292,10 @@ impl Inbox {
         if waiting.queue.len() >= limit {
             return Err(invalid("upload queue full"));
         }
-        if matches!(item, Queued::Interest(_) | Queued::Hashes(_)) {
+        if matches!(
+            item,
+            Queued::Interest(_) | Queued::Hashes(_) | Queued::Metadata(_)
+        ) {
             if waiting.controls >= super::CONTROL_QUEUE {
                 return Err(invalid("upload control queue full"));
             }
@@ -252,16 +307,22 @@ impl Inbox {
         waiting.queue.push_back(item);
         drop(waiting);
         self.ready.notify_one();
-        Ok(true)
+        Ok(())
     }
 
     fn unchoked(&self, yes: bool) {
         self.waiting.lock().unwrap().unchoked = yes;
     }
 
+    fn rotate(&self) {
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.unchoked = false;
+        waiting.disinterest(self.strict);
+    }
+
     async fn recv(&self) -> Input {
         loop {
-            if let Some(input) = self.waiting.lock().unwrap().pop(self.v2) {
+            if let Some(input) = self.waiting.lock().unwrap().pop(self.strict) {
                 return input;
             }
             self.ready.notified().await;
@@ -277,7 +338,7 @@ pub(super) async fn serve(
     let Some(source) = &policy.duplex else {
         return std::future::pending().await;
     };
-    let v2 = requests.v2;
+    let strict = requests.strict;
     let monitor = policy
         .network
         .monitor
@@ -287,11 +348,26 @@ pub(super) async fn serve(
     let mut interested = false;
     let mut served = false;
     let mut slot = None;
+    let mut ticket: Option<crate::network::Ticket> = None;
     let mut hash_budget = hashes::Budget::default();
     let mut idle = tokio::time::Instant::now();
     let mut retry = idle;
     loop {
-        if interested && slot.is_none() && tokio::time::Instant::now() >= retry {
+        if let Some(receiver) = &policy.selective {
+            let announce = receiver.lock().unwrap().next(std::time::Instant::now());
+            if let Some(index) = announce {
+                send(&ready, Packet::control(codec::have(index))).await?;
+            }
+        }
+        let eligible = ticket.as_mut().is_none_or(|turn| {
+            turn.eligible(slot.is_some(), || monitor.seed_uploaded(policy.addr))
+        });
+        if !eligible && slot.take().is_some() {
+            requests.rotate();
+            served = false;
+            send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
+        }
+        if interested && eligible && slot.is_none() && tokio::time::Instant::now() >= retry {
             slot = monitor.try_upload();
             if slot.is_some() {
                 requests.unchoked(true);
@@ -311,10 +387,17 @@ pub(super) async fn serve(
                 send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
                 continue;
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)), if interested && slot.is_none() => continue,
+            _ = tokio::time::sleep(Duration::from_millis(250)),
+                if ticket.is_some() || policy.selective.is_some() || (interested && slot.is_none()) => continue,
         };
         match input {
             Input::Interest(yes) => {
+                if yes && !interested {
+                    ticket =
+                        crate::network::Ticket::new(monitor, monitor.seed_uploaded(policy.addr));
+                } else if !yes {
+                    ticket = None;
+                }
                 interested = yes;
                 if !yes && slot.take().is_some() {
                     requests.unchoked(false);
@@ -333,17 +416,51 @@ pub(super) async fn serve(
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 }
+                // A negotiated fast allowance cannot bypass selective HAVEs.
+                if let Query::Piece(b) = query
+                    && policy
+                        .selective
+                        .as_ref()
+                        .is_some_and(|receiver| !receiver.lock().unwrap().allows(b.index))
+                {
+                    monitor.upload_activity(UploadActivity::Refused);
+                    if strict {
+                        send(&ready, Packet::control(codec::reject(b))).await?;
+                    }
+                    continue;
+                }
                 // BEP 52 hashes may be requested even before INTERESTED.
                 let _temporary = match query {
                     Query::Piece(b)
-                        if slot.is_none()
+                        if (slot.is_none() && !requests.granted.contains(&b.index))
                             || !source.pieces.contains(b.index)
                             || cancelled.load(Ordering::Acquire) =>
                     {
-                        if v2 {
+                        if !cancelled.load(Ordering::Acquire) {
+                            monitor.upload_activity(UploadActivity::Refused);
+                        }
+                        if strict {
                             send(&ready, Packet::control(codec::reject(b))).await?;
                         }
                         continue;
+                    }
+                    // Allowed Fast is only an exception to CHOKE. It
+                    // never bypasses host slot, memory or pacing limits.
+                    Query::Piece(b) if slot.is_none() => {
+                        let Some(lease) = monitor.try_upload() else {
+                            monitor.upload_activity(UploadActivity::Refused);
+                            send(&ready, Packet::control(codec::reject(b))).await?;
+                            continue;
+                        };
+                        Some(lease)
+                    }
+                    Query::Metadata(_) if slot.is_none() => {
+                        // Metadata requests are independent of file interest.
+                        // A saturated seed must not create an extra sender.
+                        let Some(lease) = monitor.try_upload() else {
+                            continue;
+                        };
+                        Some(lease)
                     }
                     Query::Hashes(req) if slot.is_none() => {
                         let Some(lease) = monitor.try_upload() else {
@@ -356,7 +473,7 @@ pub(super) async fn serve(
                 };
                 // Exactly one outstanding job per socket. Dropping this
                 // future cancels even a worker waiting for host credit.
-                let (reply, result) = oneshot::channel();
+                let (reply, mut result) = oneshot::channel();
                 source
                     .work
                     .send(Work {
@@ -369,13 +486,29 @@ pub(super) async fn serve(
                     })
                     .await
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
-                let (returned, response) =
-                    result.await.map_err(|_| io::ErrorKind::BrokenPipe)??;
+                let (returned, response) = loop {
+                    tokio::select! {
+                        response = &mut result => {
+                            break response.map_err(|_| io::ErrorKind::BrokenPipe)??;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)),
+                            if ticket.is_some() && slot.is_some() && matches!(query, Query::Piece(_)) => {
+                            if !ticket.as_mut().unwrap().eligible(true, || monitor.seed_uploaded(policy.addr)) {
+                                // A quota wait can outlast the entire review period.
+                                // Revoke the active range and settle its receipt below.
+                                requests.rotate();
+                                drop(slot.take());
+                                served = false;
+                                send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
+                            }
+                        }
+                    }
+                };
                 cache = returned;
                 if let Query::Piece(b) = query
                     && cancelled.load(Ordering::Acquire)
                 {
-                    if v2 {
+                    if strict {
                         send(&ready, Packet::control(codec::reject(b))).await?;
                     }
                 } else if let Some(packet) = response {

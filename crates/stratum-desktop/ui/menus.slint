@@ -34,7 +34,7 @@ export component Context inherits Panel {
     callback choose(string);
     callback column(int);
     width: kind == 1 ? 318px : kind == 2 ? 262px : 216px;
-    height: (kind == 1 ? 475px : kind == 2 ? 231px : 367px) + (kind != 3 && item.can-choose ? 35px : 0px);
+    height: (kind == 1 ? 510px : kind == 2 ? 231px : 367px) + (kind != 3 && item.can-choose ? 35px : 0px);
     drop-shadow-color: #13254628;
     drop-shadow-blur: 16px;
     drop-shadow-offset-y: 5px;
@@ -61,6 +61,7 @@ export component Context inherits Panel {
             if root.item.can-choose: Item { label: "Выбрать файлы…"; glyph: @image-url("icons/all.svg"); enabled: !root.item.auditing; clicked => { root.choose("edit-files"); } }
             Item { label: "Проверить файлы"; glyph: @image-url("icons/verify.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("verify"); } }
             Item { label: "Восстановить"; glyph: @image-url("icons/download.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("repair"); } }
+            Item { label: "Правила передачи…"; glyph: @image-url("icons/queue.svg"); clicked => { root.choose("rules"); } }
             Item { label: "Копировать magnet-ссылку"; glyph: @image-url("icons/link.svg"); enabled: root.item.magnet != ""; clicked => { root.choose("magnet"); } }
             Rule {}
             Item { label: "Удалить из списка…"; glyph: @image-url("icons/close.svg"); hint: "Del"; clicked => { root.choose("remove"); } }

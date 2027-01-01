@@ -43,9 +43,39 @@ pub enum Phase {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sources {
     pub private: bool,
+    /// Run preferences only. File identifiers and source URLs stay in State.
+    pub video: bool,
+    pub high_priority_files: usize,
+    pub super_seed: bool,
+    pub remember_peers: bool,
+    pub rare: bool,
+    pub rare_priority: bool,
+    pub web_seeds: usize,
+    pub web_attempts: u64,
+    pub web_failures: u64,
+    pub web_bytes: u64,
     /// Connections in the current group, including closed positions.
     pub group_slots: u32,
     pub incoming: u32,
+    pub incoming_handshakes: u64,
+    pub seed_ready: bool,
+    /// Upload slot leases, including brief interest between samples.
+    pub upload_grants: u64,
+    pub upload_busy: u64,
+    pub upload_interested: u64,
+    pub upload_requests: u64,
+    pub seed_requests: u64,
+    pub upload_cancels: u64,
+    pub upload_refused: u64,
+    pub upload_slots_used: u32,
+    pub session_uploads_full: bool,
+    pub seed_uploaded_bytes: u64,
+    pub seed_dials: u64,
+    pub seed_outgoing: u32,
+    pub listen_port: u16,
+    pub utp_listening: bool,
+    pub utp_error: Option<&'static str>,
+    pub port_mapping: Option<&'static str>,
     /// Accepted payload handed to the disk queue, before hash verification.
     pub accepted_bytes: u64,
     /// Last scheduling target, outstanding requests, and peak for this run.
@@ -67,6 +97,9 @@ pub struct Sources {
     pub pex: u32,
     pub tracker_failed: bool,
     pub dht_failed: bool,
+    /// Sent datagrams are not acknowledgements by the DHT.
+    pub dht_announce_attempts: u32,
+    pub dht_announce_failed: bool,
 }
 
 #[derive(Clone)]

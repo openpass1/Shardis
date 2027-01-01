@@ -70,7 +70,7 @@ fn v2_single_file_uses_the_leaf_path_and_refuses_an_incomplete_hybrid() -> Resul
         );
         use shardis_engine::{magnet::Magnet, network::Scope};
         for scope in [Scope::Loopback, Scope::Public] {
-            assert!(Magnet::parse_in(scope, &magnet).is_err());
+            assert!(Magnet::parse_in(scope, &magnet).is_ok());
         }
     }
     Ok(())
@@ -158,6 +158,39 @@ pub(super) async fn audit(engine: &mut Engine, key: &str) -> Result<()> {
 }
 
 #[tokio::test]
+async fn per_torrent_rules_follow_the_job_and_ignore_private_peer_hints() -> Result<()> {
+    for private in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let input = home.join("input.torrent");
+        let (raw, key) = fixture(private);
+        fs::write(&input, &raw)?;
+        let mut engine = open(home)?;
+        let preview = engine.preview(Source::File(input)).await?;
+        engine.add(&preview, home, vec![0]).await?;
+        let mut rules = engine.rules(&key)?;
+        rules.high = vec![1];
+        assert!(engine.set_rules(&key, rules.clone()).is_err());
+        rules.high = vec![4, 0, 0];
+        rules.remember = true;
+        rules.super_seed = true;
+        rules.ratio_percent = 125;
+        engine.set_rules(&key, rules)?;
+        drop(engine);
+        let mut reopened = open(home)?;
+        let rules = reopened.rules(&key)?;
+        assert_eq!(rules.high, [0, 4]);
+        assert_eq!(rules.remember, !private);
+        assert_eq!(rules.super_seed, !private);
+        assert_eq!(rules.ratio_percent, 125);
+        reopened.remove(key.clone(), false).await?;
+        assert!(reopened.rules(&key).is_err());
+        assert!(!reopened.policies.contains_key(&key));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn aligned_selection_audit_and_repair_survive_reopen() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
@@ -166,7 +199,14 @@ async fn aligned_selection_audit_and_repair_survive_reopen() -> Result<()> {
     fs::write(&input, &raw)?;
     let mut engine = open(home)?;
     let preview = engine.preview(Source::File(input)).await?;
-    assert!(preview.meta.is_v2() && preview.meta.multi && preview.meta.magnet().is_empty());
+    assert!(
+        preview.meta.is_v2()
+            && preview.meta.multi
+            && preview
+                .meta
+                .magnet()
+                .starts_with(&format!("magnet:?xt=urn:btmh:1220{key}"))
+    );
     assert_eq!(preview.meta.key, key);
     assert_eq!(preview.selected, [0, 2, 4]);
     assert_eq!(preview.meta.files[1].name, "d/b");
@@ -227,7 +267,7 @@ async fn cache_checks_full_hash_piece_layers_and_private_announce() -> Result<()
         let preview = engine.preview(Source::File(input)).await?;
         assert_eq!(preview.meta.private, private);
         assert_eq!(preview.meta.key, key);
-        assert!(preview.meta.magnet().is_empty());
+        assert_eq!(preview.meta.magnet().is_empty(), private);
         assert!(!format!("{:?}", preview.meta).contains(TOKEN));
         engine.add(&preview, home, vec![0]).await?;
         let t = engine.queue.entries()[0].torrent().clone();

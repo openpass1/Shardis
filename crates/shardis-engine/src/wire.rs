@@ -11,6 +11,9 @@ mod hashes;
 mod memory;
 #[path = "net.rs"]
 mod net;
+pub(crate) use net::{MetadataSocket, dial_metadata};
+#[path = "super_seed.rs"]
+mod super_seed;
 #[path = "swarm.rs"]
 mod swarm;
 #[path = "utp.rs"]
@@ -32,7 +35,7 @@ use std::{
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
 use crate::metainfo::V2Pieces;
-use crate::network::{Network, Scope};
+use crate::network::{Monitor, Network, Scope, UploadActivity};
 use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 use codec::{Connection, Event, FRAME_CAPACITY};
 
@@ -105,14 +108,26 @@ impl Hashes<'_> {
 
 /// Verified metadata for one swarm. The 20-byte identifier is only used
 /// on the wire. Storage and resume maps bind the entire info hash.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct WireTorrent<'a> {
     pub(crate) info_hash: [u8; 20],
     pub(crate) private_scope: Option<Scope>,
     pub(crate) public_v1: Option<&'a crate::metadata::PublicInfo>,
+    pub(crate) web_info: Option<&'a crate::metainfo::Info>,
     length: u64,
     pub(crate) piece_size: u32,
     hashes: Hashes<'a>,
+}
+
+// A web seed can use the original file names. Keep them out of diagnostics.
+impl std::fmt::Debug for WireTorrent<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("WireTorrent")
+            .field("length", &self.length)
+            .field("piece_size", &self.piece_size)
+            .field("pieces", &self.hashes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Backwards-compatible name for callers that supply SHA-1 hashes directly.
@@ -151,6 +166,7 @@ impl<'a> WireTorrent<'a> {
             info_hash,
             private_scope: None,
             public_v1: None,
+            web_info: None,
             length,
             piece_size,
             hashes: Hashes::V1(hashes),
@@ -179,9 +195,18 @@ impl<'a> WireTorrent<'a> {
             info_hash: pieces.v1_hash().unwrap_or(prefix),
             private_scope: None,
             public_v1: None,
+            web_info: None,
             length,
             piece_size,
             hashes: Hashes::V2 { full, pieces },
+        })
+    }
+
+    fn seed_info(&self, log: &PieceLog) -> Option<&crate::metadata::PublicInfo> {
+        self.public_v1.filter(|_| {
+            self.private_scope.is_none()
+                && matches!(self.hashes, Hashes::V1(_))
+                && log.complete(self.hashes.len())
         })
     }
 
@@ -446,6 +471,30 @@ impl Verified<'_> {
     }
 }
 
+// Count decoded peer messages before the slot, availability and super-seed
+// filters. Hash proofs and metadata never contribute to file-block demand.
+#[derive(Clone, Copy, Default)]
+struct UploadObserver<'a>(Option<&'a dyn Monitor>);
+
+impl UploadObserver<'_> {
+    fn received(self, event: &Event<'_>) {
+        if let Some(host) = self.0 {
+            host.upload_activity(match event {
+                Event::Interested => UploadActivity::Interested,
+                Event::Request(_) => UploadActivity::Request,
+                Event::Cancel(_) => UploadActivity::Cancel,
+                _ => return,
+            });
+        }
+    }
+
+    fn refused(self) {
+        if let Some(host) = self.0 {
+            host.upload_activity(UploadActivity::Refused);
+        }
+    }
+}
+
 enum Upload<'a> {
     Piece(Block),
     Metadata(Vec<u8>),
@@ -464,6 +513,10 @@ impl WireTorrent<'_> {
         mut send: impl FnMut(&mut Connection, Upload<'_>) -> io::Result<()>,
     ) -> io::Result<u64> {
         observe(UploadEvent::Connected);
+        let activity = incoming
+            .as_ref()
+            .map(net::Incoming::observer)
+            .unwrap_or_default();
         if let Availability::Live(log) = availability {
             peer.watch_pieces(log);
         }
@@ -481,7 +534,14 @@ impl WireTorrent<'_> {
         {
             peer.offer_metadata(info);
         }
-        peer.advertise(&advertised.have, incoming.is_some())?;
+        let mut selective = match availability {
+            Availability::Live(log) if self.private_scope.is_none() => log.receiver(),
+            _ => None,
+        };
+        if selective.is_some() {
+            advertised.have.to_mut().fill(false);
+        }
+        peer.advertise_limited(&advertised.have, incoming.is_some(), selective.is_some())?;
         let mut frame = vec![0; FRAME_CAPACITY];
         let mut sent = 0;
         let mut interested = false;
@@ -489,8 +549,17 @@ impl WireTorrent<'_> {
         let mut budget = hashes::Budget::default();
         loop {
             let event = peer.receive_with_idle(&mut frame, |p| {
+                if let Some(receiver) = &mut selective
+                    && let Some(index) = receiver.next(std::time::Instant::now())
+                {
+                    p.announce(index)?;
+                    advertised.have.to_mut()[index as usize] = true;
+                }
                 let more = advertised.update(p)?;
                 if let Some(link) = &mut incoming {
+                    if link.managed() {
+                        unchoked = link.update_slot(p, interested, sent)?;
+                    }
                     link.pump(p, more)?;
                     let credit = match link.next(p, &mut budget)? {
                         Some(net::Output::Packet(packet)) => {
@@ -505,6 +574,9 @@ impl WireTorrent<'_> {
                             send(p, Upload::Hashes(&req, &advertised.have))?;
                             0
                         }
+                        Some(net::Output::Local(net::Query::Metadata(_))) => {
+                            return Err(invalid("unexpected local metadata request"));
+                        }
                         None => 0,
                     };
                     if credit != 0 {
@@ -512,10 +584,26 @@ impl WireTorrent<'_> {
                         observe(UploadEvent::Sent(credit));
                         sent += u64::from(credit);
                     }
-                    return Ok(link.under_pressure()? || more || p.upload_poll.is_some());
+                    return Ok(link.under_pressure()?
+                        || more
+                        || selective.is_some()
+                        || p.upload_poll.is_some());
                 }
-                Ok(more)
+                Ok(more || selective.is_some())
             })?;
+            activity.received(&event);
+            if let Some(receiver) = &mut selective {
+                receiver.observe(&event);
+                if let Event::Request(b) = &event
+                    && !receiver.allows(b.index)
+                {
+                    activity.refused();
+                    if peer.geometry.requires_replies() {
+                        peer.write_all(&codec::reject(*b))?;
+                    }
+                    continue;
+                }
+            }
             if let Some(link) = &mut incoming
                 && link.receive(&mut peer, &event, &advertised.have, advertised.live())?
             {
@@ -525,12 +613,25 @@ impl WireTorrent<'_> {
                 // Metadata has no dependency on INTERESTED or UNCHOKE. It
                 // uses the same reservation path but contributes no file bytes.
                 Event::Metadata(frame, data) => {
+                    if incoming
+                        .as_mut()
+                        .is_some_and(|link| !link.permit_response())
+                    {
+                        continue;
+                    }
                     send(&mut peer, Upload::Metadata(frame))?;
                     if let Some(link) = &mut incoming {
                         link.metadata_sent(data);
                     }
                 }
                 Event::HashRequest(request) => {
+                    if incoming
+                        .as_mut()
+                        .is_some_and(|link| !link.permit_response())
+                    {
+                        peer.write_all(&hashes::reject(request))?;
+                        continue;
+                    }
                     if let Some(link) = &mut incoming
                         && link.needs_worker()
                     {
@@ -547,20 +648,34 @@ impl WireTorrent<'_> {
                 }
                 Event::Interested => {
                     interested = true;
-                    if !unchoked {
+                    if !unchoked && !incoming.as_ref().is_some_and(net::Incoming::managed) {
                         peer.unchoke()?;
                         unchoked = true;
                     }
                 }
                 Event::Request(b)
-                    if peer.is_v2()
-                        && (!interested || !unchoked || !advertised.available(b.index)) =>
+                    if peer.geometry.requires_replies()
+                        && (((!interested || !unchoked)
+                            && !peer.geometry.allowed_fast(b.index))
+                            || !advertised.available(b.index)) =>
                 {
+                    activity.refused();
                     peer.write_all(&codec::reject(b))?;
                 }
-                Event::Request(b) if interested && unchoked => {
+                Event::Request(b)
+                    if (interested && unchoked) || peer.geometry.allowed_fast(b.index) =>
+                {
                     if !advertised.available(b.index) {
+                        activity.refused();
                         return Err(invalid("request for an unavailable piece"));
+                    }
+                    if incoming
+                        .as_mut()
+                        .is_some_and(|link| !link.permit_response())
+                    {
+                        activity.refused();
+                        peer.write_all(&codec::reject(b))?;
+                        continue;
                     }
                     if let Some(link) = &mut incoming
                         && link.needs_worker()
@@ -580,10 +695,16 @@ impl WireTorrent<'_> {
                         sent += u64::from(payload);
                     }
                 }
+                // A v1 window can already be in flight when we rotate.
+                Event::Request(_) if incoming.as_ref().is_some_and(net::Incoming::managed) => {
+                    activity.refused();
+                }
                 Event::Request(_) => return Err(invalid("request before unchoke")),
                 // A downloader waiting for a useful HAVE can change its
                 // mind. Disinterest does not revoke the existing unchoke.
-                Event::NotInterested if joined_while_downloading => interested = false,
+                Event::NotInterested if joined_while_downloading || selective.is_some() => {
+                    interested = false;
+                }
                 Event::NotInterested | Event::Closed => return Ok(sent),
                 Event::Block(..) | Event::Reject(_) => {
                     return Err(invalid("unsolicited data from downloader"));

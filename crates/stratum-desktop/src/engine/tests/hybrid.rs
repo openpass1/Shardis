@@ -66,12 +66,23 @@ async fn hybrid_audit_requires_both_hashes_and_uses_v1_file_indices() -> Result<
         assert_eq!(preview.hybrid_btih, Some(btih));
         assert_eq!(preview.selected, [0, 2, 3]);
         assert_eq!(preview.meta.selected_size(&[]), 5);
-        assert!(preview.meta.magnet().is_empty());
+        assert!(
+            preview
+                .meta
+                .magnet()
+                .contains(&format!("urn:btmh:1220{key}"))
+        );
         assert!(engine.plan(&preview, home, vec![1], false).is_err());
         let plan = engine.plan(&preview, home, preview.selected.clone(), false)?;
         engine.commit(&preview, plan).await?;
         let t = engine.queue.entries()[0].torrent().clone();
         files::check_source(&t, &engine.cache)?;
+        assert!(
+            preview
+                .meta
+                .magnet_for(&t)
+                .contains(&format!("urn:btih:{}", HEXLOWER.encode(&btih)))
+        );
         assert_eq!(
             cache_binding(&t).unwrap().btih.unwrap(),
             HEXLOWER.encode(&btih)

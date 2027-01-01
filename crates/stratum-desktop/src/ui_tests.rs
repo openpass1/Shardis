@@ -130,6 +130,12 @@ fn desktop_views() -> Result<()> {
     app.invoke_cancel();
     assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
     assert!(!app.get_waiting_documents());
+    let link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+    assert!(app.invoke_open_document(link.as_str().into()));
+    app.invoke_next_document();
+    assert_eq!(app.get_modal(), 1);
+    assert_eq!(app.get_magnet().as_str(), link);
+    app.invoke_cancel();
     assert!(rx.try_recv().is_err());
     let data = [
         (
@@ -283,7 +289,7 @@ fn desktop_views() -> Result<()> {
     );
     right(&app, 353., 198.);
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
-    click(&app, 460., 646.);
+    click(&app, 460., 681.);
     assert_eq!(app.get_modal(), 6);
     assert_eq!(app.get_remove_row().key.as_str(), "1");
     assert!(!app.get_with_files());
@@ -400,12 +406,56 @@ fn desktop_views() -> Result<()> {
     app.set_monitor_busy(false);
     app.set_recording(false);
     app.invoke_cancel();
+
+    assert_eq!(app.get_version().as_str(), env!("CARGO_PKG_VERSION"));
+    app.set_rules(TransferRules {
+        key: "job".into(),
+        name: "test".into(),
+        ratio: 125,
+        video: true,
+        ..Default::default()
+    });
+    app.set_rule_files(view::model(vec![RuleFile {
+        name: "video".into(),
+        id: 3,
+        high: true,
+    }]));
+    app.set_modal(15);
+    for tab in 0..3 {
+        app.set_rule_tab(tab);
+        capture(&app, &format!("rules-{tab}"))?;
+    }
+    app.invoke_action("save-rules".into());
+    app.invoke_action("save-rules".into());
+    assert!(matches!(rx.try_recv(), Ok(Command::SaveRules(key, rules))
+        if key == "job" && rules.video && rules.ratio_percent == 125 && rules.high == [3]));
+    assert!(rx.try_recv().is_err());
+    app.set_pending_action(false);
+    app.invoke_cancel();
     click(&app, 99., 620.);
     assert_eq!(app.get_modal(), 5);
     assert!(app.get_installed_engines().contains(librqbit::version()));
     app.set_update_ready(true);
-    app.set_update_text("Доступна версия 1.0.0 · Stable\nlibrqbit 9.1.0 → 9.1.1   ·   libtorrent 2.0.16 → 2.0.17\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.".into());
+    app.set_available_version("1.0.1".into());
+    app.set_update_text("Доступна версия 1.0.1 · Stable\nlibrqbit 9.1.0 → 9.1.1   ·   libtorrent 2.0.16 → 2.0.17\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.".into());
     capture(&app, "engine-update")?;
+    app.set_waiting_documents(true);
+    app.invoke_action("install".into());
+    assert!(!app.get_updating());
+    assert!(app.get_error_message().contains("Проводника"));
+    assert!(rx.try_recv().is_err());
+    app.set_waiting_documents(false);
+    app.invoke_cancel();
+    app.window().set_size(LogicalSize::new(930., 600.));
+    capture(&app, "update-notice")?;
+    click(&app, 95., 357.);
+    assert_eq!(app.get_modal(), 5);
+    assert!(app.get_updating());
+    assert!(matches!(rx.try_recv(), Ok(Command::Install(v)) if v == "1.0.1"));
+    app.invoke_action("install".into());
+    assert!(rx.try_recv().is_err());
+    app.set_updating(false);
+    app.window().set_size(LogicalSize::new(982., 650.));
     app.set_update_ready(false);
     app.set_update_text("Новых сборок для этого канала нет.".into());
     capture(&app, "updates")?;
@@ -988,6 +1038,8 @@ fn network_preferences_roundtrip() -> Result<()> {
                 };
                 for enabled in [true, false] {
                     settings.shardis_dht = enabled;
+                    settings.shardis_port_mapping = enabled;
+                    settings.shardis_port = if enabled { 65535 } else { 0 };
                     let draft = view::prefs(&settings);
                     assert_eq!(draft.shardis_dht, enabled);
                     assert_eq!(view::settings(draft)?, settings);
@@ -1000,6 +1052,12 @@ fn network_preferences_roundtrip() -> Result<()> {
         default_directory: folder,
         ..Default::default()
     });
+    assert!(!draft.shardis_port_mapping);
+    for port in [-1, 1, 1023, 65536] {
+        draft.shardis_port = port;
+        assert!(view::settings(draft.clone()).is_err());
+    }
+    draft.shardis_port = 1024;
     draft.upload_mode = UploadMode::Manual;
     for bad in [-1, 0, UploadLimit::MAX_MBPS as i32 + 1] {
         draft.upload_mbps = bad;

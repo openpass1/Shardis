@@ -26,7 +26,12 @@ ENGINES = ("Shardis", "Rqbit", "Libtorrent")
 LT_BASELINE = "2.0.16.0"
 TEST = "engine::tests::comparison::measure_engine"
 MIB = 1024 * 1024
+FINISH_PHASES = (
+    "initial_finish_ready_us", "initial_finish_submit_us", "initial_finish_dispatch_us",
+    "initial_finish_recheck_us", "initial_finish_pickup_us", "initial_finish_report_us",
+)
 PHASES = (
+    *FINISH_PHASES,
     "initial_start_ms", "initial_polls", "initial_tick_ms", "initial_queue_us", "initial_finish_us",
     "initial_finish_worker_us", "initial_peak_requests", "hello_ms", "first_request_ms", "all_request_ms", "send_span_ms",
     "tail_ms", "have_frames", "wall_ms",
@@ -177,7 +182,8 @@ def finish_breakdown(usage):
                 other_finish_us=total - usn - usage["initial_sync_us"])
 
 
-def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0, *, resume_first=None, tracker=False):
+def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0, *, resume_first=None, tracker=False,
+            wake=False):
     if tracker and resume_first is None:
         raise ValueError("tracker requires a start probe")
     if resume_first is not None and (engine != "Libtorrent" or mode != "full" or type(resume_first) is not bool):
@@ -188,6 +194,8 @@ def measure(executable, work_dir, jobs, mode, engine, mib, idle_ms=0, *, resume_
             if tracker:
                 discovery.configure(seed.port, seed.info_hashes)
             case = dict(jobs=jobs, mib=mib, mode=mode, engine=engine, port=0 if tracker else seed.port)
+            if wake:
+                case["wake"] = True
             if resume_first is not None:
                 case["start_probe"] = dict(resume_first=resume_first, tracker_port=discovery.port if tracker else 0)
             (root / "case.json").write_text(json.dumps(case), encoding="utf-8")
@@ -273,6 +281,8 @@ def main(argv=None):
     parser.add_argument("--desktop-pair", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
                         help="compare two releases with a fixed adapter")
     parser.add_argument("--adapter", choices=ENGINES)
+    parser.add_argument("--finish-probe", type=Path, metavar="EXE",
+                        help="alternate polling and notification wakeups on one Shardis release client")
     parser.add_argument("--mib", type=int, default=32, choices=range(1, 52), metavar="1..51")
     parser.add_argument("--repeats", type=int, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--work-dir", type=Path, help="existing directory on the volume to test")
@@ -282,6 +292,11 @@ def main(argv=None):
     lt_pair = args.lt_baseline is not None
     if lt_pair != (args.lt_candidate is not None) or (lt_pair and args.build_only):
         parser.error("use --lt-baseline and --lt-candidate together with --output")
+    if args.finish_probe:
+        if args.desktop_pair or args.adapter or lt_pair or args.build_only:
+            parser.error("use --finish-probe with --output and no other adapter or build options")
+        args.adapter = "Shardis"
+        args.desktop_pair = (args.finish_probe, args.finish_probe)
     desktop = args.desktop_pair is not None
     if desktop != (args.adapter is not None) or (desktop and (lt_pair or args.build_only)):
         parser.error("use --desktop-pair and --adapter together with --output only")
@@ -305,7 +320,12 @@ def main(argv=None):
         clients = dict(zip(("before", "after"), args.desktop_pair, strict=True))
         clients = {key: path.resolve(strict=True) for key, path in clients.items()}
         info["adapter"] = args.adapter
-        info["desktop_executable_sha256"] = executable_hashes(clients)
+        if args.finish_probe:
+            info["order"] = "alternating poll/wake and wake/poll, 5 ms fallback, full transfers only"
+            with args.finish_probe.open("rb") as binary:
+                info["finish_executable_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
+        else:
+            info["desktop_executable_sha256"] = executable_hashes(clients)
     elif lt_pair:
         clients, digests = paired_clients(
             args.lt_baseline, args.lt_candidate, ROOT / "native/ports/libtorrent/vcpkg.json"
@@ -322,15 +342,24 @@ def main(argv=None):
     rows = []
     fixtures = {}
     with (args.output / "raw.csv").open("x", newline="", encoding="utf-8") as raw:
-        for index, (trial, jobs, mode, label) in enumerate(schedule(args.repeats, tuple(clients)), 1):
+        cases = schedule(args.repeats, tuple(clients))
+        if args.finish_probe:
+            cases = (row for row in cases if row[2] == "full")
+        for index, (trial, jobs, mode, label) in enumerate(cases, 1):
             print(f"Case {index}, trial {trial}, {jobs} job(s), {mode}, {label}", flush=True)
             engine = args.adapter or ("Libtorrent" if lt_pair else label)
-            metrics = measure(clients[label], args.work_dir, jobs, mode, engine, args.mib)
+            if args.finish_probe:
+                wake = label == "after"
+                metrics = measure(clients[label], args.work_dir, jobs, mode, engine, args.mib, wake=wake)
+                label = "wake" if wake else "poll"
+            else:
+                metrics = measure(clients[label], args.work_dir, jobs, mode, engine, args.mib)
             if desktop:
                 if rows and metrics["libtorrent_version"] != rows[0]["libtorrent_version"]:
                     raise ValueError("use the same native dependency in both desktop builds")
                 metrics["engine"] = f"{engine} {label}"
-                metrics.setdefault("initial_finish_worker_us", None)
+                for name in ("initial_finish_worker_us", *FINISH_PHASES):
+                    metrics.setdefault(name, None)
             elif lt_pair:
                 actual = metrics.get("libtorrent_version")
                 if actual != label:

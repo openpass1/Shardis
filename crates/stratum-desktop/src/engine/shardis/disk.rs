@@ -47,6 +47,12 @@ impl FileIo for Disk {
         !self.1.load(Ordering::Acquire) && self.0.can_reuse_upload(id)
     }
 
+    fn validate_upload(&self, id: u32) -> io::Result<()> {
+        // Both adapters check the identity on an empty read, including
+        // skipped files contributing bytes to a shared piece.
+        self.read(id, 0, &mut [])
+    }
+
     fn validate_cached(&self) -> io::Result<()> {
         self.0.validate_cached(&self.1).map_err(failure)
     }

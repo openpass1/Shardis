@@ -1028,6 +1028,8 @@ mod tests {
         Preview {
             bytes: vec![],
             hybrid_btih: None,
+            direct: vec![],
+            web_seeds: vec![],
             peers: vec![],
             selected: vec![0, 1],
             meta: Meta {

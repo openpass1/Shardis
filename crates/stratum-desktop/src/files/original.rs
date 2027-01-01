@@ -209,8 +209,16 @@ impl Storage for Original {
         self.layout.clone()
     }
 
-    // Keep the default can_reuse_upload=false. A held handle alone cannot
-    // prove the name and all its ancestors still resolve to the original.
+    // FILE_SHARE_READ excludes edits to the held original on Windows.
+    // Before every shared handoff also prove that its path, identity and
+    // available revision still match. Any mismatch invalidates the set.
+    #[cfg(windows)]
+    fn can_reuse_upload(&self, id: u32) -> bool {
+        self.layout
+            .binary_search_by_key(&id, |entry| entry.0)
+            .is_ok_and(|index| self.with_reader(index, Reader::check).is_ok())
+    }
+
     fn validate_cached(&self, stop: &AtomicBool) -> Result<()> {
         self.check_all(Some(stop))
     }

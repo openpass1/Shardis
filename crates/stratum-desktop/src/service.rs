@@ -10,6 +10,7 @@ use shardis::{
     metainfo::{Preview, Source},
     update::{self, Update},
 };
+use shardis_engine::magnet::DiscoveryProgress;
 use slint::Weak;
 use stratum_core::{Input, Queue, UpdateChannel};
 use tokio::{
@@ -47,6 +48,8 @@ pub enum Command {
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
     EditFiles(String),
+    Rules(String),
+    SaveRules(String, shardis::engine::Rules),
     ChangeFiles(String, Vec<u32>),
     Sort(i32),
     Verify(String),
@@ -59,7 +62,7 @@ pub enum Command {
     Channel(UpdateChannel),
     Auto,
     Check,
-    Install,
+    Install(String),
     Monitor(bool),
     ShowLog,
     Quit,
@@ -75,6 +78,8 @@ impl Command {
             Self::Queue(Input::Stop(_)) => "stop",
             Self::Confirm(..) | Self::Overwrite => "add",
             Self::Remove(..) => "remove",
+            Self::SeedOriginal(..) => "seed_original",
+            Self::SaveRules(..) => "rules",
             Self::Verify(_) => "verify",
             Self::Repair(..) => "repair",
             Self::ChangeFiles(..) => "selection",
@@ -94,6 +99,7 @@ struct Worker {
     replacement: Option<Plan>,
     previews: JoinSet<(i32, Result<Preview>)>,
     checks: JoinSet<Result<Option<Update>>>,
+    last_check: Instant,
     update: Option<Update>,
     downloads: JoinSet<Result<update::Package>>,
     log_dir: PathBuf,
@@ -146,6 +152,7 @@ impl Worker {
 
     fn check(&mut self) {
         let channel = self.engine.queue.settings().update_channel;
+        self.last_check = Instant::now();
         self.checks = JoinSet::new();
         self.update = None;
         let _ = self.ui.upgrade_in_event_loop(|app| {
@@ -175,17 +182,93 @@ impl Worker {
             Ok(None) => "Новых сборок для этого канала нет.".to_owned(),
             Err(e) => format!("Не удалось проверить обновления. {e}"),
         };
-        let ready = self.update.is_some();
+        let available = self.update.as_ref().map(|u| u.version.to_string());
         let _ = self.ui.upgrade_in_event_loop(move |app| {
             app.set_update_text(text.into());
-            app.set_update_ready(ready);
+            app.set_update_ready(available.is_some());
+            app.set_available_version(available.unwrap_or_default().into());
             app.set_checking(false);
         });
+    }
+
+    fn offer_lookup(&mut self, request: i32, uri: String, lookup: PublicLookup, retry: bool) {
+        let hash = lookup.hash().to_owned();
+        self.lookup = Some((request, lookup));
+        let _ = self.ui.upgrade_in_event_loop(move |app| {
+            if app.get_preview_request() == request && app.get_modal() == 2 {
+                app.set_lookup_retry(retry);
+                app.invoke_offer_lookup(request, uri.into(), hash.into());
+            }
+        });
+    }
+
+    fn cancel_preview(&mut self) {
+        self.previews = JoinSet::new();
+        if let Some(recorder) = &mut self.recorder {
+            recorder.end_lookup(&self.engine, "magnet_cancelled", false);
+            if self.lookup.is_some() {
+                recorder.record(&self.engine, "magnet_declined", Duration::ZERO, false, None);
+            }
+        }
+        self.lookup = None;
+    }
+
+    fn progress(
+        &mut self,
+        request: i32,
+        dht: Option<bool>,
+    ) -> Box<dyn FnMut(DiscoveryProgress) + Send> {
+        let ui = self.ui.clone();
+        let metrics = dht.and_then(|dht| {
+            self.recorder
+                .as_mut()
+                .map(|r| r.begin_lookup(&self.engine, dht))
+        });
+        Box::new(move |p| {
+            if let Some(metrics) = &metrics {
+                let _ = metrics.send(p);
+            }
+            let _ = ui.upgrade_in_event_loop(move |app| {
+                if app.get_modal() != 2 || app.get_preview_request() != request {
+                    return;
+                }
+                let source = if p.dht {
+                    "Публичный поиск в DHT".to_owned()
+                } else if p.trackers_total == 0 {
+                    "Прямое подключение".to_owned()
+                } else {
+                    format!(
+                        "Трекеры {}/{} · ответили {}",
+                        p.trackers_done, p.trackers_total, p.trackers_ok
+                    )
+                };
+                let mut status = format!(
+                    "{source} · найдено адресов {}\nПопыток {} · подключено {} · µTP {}",
+                    p.peers_found, p.peers_tried, p.peers_connected, p.utp_attempts
+                );
+                if p.metadata_size > 0 {
+                    status.push_str(&format!(
+                        "\nМетаданные {} из {}",
+                        view::bytes(p.metadata_bytes as u64),
+                        view::bytes(p.metadata_size as u64)
+                    ));
+                }
+                app.set_lookup_status(status.into());
+                app.set_lookup_progress(if p.metadata_size > 0 {
+                    (p.metadata_bytes as f32 / p.metadata_size as f32).min(1.)
+                } else {
+                    0.
+                });
+            });
+        })
     }
 
     fn preview(&mut self, request: i32, result: Result<Preview>) {
         match result {
             Ok(p) => {
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.end_lookup(&self.engine, "magnet_success", false);
+                }
                 let title = p.meta.name.clone();
                 let tree = Tree::new(&p.meta.files, Some(&p.selected));
                 let subfolder = self
@@ -208,6 +291,16 @@ impl Worker {
                 });
             }
             Err(e) => {
+                if let Some((uri, lookup)) = self.engine.retry_lookup(&e) {
+                    if let Some(recorder) = &mut self.recorder {
+                        recorder.end_lookup(&self.engine, "magnet_retry_prompt", true);
+                    }
+                    self.offer_lookup(request, uri, lookup, true);
+                    return;
+                }
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.end_lookup(&self.engine, "magnet_failed", true);
+                }
                 let _ = self.ui.upgrade_in_event_loop(move |app| {
                     if app.get_modal() == 2 && app.get_preview_request() == request {
                         app.set_modal(1);
@@ -358,22 +451,41 @@ impl Worker {
             Command::Inspect(source, request) => {
                 self.replacement = None;
                 self.pending = None;
-                self.previews = JoinSet::new();
-                self.lookup = None;
+                self.cancel_preview();
                 let check = self.engine.public_lookup(&source);
                 match (source, check) {
                     (Source::Magnet(uri), Ok(Some(lookup))) => {
-                        let hash = lookup.hash().to_owned();
-                        self.lookup = Some((request, lookup));
-                        let _ = self.ui.upgrade_in_event_loop(move |app| {
-                            app.invoke_offer_lookup(request, uri.into(), hash.into());
-                        });
+                        if let Some(recorder) = &mut self.recorder {
+                            recorder.record(
+                                &self.engine,
+                                "magnet_prompt",
+                                Duration::ZERO,
+                                false,
+                                None,
+                            );
+                        }
+                        self.offer_lookup(request, uri, lookup, false);
                     }
                     (source, Ok(None)) => {
-                        let preview = self.engine.preview(source);
+                        let magnet = matches!(source, Source::Magnet(_));
+                        let progress = self.progress(request, magnet.then_some(false));
+                        let preview = self.engine.preview_with_progress(source, progress);
                         self.previews.spawn(async move { (request, preview.await) });
                     }
-                    (_, Err(e)) => self.preview(request, Err(e)),
+                    (source, Err(e)) => {
+                        if matches!(source, Source::Magnet(_))
+                            && let Some(recorder) = &mut self.recorder
+                        {
+                            recorder.record(
+                                &self.engine,
+                                "magnet_rejected",
+                                Duration::ZERO,
+                                true,
+                                None,
+                            );
+                        }
+                        self.preview(request, Err(e));
+                    }
                     (Source::File(_), Ok(Some(_))) => {
                         self.preview(request, Err(anyhow::anyhow!("Ожидалась magnet-ссылка")));
                     }
@@ -383,7 +495,8 @@ impl Worker {
                 let consent = take_lookup(&mut self.lookup, request, &uri);
                 match consent {
                     Ok(Some(lookup)) => {
-                        let preview = self.engine.preview_public(lookup);
+                        let progress = self.progress(request, Some(true));
+                        let preview = self.engine.preview_public_with_progress(lookup, progress);
                         self.previews.spawn(async move { (request, preview.await) });
                     }
                     Ok(None) => (),
@@ -391,12 +504,53 @@ impl Worker {
                 }
             }
             Command::Cancel => {
-                self.lookup = None;
+                self.cancel_preview();
                 self.replacement = None;
                 self.pending = None;
-                self.previews = JoinSet::new();
             }
             Command::Decline => self.replacement = None,
+            Command::SaveRules(key, rules) => {
+                self.engine.set_rules(&key, rules)?;
+                close = true;
+            }
+            Command::Rules(key) => {
+                let rules = self.engine.rules(&key)?;
+                let meta = self
+                    .engine
+                    .meta
+                    .get(&key)
+                    .context("Нет метаданных торрента")?
+                    .clone();
+                let _ = self.ui.upgrade_in_event_loop(move |app| {
+                    if app.get_modal() != 0 || app.get_updating() || app.get_pending_action() {
+                        return;
+                    }
+                    app.set_rules(crate::TransferRules {
+                        key: key.into(),
+                        name: meta.name.as_str().into(),
+                        restricted: meta.private,
+                        seed: rules.seed_minutes as i32,
+                        idle: rules.idle_minutes as i32,
+                        ratio: rules.ratio_percent as i32,
+                        video: rules.video,
+                        rare: rules.rare,
+                        remember: rules.remember,
+                        super_seed: rules.super_seed,
+                    });
+                    app.set_rule_files(view::model(
+                        meta.files
+                            .iter()
+                            .map(|f| crate::RuleFile {
+                                id: f.id as i32,
+                                name: f.name.as_str().into(),
+                                high: rules.high.binary_search(&f.id).is_ok(),
+                            })
+                            .collect(),
+                    ));
+                    app.set_rule_tab(0);
+                    app.set_modal(15);
+                });
+            }
             Command::EditFiles(key) => {
                 let meta = self
                     .engine
@@ -462,6 +616,7 @@ impl Worker {
             }
             Command::Auto => {
                 settings.check_updates = !settings.check_updates;
+                recheck = settings.check_updates && self.downloads.is_empty();
                 save = true;
             }
             Command::Channel(channel) => {
@@ -475,20 +630,19 @@ impl Worker {
                     self.check();
                 }
             }
-            Command::Install => {
+            Command::Install(version) => {
                 let update = self
                     .update
                     .clone()
                     .context("Сначала проверьте обновления")?;
                 ensure!(self.downloads.is_empty(), "Загрузка уже запущена");
+                ensure!(update.version.to_string() == version, "Выпуск изменился");
                 ensure!(
                     !update.preview || settings.update_channel == UpdateChannel::PreRelease,
                     "Канал изменён"
                 );
                 let ui = self.ui.clone();
                 let _ = ui.upgrade_in_event_loop(|app| {
-                    app.set_updating(true);
-                    app.set_update_progress(0.);
                     app.set_update_text("Скачиваем и проверяем файл обновления…".into());
                 });
                 self.downloads.spawn(async move {
@@ -534,8 +688,9 @@ impl Worker {
         }
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let finished = self.engine.finish_signal();
+        let queue_ready = self.engine.finish_signal();
         loop {
+            let mut install_requested = false;
             let mut sample = false;
             let mut event = None;
             let mut started = None;
@@ -543,6 +698,7 @@ impl Worker {
             let result = tokio::select! {
                 cmd=rx.recv()=>{
                     let cmd = cmd.unwrap_or(Command::Quit);
+                    install_requested = matches!(cmd, Command::Install(_));
                     event = cmd.event();
                     started = Some(Instant::now());
                     self.command(cmd).await
@@ -550,9 +706,17 @@ impl Worker {
                 periodic=async {
                     tokio::select! {
                         _ = timer.tick() => true,
-                        _ = finished.notified() => false,
+                        _ = queue_ready.notified() => false,
                     }
                 }=>{
+                    if periodic
+                        && self.engine.queue.settings().check_updates
+                        && self.last_check.elapsed() >= Duration::from_secs(6 * 3600)
+                        && self.checks.is_empty()
+                        && self.downloads.is_empty()
+                    {
+                        self.check();
+                    }
                     // Only the one-second clock advances the speed graph.
                     sample = periodic;
                     event = Some("tick");
@@ -608,9 +772,15 @@ impl Worker {
                 Ok(Some(reason)) => return Ok(reason),
                 Ok(None) => (),
                 Err(e) => {
-                    let _ = self
-                        .ui
-                        .upgrade_in_event_loop(|app| app.set_pending_action(false));
+                    // An earlier command may finish after the UI has already
+                    // locked the install button. Only its own failure releases it.
+                    let install_failed = install_requested && self.downloads.is_empty();
+                    let _ = self.ui.upgrade_in_event_loop(move |app| {
+                        app.set_pending_action(false);
+                        if install_failed {
+                            app.set_updating(false);
+                        }
+                    });
                     error(&self.ui, e);
                 }
             }
@@ -646,6 +816,7 @@ pub async fn start(
         replacement: None,
         previews: JoinSet::new(),
         checks: JoinSet::new(),
+        last_check: Instant::now(),
         update: None,
         downloads: JoinSet::new(),
         log_dir: profile.join("diagnostics"),

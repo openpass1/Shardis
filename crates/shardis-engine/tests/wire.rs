@@ -82,6 +82,70 @@ fn round_trip_short_exact_and_pipelined_pieces() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn only_advertised_fast_grants_may_be_served_while_choked() -> io::Result<()> {
+    let bytes = vec![67; 11 * 16384];
+    let sums = hashes(&bytes, 16384);
+    let torrent = V1::new(HASH, bytes.len() as u64, 16384, &sums)?;
+    let mut source = tempfile()?;
+    source.write_all(&bytes)?;
+    let verified = torrent.verify(&mut source)?;
+    loopback(
+        |socket| {
+            let mut charges = Vec::new();
+            let sent = verified.serve_one_paced(socket, |len| {
+                charges.push(len);
+                Ok(())
+            })?;
+            assert_eq!(sent, 1);
+            assert_eq!(charges, [1]);
+            Ok(())
+        },
+        |addr| {
+            let mut peer = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+            peer.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut hello = [0; 68];
+            hello[..20].copy_from_slice(b"\x13BitTorrent protocol");
+            hello[27] = 4;
+            hello[28..48].copy_from_slice(&HASH);
+            hello[48..].fill(42);
+            peer.write_all(&hello)?;
+            peer.read_exact(&mut hello)?;
+            assert_eq!(hello[27] & 4, 4);
+            peer.write_all(&[0, 0, 0, 1, 15])?;
+            let mut initial = [0; 5];
+            peer.read_exact(&mut initial)?;
+            assert_eq!(initial, [0, 0, 0, 1, 14]);
+            let mut granted = [false; 11];
+            for _ in 0..10 {
+                let mut hint = [0; 9];
+                peer.read_exact(&mut hint)?;
+                assert_eq!(hint[..5], [0, 0, 0, 5, 17]);
+                let piece = u32::from_be_bytes(hint[5..].try_into().unwrap()) as usize;
+                assert!(!std::mem::replace(&mut granted[piece], true));
+            }
+            for allowed in [false, true] {
+                let piece = granted.iter().position(|&b| b == allowed).unwrap() as u32;
+                peer.write_all(&[0, 0, 0, 13, 6])?;
+                for field in [piece, 0, 1] {
+                    peer.write_all(&field.to_be_bytes())?;
+                }
+                let mut reply = vec![0; if allowed { 14 } else { 17 }];
+                peer.read_exact(&mut reply)?;
+                assert_eq!(reply[5..9], piece.to_be_bytes());
+                if allowed {
+                    assert_eq!(reply[..5], [0, 0, 0, 10, 7]);
+                    assert_eq!(reply[13], 67);
+                } else {
+                    assert_eq!(reply[..5], [0, 0, 0, 13, 16]);
+                    assert_eq!(reply[13..], 1u32.to_be_bytes());
+                }
+            }
+            peer.write_all(&[0, 0, 0, 1, 3])
+        },
+    )
+}
+
 fn assert_file(file: &mut File, expected: &[u8]) -> io::Result<()> {
     file.rewind()?;
     let mut actual = Vec::new();

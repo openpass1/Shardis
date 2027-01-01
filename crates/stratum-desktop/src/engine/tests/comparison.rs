@@ -26,6 +26,8 @@ struct Case {
     mib: u64,
     port: u16,
     #[serde(default)]
+    wake: bool,
+    #[serde(default)]
     start_probe: Option<StartProbe>,
 }
 
@@ -52,6 +54,12 @@ struct Times {
     initial_finish_us: u128,
     // Overlapping work, outside the queue tick budget.
     initial_finish_worker_us: u128,
+    initial_finish_ready_us: u128,
+    initial_finish_submit_us: u128,
+    initial_finish_dispatch_us: u128,
+    initial_finish_recheck_us: u128,
+    initial_finish_pickup_us: u128,
+    initial_finish_report_us: u128,
     initial_peak_requests: Option<u32>,
     initial_usn_attempts: Option<u64>,
     initial_usn_valid: Option<u64>,
@@ -148,8 +156,10 @@ async fn transfer(
     size: u64,
     half: bool,
     resumed: bool,
+    wake: bool,
     times: &mut Times,
 ) -> Result<()> {
+    let signal = engine.finish_signal();
     let mut progressed = vec![false; engine.queue.entries().len()];
     loop {
         if resumed {
@@ -163,6 +173,12 @@ async fn transfer(
             times.initial_queue_us += tick.queue_apply;
             times.initial_finish_us += tick.finish_files;
             times.initial_finish_worker_us += tick.finish_worker;
+            times.initial_finish_ready_us += tick.finish_ready;
+            times.initial_finish_submit_us += tick.finish_submit;
+            times.initial_finish_dispatch_us += tick.finish_dispatch;
+            times.initial_finish_recheck_us += tick.finish_recheck;
+            times.initial_finish_pickup_us += tick.finish_pickup;
+            times.initial_finish_report_us += tick.finish_report;
         }
         let mut ready = true;
         for (i, entry) in engine.queue.entries().iter().enumerate() {
@@ -223,7 +239,12 @@ async fn transfer(
             }
             return Ok(());
         }
-        sleep(Duration::from_millis(5)).await;
+        // Preserve the original polling interval in both arms. Only the
+        // opt-in trial can wake sooner when the service receives a permit.
+        tokio::select! {
+            _ = sleep(Duration::from_millis(5)) => {}
+            _ = signal.notified(), if wake => {}
+        }
     }
 }
 
@@ -253,7 +274,7 @@ async fn run_case(engine: &mut Engine, root: &Path, case: &Case) -> Result<Times
     }
     let begin = start(engine, &keys).await?;
     times.initial_start_ms = elapsed(begin);
-    transfer(engine, begin, size, pause, false, &mut times).await?;
+    transfer(engine, begin, size, pause, false, case.wake, &mut times).await?;
     #[cfg(windows)]
     {
         use crate::handles::close_probe as probe;
@@ -291,7 +312,7 @@ async fn run_case(engine: &mut Engine, root: &Path, case: &Case) -> Result<Times
         }
         fs::File::create_new(root.join("resume"))?;
         let resume = start(engine, &keys).await?;
-        transfer(engine, resume, size, false, true, &mut times).await?;
+        transfer(engine, resume, size, false, true, case.wake, &mut times).await?;
     }
     Ok(times)
 }

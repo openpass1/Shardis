@@ -1,6 +1,8 @@
 //! Experimental engine. The scheduler owns the transitions between a local
 //! check, downloading and serving. No network activity during a local check.
 #[cfg(test)]
+mod active_seed;
+#[cfg(test)]
 mod concurrent;
 mod discovery;
 mod disk;
@@ -10,6 +12,7 @@ pub(super) use fast_resume::Checkpoints;
 mod inbound;
 #[cfg(test)]
 mod live_upload;
+mod portmap;
 #[cfg(test)]
 mod private;
 #[cfg(test)]
@@ -37,7 +40,7 @@ use anyhow::{Context, Result, ensure};
 use shardis_engine::{
     magnet::Magnet,
     metainfo::TorrentFile,
-    network::{Network, Scope},
+    network::{Network, Scope, validate_web_seed},
     storage::Layout,
     tracker::Announce,
     wire::{LiveStorage, SwarmOptions},
@@ -56,6 +59,8 @@ use state::{Limits, State};
 
 pub(super) struct Session {
     pub scope: Scope,
+    pub(super) next_policy: super::policy::Policy,
+    first_port: u16,
     limits: Arc<Limits>,
     // Only stopped torrents need a snapshot, keyed by the torrent, not
     // the short-lived RunId. Never persist peer addresses in SQLite.
@@ -64,13 +69,78 @@ pub(super) struct Session {
 }
 
 fn listen(scope: Scope) -> io::Result<TcpListener> {
+    listen_from(scope, 0)
+}
+
+// Windows can exclude different port ranges for TCP and UDP. Ask the OS
+// for an available UDP port, then try TCP while the probe still owns it.
+#[cfg(test)]
+fn loopback_listener() -> io::Result<TcpListener> {
+    use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+
+    let bind_pair = || {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let tcp = TcpListener::bind(probe.local_addr()?);
+        // The local check owns only TCP. A test may occupy UDP before seeding.
+        drop(probe);
+        tcp
+    };
+    let mut retries = 63;
+    let listener = loop {
+        match bind_pair() {
+            Ok(tcp) => break tcp,
+            Err(e) if retries > 0 && matches!(e.kind(), AddrInUse | PermissionDenied) => {
+                retries -= 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn listen_from(scope: Scope, first: u16) -> io::Result<TcpListener> {
+    #[cfg(test)]
+    if scope == Scope::Loopback && first == 0 {
+        return loopback_listener();
+    }
     let bind = match scope {
         Scope::Loopback => Ipv4Addr::LOCALHOST,
         Scope::Public => Ipv4Addr::UNSPECIFIED,
     };
-    let listener = TcpListener::bind((bind, 0))?;
+    // Each active torrent owns its listener. Bound the search even when
+    // a large queue or another application occupies the whole range.
+    let mut ports = (first..=first.saturating_add(63)).chain([0]);
+    let listener = loop {
+        let port = ports.next().unwrap_or(0);
+        match TcpListener::bind((bind, port)) {
+            Ok(listener) => break listener,
+            Err(e)
+                if port != 0
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) => {}
+            Err(e) => return Err(e),
+        }
+    };
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+#[test]
+fn configured_listener_uses_the_preferred_port_then_skips_busy_ports() -> io::Result<()> {
+    let free = listen(Scope::Loopback)?.local_addr()?.port();
+    let first = listen_from(Scope::Loopback, free)?;
+    let second = listen_from(Scope::Loopback, free)?;
+    assert_eq!(first.local_addr()?.port(), free);
+    assert_ne!(second.local_addr()?.port(), free);
+    drop(first);
+    assert_eq!(
+        listen_from(Scope::Loopback, free)?.local_addr()?.port(),
+        free
+    );
+    Ok(())
 }
 
 struct Cancel {
@@ -102,33 +172,62 @@ pub(super) async fn preview(
     scope: Scope,
     source: Source,
     search: Option<super::magnet::Search>,
+    stop: Arc<AtomicBool>,
+    progress: Box<dyn FnMut(shardis_engine::magnet::DiscoveryProgress) + Send>,
 ) -> Result<Preview> {
     // Dropping a Tokio blocking task only detaches the thread. Signal the
     // resolver explicitly when the add dialog or the application closes.
-    let stop = Arc::new(AtomicBool::new(false));
     let _guard = Cancel::new(&stop);
     tokio::task::spawn_blocking(move || {
         let preview = match source {
             Source::File(path) => metainfo::inspect_shardis_file(&path)?,
             Source::Magnet(uri) => {
+                ensure!(!stop.load(Ordering::Acquire), "Поиск отменён");
                 let magnet = Magnet::parse_in(scope, &uri)
-                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
+                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка, BTIH или BTMH"))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
                 let timeout = Duration::from_secs(60);
-                let resolved = if let Some(search) = search {
-                    magnet
-                        .resolve_public(&search.nodes, timeout, &stop, &search.enabled)
-                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?
+                let (resolved, direct) = if let Some(search) = search {
+                    let data = magnet
+                        .resolve_after_consent(
+                            &search.nodes,
+                            timeout,
+                            &stop,
+                            &search.enabled,
+                            progress,
+                        )
+                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?;
+                    (data, Vec::new())
                 } else {
                     ensure!(magnet.has_sources(), "Нужен трекер (tr) или пир (x.pe)");
                     let listener = listen(scope)?;
                     let port = listener.local_addr()?.port();
-                    magnet
-                        .resolve_with_stop(port, timeout, &stop)
-                        .context("Не удалось получить метаданные от указанных источников")?
+                    match magnet.resolve_with_hints(port, timeout, &stop, progress) {
+                        Ok(data) => data,
+                        Err(e) if shardis_engine::magnet::can_retry_public(&e) => {
+                            return Err(
+                                anyhow::Error::new(e).context(super::magnet::Exhausted(uri))
+                            );
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 };
                 let bytes = TorrentFile::from_magnet(&resolved)?;
-                metainfo::preview(bytes, resolved.peers, only)?
+                let mut preview = metainfo::shardis_preview(bytes, resolved.peers, only)?;
+                if !preview.meta.private && !stop.load(Ordering::Acquire) {
+                    let parsed = reqwest::Url::parse(&uri)?;
+                    preview.direct = direct;
+                    for (key, value) in parsed.query_pairs() {
+                        if key.eq_ignore_ascii_case("ws")
+                            && preview.web_seeds.len() < 8
+                            && let Ok(url) = validate_web_seed(scope, &value)
+                            && !preview.web_seeds.iter().any(|u| u == url.as_str())
+                        {
+                            preview.web_seeds.push(url.to_string());
+                        }
+                    }
+                }
+                preview
             }
         };
         validated(
@@ -219,10 +318,15 @@ impl Session {
             } else {
                 Scope::Public
             },
+            first_port: 0,
+            next_policy: Default::default(),
             limits: Arc::default(),
             quarantines: HashMap::new(),
             cleanup_at: Instant::now(),
         }
+    }
+    pub(super) fn ready_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.limits.ready.clone()
     }
     pub(super) fn remember_quarantine(&mut self, task: &Task) {
         // The worker has joined. Preserve the original Instant deadlines,
@@ -257,6 +361,13 @@ impl Session {
     pub(super) fn dht_enabled(&self) -> bool {
         self.limits.dht_permission().load(Ordering::Acquire)
     }
+    pub(super) fn set_ports(&mut self, port: u16, mapping: bool) {
+        if self.scope == Scope::Public {
+            self.first_port = if port >= 1024 { port } else { 0 };
+            self.limits.map_ports.store(mapping, Ordering::Release);
+        }
+    }
+
     pub(super) fn set_dht(&self, enabled: bool) {
         self.limits.set_dht(enabled);
     }
@@ -273,7 +384,7 @@ impl Session {
     ) -> Result<(Task, Handles)> {
         let scope = self.scope;
         let torrent = validated(meta, bytes, scope, metainfo::Admission::Queued(&t.key))?;
-        let listener = listen(scope)?;
+        let listener = listen_from(scope, self.first_port)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
         let Opened {
@@ -299,6 +410,21 @@ impl Session {
             torrent.info.is_private(),
         );
         state.original = t.original.is_some();
+        let policy = std::mem::take(&mut self.next_policy);
+        state.rules = policy.rules;
+        if !meta.private && !state.original {
+            state.web_seeds = torrent.web_seeds(bytes, scope)?;
+            for url in policy.web_seeds {
+                if state.web_seeds.len() == 8 {
+                    break;
+                }
+                if let Ok(url) = validate_web_seed(scope, &url)
+                    && !state.web_seeds.iter().any(|u| u == url.as_str())
+                {
+                    state.web_seeds.push(url.to_string());
+                }
+            }
+        }
         let state = Arc::new(state);
         if let Some(blocked) = self.quarantines.get(&t.key) {
             state.restore_quarantine(blocked);
@@ -365,8 +491,17 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub(super) fn finish_times(&self) -> Option<(Instant, Instant)> {
+        let verified = *self.state.verified_at.get()?;
+        Some((verified, *self.state.ready_at.get()?))
+    }
+
     pub(super) fn failure(&self) -> Option<super::Failure> {
         self.state.failure()
+    }
+
+    pub(super) fn uploaded_bytes(&self) -> u64 {
+        self.state.uploaded.load(Ordering::Relaxed)
     }
 
     pub(super) fn last_verified(&self) -> Option<u64> {
@@ -387,6 +522,13 @@ impl Task {
     }
     pub fn pieces(&self) -> Vec<bool> {
         self.state.pieces()
+    }
+    pub(super) fn allows_hint(&self, address: SocketAddr) -> bool {
+        use shardis_engine::network::Monitor;
+        self.state.allows_candidate(address)
+    }
+    pub(super) fn useful(&self) -> Vec<SocketAddr> {
+        self.state.useful()
     }
     pub fn peers(&self) -> Vec<Peer> {
         self.state.connected()
@@ -465,10 +607,10 @@ fn wait_for_resume(rx: &mpsc::Receiver<()>, state: &State) -> bool {
     false
 }
 
-// This worker would otherwise wait in join(). Recheck idle originals too.
-// Waiting between passes must not hold a file mutex or delay Stop.
-fn watch_original(disk: &Disk, state: &State, uploads: &thread::ScopedJoinHandle<'_, ()>) {
-    while !state.stopped() && !uploads.is_finished() {
+// Verify idle originals independently of both network reactors.
+fn watch_original(disk: &Disk, state: &State) {
+    let _closed = Cancel::new(&state.stop);
+    while !state.stopped() {
         if let Err(e) = disk.0.validate_cached(&state.stop) {
             if !state.stopped() {
                 state.invalidate_source(format!("Ошибка проверки исходных файлов. {e}"));
@@ -477,7 +619,7 @@ fn watch_original(disk: &Disk, state: &State, uploads: &thread::ScopedJoinHandle
             return;
         }
         for _ in 0..60 {
-            if state.stopped() || uploads.is_finished() {
+            if state.stopped() {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
@@ -534,6 +676,7 @@ fn run(
         let uploads = thread::Builder::new()
             .name("shardis-listener".into())
             .spawn_scoped(threads, || {
+                let _closed = Cancel::new(&state.stop);
                 // Initial checks (including an already complete torrent) must
                 // acquire the appropriate queue slot before any network I/O.
                 while !state.stopped() {
@@ -549,7 +692,7 @@ fn run(
             })?;
         let mut checking = true;
         let mut scan_update = None::<Instant>;
-        transfer.download(&[], |p| {
+        let report = |p: &shardis_engine::wire::Progress| {
             let checked = checking && !p.checking;
             let done = p.selected_bytes == p.verified_bytes;
             if checked && state.original && (!done || p.verified_piece_bytes != length) {
@@ -591,22 +734,21 @@ fn run(
                 state.wait_candidates(|| transfer.has_incoming_source());
             }
             checking = p.checking;
+        };
+        transfer.download_and_seed(&[], report, || {
+            state.offer_seeding();
+            if !wait_for_resume(&rx, state) {
+                return Ok(false);
+            }
+            if state.original {
+                thread::Builder::new()
+                    .name("shardis-validate".into())
+                    .spawn_scoped(threads, || watch_original(disk, state))?;
+            }
+            // No outbound seed dial or DHT publication before finalization.
+            state.seed_ready.store(true, Ordering::Release);
+            Ok(true)
         })?;
-        if state.stopped() {
-            return Ok(());
-        }
-        state.offer_seeding();
-        if !wait_for_resume(&rx, state) {
-            return Ok(());
-        }
-        // Publication requires a successful final flush and a seed slot.
-        // Zero bytes left alone can also mean we're still finishing.
-        state.seed_ready.store(true, Ordering::Release);
-        if state.original {
-            watch_original(disk, state, &uploads);
-        }
-        // Keep the same listener, verified map and upload budget when
-        // the queue switches from downloading to seeding.
         uploads
             .join()
             .map_err(|_| io::Error::other("Ошибка потока раздачи"))

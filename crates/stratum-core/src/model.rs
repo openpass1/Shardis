@@ -101,6 +101,10 @@ pub struct Settings {
     pub engine: EngineKind,
     /// Allow peer lookup and seed announcements for public Shardis tasks only.
     pub shardis_dht: bool,
+    /// First listening port for the native engine. Zero delegates to the OS.
+    pub shardis_port: u16,
+    /// Router changes always require a separate opt-in.
+    pub shardis_port_mapping: bool,
     pub max_downloads: Option<NonZeroU32>,
     pub smart_queue: bool,
     pub idle_secs: NonZeroU32,
@@ -132,6 +136,8 @@ impl Default for Settings {
         Self {
             engine: EngineKind::default(),
             shardis_dht: true,
+            shardis_port: 48291,
+            shardis_port_mapping: false,
             max_downloads: NonZeroU32::new(1),
             smart_queue: true,
             idle_secs: NonZeroU32::new(120).unwrap(),
@@ -309,6 +315,9 @@ pub(crate) enum Intent {
 pub(crate) struct Job {
     pub torrent: Arc<Torrent>,
     pub downloaded: u64,
+    /// Cumulative payload sent, independent of file selection and verification.
+    #[serde(default)]
+    pub uploaded: u64,
     pub complete: bool,
     pub intent: Intent,
     /// Limit a recovery run to one file without losing the original selection.
@@ -350,6 +359,10 @@ pub enum Transfer {
 pub(crate) struct Run {
     pub id: RunId,
     pub transfer: Transfer,
+    // The backend starts at zero on every run. A periodic save updates
+    // Job::uploaded without changing this run's baseline.
+    pub upload_base: u64,
+    pub uploaded: u64,
     // Effective origin for the idle timeout. Keep fractions of a second
     // across ticks when a transfer reports time blocked by a local limit.
     pub idle_since: Duration,
@@ -388,6 +401,14 @@ impl Entry {
     /// Last known byte count for the original selection.
     pub fn downloaded(&self) -> u64 {
         self.job.downloaded
+    }
+
+    /// Total uploaded across all runs of this queue entry.
+    pub fn uploaded(&self) -> u64 {
+        match self.run {
+            Some(run) => run.upload_base.saturating_add(run.uploaded),
+            None => self.job.uploaded,
+        }
     }
 
     /// Verified bytes of the file being repaired, excluding adjacent files.

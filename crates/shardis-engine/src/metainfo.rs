@@ -5,7 +5,7 @@ mod hybrid;
 mod torrent;
 mod v2;
 pub use torrent::TorrentFile;
-pub(crate) use v2::{V2File, V2Pieces};
+pub(crate) use v2::{LayerPlan, V2File, V2Pieces};
 
 use std::{io, str};
 
@@ -150,6 +150,9 @@ impl Info {
             }
         };
         meta.private_scope = self.private_scope;
+        if !self.is_private() {
+            meta.web_info = Some(self);
+        }
         Ok(meta)
     }
 

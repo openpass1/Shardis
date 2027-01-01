@@ -8,6 +8,8 @@ mod magnet;
 pub use magnet::PublicLookup;
 mod original;
 pub use original::{CheckedOriginal, OriginalContext};
+mod policy;
+pub use policy::Rules;
 mod resume;
 mod shardis;
 use std::{
@@ -88,9 +90,25 @@ fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
 /// Queue worker spans in one tick, plus separate background file timings.
 #[derive(Default, serde::Serialize)]
 pub struct TickMicros {
+    // Recorder reports counts outside tick_us, including sub-microsecond jobs.
+    #[serde(skip)]
+    pub final_passes: u32,
+    #[serde(skip)]
+    pub finish_failures: u32,
+    #[serde(skip)]
+    pub invalidated_sources: u32,
     finish_files: u128,
     // Sum across workers. Can overlap queue time and other file operations.
     finish_worker: u128,
+    // Final Shardis handoff. These two spans can overlap a partial pass.
+    finish_ready: u128,
+    finish_submit: u128,
+    // For every successful pass, including early releases of individual files.
+    finish_dispatch: u128,
+    finish_recheck: u128,
+    finish_pickup: u128,
+    // Subset of queue_apply used by the final completion reports.
+    finish_report: u128,
     queue_apply: u128,
     start_transfer: u128,
 }
@@ -110,9 +128,12 @@ pub struct Engine {
     pub log: VecDeque<String>,
     swarms: crate::swarm::Swarms,
     peers: HashMap<String, Vec<SocketAddr>>,
+    policies: HashMap<String, policy::Policy>,
+    seeding_since: HashMap<RunId, policy::SeedClock>,
     cache: PathBuf,
     pending: VecDeque<Input>,
     measuring: Option<TickMicros>,
+    last_upload_save: Instant,
 }
 
 impl Engine {
@@ -148,21 +169,25 @@ impl Engine {
             ),
             default_ssd: Self::default_ssd(&queue),
             queue,
+            finishes: finish::Pool::new(&backend),
             backend,
             lookups: magnet::Lookups::local(),
             limits: None,
             cache,
             meta,
             active: HashMap::new(),
-            finishes: finish::Pool::default(),
             paused: None,
             integrity: integrity::Integrity::default(),
             swarms: crate::swarm::Swarms::new(),
             peers: HashMap::new(),
+            policies: HashMap::new(),
+            seeding_since: HashMap::new(),
             pending: VecDeque::new(),
             measuring: None,
+            last_upload_save: Instant::now(),
             log: VecDeque::new(),
         };
+        engine.load_policies();
         engine.sync_dht();
         engine.sync_limits()?;
         Ok(engine)
@@ -191,14 +216,16 @@ impl Engine {
     fn invalidate_lookups(&mut self) {
         // An old future may not have started yet. Never let it use a
         // decision made before the queue learned a new identity.
-        self.lookups.set_enabled(false);
+        self.lookups.revoke();
         self.lookups.set_enabled(self.queue.settings().shardis_dht);
     }
 
     fn sync_dht(&mut self) {
         self.lookups.set_enabled(self.queue.settings().shardis_dht);
-        if let Backend::Shardis(session) = &self.backend {
-            session.set_dht(self.queue.settings().shardis_dht);
+        if let Backend::Shardis(session) = &mut self.backend {
+            let settings = self.queue.settings();
+            session.set_dht(settings.shardis_dht);
+            session.set_ports(settings.shardis_port, settings.shardis_port_mapping);
         }
     }
 
@@ -226,7 +253,7 @@ impl Engine {
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        self.lookups.set_enabled(false);
+        self.lookups.revoke();
         // Notify every worker before waiting for any joins. Distinguish
         // pre-existing failures from interruption caused by shutdown.
         let mut runs = Vec::with_capacity(self.active.len());
@@ -278,6 +305,7 @@ impl Engine {
             self.queue.apply(now(), input.clone())?;
             self.pending.pop_front();
         }
+        self.queue.flush_uploads()?;
         // Optional cache only. Failure leaves the next session with a full scan.
         if let Err(error) = self.checkpoints.save(&mut self.queue) {
             self.record(format!(
@@ -387,6 +415,7 @@ impl Engine {
         self.invalidate_lookups();
         self.default_ssd = Self::default_ssd(&self.queue);
         self.meta.insert(key.clone(), preview.meta.clone());
+        self.import_hints(preview);
         if !preview.meta.private {
             self.peers.insert(key.clone(), preview.peers.clone());
         }
@@ -495,14 +524,17 @@ impl Engine {
             t
         };
         let ssd = crate::drive::is_ssd(files::output(t)?);
-        let peers = self
-            .peers
-            .get(&t.key)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let mut peers = self.peers.get(&t.key).cloned().unwrap_or_default();
+        let policy = self.policies.get(&t.key).cloned().unwrap_or_default();
+        if !meta.private && self.lookups.scope == shardis_engine::network::Scope::Public {
+            peers = policy.initial_peers(now(), &peers);
+        }
+        if let Backend::Shardis(session) = &mut self.backend {
+            session.next_policy = policy;
+        }
         let (handle, handles) = self
             .backend
-            .start(t, &meta, bytes, peers, checkpoint)
+            .start(t, &meta, bytes, &peers, checkpoint)
             .await?;
         if let Running::Shardis(task) = &handle
             && task.restored > 0
@@ -524,6 +556,8 @@ impl Engine {
     }
 
     async fn release(&mut self, run: RunId, checkpoint: bool) -> Result<FinalState> {
+        self.seeding_since.remove(&run);
+        self.cache_useful(run);
         let Some(active) = self.active.get_mut(&run) else {
             return Ok(FinalState::default());
         };
@@ -537,14 +571,24 @@ impl Engine {
         let active = &self.active[&run];
         // The integrated backends remove the torrent on stop. Their last
         // available verified counters must be sampled before that boundary.
-        let verified = match &active.handle {
-            Running::Shardis(_) => None,
+        let rqbit_live = self.handle(run).and_then(|handle| handle.live());
+        let counters = match &active.handle {
+            Running::Shardis(_) => checkpoint::Counters::default(),
             handle => self.integrated_checkpoint(run, handle),
         };
+        if counters.uploaded != 0 {
+            self.queue.note_uploaded(run, counters.uploaded);
+        }
         active.handle.stop().await?;
+        if let Some(live) = rqbit_live {
+            self.queue.note_uploaded(run, live.get_uploaded_bytes());
+        }
         if let (Backend::Shardis(session), Running::Shardis(task)) =
             (&mut self.backend, &active.handle)
         {
+            // The final send may have completed while Stop was joining the
+            // workers. The counter remains readable even after invalidation.
+            self.queue.note_uploaded(run, task.uploaded_bytes());
             session.remember_quarantine(task);
         }
         // The disk worker may already have finished the last piece before
@@ -565,12 +609,13 @@ impl Engine {
             .find(|e| e.run_id() == Some(run));
         // A former seed can finish its local scan just before Stop or exit,
         // before a scheduler tick publishes VerifiedIncomplete.
-        let changed = if entry.is_some_and(|e| e.complete())
-            && let Running::Shardis(task) = &active.handle
-            && task
+        let incomplete = match &active.handle {
+            Running::Shardis(task) => task
                 .snapshot()
-                .is_ok_and(|s| s.phase == Phase::Ready && !s.finished)
-        {
+                .is_ok_and(|s| s.phase == Phase::Ready && !s.finished),
+            _ => counters.incomplete,
+        };
+        let changed = if incomplete && entry.is_some_and(|e| e.complete()) {
             Some(anyhow::anyhow!(
                 "Повторная проверка обнаружила неполную раздачу"
             ))
@@ -596,7 +641,7 @@ impl Engine {
                 failure: task.failure(),
             },
             _ => FinalState {
-                verified,
+                verified: counters.verified,
                 failure: None,
             },
         };
@@ -607,6 +652,13 @@ impl Engine {
             && let Some(reason) = invalidated.or_else(|| changed.map(|error| format!("{error:#}")))
         {
             last.failure = Some(Failure::Invalidated(reason));
+        }
+        // Failed sources no longer have a live snapshot. Count each released
+        // run once, without recording a path or the diagnostic from the OS.
+        if matches!(last.failure, Some(Failure::Invalidated(_)))
+            && let Some(t) = &mut self.measuring
+        {
+            t.invalidated_sources += 1;
         }
         Ok(last)
     }
@@ -709,6 +761,7 @@ impl Engine {
             let meta = self.meta.remove(&t.key);
             self.integrity.clear(&t.key);
             self.peers.remove(&t.key);
+            self.drop_policy(&t.key);
             self.swarms.forget(&t.key);
             if let Backend::Shardis(session) = &mut self.backend {
                 session.forget(&t.key);
@@ -721,9 +774,14 @@ impl Engine {
 
     fn queue_effects(&mut self, at: u64, input: Input) -> Result<Vec<Effect>> {
         let start = self.measuring.as_ref().map(|_| Instant::now());
+        let completing = matches!(input, Input::Report(_, Report::Completed { .. }));
         let effects = self.queue.apply(at, input);
         if let (Some(t), Some(start)) = (&mut self.measuring, start) {
-            t.queue_apply += start.elapsed().as_micros();
+            let micros = start.elapsed().as_micros();
+            t.queue_apply += micros;
+            if completing {
+                t.finish_report += micros;
+            }
         }
         Ok(effects?)
     }
@@ -879,6 +937,7 @@ impl Engine {
                 }
                 Ok(result)
             });
+            let prior_upload = active.latest.as_ref().map_or(0, |s| s.uploaded_bytes);
             let (stats, downloaded) = match stats {
                 Ok(None) => continue,
                 Ok(Some((stats, downloaded))) => (active.latest.insert(stats), downloaded),
@@ -894,14 +953,18 @@ impl Engine {
                     .await?;
                 continue;
             }
+            let already_complete = entry.complete();
+            if stats.uploaded_bytes > prior_upload {
+                self.queue.note_uploaded(run, stats.uploaded_bytes);
+            }
             let report = match stats.phase {
                 Phase::Checking => Report::Checking,
-                Phase::Ready if entry.complete() && !stats.finished => {
+                Phase::Ready if already_complete && !stats.finished => {
                     Report::VerifiedIncomplete { downloaded }
                 }
                 Phase::Ready
                     if stats.finished
-                        && !entry.complete()
+                        && !already_complete
                         && !self.queue.settings().seed_after_completion =>
                 {
                     Report::Completed { downloaded }
@@ -909,13 +972,13 @@ impl Engine {
                 Phase::Ready => match active.handle.resume().await {
                     Err(e) => Report::Failed(format!("{e:#}")),
                     Ok(()) if !stats.finished => Report::VerifiedIncomplete { downloaded },
-                    Ok(()) if !entry.complete() => Report::Completed { downloaded },
+                    Ok(()) if !already_complete => Report::Completed { downloaded },
                     Ok(()) => continue,
                 },
-                Phase::Live if stats.finished && !entry.complete() => {
+                Phase::Live if stats.finished && !already_complete => {
                     Report::Completed { downloaded }
                 }
-                Phase::Live if !entry.complete() => Report::Progress { downloaded },
+                Phase::Live if !already_complete => Report::Progress { downloaded },
                 Phase::Live => continue,
             };
             match report {
@@ -924,7 +987,17 @@ impl Engine {
             }
             self.drain().await?;
         }
-        self.apply(Input::Tick).await
+        self.apply_seed_rules().await?;
+        self.apply(Input::Tick).await?;
+        if self.last_upload_save.elapsed().as_secs() >= 60 {
+            for run in self.active.keys().copied().collect::<Vec<_>>() {
+                self.cache_useful(run);
+            }
+            self.expire_hints();
+            self.queue.flush_uploads()?;
+            self.last_upload_save = Instant::now();
+        }
+        Ok(())
     }
 }
 
@@ -1304,7 +1377,17 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        engine.shutdown().await
+        for entry in engine.queue.entries() {
+            assert_eq!(entry.uploaded(), 131072);
+        }
+        engine.shutdown().await?;
+        drop(engine);
+        let reopened = Queue::open(home.path().join("queue.sqlite"))?;
+        assert_eq!(reopened.entries().len(), 2);
+        for entry in reopened.entries() {
+            assert_eq!(entry.uploaded(), 131072);
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1621,7 +1704,12 @@ mod tests {
             home.path().join("third-profile/metadata"),
         );
         let mut downstream_preview = magnet;
-        downstream_preview.peers = vec![listen_addr(&engine)];
+        let seed_addr = listen_addr(&engine);
+        ensure!(
+            seed_addr.port() != 0,
+            "{choice:?} has no loopback listener for the third peer (listen_port == 0)"
+        );
+        downstream_preview.peers = vec![seed_addr];
         let run = engine.queue.entries()[0].run_id().unwrap();
         assert_eq!(
             engine.snapshot(run).unwrap().file_progress[id as usize],
@@ -1641,21 +1729,22 @@ mod tests {
             }
         }
         assert_eq!(fs::read(third_dir.join("seed/test.bin"))?, data);
-        assert!(
-            engine
-                .active
-                .values()
-                .any(|a| a.handle.snapshot().is_ok_and(|s| s.uploaded_bytes > 0))
-        );
+        // No UI tick on the seed since this peer joined. Stop must sample
+        // the backend even though the download has already been completed.
+        let sent = engine.active[&run].handle.snapshot()?.uploaded_bytes;
+        assert!(sent > 0);
         downstream.remove(key.clone(), true).await?;
         third.stop().await;
         assert_available(&dest)?;
         engine.apply(Input::Stop(key.clone())).await?;
+        let uploaded = engine.queue.entries()[0].uploaded();
+        assert!(uploaded >= sent);
         assert_available(&dest)?;
         drop(engine);
         let mut restored = client(&db, &receiver, cache.clone(), choice)?;
         restored.tick().await?;
         assert_eq!(restored.queue.entries()[0].status(), Status::Stopped);
+        assert_eq!(restored.queue.entries()[0].uploaded(), uploaded);
         assert_eq!(
             restored.queue.settings().default_directory.as_deref(),
             target.to_str()
@@ -1766,6 +1855,7 @@ mod tests {
         fs::write(&dest, &data)?;
         let matching = restored.plan(&preview, &target, vec![id], true)?;
         restored.commit(&preview, matching).await?;
+        assert_eq!(restored.queue.entries()[0].uploaded(), 0);
         loop {
             restored.tick().await?;
             match restored.queue.entries()[0].status() {
@@ -1831,6 +1921,26 @@ mod tests {
         wait_for_seed(&mut restored).await?;
         assert_eq!(fs::read(&one)?, data);
         assert_eq!(fs::read(&two)?, fs::read(seed.join("other.bin"))?);
+        // Stop after a recheck, before the next UI poll. The denominator
+        // must not keep the previous 100% once the backend found bad data.
+        restored.apply(Input::Stop(key.clone())).await?;
+        let sent = restored.queue.entries()[0].uploaded();
+        fs::write(&one, &corrupt)?;
+        restored.apply(Input::Resume(key.clone())).await?;
+        let run = restored.queue.entries()[0].run_id().context("no run")?;
+        loop {
+            let stats = restored.active[&run].handle.snapshot()?;
+            if stats.phase == Phase::Ready {
+                assert!(!stats.finished);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        restored.apply(Input::Stop(key.clone())).await?;
+        let entry = &restored.queue.entries()[0];
+        assert!(!entry.complete());
+        assert_eq!(entry.downloaded(), 0);
+        assert_eq!(entry.uploaded(), sent);
         restored.remove(key, true).await?;
         assert!(both.is_dir());
         assert_eq!(fs::read(extra)?, b"keep me");

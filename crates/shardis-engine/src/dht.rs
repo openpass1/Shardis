@@ -14,6 +14,7 @@ use std::{
 };
 
 use ring::rand::{SecureRandom, SystemRandom};
+use tokio::sync::mpsc;
 
 use crate::{
     metainfo::TorrentFile,
@@ -49,12 +50,19 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
 struct Policy<'a> {
     scope: Scope,
     guard: Guard<'a>,
+    updates: Option<&'a mpsc::Sender<io::Result<Vec<SocketAddr>>>>,
     ipv4_only: bool,
 }
 
 impl Policy<'_> {
     fn check(&self) -> io::Result<()> {
-        self.guard.check()
+        self.guard.check()?;
+        // Closing the bounded stream stops traversal as soon as a metadata
+        // peer wins, while retaining the caller's independent consent guard.
+        if self.updates.is_some_and(mpsc::Sender::is_closed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        Ok(())
     }
 
     fn allows(&self, addr: SocketAddr) -> bool {
@@ -261,7 +269,15 @@ impl Search<'_> {
                     idle = false;
                     received += 1;
                     if len <= protocol::MAX_PACKET && family == usize::from(source.is_ipv6()) {
+                        let before = self.peers.len();
                         self.receive(channel, source, &buffer[..len]);
+                        if let Some(tx) = self.policy.updates
+                            && before < self.peers.len()
+                        {
+                            self.policy.check()?;
+                            tx.blocking_send(Ok(self.peers[before..].to_vec()))
+                                .map_err(|_| ErrorKind::Interrupted)?;
+                        }
                     }
                 }
             }
@@ -290,7 +306,10 @@ impl Search<'_> {
                 && let Some(channel) = &channels[usize::from(node.addr.is_ipv6())]
             {
                 let method = Query::Announce { port, token };
-                let packet = protocol::query(&node.local_id, &self.target, &random()?, method);
+                let Ok(transaction) = random() else {
+                    continue;
+                };
+                let packet = protocol::query(&node.local_id, &self.target, &transaction, method);
                 self.policy.check()?;
                 if let Ok(n) = channel.socket.send_to(&packet, node.addr) {
                     sent |= n == packet.len();
@@ -352,12 +371,13 @@ pub fn lookup(
     let policy = Policy {
         scope,
         guard: Guard::new(stop),
+        updates: None,
         ipv4_only: false,
     };
-    traverse(policy, hash, bootstrap, announce_port, timeout)
+    traverse(policy, hash, bootstrap, announce_port, timeout).map(|result| result.peers)
 }
 
-// Only for the explicitly authorized bare-BTIH import path. The hash may
+// Only for the explicitly authorized magnet import path. The hash may
 // still be private, so never publish a listener even if a node sends a token.
 pub(crate) fn lookup_magnet(
     scope: Scope,
@@ -365,22 +385,29 @@ pub(crate) fn lookup_magnet(
     bootstrap: &[SocketAddr],
     timeout: Duration,
     guard: Guard<'_>,
-) -> io::Result<Vec<SocketAddr>> {
+    updates: mpsc::Sender<io::Result<Vec<SocketAddr>>>,
+) {
     let policy = Policy {
         scope,
         guard,
+        updates: Some(&updates),
         ipv4_only: false,
     };
-    traverse(policy, hash, bootstrap, None, timeout)
+    if let Err(error) = traverse(policy, hash, bootstrap, None, timeout) {
+        let _ = updates.blocking_send(Err(error));
+    }
 }
 
-/// Discover peers for an authenticated public torrent. Never pass an unknown
-/// magnet hash here. Private torrents are refused before any network I/O.
-///
-/// Use Some(port) only while holding an active IPv4 TCP listener for a
-/// complete public v1 seed. Publication is best effort, with no IPv6 queries
-/// or announcements. None preserves dual-stack discovery for v1, v2 and hybrids.
-/// Revoke this run by clearing enabled. Use a fresh flag when re-enabling DHT.
+/// Keep lookup results even when none of the closest nodes supply a token.
+#[derive(Debug)]
+pub struct Discovery {
+    pub peers: Vec<SocketAddr>,
+    /// At least one announce_peer datagram was sent. This is not an ACK.
+    pub announced: bool,
+}
+
+/// Compatibility wrapper for callers treating an unsent seed refresh as an error.
+/// Use `discover_with_status` to retain addresses even when publication fails.
 pub fn discover(
     scope: Scope,
     torrent: &TorrentFile,
@@ -390,9 +417,41 @@ pub fn discover(
     stop: &AtomicBool,
     enabled: &AtomicBool,
 ) -> io::Result<Vec<SocketAddr>> {
+    let result = discover_with_status(
+        scope,
+        torrent,
+        bootstrap,
+        announce_v4,
+        timeout,
+        stop,
+        enabled,
+    )?;
+    if announce_v4.is_some() && !result.announced {
+        return Err(io::Error::other("no DHT announcement sent"));
+    }
+    Ok(result.peers)
+}
+
+/// Discover peers for an authenticated public torrent. Never pass an unknown
+/// magnet hash here. Private torrents are refused before any network I/O.
+///
+/// Use Some(port) only while holding an active IPv4 TCP listener for a
+/// complete public v1 seed. Publication is best effort, with no IPv6 queries
+/// or announcements. None preserves dual-stack discovery for v1, v2 and hybrids.
+/// Revoke this run by clearing enabled. Use a fresh flag when re-enabling DHT.
+pub fn discover_with_status(
+    scope: Scope,
+    torrent: &TorrentFile,
+    bootstrap: &[SocketAddr],
+    announce_v4: Option<u16>,
+    timeout: Duration,
+    stop: &AtomicBool,
+    enabled: &AtomicBool,
+) -> io::Result<Discovery> {
     let policy = Policy {
         scope,
         guard: Guard::permitted(stop, enabled),
+        updates: None,
         ipv4_only: announce_v4.is_some(),
     };
     policy.check()?;
@@ -417,7 +476,7 @@ fn traverse(
     bootstrap: &[SocketAddr],
     announce_port: Option<u16>,
     timeout: Duration,
-) -> io::Result<Vec<SocketAddr>> {
+) -> io::Result<Discovery> {
     policy.check()?;
     if announce_port == Some(0) || bootstrap.len() > REQUEST_LIMIT {
         return Err(ErrorKind::InvalidInput.into());
@@ -479,14 +538,13 @@ fn traverse(
             .last_error
             .unwrap_or_else(|| ErrorKind::TimedOut.into()));
     }
-    if let Some(port) = announce_port {
-        let sent = search.announce(&channels, port, deadline)?;
-        // A lookup may still return usable addresses without a token. For
-        // a seed refresh, report that we could not send even one announce.
-        if !sent && search.policy.ipv4_only {
-            return Err(io::Error::other("no DHT announcement sent"));
-        }
-    }
+    let announced = match announce_port {
+        Some(port) => search.announce(&channels, port, deadline)?,
+        None => false,
+    };
     search.policy.check()?;
-    Ok(search.peers)
+    Ok(Discovery {
+        peers: search.peers,
+        announced,
+    })
 }

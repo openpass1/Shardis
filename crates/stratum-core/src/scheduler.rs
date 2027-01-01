@@ -13,6 +13,11 @@ pub(crate) struct State {
 }
 
 impl Entry {
+    fn finish_run(&mut self) {
+        self.job.uploaded = self.uploaded();
+        self.run = None;
+    }
+
     fn eligible(&self) -> bool {
         !self.is_original()
             && !self.forced
@@ -106,6 +111,7 @@ impl State {
                     job: Job {
                         torrent: torrent.into(),
                         downloaded: 0,
+                        uploaded: 0,
                         repair_file: None,
                         repair_downloaded: None,
                         complete: false,
@@ -130,7 +136,7 @@ impl State {
                 }
                 files.sort_unstable();
                 files.dedup();
-                entry.run = None;
+                entry.finish_run();
                 let job = &mut entry.job;
                 std::sync::Arc::make_mut(&mut job.torrent).files = files;
                 // Counters from a previous selection or scoped repair cannot
@@ -304,7 +310,7 @@ impl State {
                         // A former seed needs a download slot before it can
                         // connect to peers again. Reconcile will restart it.
                     }
-                    Report::Stopped if run.stopping => entry.run = None,
+                    Report::Stopped if run.stopping => entry.finish_run(),
                     Report::Invalidated(reason) => {
                         entry.job.complete = false;
                         *entry.job.transfer_counter() = 0;
@@ -313,13 +319,13 @@ impl State {
                         if entry.job.intent != Intent::Stopped {
                             entry.job.intent = Intent::Failed(reason);
                         }
-                        entry.run = None;
+                        entry.finish_run();
                     }
                     Report::Failed(reason) => {
                         if !run.stopping {
                             entry.job.intent = Intent::Failed(reason);
                         }
-                        entry.run = None;
+                        entry.finish_run();
                     }
                     Report::Completed { downloaded } if entry.job.repair_file.is_some() => {
                         // Only a check of the original selection can complete the job.
@@ -455,6 +461,8 @@ impl State {
             entry.run = Some(Run {
                 id,
                 transfer,
+                upload_base: entry.job.uploaded,
+                uploaded: 0,
                 idle_since: Duration::from_secs(now),
                 stopping: false,
             });

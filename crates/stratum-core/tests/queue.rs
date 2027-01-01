@@ -761,6 +761,87 @@ fn only_a_full_check_can_complete_the_selection_after_a_single_file_repair() {
 }
 
 #[test]
+fn uploads_follow_the_job_across_selection_stop_and_resume() -> Result<(), Error> {
+    let mut q = queue(&["a"]);
+    let first = run(&q, "a");
+    q.note_uploaded(first, 10);
+    q.flush_uploads()?;
+    q.note_uploaded(first, 10);
+    q.note_uploaded(first, 7);
+    assert_eq!(entry(&q, "a").uploaded(), 10);
+    q.note_uploaded(first, 14);
+    q.apply(
+        1,
+        ChangeFiles {
+            key: "a".into(),
+            files: vec![1],
+            released: Some(first),
+        },
+    )?;
+    let second = run(&q, "a");
+    q.note_uploaded(first, u64::MAX);
+    assert_eq!(entry(&q, "a").uploaded(), 14);
+    q.note_uploaded(second, 2);
+    q.apply(2, Stop("a".into()))?;
+    q.note_uploaded(second, 5);
+    q.apply(3, interrupted(second, 1, None))?;
+    assert_eq!(entry(&q, "a").uploaded(), 19);
+    q.apply(4, Resume("a".into()))?;
+    let third = run(&q, "a");
+    q.note_uploaded(third, 3);
+    q.apply(5, Report(third, Invalidated("changed".into())))?;
+    assert_eq!(entry(&q, "a").uploaded(), 22);
+    assert_eq!(entry(&q, "a").downloaded(), 0);
+    q.apply(6, Forget("a".into()))?;
+    q.apply(7, add("a"))?;
+    assert_eq!(entry(&q, "a").uploaded(), 0);
+    Ok(())
+}
+
+#[test]
+fn upload_checkpoints_upgrade_old_rows_and_skip_unchanged_seeds() -> Result<(), Error> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("session.db");
+    let mut q = Queue::open(&db)?;
+    q.apply(0, add("a"))?;
+    let first = run(&q, "a");
+    q.apply(1, Report(first, Completed { downloaded: 10 }))?;
+    drop(q);
+
+    // Reject the first checkpoint and any attempt to rewrite a quiet seed.
+    rusqlite::Connection::open(&db)?.execute_batch(
+        "UPDATE queue SET job = json_remove(job, '$.uploaded');
+         CREATE TRIGGER reject_update BEFORE UPDATE ON queue
+         WHEN NEW.job = OLD.job OR json_extract(NEW.job, '$.uploaded') = 1
+         BEGIN SELECT RAISE(ABORT, 'unexpected upload checkpoint'); END;",
+    )?;
+    let mut q = Queue::open(&db)?;
+    q.apply(2, Tick)?;
+    let seed = run(&q, "a");
+    assert_eq!(entry(&q, "a").uploaded(), 0);
+    q.note_uploaded(seed, 1);
+    q.apply(3, Tick)?;
+    for _ in 0..2 {
+        assert!(matches!(q.flush_uploads(), Err(Error::Storage(_))));
+    }
+    assert_eq!(entry(&q, "a").uploaded(), 1);
+    q.note_uploaded(seed, 2);
+    q.flush_uploads()?;
+    q.flush_uploads()?;
+    drop(q);
+
+    let mut q = Queue::open(&db)?;
+    assert_eq!(entry(&q, "a").uploaded(), 2);
+    q.apply(4, Tick)?;
+    let next = run(&q, "a");
+    q.note_uploaded(seed, 50);
+    assert_eq!(entry(&q, "a").uploaded(), 2);
+    q.note_uploaded(next, u64::MAX);
+    assert_eq!(entry(&q, "a").uploaded(), u64::MAX);
+    Ok(())
+}
+
+#[test]
 fn only_the_current_source_failure_can_revoke_a_seed() {
     let mut q = queue(&["a", "b"]);
     let a = run(&q, "a");

@@ -217,7 +217,30 @@ async fn rqbit_reuses_only_an_unchanged_paused_download() -> Result<()> {
     let run = wait_live(&mut engine).await?;
     assert_eq!(engine.queue.entries()[0].downloaded(), 65536);
     let initial = engine.handle(run).unwrap().clone();
+
+    // Serve some of the verified data before the next engine tick. The
+    // parked handle reports zero once librqbit has discarded its live state.
+    let peer_dir = home.join("peer");
+    fs::create_dir(&peer_dir)?;
+    let peer = local(&peer_dir).await?;
+    peer.add_torrent(
+        librqbit::AddTorrent::from_bytes(torrent.as_bytes()?),
+        Some(librqbit::AddTorrentOptions {
+            initial_peers: Some(vec![listen_addr(&engine)]),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while initial.stats().uploaded_bytes == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
     engine.apply(Input::Stop(key.clone())).await?;
+    let sent = engine.queue.entries()[0].uploaded();
+    assert!(sent > 0);
+    peer.stop().await;
     assert!(engine.active.is_empty());
     assert_available(&dest)?;
     let cached = engine.paused.is_some();
@@ -232,6 +255,7 @@ async fn rqbit_reuses_only_an_unchanged_paused_download() -> Result<()> {
         cached
     );
     assert_eq!(engine.queue.entries()[0].downloaded(), 65536);
+    assert_eq!(engine.queue.entries()[0].uploaded(), sent);
     engine.apply(Input::Stop(key.clone())).await?;
     assert_available(&dest)?;
     // Overwrite one byte and deliberately restore length and mtime.

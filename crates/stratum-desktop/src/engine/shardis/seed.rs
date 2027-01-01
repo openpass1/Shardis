@@ -13,9 +13,12 @@ use shardis_engine::{
     wire::{DiskVerified, LiveStorage, UploadEvent, UtpListener, UtpPeer},
 };
 
-use super::State;
+use super::{State, portmap};
 
 pub(super) const MAX_UPLOADS: usize = 8;
+// One additional receiver can wait while choked. The active sender
+// semaphores (8 per torrent, 40 per client) still gate every payload.
+pub(super) const MAX_HANDLERS: usize = MAX_UPLOADS + 1;
 const POLL: Duration = Duration::from_millis(20);
 
 struct Upload<'scope> {
@@ -78,6 +81,29 @@ fn upload(
     connected
 }
 
+// The UDP adapter may wrap a platform error inside io::Error::other.
+// Keep only a fixed category. Error text may contain the bind address.
+fn bind_failure(error: &io::Error) -> &'static str {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<io::Error>() {
+            match io.kind() {
+                ErrorKind::AddrInUse => return "in_use",
+                ErrorKind::PermissionDenied => return "denied",
+                ErrorKind::AddrNotAvailable => return "unavailable",
+                ErrorKind::InvalidInput => return "invalid",
+                _ => {}
+            }
+            if let Some(inner) = io.get_ref() {
+                cause = Some(inner);
+                continue;
+            }
+        }
+        cause = err.source();
+    }
+    "bind"
+}
+
 pub(super) fn serve(
     listener: &TcpListener,
     scope: Scope,
@@ -90,30 +116,48 @@ pub(super) fn serve(
         .enable_all()
         .build()?;
     thread::scope(|workers| {
-        let mut active: Vec<Upload<'_>> = Vec::with_capacity(MAX_UPLOADS);
+        let mut active: Vec<Upload<'_>> = Vec::with_capacity(MAX_HANDLERS);
         let mut result = runtime.block_on(async {
             // UDP may be unavailable on the TCP port. Keep TCP serving
             // on the exact port already announced to the trackers.
             let local = listener.local_addr()?;
-            let mut utp = if state.private {
+            // The µTP dispatcher has its own eight-socket ceiling. The
+            // standby handler is shared with TCP, not a ninth UDP socket.
+            let bound = if state.private {
                 UtpListener::bind_private(local, scope, MAX_UPLOADS, state.clone())
             } else {
                 UtpListener::bind(local, scope, MAX_UPLOADS)
-            }
-            .ok();
+            };
+            let mut utp_error = bound.as_ref().err().map(bind_failure);
+            let mut utp = bound.ok();
             if state.private {
                 let _ = state
                     .connector
                     .set(utp.as_ref().and_then(UtpListener::private_connector));
             }
+            let mut mapping = None;
+            let mut published = None;
             let mut tcp_first = false;
             while !state.stop.load(Ordering::Acquire) {
+                let udp = utp.is_some();
+                if state.mapping_enabled() {
+                    mapping.get_or_insert_with(|| portmap::start(local.port(), udp));
+                } else {
+                    mapping = None;
+                }
+                let status = mapping.as_ref().map(portmap::Lease::status_code);
+                if published != Some((udp, status)) {
+                    state.listening(local.port(), udp, utp_error, status);
+                    published = Some((udp, status));
+                }
                 // Drive UDP even when all slots are occupied. Reap workers
                 // after waiting so both protocols see newly freed slots.
                 let mut ready = match tokio::time::timeout(POLL, next_utp(&mut utp, state)).await {
                     Ok(Ok(stream)) => Some(stream),
                     Ok(Err(_)) => {
                         utp = None;
+                        utp_error = Some("accept");
+                        mapping = None;
                         continue;
                     }
                     Err(_) => None,
@@ -126,7 +170,7 @@ pub(super) fn serve(
                 let mut admit = |peer: Peer, addr: SocketAddr| -> io::Result<()> {
                     // Per-peer statistics are keyed by endpoint across both
                     // protocols. Do not let a duplicate replace a live entry.
-                    if active.len() == MAX_UPLOADS
+                    if active.len() == MAX_HANDLERS
                         || state.stopped()
                         || !scope.allows(addr)
                         || (state.private && !state.allows_private_peer(addr))
@@ -134,7 +178,7 @@ pub(super) fn serve(
                     {
                         return Ok(());
                     }
-                    let Some(slot) = state.try_upload() else {
+                    let Some(slot) = state.try_handler() else {
                         return Ok(());
                     };
                     let (socket, hello) = match &peer {
@@ -228,6 +272,23 @@ pub(super) fn source_failed(state: &State, error: io::Error) {
         "Shardis · Не удалось проверить файлы раздачи. {error}"
     ));
     state.stop.store(true, Ordering::Release);
+}
+
+#[test]
+fn bind_failures_keep_only_a_category() {
+    for (kind, expected) in [
+        (ErrorKind::AddrInUse, "in_use"),
+        (ErrorKind::PermissionDenied, "denied"),
+        (ErrorKind::AddrNotAvailable, "unavailable"),
+        (ErrorKind::InvalidInput, "invalid"),
+    ] {
+        let wrapped = io::Error::other(io::Error::new(kind, "sensitive endpoint"));
+        assert_eq!(bind_failure(&wrapped), expected);
+    }
+    assert_eq!(
+        bind_failure(&io::Error::other("sensitive endpoint")),
+        "bind"
+    );
 }
 
 #[test]

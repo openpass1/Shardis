@@ -87,11 +87,15 @@ fn serve(
     let mut hello = [0; 68];
     socket.read_exact(&mut hello)?;
     assert_eq!(hello[25], 0x10);
+    hello[27] = 0; // BEP 10 only
+    hello[27] = 0; // BEP 10 only.
     assert_eq!(hello[28..48], HASH);
     assert_eq!(hello[48..], PEER_ID);
     hello[48..].fill(42 + index);
     socket.write_all(&hello)?;
-    assert_eq!(read(&mut socket)?, b"\x14\0d1:md6:ut_pexi3eee");
+    let v = concat!("Shardis ", env!("CARGO_PKG_VERSION"));
+    let expected = format!("\x14\0d1:md6:ut_pexi3ee1:v{}:{v}e", v.len());
+    assert_eq!(read(&mut socket)?, expected.as_bytes());
     assert_eq!(read(&mut socket)?, [2]);
     // The local and remote PEX IDs differ. As with libtorrent, the extension
     // handshake comes before the bitfield. Ignore an unrelated extension.

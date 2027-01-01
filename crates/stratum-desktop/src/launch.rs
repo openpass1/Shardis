@@ -8,7 +8,16 @@ pub fn argument(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Op
     let Some(arg) = args.next() else {
         return Ok(None);
     };
-    ensure!(args.next().is_none(), "Откройте один файл .torrent за раз");
+    ensure!(
+        args.next().is_none(),
+        "Откройте один торрент или magnet-ссылку за раз"
+    );
+    if let Some(text) = arg.to_str()
+        && crate::pasted_magnet(text).is_some()
+    {
+        validate_magnet(text)?;
+        return Ok(Some(PathBuf::from(arg)));
+    }
     let path = PathBuf::from(arg);
     let absolute = std::path::absolute(path)?;
     validate(&absolute)?;
@@ -16,7 +25,20 @@ pub fn argument(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Op
     Ok(Some(absolute))
 }
 
+fn validate_magnet(text: &str) -> Result<()> {
+    // Protocol activation is untrusted. Parsing performs no I/O and the
+    // normal confirmation dialog still precedes every network operation.
+    shardis_engine::magnet::Magnet::parse_in(shardis_engine::network::Scope::Public, text)
+        .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка"))?;
+    Ok(())
+}
+
 fn validate(path: &Path) -> Result<()> {
+    if let Some(text) = path.to_str()
+        && crate::pasted_magnet(text).is_some()
+    {
+        return validate_magnet(text);
+    }
     ensure!(
         path.is_absolute()
             && path
@@ -67,6 +89,9 @@ mod tests {
         assert!(parse(vec![other.into_os_string()]).is_err());
         assert!(parse(vec![file.clone(), file]).is_err());
         assert!(parse(vec!["magnet:?xt=invalid".into()]).is_err());
+        let uri = format!("magnet:?xt=urn:btih:{}&dn=A%20B", "ab".repeat(20));
+        assert_eq!(parse(vec![uri.clone().into()])?, Some(PathBuf::from(&uri)));
+        assert!(parse(vec![uri.into(), "--other".into()]).is_err());
         Ok(())
     }
 

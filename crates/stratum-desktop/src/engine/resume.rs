@@ -90,6 +90,11 @@ impl Engine {
         let Running::Rqbit(session, handle) = &active.handle else {
             return false;
         };
+        // A paused librqbit handle no longer reports uploaded bytes.
+        // Retain the old live state until pause has stopped its peers.
+        let Some(live) = handle.live() else {
+            return false;
+        };
         let stats = handle.stats();
         if !matches!(stats.state, librqbit::TorrentStatsState::Live)
             || stats.finished
@@ -100,7 +105,8 @@ impl Engine {
         }
         // pause() transfers storage ownership under librqbit's write barrier.
         // Old peer tasks can no longer touch even partially written blocks.
-        let Some(bytes) = self.integrated_checkpoint(run, &active.handle) else {
+        self.queue.note_uploaded(run, live.get_uploaded_bytes());
+        let Some(bytes) = self.integrated_checkpoint(run, &active.handle).verified else {
             return false;
         };
         // The warm path skips release(). Apply the same invalidation

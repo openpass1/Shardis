@@ -2,7 +2,10 @@
 //! The default is still a self-contained lab. Public mode never falls back
 //! to local addresses, including in the presence of DNS rebinding.
 pub(crate) mod cancel;
+pub(crate) mod http;
 mod pacing;
+mod uploads;
+pub use http::validate_web_seed;
 pub use pacing::RequestQueue;
 pub(crate) use pacing::Turn;
 use std::{
@@ -16,6 +19,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(crate) use uploads::Ticket;
+pub use uploads::UploadSlots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
@@ -218,11 +223,41 @@ pub struct RequestActivity {
     pub reply_time_ms: u64,
 }
 
+/// Address-free BEP 19 observations. A returned block still needs verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebSeedEvent {
+    Attempt,
+    Failed,
+    Block(u32),
+}
+
+/// File-block demand, independent of socket direction and upload grants.
+/// No payloads, piece numbers or peer identifiers cross this interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UploadActivity {
+    Interested,
+    Request,
+    Cancel,
+    Refused,
+}
+
 /// Called by the coordinator. Private admission checks also run on network
 /// and upload workers. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
+    /// At transfer start, high-priority original file ids (zero-based,
+    /// including padding gaps) and whether to fetch file edges first.
+    /// These preferences never add files to the authorized selection.
+    fn download_priorities(&self) -> (Vec<u32>, bool) {
+        (Vec::new(), false)
+    }
+
     /// Opt in to serving rechecked storage on a downloading connection.
     fn duplex(&self) -> bool {
+        false
+    }
+    /// Opt in to BEP 16 on new connections after admission of a complete
+    /// public seed. A partial selection or a private session never qualifies.
+    fn super_seed(&self) -> bool {
         false
     }
     /// Whether a peer can reuse its own checked copy between requests.
@@ -234,9 +269,30 @@ pub trait Monitor: Send + Sync {
     /// A duplex host may authorize seeding while a partial peer finishes
     /// its last requests. Never block the network on that decision.
     fn ready_to_seed(&self) {}
-    /// True if an idle incoming connection is taking the last handler.
+    /// Keep a useful existing socket or reserve one new outgoing seed dial.
+    /// No waiting: a busy host can decline either. Upload slots and bandwidth
+    /// are still acquired separately, only when this peer requests data.
+    fn try_seed_socket(&self, _address: SocketAddr, _dial: bool) -> Option<Box<dyn Send>> {
+        None
+    }
+    /// Completed outgoing payload writes, for expiring idle seed sockets.
+    fn seed_uploaded(&self, _address: SocketAddr) -> u64 {
+        0
+    }
+    /// True if no more active upload slots remain.
     fn uploads_full(&self) -> bool {
         false
+    }
+    /// Pending inbound connections also have a bounded pool. Let the
+    /// listener retire idle sockets even when none has asked for payload.
+    fn incoming_full(&self) -> bool {
+        self.uploads_full()
+    }
+    /// Share a 30-second rotation schedule across torrents. Opting in
+    /// moves incoming upload admission from accept time to INTERESTED.
+    /// Hosts must independently bound pending handshakes and handlers.
+    fn upload_slots(&self) -> Option<&UploadSlots> {
+        None
     }
     /// Short, nonblocking admission. Drop the lease when interest ends.
     fn try_upload(&self) -> Option<Box<dyn Send>> {
@@ -257,6 +313,7 @@ pub trait Monitor: Send + Sync {
     }
     /// Called only after a successful frame write. Does not include padding.
     fn uploaded(&self, _address: SocketAddr, _bytes: u32) {}
+    fn upload_activity(&self, _activity: UploadActivity) {}
     /// Failure of a local read or piece check, independent of peer I/O.
     fn upload_source_failed(&self, _error: io::Error) {}
 
@@ -289,6 +346,14 @@ pub trait Monitor: Send + Sync {
     /// Number of new PEX candidates admitted to this group after filtering.
     /// Empty batches and offers from other discovery sources are not reported.
     fn pex_added(&self, _count: usize) {}
+    /// Explicit BEP 19 URLs from a public magnet. Never forward these
+    /// strings to other peers, logs or diagnostics. Private sessions and
+    /// local checks never consult this method.
+    fn web_seeds(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Called by the coordinator and HTTP workers. Never report URLs or errors.
+    fn web_seed_event(&self, _event: WebSeedEvent) {}
     /// Additional candidates since the last call, subject to the same scope and capacity checks.
     fn candidates(&self) -> Vec<SocketAddr> {
         Vec::new()
@@ -324,6 +389,9 @@ pub trait Monitor: Send + Sync {
     }
     /// A valid handshake makes a PEX candidate eligible for later retries.
     fn peer_connected(&self, _address: SocketAddr) {}
+    /// The first accepted block from a dialled BitTorrent peer. Neither
+    /// incoming source ports nor web seed addresses are dial targets.
+    fn useful_peer(&self, _address: SocketAddr) {}
     fn peers(&self, _peers: &[Peer]) {}
     /// Read-only scheduling hint, also used to distinguish rate limiting
     /// from a stalled swarm. A positive result reserves no bandwidth.

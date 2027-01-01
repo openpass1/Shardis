@@ -101,7 +101,8 @@ fn reads_only_original_ids_and_never_touches_padding_or_ownership() -> Result<()
     let storage = Original::open(&t, &meta)?;
     assert_eq!(storage.info_hash(), t.key);
     assert_eq!(storage.layout(), [(0, 2), (2, 4), (3, 0)]);
-    assert!(!storage.can_reuse_upload(0));
+    assert_eq!(storage.can_reuse_upload(0), cfg!(windows));
+    assert!(!storage.can_reuse_upload(1));
     let mut bytes = [0; 3];
     storage.read(2, 1, &mut bytes)?;
     assert_eq!(&bytes, b"ail");
@@ -123,6 +124,7 @@ fn reads_only_original_ids_and_never_touches_padding_or_ownership() -> Result<()
     storage.close();
     storage.close();
     assert!(storage.read(0, 0, &mut [0; 2]).is_err());
+    assert!(!storage.can_reuse_upload(0));
     assert!(storage.validate_cached(&stop).is_err());
     assert!(storage.finish_verified(true, &[]).is_err());
     assert_eq!(fs::read(Ownership::path(&t))?, before);

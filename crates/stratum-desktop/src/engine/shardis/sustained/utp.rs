@@ -19,6 +19,13 @@ fn options() -> SocketOpts {
 }
 
 async fn open(seed: &Ready, opts: &SocketOpts) -> Result<UtpStream> {
+    let snapshot = seed.state.snapshot()?;
+    let sources = snapshot.sources.context("missing listener status")?;
+    ensure!(
+        sources.utp_listening && sources.listen_port == seed.address.port(),
+        "no µTP listener on the confirmed TCP endpoint {}",
+        seed.address
+    );
     let socket = UtpSocket::new_udp_with_opts(
         (Ipv4Addr::LOCALHOST, 0).into(),
         opts.clone(),
@@ -98,10 +105,17 @@ async fn mixed(engine: &mut Engine, folder: &Path) -> Result<()> {
         extra.push(receiver(first.address, first.hash, 0xff).await?);
     }
     assert_eq!(first.state.connected().len(), 8);
+    // The ninth connection can wait for rotation, without a ninth unchoke.
+    let mut standby = TcpStream::connect(first.address).await?;
+    handshake(&mut standby, first.hash, 55).await?;
+    assert_eq!(frame(&mut standby).await?, [5, 0xff]);
+    standby.write_all(&[0, 0, 0, 1, 2]).await?;
+    let wait = timeout(Duration::from_millis(150), standby.read_u8()).await;
+    assert!(wait.is_err());
     // A prompt close can be reported on connect itself by Winsock.
     // Idle TCP would otherwise wait for a full handshake (10 seconds).
-    let ninth = async { TcpStream::connect(first.address).await?.read_u8().await };
-    match timeout(Duration::from_secs(2), ninth).await? {
+    let tenth = async { TcpStream::connect(first.address).await?.read_u8().await };
+    match timeout(Duration::from_secs(2), tenth).await? {
         Err(e)
             if matches!(
                 e.kind(),
@@ -109,13 +123,15 @@ async fn mixed(engine: &mut Engine, folder: &Path) -> Result<()> {
                     | ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted
             ) => {}
-        other => bail!("unexpected ninth peer outcome {other:?}"),
+        other => bail!("unexpected tenth peer outcome {other:?}"),
     }
     let key = engine.queue.entries()[0].torrent().key.clone();
     timeout(Duration::from_secs(3), engine.apply(Input::Stop(key))).await??;
     assert!(first.state.stopped() && first.state.connected().is_empty());
     assert_eq!(first.state.snapshot()?.uploaded_bytes, FILE_BYTES as u64);
-    let _rebound = UdpSocket::bind(first.address).await?;
+    let _rebound = UdpSocket::bind(first.address)
+        .await
+        .with_context(|| format!("UDP rebind after Stop at {}", first.address))?;
     // All remaining peers must still be usable on their original ports.
     for ((tcp, utp), seed) in pairs.iter_mut().zip(&seeds).skip(1) {
         ask(tcp, 1, BLOCK).await?;
@@ -123,7 +139,7 @@ async fn mixed(engine: &mut Engine, folder: &Path) -> Result<()> {
         expect_piece(tcp, 1, &seed.data[BLOCK..2 * BLOCK]).await?;
         expect_piece(utp, 0, &seed.data[..BLOCK]).await?;
     }
-    drop((extra, partial));
+    drop((extra, partial, standby));
     Ok(())
 }
 
@@ -197,9 +213,12 @@ async fn busy_udp(engine: &mut Engine, folder: &Path) -> Result<()> {
         unreachable!()
     };
     let address = task.address;
+    let state = task.state.clone();
     // The TCP port is reserved during the local check. UDP must not be
     // opened before the queue grants permission to seed.
-    let occupied = UdpSocket::bind(address).await?;
+    let occupied = UdpSocket::bind(address)
+        .await
+        .with_context(|| format!("UDP bind during local check at {address}"))?;
     let mut ticks = interval(Duration::from_millis(20));
     loop {
         ticks.tick().await;
@@ -214,6 +233,15 @@ async fn busy_udp(engine: &mut Engine, folder: &Path) -> Result<()> {
     ask(&mut tcp, 0, BLOCK).await?;
     expect_piece(&mut tcp, 0, &data[..BLOCK]).await?;
     assert_eq!(occupied.local_addr()?, address);
+    let sources = state.snapshot()?.sources.context("no listener state")?;
+    assert!(!sources.utp_listening);
+    assert!(matches!(
+        sources.utp_error,
+        Some("in_use" | "denied" | "bind")
+    ));
+    assert_eq!(sources.upload_interested, 1);
+    assert_eq!(sources.upload_requests, 1);
+    assert_eq!(sources.upload_refused, 0);
     Ok(())
 }
 
@@ -267,7 +295,9 @@ async fn idle_listeners(engine: &mut Engine, folder: &Path) -> Result<()> {
     for seed in &seeds {
         assert!(seed.state.stopped() && seed.state.connected().is_empty());
         assert_eq!(seed.state.uploaded.load(Ordering::Acquire), 0);
-        let _rebound = UdpSocket::bind(seed.address).await?;
+        let _rebound = UdpSocket::bind(seed.address)
+            .await
+            .with_context(|| format!("UDP rebind after shutdown at {}", seed.address))?;
     }
     drop(held);
     Ok(())

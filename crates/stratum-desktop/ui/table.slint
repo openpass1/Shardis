@@ -7,6 +7,7 @@ export struct Row {
     seeds: string, peers: string, magnet: string, file-count: int, can-choose: bool, resume: bool, stop: bool, raise: bool, lower: bool,
     can-force: bool, forced: bool,
     peer-status: string, peer-sources: string, peer-integrity: string, known: string,
+    connections: string, upload-summary: string,
     live-seeds: string, live-peers: string, estimate-seeds: string, estimate-peers: string,
 }
 export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, path: string }
@@ -22,6 +23,9 @@ export component Sidebar inherits Rectangle {
     in property <string> space;
     in property <image> chart;
     callback select(int);
+    in property <string> available-version;
+    in property <bool> installing;
+    callback install();
     property <[Filter]> filters: [
         {name:"Все", count:counts[0], glyph:@image-url("icons/all.svg")},
         {name:"Загрузка", count:counts[1], glyph:@image-url("icons/download.svg")},
@@ -33,7 +37,7 @@ export component Sidebar inherits Rectangle {
     VerticalLayout {
         spacing: 4px; padding-top: 5px;
         for f[i] in root.filters: Rectangle {
-            height: root.compact ? 34px : 39px;
+            height: root.available-version != "" ? (root.compact ? 29px : 36px) : (root.compact ? 34px : 39px);
             border-radius: 8px;
             property <bool> selected: root.active == i;
             background: selected ? Colors.selected : mouse.has-hover ? Colors.hover : transparent;
@@ -48,6 +52,18 @@ export component Sidebar inherits Rectangle {
             mouse := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); } }
         }
         Rectangle { vertical-stretch: 1; }
+        if root.available-version != "": VerticalLayout {
+            height: 56px; spacing: 3px;
+            Label {
+                height: 20px; font-size: 12px; font-weight: 600; color: Colors.ink;
+                text: "Доступна " + root.available-version; horizontal-alignment: center; overflow: elide;
+            }
+            Action {
+                height: 33px; width: 177px; glyph: @image-url("icons/download.svg");
+                primary: true; label: "Обновить"; enabled: !root.installing;
+                clicked => { root.install(); }
+            }
+        }
         Panel {
             height: root.compact ? 133px : 163px;
             VerticalLayout {
@@ -381,6 +397,10 @@ component PeerSummary inherits VerticalLayout {
             font-size: 11px;
         }
     }
+    if root.item.connections != "": HorizontalLayout {
+        height: 16px; padding-left: 27px; padding-right: 8px;
+        Hint { text: root.item.connections; color: Colors.text; font-size: 11px; min-width: 0px; horizontal-stretch: 1; }
+    }
     if root.item.peer-sources != "": HorizontalLayout {
         height: 16px; padding-left: 27px; padding-right: 8px;
         Hint { text: root.item.peer-sources; min-width: 0px; horizontal-stretch: 1; }
@@ -424,6 +444,8 @@ export component Details inherits Panel {
             spacing: 7px; padding-top: 5px;
             HorizontalLayout {
                 Label { text: root.item.name; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
+                Hint { text: root.item.upload-summary; color: Colors.green; }
+                Rectangle { width: 15px; }
                 Hint { text: root.item.downloaded + " из " + root.item.size + "   ·   " + root.item.percent; }
             }
             if root.pieces.length > 0: Rectangle {

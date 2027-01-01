@@ -534,10 +534,15 @@ pub(super) fn run(
         let network = thread::Builder::new()
             .name("shardis-swarm".into())
             .spawn_scoped(scope, move || {
-                Builder::new_current_thread()
-                    .enable_all()
-                    .build()?
-                    .block_on(session.run(&meta, clock, peers, queue))
+                let runtime = Builder::new_current_thread().enable_all().build()?;
+                runtime.block_on(session.run(&meta, clock, peers, queue))?;
+                if let Some(active) = &mut session.active {
+                    // The single-thread reactor is now paused. The caller
+                    // resumes it only after successful disk finalization
+                    // and the host's decision to continue seeding.
+                    active.runtime = Some(runtime);
+                }
+                Ok(())
             })?;
         let disk = worker.work(clock, meta, storage, buffer, WriteCost::default());
         // A successful completion queued just before a write failure can

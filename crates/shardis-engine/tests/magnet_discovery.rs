@@ -1,4 +1,7 @@
-//! Opt-in bare-BTIH lookup. All sockets and peers are local.
+//! Opt-in magnet lookup. All sockets and peers are local.
+
+#[path = "magnet_discovery/v2.rs"]
+mod v2;
 
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -11,7 +14,8 @@ use std::{
 use data_encoding::HEXLOWER;
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use shardis_engine::{
-    magnet::{Magnet, Resolved},
+    magnet::{DiscoveryProgress, Magnet, Resolved, can_retry_public},
+    metadata,
     metainfo::TorrentFile,
 };
 
@@ -256,4 +260,252 @@ fn cancellation_interrupts_a_stalled_metadata_request() {
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Interrupted);
     }
+}
+
+fn tracker_request(listener: &TcpListener, event: &str) -> io::Result<TcpStream> {
+    use std::io::{BufRead, BufReader};
+    let mut stream = accept(listener)?;
+    let mut lines = BufReader::new(&mut stream).lines();
+    let first = lines.next().unwrap()?;
+    assert!(first.contains(&format!("&event={event} ")));
+    for line in lines {
+        if line?.is_empty() {
+            break;
+        }
+    }
+    Ok(stream)
+}
+
+fn tracker_reply(mut stream: TcpStream, peers: &[SocketAddr]) -> io::Result<()> {
+    let mut body = format!("d8:intervali120e5:peers{}:", peers.len() * 6).into_bytes();
+    for peer in peers {
+        let SocketAddr::V4(peer) = peer else {
+            unreachable!()
+        };
+        body.extend_from_slice(&peer.ip().octets());
+        body.extend_from_slice(&peer.port().to_be_bytes());
+    }
+    body.push(b'e');
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
+}
+
+#[test]
+fn first_tracker_cannot_fill_all_slots_or_hide_a_later_seed() -> io::Result<()> {
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let first = TcpListener::bind(local)?;
+    let second = TcpListener::bind(local)?;
+    let silent = TcpListener::bind(local)?;
+    let stalled: Vec<_> = (0..32)
+        .map(|_| TcpListener::bind(local))
+        .collect::<io::Result<_>>()?;
+    let addresses: Vec<_> = stalled
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<io::Result<_>>()?;
+    let seed = TcpListener::bind(local)?;
+    let winner = seed.local_addr()?;
+    let link = Magnet::parse(&format!(
+        "{}&tr=http://{}/a&tr.1=http://{}/b&tr=http://{}/c",
+        uri(INFO),
+        first.local_addr()?,
+        second.local_addr()?,
+        silent.local_addr()?
+    ))?;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut last = DiscoveryProgress::default();
+            let result = link.resolve_with_progress(6881, TIMEOUT, &AtomicBool::new(false), |p| {
+                assert!(p.peers_active <= 6);
+                last = p;
+            });
+            result.map(|value| (value, last))
+        });
+        // Neither the first tracker nor the silent one may block the other.
+        let a = tracker_request(&first, "started")?;
+        let b = tracker_request(&second, "started")?;
+        let _quiet = tracker_request(&silent, "started")?;
+        tracker_reply(a, &addresses)?;
+        tracker_reply(tracker_request(&first, "stopped")?, &[])?;
+        let _stalled = accept(&stalled[0])?;
+        tracker_reply(b, &[winner])?;
+        tracker_reply(tracker_request(&second, "stopped")?, &[])?;
+        metadata::serve_one(accept(&seed)?, link.info_hash(), INFO, LIMIT)?;
+        let (result, last) = worker.join().unwrap()?;
+        assert_eq!(result.raw_info, INFO);
+        assert!(result.peers.contains(&winner));
+        assert_eq!(result.peers.len(), 32);
+        assert_eq!(last.trackers_total, 3);
+        assert_eq!(last.trackers_ok, 2);
+        assert_eq!(last.peers_found, 33);
+        assert!(last.peers_tried < 32);
+        assert_eq!(last.metadata_size, INFO.len());
+        assert_eq!(last.metadata_bytes, INFO.len());
+        assert_eq!(last.peers_active, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn explicit_failure_needs_fresh_consent_and_dht_peers_race() -> io::Result<()> {
+    let socket = router()?;
+    let nodes = [socket.local_addr()?];
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let tracker = TcpListener::bind(local)?;
+    let link = Magnet::parse(&format!(
+        "{}&tr.1=http://{}/a",
+        uri(INFO),
+        tracker.local_addr()?
+    ))?;
+    let failure = thread::scope(|scope| -> io::Result<_> {
+        let worker = scope.spawn(|| link.resolve(6881, TIMEOUT));
+        tracker_reply(tracker_request(&tracker, "started")?, &[])?;
+        tracker_reply(tracker_request(&tracker, "stopped")?, &[])?;
+        Ok(worker.join().unwrap().unwrap_err())
+    })?;
+    assert!(can_retry_public(&failure));
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(false);
+    let revoked = link
+        .resolve_after_consent(&nodes, TIMEOUT, &stop, &enabled, |_| {})
+        .unwrap_err();
+    assert_eq!(revoked.kind(), ErrorKind::Interrupted);
+    assert!(!can_retry_public(&revoked));
+    quiet(&socket)?;
+    socket.set_nonblocking(false)?;
+    enabled.store(true, Ordering::Release);
+    let seed = TcpListener::bind(local)?;
+    let silent = TcpListener::bind(local)?;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            link.resolve_after_consent(&nodes, TIMEOUT, &stop, &enabled, |p| {
+                assert!(p.dht);
+                assert_eq!(p.trackers_total, 0);
+            })
+        });
+        reply(
+            &socket,
+            link.info_hash(),
+            &[silent.local_addr()?, seed.local_addr()?],
+            || {},
+        )?;
+        let mut stalled = accept(&silent)?;
+        let good = accept(&seed)?;
+        stalled.read_exact(&mut [0; 68])?;
+        metadata::serve_one(good, link.info_hash(), INFO, LIMIT)?;
+        let result = worker.join().unwrap()?;
+        assert_eq!(result.raw_info, INFO);
+        assert_eq!(result.trackers.len(), 1);
+        assert_eq!(tracker.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        quiet(&socket)
+    })
+}
+
+#[test]
+fn authenticated_private_dictionary_cannot_prompt_for_dht() -> io::Result<()> {
+    let private = [&INFO[..INFO.len() - 1], b"7:privatei1ee"].concat();
+    let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let link = Magnet::parse(&format!("{}&x.pe={}", uri(&private), seed.local_addr()?))?;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| link.resolve(6881, TIMEOUT));
+        let mut stream = accept(&seed)?;
+        let mut hello = [0; 68];
+        stream.read_exact(&mut hello)?;
+        hello[48..].fill(42);
+        stream.write_all(&hello)?;
+        expect(&mut stream, b"\x14\x00d1:md11:ut_metadatai1eee")?;
+        send(&mut stream, b"\x14\x00d1:md11:ut_metadatai9eee")?;
+        expect(&mut stream, b"\x14\x09d8:msg_typei0e5:piecei0ee")?;
+        let mut body = format!(
+            "\x14\x01d8:msg_typei1e5:piecei0e10:total_sizei{}ee",
+            private.len()
+        )
+        .into_bytes();
+        body.extend_from_slice(&private);
+        send(&mut stream, &body)?;
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(!can_retry_public(&error));
+        Ok(())
+    })
+}
+
+#[test]
+fn first_dht_batch_can_win_while_another_router_is_silent() -> io::Result<()> {
+    let link = Magnet::parse(&uri(INFO))?;
+    let fast = router()?;
+    let silent = router()?;
+    let nodes = [fast.local_addr()?, silent.local_addr()?];
+    let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| link.resolve_public(&nodes, TIMEOUT, &stop, &enabled));
+        silent.recv_from(&mut [0; 512])?;
+        let start = Instant::now();
+        reply(&fast, link.info_hash(), &[seed.local_addr()?], || {})?;
+        metadata::serve_one(accept(&seed)?, link.info_hash(), INFO, LIMIT)?;
+        assert_eq!(worker.join().unwrap()?.raw_info, INFO);
+        // No need to wait for the other router's 1200 ms request timeout.
+        assert!(start.elapsed() < Duration::from_secs(1));
+        quiet(&fast)
+    })
+}
+
+#[test]
+fn tracker_peers_are_tried_while_stopped_reply_is_outstanding() -> io::Result<()> {
+    let tracker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let link = Magnet::parse(&format!(
+        "{}&tr=http://{}/a",
+        uri(INFO),
+        tracker.local_addr()?
+    ))?;
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| link.resolve(6881, TIMEOUT));
+        tracker_reply(tracker_request(&tracker, "started")?, &[seed.local_addr()?])?;
+        let stopped = tracker_request(&tracker, "stopped")?;
+        let stream = accept(&seed)?;
+        stopped.set_nonblocking(true)?;
+        assert_eq!(
+            stopped.peek(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        stopped.set_nonblocking(false)?;
+        tracker_reply(stopped, &[])?;
+        metadata::serve_one(stream, link.info_hash(), INFO, LIMIT)?;
+        assert_eq!(worker.join().unwrap()?.raw_info, INFO);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_tracker_winner_does_not_replace_the_original_direct_hints() -> io::Result<()> {
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let tracker = TcpListener::bind(local)?;
+    let silent = TcpListener::bind(local)?;
+    let seed = TcpListener::bind(local)?;
+    let direct = silent.local_addr()?;
+    let winner = seed.local_addr()?;
+    let link = Magnet::parse(&format!(
+        "{}&x.pe={direct}&tr=http://{}/a",
+        uri(INFO),
+        tracker.local_addr()?
+    ))?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| link.resolve_with_hints(6881, TIMEOUT, &stop, |_| {}));
+        let _silent = accept(&silent)?;
+        tracker_reply(tracker_request(&tracker, "started")?, &[winner])?;
+        tracker_reply(tracker_request(&tracker, "stopped")?, &[])?;
+        metadata::serve_one(accept(&seed)?, link.info_hash(), INFO, LIMIT)?;
+        let (resolved, hints) = worker.join().unwrap()?;
+        assert_eq!(resolved.peers, [winner, direct]);
+        assert_eq!(hints, [direct]);
+        Ok(())
+    })
 }

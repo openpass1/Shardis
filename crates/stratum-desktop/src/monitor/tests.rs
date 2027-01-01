@@ -59,10 +59,20 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     let lines = read(&path);
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[0]["engine"], "Shardis");
+    assert_eq!(lines[0]["version"], update::VERSION);
+    assert_eq!(lines[0]["os"], std::env::consts::OS);
+    assert_eq!(lines[0]["arch"], std::env::consts::ARCH);
+    assert_eq!(lines[1]["shardis_dht"], true);
+    assert_eq!(lines[1]["tasks"][0]["run"], 1);
+    assert_eq!(lines[1]["tasks"][0]["inactive_ms"], 0);
+    assert!(lines[1].get("magnet").is_none());
     assert_eq!(lines[1]["counts"]["downloading"], 1);
     assert_eq!(lines[1]["tasks"][0]["forced"], true);
     assert_eq!(lines[1]["tasks"][0]["progress_bytes"], 1024);
     assert_eq!(lines[2]["tasks"][0]["state"], "failed");
+    assert_eq!(lines[2]["tasks"][0]["previous_state"], "downloading");
+    assert!(lines[2]["tasks"][0].get("inactive_ms").is_none());
+    assert!(lines[3]["tasks"][0].get("previous_state").is_none());
     assert_eq!(lines[2]["tasks"][0]["forced"], false);
     assert_eq!(lines[2]["tick_us"]["start_transfer"], 0);
     assert_eq!(lines[2]["tick_us"]["finish_files"], 0);
@@ -81,7 +91,10 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     let mut paused = Recorder {
         started: Instant::now(),
         last: None,
+        last_probe: None,
         ids: Ids::default(),
+        lookups: 0,
+        lookup: None,
         missed: 0,
         tx,
         writer: task::spawn(async { Ok(End::Saved) }),
@@ -94,6 +107,85 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     let last = rx.recv().await.unwrap();
     assert_eq!((last.event, last.missed), ("final", 2));
     assert!(rx.recv().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn magnet_progress_survives_idle_sampling_and_stale_callbacks_are_isolated() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    let engine = Engine::open(queue, tmp.path()).await?;
+    let folder = tmp.path().join("diagnostics");
+    let (mut recorder, path) = Recorder::start(folder.clone(), engine.running_engine()).await?;
+    let progress = recorder.begin_lookup(&engine, false);
+    let mut value = DiscoveryProgress {
+        trackers_total: 3,
+        trackers_done: 2,
+        trackers_ok: 1,
+        peers_found: 6,
+        peers_tried: 4,
+        peers_active: 2,
+        peers_connected: 1,
+        utp_attempts: 2,
+        metadata_size: 20000,
+        ..Default::default()
+    };
+    for bytes in [1000, 16384] {
+        value.metadata_bytes = bytes;
+        progress.send(value)?;
+        recorder.last_probe = None;
+        recorder.record(&engine, "tick", Duration::ZERO, false, None);
+    }
+    value.metadata_bytes = value.metadata_size;
+    progress.send(value)?;
+    recorder.end_lookup(&engine, "magnet_success", false);
+    // Holding the callback cannot keep the writer open.
+    recorder.finish().await?;
+    let rows = read(&path);
+    assert_eq!(rows[1]["event"], "magnet_start");
+    assert_eq!(rows[2]["magnet"]["metadata_bytes"], 1000);
+    assert_eq!(rows[3]["magnet"]["metadata_bytes"], 16384);
+    assert_eq!(rows[4]["event"], "magnet_success");
+    assert_eq!(rows[4]["magnet"]["metadata_bytes"], 20000);
+    assert_eq!(rows[4]["magnet"]["peers_connected"], 1);
+    assert_eq!(rows[4]["magnet"]["trackers_ok"], 1);
+    let (mut recorder, path) = Recorder::start(folder, engine.running_engine()).await?;
+    let first = recorder.begin_lookup(&engine, false);
+    recorder.end_lookup(&engine, "magnet_cancelled", false);
+    let _next = recorder.begin_lookup(&engine, true);
+    assert!(progress.send(value).is_err());
+    assert!(first.send(value).is_err());
+    recorder.end_lookup(&engine, "magnet_failed", true);
+    recorder.finish().await?;
+    let rows = read(&path);
+    assert_eq!(rows[2]["event"], "magnet_cancelled");
+    assert_eq!(rows[2]["magnet"]["id"], 1);
+    assert_eq!(rows[4]["magnet"]["id"], 2);
+    assert_eq!(rows[4]["magnet"]["dht"], true);
+    assert_eq!(rows[4]["magnet"]["metadata_bytes"], 0);
+    assert_eq!(rows[4]["error"], true);
+    Ok(())
+}
+
+#[test]
+fn same_state_after_restart_gets_anonymous_attempt_and_fresh_idle_timer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    let mut ids = Ids::default();
+    queue.apply(0, Input::Add(Torrent::new("SECRET", "SECRET-source")))?;
+    let run = queue.entries()[0].run_id().unwrap();
+    let (_, first) = ids.collect(queue.entries(), |_| None, |_| false);
+    let last = ids.active.get_mut("SECRET").unwrap();
+    last.unchanged -= Duration::from_secs(3);
+    let (_, same) = ids.collect(queue.entries(), |_| None, |_| false);
+    assert!(same[0].inactive_ms.unwrap() >= 3000);
+    queue.apply(1, Input::Report(run, Report::Failed("SECRET".into())))?;
+    queue.apply(2, Input::Resume("SECRET".into()))?;
+    let (_, second) = ids.collect(queue.entries(), |_| None, |_| false);
+    assert_eq!(first[0].id, second[0].id);
+    assert_eq!(first[0].state, second[0].state);
+    assert_eq!(second[0].run, Some(2));
+    assert_eq!(second[0].inactive_ms, Some(0));
     Ok(())
 }
 
@@ -112,8 +204,35 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         discovered: 4,
         sources: Some(Sources {
             private: true,
+            video: true,
+            high_priority_files: 2,
+            web_seeds: 3,
+            web_attempts: 4,
+            web_failures: 1,
+            web_bytes: 8192,
+            tracker: Some(0),
+            dht: Some(8),
+            pex: 3,
+            dht_announce_attempts: 1,
+            dht_announce_failed: true,
+            upload_grants: 9,
+            upload_busy: 2,
+            upload_interested: 7,
+            upload_requests: 40,
+            seed_requests: 26,
+            upload_refused: 3,
+            upload_cancels: 4,
+            upload_slots_used: 1,
+            incoming_handshakes: 5,
+            seed_ready: true,
             hash_failures: 2,
             incoming: 1,
+            seed_uploaded_bytes: 4096,
+            seed_dials: 11,
+            seed_outgoing: 2,
+            listen_port: 49152,
+            utp_listening: true,
+            port_mapping: Some("mapped"),
             group_slots: 32,
             request_window: 128,
             requests_in_flight: 109,
@@ -145,12 +264,22 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         elapsed_ms: 5000,
         operation_ms: 50,
         tick_us: None,
+        final_passes: 0,
+        finish_failures: 0,
+        invalidated_sources: 0,
         error: false,
         missed: 1,
         process: process::read(),
         download_limit_kib_s: None,
         upload_limit_bytes_per_s: Some(125000),
         max_downloads: None,
+        shardis_dht: true,
+        shardis_port_mapping: true,
+        seed_after_completion: true,
+        smart_queue: true,
+        idle_secs: 120,
+        retry_secs: 300,
+        magnet: None,
         counts: Counts {
             seeding: 1,
             ..Default::default()
@@ -159,6 +288,11 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         tasks: vec![Transfer {
             id: 1,
             state: "seeding",
+            previous_state: None,
+            state_ms: 5000,
+            inactive_ms: Some(0),
+            run: Some(1),
+            uploaded_total_bytes: 8192,
             forced: false,
             progress_bytes: 4096,
             complete: true,
@@ -170,6 +304,39 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     assert!(!raw.contains("SECRET") && !raw.contains("111111111") && !raw.contains("private"));
     let v = serde_json::to_value(&sample)?;
     let health = &v["tasks"][0]["stats"]["shardis"];
+    assert_eq!(health["web"]["sources"], 3);
+    assert_eq!(health["web"]["attempts"], 4);
+    assert_eq!(health["web"]["failures"], 1);
+    assert_eq!(health["web"]["block_bytes"], 8192);
+    assert_eq!(health["modes"]["video"], true);
+    assert_eq!(health["modes"]["high_priority_files"], 2);
+    let ordinary = serde_json::to_value(Health::from(Sources::default()))?;
+    assert!(ordinary.get("web").is_none());
+    assert!(ordinary.get("modes").is_none());
+    assert_eq!(health["tracker"], 0);
+    assert_eq!(health["dht"], 8);
+    assert_eq!(health["pex"], 3);
+    assert_eq!(health["dht_announce_attempts"], 1);
+    assert_eq!(health["dht_announce_failed"], true);
+    assert_eq!(health["dht_failed"], false);
+    assert_eq!(health["incoming_handshakes"], 5);
+    assert_eq!(health["upload_grants"], 9);
+    assert_eq!(health["upload_busy"], 2);
+    assert_eq!(health["upload_interested"], 7);
+    assert_eq!(health["upload_requests"], 40);
+    assert_eq!(health["seed_requests"], 26);
+    assert_eq!(health["upload_refused"], 3);
+    assert_eq!(health["upload_cancels"], 4);
+    assert!(health.get("utp_error").is_none());
+    assert_eq!(health["upload_slots_used"], 1);
+    assert_eq!(health["seed_ready"], true);
+    assert_eq!(health["seed_uploaded_bytes"], 4096);
+    assert_eq!(health["seed_dials"], 11);
+    assert_eq!(health["seed_outgoing"], 2);
+    assert_eq!(health["port_mapping"], "mapped");
+    assert_eq!(health["listening"], true);
+    assert_eq!(health["utp_listening"], true);
+    assert!(health.get("listen_port").is_none());
     assert_eq!(health["hash_failures"], 2);
     assert_eq!(health["request_window"], 128);
     assert_eq!(health["requests_in_flight"], 109);
@@ -244,5 +411,91 @@ fn active_transfer_keeps_its_id_when_the_queue_exceeds_the_detail_limit() -> Res
     assert_eq!(counts.stopping, 1);
     assert_eq!(second[0].id, first[0].id);
     assert_eq!(ids.active.len(), MAX_TASKS);
+    Ok(())
+}
+
+#[test]
+fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
+    let mut counts = Counts {
+        seeding: 1,
+        ..Default::default()
+    };
+    let mut jobs = [Transfer {
+        id: 1,
+        state: "seeding",
+        previous_state: None,
+        state_ms: 0,
+        inactive_ms: Some(0),
+        run: Some(1),
+        uploaded_total_bytes: 70,
+        forced: false,
+        progress_bytes: 150,
+        repair: false,
+        complete: true,
+        stats: Some(Stats {
+            phase: "live",
+            finished: true,
+            swarm_seeds: None,
+            swarm_peers: None,
+            download_bytes_per_s: 0,
+            upload_bytes_per_s: 0,
+            uploaded_bytes: 70,
+            seeds: 0,
+            peers: 0,
+            discovered: 4,
+            shardis: None,
+        }),
+    }];
+    let initial = Idle::observe(&counts, &jobs);
+    assert!(initial.is_some() && initial == Idle::observe(&counts, &jobs));
+    let stats = jobs[0].stats.as_mut().unwrap();
+    stats.shardis = Some(Health::from(Sources {
+        incoming_handshakes: 1,
+        ..Default::default()
+    }));
+    assert!(initial != Idle::observe(&counts, &jobs));
+    let quiet = Idle::observe(&counts, &jobs);
+    let status = &mut jobs[0].stats.as_mut().unwrap().shardis;
+    status.as_mut().unwrap().upload_requests += 1;
+    assert!(quiet != Idle::observe(&counts, &jobs));
+    let quiet = Idle::observe(&counts, &jobs);
+    let status = &mut jobs[0].stats.as_mut().unwrap().shardis;
+    status.as_mut().unwrap().utp_error = Some("denied");
+    assert!(quiet != Idle::observe(&counts, &jobs));
+    jobs[0].stats.as_mut().unwrap().shardis = None;
+    jobs[0].stats.as_mut().unwrap().uploaded_bytes += 1;
+    assert!(initial != Idle::observe(&counts, &jobs));
+    jobs[0].stats.as_mut().unwrap().upload_bytes_per_s = 1;
+    assert!(Idle::observe(&counts, &jobs).is_none());
+    jobs[0].stats.as_mut().unwrap().upload_bytes_per_s = 0;
+    counts.seeding = 2;
+    assert!(Idle::observe(&counts, &jobs).is_none());
+    counts.seeding = 1;
+    counts.downloading = 1;
+    assert!(Idle::observe(&counts, &jobs).is_none());
+}
+
+#[tokio::test]
+async fn fast_file_results_survive_both_sampling_intervals() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    let engine = Engine::open(queue, tmp.path()).await?;
+    let folder = tmp.path().join("diagnostics");
+    let (mut recorder, path) = Recorder::start(folder, engine.running_engine()).await?;
+    recorder.record(&engine, "initial", Duration::ZERO, false, None);
+    for (passes, failed, invalid) in [(0, 0, 0), (2, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, 0)] {
+        let mut tick = TickMicros::default();
+        tick.final_passes = passes;
+        tick.finish_failures = failed;
+        tick.invalidated_sources = invalid;
+        recorder.record(&engine, "tick", Duration::ZERO, false, Some(tick));
+    }
+    assert_eq!(recorder.finish().await?, End::Saved);
+    let rows = read(&path);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[2]["final_passes"], 2);
+    assert!(rows[2]["tick_us"].get("final_passes").is_none());
+    assert_eq!(rows[3]["finish_failures"], 1);
+    assert_eq!(rows[4]["invalidated_sources"], 1);
     Ok(())
 }

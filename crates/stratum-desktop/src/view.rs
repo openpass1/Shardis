@@ -60,6 +60,8 @@ pub fn prefs(s: &Settings) -> Options {
         download: num(s.download_kib_per_sec),
         engine: s.engine.into(),
         shardis_dht: s.shardis_dht,
+        shardis_port: s.shardis_port.into(),
+        shardis_port_mapping: s.shardis_port_mapping,
         upload_mode,
         upload_mbps,
         legacy_kib: legacy_kib.into(),
@@ -88,6 +90,10 @@ pub fn settings(p: Options) -> Result<Settings> {
         p.download == 0 || (16..=4194303).contains(&p.download),
         "Допустимый лимит приёма от 16 до 4 194 303 КиБ/с или 0"
     );
+    ensure!(
+        p.shardis_port == 0 || (1024..=65535).contains(&p.shardis_port),
+        "Выберите порт от 1024 до 65535 или 0 для автоматического выбора"
+    );
     let upload = match p.upload_mode {
         UploadMode::Auto => UploadLimit::Auto,
         UploadMode::Unlimited => UploadLimit::Unlimited,
@@ -113,6 +119,8 @@ pub fn settings(p: Options) -> Result<Settings> {
         download_kib_per_sec: NonZeroU32::new(p.download as u32),
         engine: p.engine.into(),
         shardis_dht: p.shardis_dht,
+        shardis_port: p.shardis_port as u16,
+        shardis_port_mapping: p.shardis_port_mapping,
         upload,
         default_directory: Some(p.folder.to_string()),
         theme: match p.theme {
@@ -168,6 +176,15 @@ pub fn bytes(n: u64) -> String {
     } else {
         format!("{v:.1} {unit}").replace('.', ",")
     }
+}
+
+fn upload_summary(uploaded: u64, verified: u64) -> SharedString {
+    let ratio = if verified == 0 {
+        "—".to_owned()
+    } else {
+        format!("{:.2}", uploaded as f64 / verified as f64).replace('.', ",")
+    };
+    format!("Отдано {}   ·   Коэффициент {ratio}", bytes(uploaded)).into()
 }
 
 fn speed(n: u64) -> SharedString {
@@ -436,6 +453,7 @@ impl View {
                     name: name.into(),
                     size: bytes(total).into(),
                     downloaded: bytes(stored).into(),
+                    upload_summary: upload_summary(entry.uploaded(), stored),
                     progress: if entry.repair_file().is_some() || verifying {
                         progress.min(0.99) as f32
                     } else {
@@ -459,7 +477,7 @@ impl View {
                     note: note.into(),
                     seeds: member_count(live.map(|_| seeds), totals.seeds),
                     peers: member_count(live.map(|_| peers), totals.peers),
-                    magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
+                    magnet: meta.map(|m| m.magnet_for(t).into()).unwrap_or_default(),
                     original: t.original.is_some(),
                     can_choose: t.original.is_none() && meta.is_some_and(|m| m.files.len() > 1),
                     file_count: meta.map_or(0, |m| {
@@ -783,6 +801,13 @@ pub fn graph(history: ModelRc<Sample>, down: slint::Color, up: slint::Color) -> 
     }
     svg.push_str("</svg>");
     slint::Image::load_from_svg_data(svg.as_bytes()).unwrap_or_default()
+}
+
+#[test]
+fn upload_ratio_uses_verified_bytes_and_handles_an_empty_selection() {
+    assert!(upload_summary(1536, 1024).ends_with("1,50"));
+    assert!(upload_summary(0, 0).ends_with('—'));
+    assert!(upload_summary(1, 0).ends_with('—'));
 }
 
 #[test]

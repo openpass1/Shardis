@@ -168,7 +168,8 @@ fn a_silent_peer_leaves_time_for_the_next_peer_and_name_comes_from_info() -> io:
         assert_eq!(result.trackers[0].as_str(), address);
         assert!(!format!("{result:?}").contains("secret"));
         assert_eq!(tracker.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-        assert_eq!(result.peers, [first, second]);
+        // Hand the verified responder to the downloader before the silent peer.
+        assert_eq!(result.peers, [second, first]);
         Ok(())
     })
 }

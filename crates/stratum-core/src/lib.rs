@@ -104,11 +104,40 @@ impl Queue {
     }
 
     fn active_download(&mut self, id: RunId) -> Option<&mut Run> {
+        self.run_mut(id)
+            .filter(|r| !r.stopping && r.transfer == Transfer::Download)
+    }
+
+    fn run_mut(&mut self, id: RunId) -> Option<&mut Run> {
         self.state
             .entries
             .iter_mut()
             .filter_map(|e| e.run.as_mut())
-            .find(|r| r.id == id && !r.stopping && r.transfer == Transfer::Download)
+            .find(|r| r.id == id)
+    }
+
+    /// Absolute payload sent by this run, including its final sample after
+    /// Stop. Ignore stale samples and keep download idle timers independent.
+    pub fn note_uploaded(&mut self, id: RunId, bytes: u64) {
+        if let Some(run) = self.run_mut(id) {
+            run.uploaded = run.uploaded.max(bytes);
+        }
+    }
+
+    /// Batch periodic and shutdown checkpoints. Terminal reports already
+    /// commit this counter together with the rest of the job.
+    pub fn flush_uploads(&mut self) -> Result<(), Error> {
+        let dirty = |entry: &Entry| entry.uploaded() > entry.job.uploaded;
+        if !self.entries().iter().any(dirty) {
+            return Ok(());
+        }
+        let mut next = self.state.clone();
+        for entry in &mut next.entries {
+            entry.job.uploaded = entry.uploaded();
+        }
+        self.store.save(&self.state, &next)?;
+        self.state = next;
+        Ok(())
     }
 
     /// `now` is Unix time in seconds. Use one clock for ticks and reports.
