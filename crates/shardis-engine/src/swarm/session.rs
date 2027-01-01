@@ -860,7 +860,10 @@ impl<'a> Session<'a> {
     fn assign(&mut self, now: u64, timeout: u64, turn: &mut network::Turn) {
         let n = self.peers.len();
         let in_flight = (0..n).map(|id| self.picker.in_flight(id)).sum::<usize>();
-        let mut ceiling = self.picker.request_budget();
+        // Reserve one of the 2,048 requests even before a second source
+        // joins. An entirely stalled saturated connection cannot otherwise
+        // free a slot for its first recovery probe before the deadline.
+        let mut ceiling = self.picker.request_budget().min(crate::picker::MAX_REQUESTS - 1);
         // Responses in transit do not own receive buffers. Keep at least a
         // quarter of the shared pool free for bursts before growing past
         // the base window. When congested, drain existing requests without
@@ -873,10 +876,7 @@ impl<'a> Session<'a> {
             .is_some_and(|memory| memory.blocks.available_permits() < BASE_REQUESTS)
         {
             ceiling = BASE_REQUESTS;
-        } else if in_flight == ceiling
-            && ceiling < crate::picker::MAX_REQUESTS
-            && self.picker.needs_probe_slot(now)
-        {
+        } else if in_flight == ceiling && self.picker.needs_probe_slot(now) {
             ceiling += 1;
         }
         let budget = ceiling.saturating_sub(in_flight);
@@ -905,7 +905,7 @@ impl<'a> Session<'a> {
                 let id = self.cursor;
                 self.cursor = (id + 1) % n;
                 let p = &self.peers[id];
-                if p.closed || !p.unchoked || !p.interested || now < p.retry_after {
+                if p.closed || !p.interested || now < p.retry_after {
                     continue;
                 }
                 if !retry_refused && p.refusals >= 2 {

@@ -444,7 +444,16 @@ impl<'a> V1<'a> {
                 ));
             }
             let run = |source, active: Option<&mut session::Active>| {
-                let mut session = session::Session::new(Picker::new(pieces), &mut have, &mut stats);
+                let mut picker = Picker::new(pieces);
+                if let disk::Target::Host { layout, .. } = &storage
+                    && let Some(monitor) = &options.network.monitor
+                {
+                    let (files, edges) = monitor.download_priorities();
+                    if !files.is_empty() || edges {
+                        picker.prioritize(layout.priorities(files, edges));
+                    }
+                }
+                let mut session = session::Session::new(picker, &mut have, &mut stats);
                 session.duplex = source;
                 session.active = active;
                 disk::run(*self, &clock, peers, &mut session, &mut storage, buffer)

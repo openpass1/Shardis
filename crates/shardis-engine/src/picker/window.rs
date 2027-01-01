@@ -19,6 +19,9 @@ pub(super) struct Window {
     turnaround: Option<Turnaround>,
     sample_start: u64,
     replies: u64,
+    // Blocks delivered per quarter second, not window capacity. Keep
+    // slow senders on short runs, and fast senders on adjacent ranges.
+    run_blocks: usize,
     target: usize,
     previous: usize,
 }
@@ -160,6 +163,14 @@ impl Window {
         WINDOW + self.extra
     }
 
+    pub(super) fn run_blocks(&self) -> usize {
+        if self.run_blocks == 0 {
+            WINDOW
+        } else {
+            self.run_blocks
+        }
+    }
+
     pub(super) fn end_startup(&mut self) {
         self.startup.seen = STARTUP_CREDITS;
     }
@@ -204,6 +215,7 @@ impl Window {
         if span >= base.clamp(MIN_SAMPLE_MS, 100) {
             // Rate × turnaround, in blocks. Keep the better of two recent
             // samples to tolerate the idle gap between short request trains.
+            self.run_blocks = (self.replies.saturating_mul(250) / span).clamp(1, 256) as usize;
             self.previous = self.target;
             self.target = self
                 .replies

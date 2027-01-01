@@ -221,6 +221,13 @@ pub struct RequestActivity {
 /// Called by the coordinator. Private admission checks also run on network
 /// and upload workers. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
+    /// At transfer start, high-priority original file ids (zero-based,
+    /// including padding gaps) and whether to fetch file edges first.
+    /// These preferences never add files to the authorized selection.
+    fn download_priorities(&self) -> (Vec<u32>, bool) {
+        (Vec::new(), false)
+    }
+
     /// Opt in to serving rechecked storage on a downloading connection.
     fn duplex(&self) -> bool {
         false
