@@ -105,6 +105,7 @@ fn a_new_download_cannot_replay_a_previous_seed_proof_after_a_crash() {
             key: "a".into(),
             files: vec![1, 2],
             released: Some(run),
+            retained_bytes: 0,
             resume: true,
         },
     )
@@ -199,4 +200,155 @@ fn per_job_and_total_limits_apply_to_saved_and_injected_blobs() {
     for &key in &keys[1..9] {
         assert_eq!(restored[key].len(), LIMIT);
     }
+}
+
+#[test]
+fn final_commit_preserves_intent_and_only_independent_seeds_survive_a_writer_crash() {
+    use stratum_core::{Report, SessionOutcome, Status};
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("queue.sqlite");
+    let keys = ["active", "first", "second", "paused"];
+    let mut q = queue(&path, &keys);
+    for key in ["first", "second"] {
+        q.apply(0, Input::Resume(key.into())).unwrap();
+        let seed = q.entries().iter().find(|e| e.torrent().key == key).unwrap();
+        let done = Report::Completed { downloaded: 200 };
+        q.apply(1, Input::Report(seed.run_id().unwrap(), done))
+            .unwrap();
+    }
+    q.apply(2, Input::Resume("active".into())).unwrap();
+    let active = q
+        .entries()
+        .iter()
+        .find(|e| e.torrent().key == "active")
+        .unwrap();
+    let run = active.run_id().unwrap();
+    q.note_uploaded(run, 501);
+    let pending = [Input::Report(run, Report::Progress { downloaded: 29 })];
+    let maps = HashMap::from([
+        ("active".into(), vec![1]),
+        ("first".into(), vec![2]),
+        ("second".into(), vec![3]),
+    ]);
+    assert_eq!(q.finish_session(3, pending, &maps, true).unwrap().len(), 3);
+    assert!(q.apply(4, Input::Tick).is_err());
+    drop(q);
+    let mut q = Queue::open(&path).unwrap();
+    assert_eq!(q.previous_session(), SessionOutcome::Clean);
+    assert_eq!(q.take_shardis_checkpoints(), maps);
+    let active = q
+        .entries()
+        .iter()
+        .find(|e| e.torrent().key == "active")
+        .unwrap();
+    assert_eq!((active.downloaded(), active.uploaded()), (29, 501));
+    assert_eq!(active.status(), Status::Queued);
+    assert_eq!(q.apply(5, Input::Tick).unwrap().len(), 3);
+    let paused = q
+        .entries()
+        .iter()
+        .find(|e| e.torrent().key == "paused")
+        .unwrap();
+    assert_eq!(paused.status(), Status::Stopped);
+    // Drop before any new per-file proof or final queue commit.
+    drop(q);
+    let mut q = Queue::open(&path).unwrap();
+    assert_eq!(q.previous_session(), SessionOutcome::Interrupted);
+    for key in keys {
+        assert_eq!(q.interrupted_writer(key), key == "active");
+    }
+    let restored = q.take_shardis_checkpoints();
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored["first"], [2]);
+    assert_eq!(restored["second"], [3]);
+}
+
+#[test]
+fn writer_admission_requires_a_durable_marker_even_for_an_unchanged_tick() {
+    use stratum_core::Status;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("queue.sqlite");
+    let mut q = queue(&path, &["a"]);
+    q.apply(0, Input::Resume("a".into())).unwrap();
+    q.finish_session(1, [], &HashMap::new(), true).unwrap();
+    drop(q);
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_space BEFORE UPDATE OF writing ON queue_task_state
+         WHEN NEW.writing = 1 BEGIN SELECT RAISE(ABORT, 'out of disk space'); END;",
+        )
+        .unwrap();
+    let mut q = Queue::open(&path).unwrap();
+    assert!(matches!(q.apply(2, Input::Tick), Err(Error::Storage(_))));
+    assert_eq!(q.entries()[0].status(), Status::Queued);
+    assert!(q.entries()[0].run_id().is_none());
+}
+
+#[test]
+fn rejected_final_marker_rolls_back_progress_uploads_maps_and_outcome() {
+    use stratum_core::{Report, SessionOutcome};
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("queue.sqlite");
+    drop(queue(&path, &["a"]));
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_space BEFORE UPDATE OF outcome ON queue_session
+         WHEN NEW.outcome = 'clean' BEGIN SELECT RAISE(ABORT, 'out of disk space'); END;",
+        )
+        .unwrap();
+    let mut q = Queue::open(&path).unwrap();
+    q.apply(0, Input::Resume("a".into())).unwrap();
+    let run = q.entries()[0].run_id().unwrap();
+    q.note_uploaded(run, 100);
+    let maps = HashMap::from([("a".into(), vec![42])]);
+    let progress = Input::Report(run, Report::Progress { downloaded: 23 });
+    assert!(matches!(
+        q.finish_session(1, [progress], &maps, true),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(q.entries()[0].downloaded(), 0);
+    drop(q);
+    let mut q = Queue::open(&path).unwrap();
+    assert_eq!(q.previous_session(), SessionOutcome::Interrupted);
+    assert!(q.interrupted_writer("a"));
+    assert!(q.take_shardis_checkpoints().is_empty());
+    assert_eq!(q.entries()[0].downloaded(), 0);
+    assert_eq!(q.entries()[0].uploaded(), 0);
+}
+
+#[test]
+fn failed_flush_does_not_publish_provisional_maps_or_a_clean_session() {
+    use stratum_core::SessionOutcome;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("queue.sqlite");
+    let mut q = queue(&path, &["a"]);
+    q.apply(0, Input::Resume("a".into())).unwrap();
+    let maps = HashMap::from([("a".into(), vec![42])]);
+    assert!(q.finish_session(1, [], &maps, false).unwrap().is_empty());
+    drop(q);
+    let mut q = Queue::open(&path).unwrap();
+    assert_eq!(q.previous_session(), SessionOutcome::Failed);
+    assert!(q.interrupted_writer("a"));
+    assert!(q.take_shardis_checkpoints().is_empty());
+}
+
+#[test]
+fn valid_legacy_profile_keeps_its_one_use_map_without_claiming_clean_shutdown() {
+    use stratum_core::SessionOutcome;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("queue.sqlite");
+    let mut q = queue(&path, &["a"]);
+    let maps = HashMap::from([("a".into(), vec![42])]);
+    q.save_shardis_checkpoints(&maps).unwrap();
+    drop(q);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE queue_session; DROP TABLE queue_task_state;")
+        .unwrap();
+    let mut q = Queue::open(&path).unwrap();
+    assert_eq!(q.previous_session(), SessionOutcome::Untracked);
+    assert_eq!(q.take_shardis_checkpoints(), maps);
 }

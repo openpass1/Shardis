@@ -357,10 +357,14 @@ $exeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text
 $sessionHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($session))
 $eventName = 'Local\Shardis.Setup.' + $exeHash.ToLowerInvariant() + '.' + $sessionHash.ToLowerInvariant()
 $eventHandle = $null
-if (![Threading.EventWaitHandle]::TryOpenExisting($eventName, [ref]$eventHandle)) {
+if (![Threading.EventWaitHandle]::TryOpenExisting("$eventName.v2", [ref]$eventHandle)) {
     throw 'The installed tray client has no setup event for this executable and profile'
 }
 $eventHandle.Dispose()
+$savedHandle = $null
+if (![Threading.EventWaitHandle]::TryOpenExisting("$eventName.saved", [ref]$savedHandle) -or $savedHandle.WaitOne(0)) {
+    throw 'Missing or prematurely signalled clean-shutdown event'
+}
 Write-Output 'Verified the setup event for the installed Unicode path and the current session'
 try {
     [IO.File]::WriteAllBytes($endpoint, [byte[]]::new(48))
@@ -378,10 +382,70 @@ Write-Output 'Requesting normal exit and upgrade of the hidden client'
 Set-Content -LiteralPath $licenseFile, $thirdParty -Value 'Old notice fixture'
 Invoke-Installer $setup[0].FullName ($destination + '/MERGETASKS="!torrent" /LANG=' + $otherLanguage.ToLowerInvariant())
 if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Tray client did not exit cleanly for setup' }
+if (!$savedHandle.WaitOne(0)) { throw 'The tray process exited without acknowledging the saved session' }
+$savedHandle.Dispose()
 Assert-InstalledNotices
 Assert-Registration $false
 if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/shardis.exe).Hash) { throw 'Upgrade changed the binary' }
 Write-Output 'Upgrade gracefully closed the installed tray client and respected incompatible sessions'
+
+# The regular client is now closed. Emulate a mapped image and the exact
+# event protocol using fresh, disposable sessions. These cases need no UI,
+# forced process termination or modifications to the user's database.
+function Test-SetupHandshake([string]$Mode) {
+    $probe = [Security.Cryptography.RandomNumberGenerator]::GetBytes(48)
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($probe)).ToLowerInvariant()
+    $name = 'Local\Shardis.Setup.' + $exeHash.ToLowerInvariant() + '.' + $hash
+    $requestName = if ($Mode -eq 'legacy') { $name } else { "$name.v2" }
+    $request = [Threading.EventWaitHandle]::new($false, 'AutoReset', $requestName)
+    $saved = $null
+    $lock = $null
+    $success = $Mode -in 'confirmed', 'legacy'
+    $expected = if ($success) { 0 } else { 7 }
+    $tasks = if ($success) { '/MERGETASKS="!torrent"' } else { '/TASKS=torrent' }
+    try {
+        if ($Mode -notin 'legacy', 'missing') {
+            $saved = [Threading.EventWaitHandle]::new(($Mode -eq 'stale'), 'ManualReset', "$name.saved")
+        }
+        [IO.File]::WriteAllBytes($endpoint, $probe)
+        Set-Content -LiteralPath $licenseFile -Value 'Notice must survive refused update'
+        $notice = (Get-FileHash -LiteralPath $licenseFile).Hash
+        $lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+        $argsForSetup = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $destination $tasks"
+        $proc = Start-Process -FilePath $setup[0].FullName -ArgumentList $argsForSetup -PassThru
+        if ($Mode -notin 'missing', 'stale') {
+            if (!$request.WaitOne(20000)) { throw "Setup did not request exit ($Mode)" }
+            if ($Mode -in 'confirmed', 'timeout') {
+                if (!$saved.Set()) { throw "Cannot signal saved session ($Mode)" }
+            }
+            # Only Setup keeps a handle while the client disappears.
+            if ($null -ne $saved) { $saved.Dispose(); $saved = $null }
+            if ($Mode -ne 'timeout') { $lock.Dispose(); $lock = $null }
+        }
+        if (!$proc.WaitForExit(60000)) { throw "Setup stalled ($Mode)" }
+        if ($proc.ExitCode -ne $expected) {
+            throw "Setup exited with $($proc.ExitCode), expected $expected ($Mode)"
+        }
+        if (($Mode -in 'missing', 'stale') -and $request.WaitOne(0)) {
+            throw "Setup sent a request with an invalid response channel ($Mode)"
+        }
+        if ($success) {
+            Assert-InstalledNotices
+        } elseif ((Get-FileHash -LiteralPath $licenseFile).Hash -ne $notice) {
+            throw "Setup replaced files without a confirmed shutdown ($Mode)"
+        }
+        Assert-Registration $false
+        Write-Output "Verified Setup shutdown handshake ($Mode)"
+    } finally {
+        if ($null -ne $lock) { $lock.Dispose() }
+        if ($null -ne $saved) { $saved.Dispose() }
+        $request.Dispose()
+        [IO.File]::WriteAllBytes($endpoint, $session)
+    }
+}
+foreach ($scenario in 'missing', 'stale', 'unconfirmed', 'timeout', 'confirmed', 'legacy') {
+    Test-SetupHandshake $scenario
+}
 
 # Reuse the two offline fixtures as already completed, paused legacy jobs.
 # No transfer or external discovery is permitted during this smoke test.
@@ -395,6 +459,8 @@ cache.mkdir(exist_ok=True)
 with sqlite3.connect(db) as con:
     if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(1, 0)]:
         raise SystemExit("Preview unexpectedly changed the empty profile")
+    if con.execute("SELECT session, outcome FROM queue_session").fetchall() != [(1, "clean")]:
+        raise SystemExit("Tray exit did not commit a clean session before Setup")
     settings = json.loads(con.execute("SELECT settings FROM profile").fetchone()[0])
     if settings.get("language", "System") != "System":
         raise SystemExit("A legacy profile must follow the Windows display language")
@@ -447,6 +513,8 @@ with sqlite3.connect(db) as con:
         raise SystemExit("Upgrade must preserve the engine selected by the offline test profile")
     if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(2, 2)]:
         raise SystemExit("Expected two profile sessions and two retained jobs")
+    if con.execute("SELECT session, outcome FROM queue_session").fetchall() != [(2, "clean")]:
+        raise SystemExit("Second update was not acknowledged by its own clean session")
     for pos, raw in con.execute("SELECT position, job FROM queue ORDER BY position"):
         job = json.loads(raw)
         if job["intent"] != "Stopped" or not job["complete"] or job["downloaded"] != 1:

@@ -84,7 +84,7 @@ impl Reader {
     }
 }
 
-fn manifest(t: &Torrent, count: usize) -> Result<Ownership> {
+pub(super) fn manifest(t: &Torrent, count: usize) -> Result<Ownership> {
     // Unlike writable downloads, an original has a single closed record.
     // Reject append-only write logs, missing targets and legacy empty lists.
     let reader = Reader::open(Ownership::path(t))?;

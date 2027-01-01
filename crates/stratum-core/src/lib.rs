@@ -8,11 +8,28 @@ mod model;
 mod scheduler;
 mod store;
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 pub use model::*;
 use scheduler::State;
 use store::Store;
+
+/// Outcome of the last profile session, independent of bitmap availability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionOutcome {
+    /// A new profile or an older client without session markers.
+    Untracked,
+    /// Started, but never reached the final durable transaction.
+    Interrupted,
+    /// All required writes, file flushes and the queue commit succeeded.
+    Clean,
+    /// Abnormal exit with a successful best-effort queue commit.
+    Failed,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -68,9 +85,20 @@ impl Queue {
         pending
     }
 
+    pub fn previous_session(&self) -> SessionOutcome {
+        self.store.previous.outcome
+    }
+
+    /// A previous writer could have stopped between the disk and SQLite
+    /// commits. The byte counter is informational, never a proof of content.
+    pub fn interrupted_writer(&self, key: &str) -> bool {
+        self.store.previous.writers.contains(key)
+    }
+
     /// Persist only the proof of a finalized seed. An interrupted writer's
     /// checkpoint can only be published by the clean shutdown path below.
     pub fn save_seed_proof(&mut self, run: RunId, data: &[u8]) -> Result<bool, Error> {
+        self.store.ensure_open()?;
         if self.state.settings.engine != EngineKind::Shardis {
             return Ok(false);
         }
@@ -88,7 +116,8 @@ impl Queue {
         } else {
             entry.torrent().key.clone()
         };
-        self.store.save_seed_proof(self.state.session, &key, data)
+        self.store
+            .save_seed_proof(self.state.session, &entry.torrent().key, &key, data)
     }
 
     /// Save as the last step of a clean shutdown, after flushing all files.
@@ -98,8 +127,41 @@ impl Queue {
         &mut self,
         checkpoints: &HashMap<String, Vec<u8>>,
     ) -> Result<(), Error> {
-        self.store
-            .save_shardis_checkpoints(&self.state, checkpoints)
+        self.finish_session(0, [], checkpoints, true).map(|_| ())
+    }
+
+    /// Final reports, upload totals, intent, resume proofs and the session
+    /// outcome commit together. Never publish effects while shutting down.
+    /// Retry after an error with the same reports. On success no more
+    /// transfers may be started in this session. Returns the saved map keys.
+    pub fn finish_session(
+        &mut self,
+        now: u64,
+        pending: impl IntoIterator<Item = Input>,
+        checkpoints: &HashMap<String, Vec<u8>>,
+        clean: bool,
+    ) -> Result<HashSet<String>, Error> {
+        self.store.ensure_open()?;
+        let mut next = self.state.clone();
+        for input in pending {
+            if let Input::Report(run, Report::Progress { downloaded }) = input {
+                if let Some((index, entry)) = next.progress(run, downloaded, now) {
+                    next.entries[index] = entry;
+                }
+            } else {
+                next.step(now, input)?;
+            }
+        }
+        for entry in &mut next.entries {
+            entry.job.uploaded = entry.uploaded();
+            entry.run = None;
+            entry.forced = false;
+        }
+        let saved = self
+            .store
+            .finish_session(&self.state, &next, checkpoints, clean)?;
+        self.state = next;
+        Ok(saved)
     }
 
     pub fn settings(&self) -> &Settings {
@@ -155,6 +217,7 @@ impl Queue {
     /// Batch periodic and shutdown checkpoints. Terminal reports already
     /// commit this counter together with the rest of the job.
     pub fn flush_uploads(&mut self) -> Result<(), Error> {
+        self.store.ensure_open()?;
         let dirty = |entry: &Entry| entry.uploaded() > entry.job.uploaded;
         if !self.entries().iter().any(dirty) {
             return Ok(());
@@ -163,7 +226,7 @@ impl Queue {
         for entry in &mut next.entries {
             entry.job.uploaded = entry.uploaded();
         }
-        self.store.save(&self.state, &next)?;
+        self.store.save(&self.state, &next, &[])?;
         self.state = next;
         Ok(())
     }
@@ -172,6 +235,7 @@ impl Queue {
     /// Backend effects are published only after the state change commits.
     /// A failed write leaves the old state intact, so the input can be retried.
     pub fn apply(&mut self, now: u64, input: Input) -> Result<Vec<Effect>, Error> {
+        self.store.ensure_open()?;
         // The frequent path only touches the reporting task, not the whole queue.
         if let Input::Report(run, Report::Progress { downloaded }) = input {
             if let Some((index, entry)) = self.state.progress(run, downloaded, now) {
@@ -182,8 +246,28 @@ impl Queue {
         }
 
         let mut next = self.state.clone();
+        // An explicit resume can authorize repair of a stopped seed.
+        // Automatic seed starts remain read-only, even after a crash.
+        let resume = match &input {
+            Input::Resume(key) => Some(key.clone()),
+            _ => None,
+        };
         let effects = next.step(now, input)?;
-        self.store.save(&self.state, &next)?;
+        let writers: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Start {
+                    torrent, transfer, ..
+                } if torrent.original.is_none()
+                    && (*transfer == Transfer::Download
+                        || resume.as_ref() == Some(&torrent.key)) =>
+                {
+                    Some(torrent.key.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        self.store.save(&self.state, &next, &writers)?;
         self.state = next;
         Ok(effects)
     }

@@ -23,6 +23,9 @@ pub(super) struct ScanReport {
     last_short: AtomicU32,
     done: AtomicBool,
     read: AtomicU64,
+    pieces_read: AtomicU64,
+    pieces_restored: AtomicU64,
+    bytes_restored: AtomicU64,
     mismatched: AtomicU64,
 }
 
@@ -46,13 +49,21 @@ impl ScanReport {
         } else {
             "incomplete"
         };
-        crate::recheck::event(
+        self.emit(reason, mismatched);
+    }
+
+    fn emit(&self, reason: &'static str, mismatched: u64) {
+        crate::recheck::scan_result(
             &self.key,
-            "scan_result",
             reason,
             self.first_bad.load(Ordering::Relaxed).checked_sub(1),
             self.read.load(Ordering::Relaxed),
-            Some(mismatched),
+            mismatched,
+            crate::recheck::ScanCounts {
+                pieces_read: self.pieces_read.load(Ordering::Relaxed),
+                pieces_restored: self.pieces_restored.load(Ordering::Relaxed),
+                bytes_restored: self.bytes_restored.load(Ordering::Relaxed),
+            },
         );
     }
 
@@ -66,14 +77,7 @@ impl ScanReport {
             } else {
                 "read_error"
             };
-            crate::recheck::event(
-                &self.key,
-                "scan_result",
-                reason,
-                self.first_bad.load(Ordering::Relaxed).checked_sub(1),
-                self.read.load(Ordering::Relaxed),
-                Some(mismatched),
-            );
+            self.emit(reason, mismatched);
         }
     }
 }
@@ -88,6 +92,17 @@ fn failure(error: anyhow::Error) -> io::Error {
 }
 
 impl FileIo for Disk {
+    fn scanned_piece(&self, restored_bytes: Option<u32>) {
+        if let Some(bytes) = restored_bytes {
+            self.3.pieces_restored.fetch_add(1, Ordering::Relaxed);
+            self.3
+                .bytes_restored
+                .fetch_add(u64::from(bytes), Ordering::Relaxed);
+        } else {
+            self.3.pieces_read.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn scan_mismatch(&self, file: Option<u32>) {
         if self.3.mismatched.fetch_add(1, Ordering::Relaxed) == 0
             && let Some(id) = file

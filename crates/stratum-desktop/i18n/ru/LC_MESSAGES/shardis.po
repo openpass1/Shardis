@@ -11,6 +11,10 @@ msgctxt "import"
 msgid "Cancel"
 msgstr "Отменить"
 
+msgctxt "import"
+msgid "Stop"
+msgstr "Остановить"
+
 msgid "     Peers   "
 msgstr "     Пиры   "
 
@@ -1178,3 +1182,33 @@ msgstr "Пропустить"
 msgctxt "files"
 msgid "Download"
 msgstr "Скачать"
+
+msgid "Select all available torrents in this list, including those off screen (Ctrl+A)"
+msgstr "Выбрать все доступные раздачи списка, включая строки за пределами экрана (Ctrl+A)"
+
+msgid "Deselect all torrents in this list"
+msgstr "Снять отметки со всех раздач списка"
+
+msgid "Reading from "
+msgstr "Источник · "
+
+msgid "Copy explanation"
+msgstr "Скопировать пояснение"
+
+msgid "Selected"
+msgstr "Выбрано"
+
+msgid "Remove torrents and delete their files?"
+msgstr "Удалить раздачи вместе с файлами?"
+
+msgid "Remove torrents from the list?"
+msgstr "Удалить раздачи из списка?"
+
+msgid "Shardis will permanently delete the files it created or overwrote, including partial downloads. Originals and shared files are protected."
+msgstr "Shardis безвозвратно удалит созданные или перезаписанные им файлы, включая недокачанные. Оригиналы и общие файлы защищены."
+
+msgid "Shardis will stop these torrents and remove them from the list. All files will stay on disk."
+msgstr "Shardis остановит эти раздачи и удалит их из списка. Все файлы останутся на диске."
+
+msgid "Locate drive folder…"
+msgstr "Указать папку на диске…"

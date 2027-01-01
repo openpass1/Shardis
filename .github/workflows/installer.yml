@@ -42,7 +42,7 @@ jobs:
         run: |
           $metadata = cargo +stable metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           $version = ($metadata.packages | Where-Object name -eq 'shardis').version
-          if ($version -cne '1.0.1') { throw 'Incorrect release version' }
+          if ($version -cne '1.0.2') { throw 'Incorrect release version' }
           New-Item -ItemType Directory -Path dist
           Copy-Item target/release/shardis.exe "dist/Shardis-$version-windows-x64.exe"
           Copy-Item "target/installer/Shardis-$version-Setup-x64.exe" dist/

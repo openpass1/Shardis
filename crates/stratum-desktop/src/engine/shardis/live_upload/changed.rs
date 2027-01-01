@@ -332,12 +332,27 @@ async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() ->
         };
         assert!(has(&first, "exit", "release"));
         assert!(has(&first, "save", "committed"));
+        for (events, stage, reason) in [
+            (&first, "shutdown", "files_flushed"),
+            (&first, "shutdown", "queue_saved"),
+            (&first, "shutdown", "session_clean"),
+            (&last, "startup", "previous_clean"),
+        ] {
+            assert!(
+                events.as_array().unwrap().iter().any(|r| {
+                    r["task"].is_null() && r["stage"] == stage && r["reason"] == reason
+                })
+            );
+        }
         assert!(has(&last, "restore", "accepted"));
         assert!(last.as_array().unwrap().iter().any(|r| {
             r["task"] == task
                 && r["stage"] == "scan_result"
                 && r["reason"] == "verified"
                 && r["bytes_read"] == 0
+                && r["pieces_read"] == 0
+                && r["pieces_restored"] == 2
+                && r["bytes_restored"] == job.data.len() as u64
                 && r["mismatched_pieces"] == 0
         }));
     }

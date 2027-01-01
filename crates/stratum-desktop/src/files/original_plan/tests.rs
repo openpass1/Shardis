@@ -255,3 +255,81 @@ fn replacing_a_parent_with_a_directory_link_blocks_reservation() -> Result<()> {
     assert!(!cache.exists());
     Ok(())
 }
+
+#[test]
+fn import_proof_requires_fresh_files_and_reservations_before_queue_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let cache = root.join("profile/torrents");
+    let file = root.join("movie");
+    let preview = fixture(root, "6:lengthi3e", b"abc", None)?;
+    fs::write(&file, b"abc")?;
+    let plan = plan(&preview, &file, &cache)?;
+    let stop = AtomicBool::new(false);
+    let busy = HashSet::new();
+    assert_eq!(
+        plan.confirm(&preview, &cache, &busy, &stop).is_ok(),
+        plan.reusable()
+    );
+    let mut read = 0;
+    let readers = plan.lock_for_import(&preview, &cache, &busy, &stop, |n| read = n)?;
+    assert_eq!(read, if plan.reusable() { 0 } else { 3 });
+    assert_eq!(readers.len(), 1);
+    #[cfg(windows)]
+    {
+        assert!(fs::write(&file, b"def").is_err());
+        assert!(fs::rename(&file, root.join("old")).is_err());
+    }
+    drop(readers);
+    let claimed = HashSet::from([normalized(&file)]);
+    let error = plan
+        .lock_for_import(&preview, &cache, &claimed, &stop, |_| {})
+        .unwrap_err();
+    assert_eq!(OriginalPlan::problem_code(&error), Some("path_conflict"));
+    let modified = file.metadata()?.modified()?;
+    fs::rename(&file, root.join("old"))?;
+    fs::write(&file, b"xyz")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)?
+        .set_modified(modified)?;
+    assert!(plan.confirm(&preview, &cache, &busy, &stop).is_err());
+    let error = plan
+        .lock_for_import(&preview, &cache, &busy, &stop, |_| {})
+        .unwrap_err();
+    assert_eq!(OriginalPlan::problem_code(&error), Some("file_changed"));
+    assert!(!cache.exists());
+    Ok(())
+}
+
+#[test]
+fn stable_verification_reasons_do_not_depend_on_file_names_or_locale() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = dir.path().join("profile/torrents");
+    let file = dir.path().join("sensitive-name");
+    let preview = fixture(dir.path(), "6:lengthi3e", b"abc", None)?;
+    for (bytes, code, expected_read) in [
+        (None, "file_missing", 0),
+        (Some(&b"ab"[..]), "size_mismatch", 0),
+        (Some(&b"xyz"[..]), "hash_mismatch", 3),
+    ] {
+        if let Some(data) = bytes {
+            fs::write(&file, data)?;
+        }
+        let mut read = 0;
+        let error = OriginalPlan::new(
+            &preview,
+            &file,
+            &cache,
+            &HashSet::new(),
+            &AtomicBool::new(false),
+            |n| read = n,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(OriginalPlan::problem_code(&error), Some(code));
+        assert_eq!(read, expected_read);
+        assert!(error.to_string().contains("sensitive-name"));
+    }
+    Ok(())
+}

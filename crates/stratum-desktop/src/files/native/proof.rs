@@ -4,7 +4,7 @@
 #[path = "proof_tests.rs"]
 mod tests;
 
-use super::{Access, File, Native, PathBuf, Slot, Stamp, inspect_file, open_released};
+use super::{Access, File, Native, Packed, PathBuf, Slot, Stamp, inspect_file, open_released};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,8 @@ struct Entry {
     path: PathBuf,
     selected: bool,
     size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed: Option<Packed>,
     // None means no reusable bytes. This includes unallocated scratch
     // and files whose individual proof was revoked before shutdown.
     backing: Option<(Stamp, Marker)>,
@@ -50,6 +52,7 @@ impl FileProof {
                     path,
                     selected,
                     size: f.size,
+                    packed: if selected { None } else { Packed::new(meta, f) },
                     backing: None,
                 }
             })
@@ -64,7 +67,11 @@ impl FileProof {
     /// of this file. Bind only the revision observed through that handle.
     pub(crate) fn audited(&mut self, id: u32, file: &File, stamp: Stamp) {
         if let Ok(index) = self.entries.binary_search_by_key(&id, |e| e.id) {
-            self.entries[index].backing = Marker::read(file).map(|marker| (stamp, marker));
+            let entry = &mut self.entries[index];
+            entry.packed = entry
+                .packed
+                .filter(|layout| layout.compatible(entry.size, stamp.size));
+            entry.backing = Marker::read(file).map(|marker| (stamp, marker));
         }
     }
 
@@ -79,11 +86,19 @@ impl FileProof {
             return false;
         };
         let entry = &self.entries[i];
-        end <= entry.size
-            && entry
+        if end > entry.size {
+            return false;
+        }
+        let physical_end = match entry.packed {
+            Some(packed) if end > 0 => packed.physical(end - 1, 1).map(|n| n + 1),
+            _ => Some(end),
+        };
+        physical_end.is_some_and(|end| {
+            entry
                 .backing
                 .as_ref()
                 .is_some_and(|(stamp, _)| end <= stamp.size)
+        })
     }
 }
 
@@ -339,9 +354,6 @@ impl Slot {
         };
         #[cfg(all(windows, test, feature = "engine-lab"))]
         let sync_start = std::time::Instant::now();
-        if !self.tracking.enabled() {
-            return Ok(Tracking::Off);
-        }
         // A missing journal merely disables fast resume. A failed flush
         // must never turn into a successful completion.
         file.sync_all()?;
@@ -350,6 +362,9 @@ impl Slot {
             sync_start.elapsed().as_micros() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
+        if !self.tracking.enabled() {
+            return Ok(Tracking::Off);
+        }
         #[cfg(windows)]
         {
             let Some(revision) = crate::handles::close_revision(file) else {
@@ -407,6 +422,7 @@ impl Slot {
             path: self.path,
             selected: self.selected,
             size: self.size,
+            packed: self.packed,
             backing,
         })
     }
@@ -433,6 +449,7 @@ impl Native {
                 path: slot.path.clone(),
                 selected: slot.selected,
                 size: slot.size,
+                packed: slot.packed,
                 backing,
             });
         }
@@ -468,6 +485,7 @@ impl Native {
                     path: slot.path.clone(),
                     selected: slot.selected,
                     size: slot.size,
+                    packed: slot.packed,
                     backing: None,
                 });
                 slot.seal(id).or_else(|| {
@@ -576,6 +594,14 @@ impl Entry {
             }
             return Err("unconfirmed");
         };
+        // A 1.0.1 proof has no packed field. A cached prefix and files
+        // without an interior gap retain their offsets. Reject only the
+        // affected file when the representation really changed.
+        if self.packed != slot.packed
+            && !(self.packed.is_none() && slot.packed.is_some_and(|p| p.matches_legacy(stamp.size)))
+        {
+            return Err("layout_changed");
+        }
         let (reader, current) = open_released(&slot.path).map_err(|_| "access")?;
         if let Some(reason) = stamp.difference(&current) {
             return Err(reason);

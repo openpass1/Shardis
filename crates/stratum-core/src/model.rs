@@ -504,12 +504,22 @@ pub enum Input {
         parent: String,
         subfolder: bool,
     },
+    /// Rebind an idle torrent after explicit selection and file identity
+    /// checks by the adapter. Never implicitly start a transfer.
+    Reconnect {
+        key: String,
+        directory: String,
+        clear_volume_error: bool,
+    },
     /// Replace the file set in place. The adapter has released exactly this
     /// run, if any. An empty canonical set represents all files, as in Add.
     ChangeFiles {
         key: String,
         files: Vec<u32>,
         released: Option<RunId>,
+        /// Previous verified payload on expansion, zero if unavailable.
+        /// Display only. The new selection must pass its own verification.
+        retained_bytes: u64,
         /// An explicit download command enables the new selection atomically.
         resume: bool,
     },

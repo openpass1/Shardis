@@ -92,6 +92,7 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     let (tx, mut rx) = mpsc::channel(2);
     let mut paused = Recorder {
         started: Instant::now(),
+        imports: None,
         last: None,
         last_probe: None,
         ids: Ids::default(),
@@ -263,6 +264,8 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     };
     let sample = Sample {
         decisions: vec![],
+        imports: vec![],
+        missed_imports: 0,
         event: "tick",
         elapsed_ms: 5000,
         operation_ms: 50,
@@ -301,6 +304,8 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
             uploaded_total_bytes: 8192,
             forced: false,
             progress_bytes: 4096,
+            last_known_downloaded: None,
+            original: false,
             complete: true,
             repair: false,
             stats: Some(Stats::from(&s)),
@@ -438,6 +443,8 @@ fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
         uploaded_total_bytes: 70,
         forced: false,
         progress_bytes: 150,
+        last_known_downloaded: None,
+        original: false,
         repair: false,
         complete: true,
         stats: Some(Stats {
@@ -521,14 +528,70 @@ async fn restart_links_decisions_once_without_exporting_identifiers() -> Result<
         .apply(0, Input::Add(Torrent::new(key, "SECRET-site")))?;
     assert!(Recorder::resume(&folder, kind).await?.is_none());
     let (mut before, first) = Recorder::start(folder.clone(), kind).await?;
+    let wizard = ImportLog::new("utorrent");
+    wizard.row(2, "profile", "before_recording", 0);
     before.enable_checks(&folder, true)?;
     before.record(&engine, "initial", Duration::ZERO, false, None);
+    wizard.begin("scan", "resume.dat");
+    for row in 1..=1000 {
+        wizard.row(
+            row,
+            "metadata",
+            if row == 2 {
+                "missing_torrent"
+            } else {
+                "test_skip"
+            },
+            0,
+        );
+    }
+    wizard.finish(
+        "scan",
+        ImportCounts {
+            found: 1000,
+            skipped: 1000,
+            ..Default::default()
+        },
+    );
+    // Even an idle queue with no import_original actions drains the rows.
+    before.record(&engine, "tick", Duration::ZERO, false, None);
+    let private = ImportLog::new("SECRET-client");
+    private.begin("scan", "SECRET-path");
+    private.row(1, "SECRET-site", "magnet:?xt=SECRET", 0);
     recheck::event(key, "release", "test_stamp", Some(4), 0, None);
     before.record(&engine, "final", Duration::ZERO, false, None);
     before.finish().await?;
     let a = read(&first);
     let stamp = a.iter().find(|row| row["reason"] == "test_stamp").unwrap();
     let snapshot = a.iter().find(|row| row["event"] == "initial").unwrap();
+    let imports = a
+        .iter()
+        .filter(|row| row["event"] == "import")
+        .collect::<Vec<_>>();
+    assert!(!imports.iter().any(|row| row["code"] == "before_recording"));
+    let rejected = imports
+        .iter()
+        .find(|r| r["row"] == 2 && r["stage"] == "metadata" && r["code"] == "missing_torrent")
+        .unwrap();
+    assert_eq!(rejected["session"], stamp["session"]);
+    assert_eq!(rejected["client"], "utorrent");
+    assert_eq!(
+        imports
+            .iter()
+            .filter(|row| row["code"] == "test_skip")
+            .count(),
+        999
+    );
+    assert!(imports.iter().any(|row| row["counts"]["skipped"] == 1000));
+    assert!(
+        imports
+            .iter()
+            .any(|row| row["client"] == "unknown" && row["code"] == "unknown")
+    );
+    assert!(
+        a.iter()
+            .any(|row| row["event"] == "tick" && row["missed_imports"] == 0)
+    );
     assert_eq!(snapshot["tasks"][0]["recheck_task"], stamp["task"]);
     assert!(stamp["mismatched_pieces"].is_null());
     let (mut after, second) = Recorder::resume(&folder, kind).await?.unwrap();
