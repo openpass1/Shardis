@@ -8,7 +8,10 @@ pub fn users(path: &Path) -> Result<Vec<String>> {
     use anyhow::ensure;
     use restart_manager::{RebootReasons, RestartSession};
 
-    ensure!(path.is_absolute() && path.is_file(), "Файл не найден");
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        crate::i18n::text("Файл не найден")
+    );
     let mut session = RestartSession::new()?;
     session.register_files([path])?;
     let report = session.affected_applications()?;
@@ -34,7 +37,7 @@ pub fn users(path: &Path) -> Result<Vec<String>> {
 
 #[cfg(not(windows))]
 pub fn users(_path: &Path) -> Result<Vec<String>> {
-    anyhow::bail!("Проверка доступна только в Windows")
+    anyhow::bail!(crate::i18n::text("Проверка доступна только в Windows"))
 }
 
 #[cfg(all(test, windows))]

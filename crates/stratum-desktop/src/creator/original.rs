@@ -31,14 +31,17 @@ fn pick() -> Result<Option<Preview>> {
 
 fn describe(input: &Preview, reference: Option<&Preview>) -> Result<String> {
     let meta = &input.meta;
-    let kind = if meta.private {
-        "Приватная v1 • только трекер"
+    let kind = if meta.is_v2() {
+        crate::i18n::text("Публичная v2")
+    } else if meta.private {
+        crate::i18n::text("Приватная v1 • только трекер")
     } else {
-        "Публичная v1"
+        crate::i18n::text("Публичная v1")
     };
     let total = view::bytes(meta.selected_size(&[]));
-    let mut label = format!(
+    let mut label = crate::tr_format!(
         "{}\n{kind}   •   {} файлов   •   {total}   •   трекеров {}",
+        "{}\n{kind}   •   {} files   •   {total}   •   {} trackers",
         meta.name,
         meta.files.len(),
         meta.trackers.len(),
@@ -77,7 +80,7 @@ impl Dialog {
         let comparison = if site.is_some() { reference } else { None };
         let preview = site
             .or_else(|| reference.cloned())
-            .context("Выберите .torrent")?;
+            .context(crate::i18n::text("Выберите .torrent"))?;
         let summary = describe(&preview, comparison)?;
         let path = own
             .filter(|saved| saved.preview.meta.multi == preview.meta.multi)
@@ -103,7 +106,11 @@ impl Dialog {
 
     pub(super) fn original_command(&mut self, app: &App, name: &str) -> Result<()> {
         app.set_create_error("".into());
-        let input = self.original.input.as_ref().context("Выберите .torrent")?;
+        let input = self
+            .original
+            .input
+            .as_ref()
+            .context(crate::i18n::text("Выберите .torrent"))?;
         match name {
             "compare" => {
                 if let Some(other) = pick()? {
@@ -114,28 +121,38 @@ impl Dialog {
             "source" => {
                 let picker = rfd::FileDialog::new();
                 let path = if input.preview.meta.multi {
-                    picker.set_title("Папка с исходными файлами").pick_folder()
+                    picker
+                        .set_title(crate::i18n::text("Папка с исходными файлами"))
+                        .pick_folder()
                 } else {
-                    picker.set_title("Исходный файл").pick_file()
+                    picker
+                        .set_title(crate::i18n::text("Исходный файл"))
+                        .pick_file()
                 };
                 if let Some(path) = path {
                     self.choose_original(app, path)?;
                 }
             }
             "check" => {
-                let path = input.path.clone().context("Выберите данные")?;
+                let path = input
+                    .path
+                    .clone()
+                    .context(crate::i18n::text("Выберите данные"))?;
                 let preview = input.preview.clone();
-                let service = self.channel.clone().context(UNAVAILABLE)?;
+                let service = self
+                    .channel
+                    .clone()
+                    .context(crate::i18n::text(UNAVAILABLE))?;
                 self.clear_check(app);
                 self.start(
                     app,
-                    "Проверяем исходные файлы…",
+                    crate::i18n::text("Проверяем исходные файлы…"),
                     move |p| {
                         let (tx, rx) = mpsc::channel();
                         service
                             .send(Command::OriginalContext(tx))
-                            .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
-                        let context = rx.recv().context(UNAVAILABLE)??;
+                            .map_err(|_| anyhow::anyhow!(crate::i18n::text(UNAVAILABLE)))?;
+                        let context = rx.recv().context(crate::i18n::text(UNAVAILABLE))??;
                         let total = preview.meta.selected_size(&[]);
                         p.total.store(total, Ordering::Release);
                         let result = context.check(preview, &path, &p.stop, |n| {
@@ -146,17 +163,28 @@ impl Dialog {
                 )?;
             }
             "seed" => {
-                let service = self.channel.clone().context(UNAVAILABLE)?;
-                let checked = self.original.checked.take().context("Проверьте файлы")?;
+                let service = self
+                    .channel
+                    .clone()
+                    .context(crate::i18n::text(UNAVAILABLE))?;
+                let checked = self
+                    .original
+                    .checked
+                    .take()
+                    .context(crate::i18n::text("Проверьте файлы"))?;
                 self.clear_check(app);
-                self.start(app, "Добавляем раздачу…", move |_| {
-                    let (tx, rx) = mpsc::channel();
-                    service
-                        .send(Command::SeedOriginal(checked, tx))
-                        .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
-                    rx.recv().context(UNAVAILABLE)??;
-                    Ok(Finished::Started)
-                })?;
+                self.start(
+                    app,
+                    crate::i18n::text("Добавляем раздачу…"),
+                    move |_| {
+                        let (tx, rx) = mpsc::channel();
+                        service
+                            .send(Command::SeedOriginal(checked, tx))
+                            .map_err(|_| anyhow::anyhow!(crate::i18n::text(UNAVAILABLE)))?;
+                        rx.recv().context(crate::i18n::text(UNAVAILABLE))??;
+                        Ok(Finished::Started)
+                    },
+                )?;
                 app.set_origin_committing(true);
             }
             _ => (),
@@ -166,7 +194,11 @@ impl Dialog {
 
     pub(super) fn choose_original(&mut self, app: &App, path: PathBuf) -> Result<()> {
         self.clear_check(app);
-        let input = self.original.input.as_mut().context("Выберите .torrent")?;
+        let input = self
+            .original
+            .input
+            .as_mut()
+            .context(crate::i18n::text("Выберите .torrent"))?;
         app.set_origin_path(path.to_string_lossy().as_ref().into());
         input.path = Some(path);
         Ok(())

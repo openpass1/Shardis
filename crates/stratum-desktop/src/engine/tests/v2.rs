@@ -43,8 +43,8 @@ fn fixture(private: bool) -> (Vec<u8>, String) {
     (raw, key)
 }
 
-#[test]
-fn v2_single_file_uses_the_leaf_path_and_refuses_an_incomplete_hybrid() -> Result<()> {
+#[tokio::test]
+async fn v2_single_file_uses_the_leaf_path_and_refuses_an_incomplete_hybrid() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("input.torrent");
     let mut raw = b"d4:infod9:file treed5:a.bin".to_vec();
@@ -56,6 +56,15 @@ fn v2_single_file_uses_the_leaf_path_and_refuses_an_incomplete_hybrid() -> Resul
     assert_eq!(file.meta.name, "demo");
     assert_eq!(file.meta.files[0].name, "a.bin");
     assert_eq!(file.selected, [0]);
+    let data = dir.path().join("a.bin");
+    fs::write(&data, b"abc")?;
+    let mut engine = open(dir.path())?;
+    let context = engine.original_context()?;
+    let checked = context.check(file.clone(), &data, &AtomicBool::new(false), |_| {})?;
+    engine.seed_original(checked).await?;
+    super::resume::wait_live(&mut engine).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
+    engine.shutdown().await?;
     // A v1 deserializer alone accepts unknown fields, so use an otherwise
     // valid v1 payload whose tree and version declare a hybrid.
     let hybrid = b"d4:infod9:file treede6:lengthi1e12:meta versioni2e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890ee";
@@ -216,7 +225,8 @@ async fn aligned_selection_audit_and_repair_survive_reopen() -> Result<()> {
     fs::create_dir(home.join("a"))?;
     let plan = engine.plan(&preview, home, vec![2], false)?;
     engine.commit(&preview, plan).await?;
-    engine.change_files(&key, vec![2, 4]).await?;
+    engine.set_files(&key, vec![4], true).await?;
+    engine.apply(Input::Stop(key.clone())).await?;
     let t = engine.queue.entries()[0].torrent().clone();
     assert_eq!(t.files, [2, 4]);
     assert!(!Path::new(&t.source).with_extension("parts").exists());
@@ -364,7 +374,7 @@ async fn other_backends_refuse_v2_previews_and_saved_jobs() -> Result<()> {
     for kind in [EngineKind::Libtorrent, EngineKind::Rqbit] {
         let mut engine = client(&db, &rq, cache.clone(), kind)?;
         assert!(engine.repair(key.clone(), None).await.is_err());
-        assert!(engine.change_files(&key, vec![2]).await.is_err());
+        assert!(engine.set_files(&key, vec![2], true).await.is_err());
         engine.apply(Input::Resume(key.clone())).await?;
         let Status::Failed(reason) = engine.queue.entries()[0].status() else {
             anyhow::bail!("v2 job was not refused");

@@ -26,6 +26,192 @@ fn create(path: &Path, ids: &[u32], output: &Path) -> Result<Preview> {
 }
 
 #[tokio::test]
+async fn fast_import_rechecks_changed_time_and_reuses_only_verified_content() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let data = home.join("source.bin");
+    fs::write(&data, b"original")?;
+    let source = home.join("source.torrent");
+    create(&data, &[0], &source)?;
+    let preview = Preview::import_original(fs::read(&source)?)?;
+    let key = preview.meta.key.clone();
+    let mut engine = open(home)?;
+    let checked =
+        engine
+            .original_context()?
+            .check(preview, &data, &AtomicBool::new(false), |_| {})?;
+    engine.import_original(checked, false, true).await?;
+
+    let modified = data.metadata()?.modified()? + Duration::from_secs(60);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&data)?
+        .set_modified(modified)?;
+    engine.apply(Input::Resume(key.clone())).await?;
+    let id = super::resume::wait_live(&mut engine).await?;
+    let Running::Shardis(task) = &engine.active[&id].handle else {
+        unreachable!()
+    };
+    assert_eq!(task.restored, 0);
+    engine.shutdown().await?;
+    drop(engine);
+
+    let mut engine = open(home)?;
+    let id = super::resume::wait_live(&mut engine).await?;
+    let Running::Shardis(task) = &engine.active[&id].handle else {
+        unreachable!()
+    };
+    if cfg!(all(unix, not(feature = "engine-lab")))
+        || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some()
+    {
+        assert_eq!(task.restored, 1);
+    }
+    engine.apply(Input::Stop(key.clone())).await?;
+    fs::write(&data, b"modified")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&data)?
+        .set_modified(modified)?;
+    engine.apply(Input::Resume(key.clone())).await?;
+    assert!(super::resume::wait_live(&mut engine).await.is_err());
+    assert!(matches!(
+        engine.queue.entries()[0].status(),
+        Status::Failed(_)
+    ));
+    assert!(engine.active.is_empty());
+    assert!(engine.repair(key.clone(), None).await.is_err());
+    assert!(engine.remove(key, true).await.is_err());
+    assert_eq!(fs::read(data)?, b"modified");
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn fast_import_rejects_replacement_and_length_change_before_seeding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let data = home.join("source.bin");
+    fs::write(&data, b"original")?;
+    let preview = create(&data, &[0], &home.join("source.torrent"))?;
+    let meta = preview.meta.clone();
+    let mut engine = open(home)?;
+    let checked =
+        engine
+            .original_context()?
+            .check(preview, &data, &AtomicBool::new(false), |_| {})?;
+    engine.import_original(checked, false, true).await?;
+    let torrent = engine.queue.entries()[0].torrent();
+    let modified = data.metadata()?.modified()?;
+    fs::write(&data, b"original+tail")?;
+    assert!(files::original::Original::open(torrent, &meta).is_err());
+    assert_eq!(fs::read(&data)?, b"original+tail");
+    fs::rename(&data, home.join("old"))?;
+    fs::write(&data, b"original")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&data)?
+        .set_modified(modified)?;
+    assert!(files::original::Original::open(torrent, &meta).is_err());
+    assert_eq!(fs::read(data)?, b"original");
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn paused_import_never_starts_or_owns_payload_even_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let data = home.join("оригинал.bin");
+    fs::write(&data, b"imported")?;
+    let source = home.join("source.torrent");
+    create(&data, &[0], &source)?;
+    let preview = Preview::import_original(fs::read(&source)?)?;
+    let key = preview.meta.key.clone();
+    let renamed = home.join("другое имя.bin");
+    fs::rename(&data, &renamed)?;
+    let mut engine = open(home)?;
+    let context = engine.original_context()?;
+    let stop = AtomicBool::new(false);
+    let checked = context.check(preview.clone(), &renamed, &stop, |_| {})?;
+    engine.import_original(checked, false, true).await?;
+    assert!(engine.active.is_empty());
+    assert!(engine.original_context()?.contains(&key));
+    let duplicate = context.check(preview, &renamed, &stop, |_| {})?;
+    assert!(engine.import_original(duplicate, true, true).await.is_err());
+    engine.shutdown().await?;
+    drop(engine);
+    let mut engine = open(home)?;
+    engine.tick().await?;
+    let entry = &engine.queue.entries()[0];
+    assert_eq!(entry.status(), Status::Stopped);
+    assert_eq!(entry.last_known_downloaded(), Some(8));
+    assert_eq!(entry.downloaded(), 0);
+    assert!(!entry.complete() && engine.active.is_empty());
+    engine.apply(Input::Resume(key.clone())).await?;
+    super::resume::wait_live(&mut engine).await?;
+    engine.apply(Input::Stop(key.clone())).await?;
+    engine.remove(key, false).await?;
+    assert_eq!(fs::read(renamed)?, b"imported");
+    assert!(source.exists());
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn v2_creation_verifies_each_file_and_seeds_read_only_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let root = home.join("набор");
+    fs::create_dir(&root)?;
+    let first = root.join("a");
+    let last = root.join("данные");
+    let bytes = vec![47; 32769];
+    fs::write(&first, b"ab")?;
+    fs::write(root.join("b"), b"")?;
+    fs::write(&last, &bytes)?;
+    let stop = AtomicBool::new(false);
+    let source = files::creator::Source::scan(&root, &stop)?;
+    let options = files::creator::Options {
+        v2: true,
+        piece_size: Some(16384),
+        ..Default::default()
+    };
+    let single = source
+        .prepare(&[2], &options)?
+        .save(&home.join("one.torrent"), &stop, |_| {})?;
+    assert!(!single.meta.multi && single.meta.is_v2());
+    assert_eq!(single.meta.name, "данные");
+    let output = home.join("many.torrent");
+    let plan = source.prepare(&[2, 0, 1], &options)?;
+    assert_eq!(plan.total(), bytes.len() as u64 + 2);
+    let preview = plan.save(&output, &stop, |_| {})?;
+    assert!(preview.meta.multi && preview.meta.is_v2());
+    assert!(preview.hybrid_btih.is_none());
+    let key = preview.meta.key.clone();
+    let mut engine = open(home)?;
+    let context = engine.original_context()?;
+    context.check(single, &last, &stop, |_| {})?;
+    let mut checked_bytes = 0;
+    let checked = context.check(Preview::open_original(&output)?, &root, &stop, |n| {
+        checked_bytes = n
+    })?;
+    assert_eq!(checked_bytes, plan.total());
+    engine.seed_original(checked).await?;
+    super::resume::wait_live(&mut engine).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
+    engine.shutdown().await?;
+    drop(engine);
+    let mut restored = open(home)?;
+    super::resume::wait_live(&mut restored).await?;
+    let entry = &restored.queue.entries()[0];
+    assert_eq!(entry.torrent().key, key);
+    assert_eq!(entry.status(), Status::Seeding);
+    assert!(entry.torrent().original.is_some());
+    assert!(restored.set_files(&key, vec![0], false).await.is_err());
+    restored.shutdown().await?;
+    assert_eq!(fs::read(first)?, b"ab");
+    assert_eq!(fs::read(last)?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn original_survives_stop_and_restart_and_cannot_be_edited_or_deleted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
@@ -63,7 +249,7 @@ async fn original_survives_stop_and_restart_and_cannot_be_edited_or_deleted() ->
     assert_eq!(entry.torrent().key, key);
     assert!(entry.torrent().original.is_some());
     restored.apply(Input::Stop(key.clone())).await?;
-    assert!(restored.change_files(&key, vec![0]).await.is_err());
+    assert!(restored.set_files(&key, vec![0], true).await.is_err());
     assert!(restored.repair(key.clone(), Some(0)).await.is_err());
     assert!(restored.repair(key.clone(), None).await.is_err());
     assert!(restored.remove(key.clone(), true).await.is_err());

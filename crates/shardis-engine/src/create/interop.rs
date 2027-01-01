@@ -267,3 +267,31 @@ fn libtorrent_reports_an_unavailable_tracker() -> io::Result<()> {
 fn libtorrent_reports_the_closed_seed_port_after_discovery() -> io::Result<()> {
     exercise(Case::PortClosed)
 }
+
+#[test]
+#[ignore = "requires Python with libtorrent 2.1.3"]
+fn libtorrent_and_hashlib_check_the_created_v2_tree_and_layers() -> io::Result<()> {
+    let files = [
+        FileSpec {
+            path: vec!["a".into()],
+            len: 3,
+            padding: false,
+        },
+        FileSpec {
+            path: vec!["dir".into(), "tail".into()],
+            len: 4 * 16_384 + 3,
+            padding: false,
+        },
+    ];
+    let plan = Plan::new_v2("bundle", true, &files, Some(32_768), None, "")?;
+    let mut hasher = plan.hasher();
+    hasher.update(b"abc")?;
+    for value in 0..4 {
+        hasher.update(&[value; 16_384])?;
+    }
+    hasher.update(b"end")?;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("created.torrent"), hasher.finish()?)?;
+    let child = Receiver::start(dir.path(), "verify-v2")?;
+    child.finish(Instant::now() + IO_LIMIT)
+}

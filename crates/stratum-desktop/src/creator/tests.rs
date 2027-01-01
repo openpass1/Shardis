@@ -41,6 +41,14 @@ pub(crate) fn exercise(app: &App) -> Result<()> {
     assert!(app.get_magnet().is_empty());
     assert!(app.get_create_tracker().is_empty());
     assert_eq!(app.get_create_piece(), 0);
+    assert!(!options(app)?.v2);
+    app.set_create_v2(true);
+    app.set_create_piece(9);
+    assert!(options(app)?.v2);
+    app.set_create_piece(10);
+    assert!(options(app).is_err());
+    app.set_create_piece(0);
+    app.set_create_v2(false);
     capture(app, "create-compact")?;
     let home = tempfile::tempdir()?;
     let root = home.path().join("Исходники");

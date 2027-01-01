@@ -22,11 +22,56 @@ struct Entry {
     path: PathBuf,
     selected: bool,
     size: u64,
-    // Only an unallocated scratch file may lack a backing object.
+    // None means no reusable bytes. This includes unallocated scratch
+    // and files whose individual proof was revoked before shutdown.
     backing: Option<(Stamp, Marker)>,
 }
 
 impl FileProof {
+    /// Build a read-only audit proof without touching overwrite authorizations.
+    pub(crate) fn for_audit(
+        t: &stratum_core::Torrent,
+        meta: &crate::metainfo::Meta,
+    ) -> Result<Self> {
+        let root = super::super::output(t)?;
+        let scratch = std::path::Path::new(&t.source).with_extension("parts");
+        let entries = meta
+            .files
+            .iter()
+            .map(|f| {
+                let selected = super::super::selected(&t.files, f.id);
+                let path = if selected {
+                    root.join(&f.name)
+                } else {
+                    scratch.join(f.id.to_string())
+                };
+                Entry {
+                    id: f.id,
+                    path,
+                    selected,
+                    size: f.size,
+                    backing: None,
+                }
+            })
+            .collect();
+        Ok(Self {
+            hash: t.key.clone(),
+            entries,
+        })
+    }
+
+    /// The caller holds a reader denying writes across the complete audit
+    /// of this file. Bind only the revision observed through that handle.
+    pub(crate) fn audited(&mut self, id: u32, file: &File, stamp: Stamp) {
+        if let Ok(index) = self.entries.binary_search_by_key(&id, |e| e.id) {
+            self.entries[index].backing = Marker::read(file).map(|marker| (stamp, marker));
+        }
+    }
+
+    pub(crate) fn reusable(&self) -> bool {
+        self.entries.iter().any(|e| e.backing.is_some())
+    }
+
     /// The caller checks all non-padding spans of every claimed piece.
     /// Layout length alone does not establish that a partial file reaches it.
     pub(crate) fn covers(&self, index: u32, end: u64) -> bool {
@@ -47,6 +92,10 @@ impl FileProof {
 pub(super) struct Marker {
     journal: u64,
     revision: i128,
+}
+
+pub(super) fn verified_marker(file: &File) -> Option<(u64, i128)> {
+    Marker::read(file).map(|marker| (marker.journal, marker.revision))
 }
 
 impl Marker {
@@ -224,6 +273,13 @@ impl Tracking {
         }
     }
 
+    pub(super) fn marker(self) -> Option<(u64, i128)> {
+        match self {
+            Self::Known(marker) => Some((marker.journal, marker.revision)),
+            _ => None,
+        }
+    }
+
     pub(super) fn enabled(self) -> bool {
         !matches!(self, Self::Off)
     }
@@ -238,7 +294,7 @@ impl Tracking {
         if let Self::Known(expected) = self {
             ensure!(
                 Marker::read(file) == Some(expected),
-                "Файл изменился после проверки"
+                crate::i18n::text("Файл изменился после проверки")
             );
         }
         Ok(())
@@ -251,7 +307,10 @@ impl Tracking {
             if let Some(current) = Marker::read(file)
                 && current.journal == expected.journal
             {
-                ensure!(current == expected, "Файл изменился после проверки");
+                ensure!(
+                    current == expected,
+                    crate::i18n::text("Файл изменился после проверки")
+                );
             } else {
                 *self = Self::Off;
             }
@@ -354,16 +413,72 @@ impl Slot {
 }
 
 impl Native {
+    /// Capture only the revisions already held at finalization. Do not
+    /// reopen files here or replace a missing marker with a newer one.
+    /// The upload worker still owns this storage.
+    pub(crate) fn seed_proof(&self) -> Option<FileProof> {
+        let guard = self.files.lock().ok()?;
+        let files = guard.as_ref()?;
+        let mut entries = Vec::with_capacity(files.slots.len());
+        for (&id, slot) in &files.slots {
+            if !matches!(slot.access, Access::Verified) {
+                return None;
+            }
+            let backing = match (&slot.expected, slot.tracking) {
+                (Some(stamp), Tracking::Known(marker)) => Some((stamp.clone(), marker)),
+                _ => None,
+            };
+            entries.push(Entry {
+                id,
+                path: slot.path.clone(),
+                selected: slot.selected,
+                size: slot.size,
+                backing,
+            });
+        }
+        let proof = FileProof {
+            hash: self.hash.clone(),
+            entries,
+        };
+        proof.reusable().then_some(proof)
+    }
+
     /// Terminal operation after all workers joined. Failure still releases
     /// all handles, but the next run must scan the selected pieces again.
+    #[cfg(test)]
     pub(crate) fn seal(&self) -> Option<FileProof> {
+        self.seal_available(false)
+    }
+
+    pub(crate) fn seal_available(&self, partial: bool) -> Option<FileProof> {
         let mut guard = self.files.lock().ok()?;
-        let files = guard.take()?;
+        let mut files = guard.take()?;
+        files.preserve_oversized();
         let entries = files
             .slots
             .into_iter()
-            .map(|(id, slot)| slot.seal(id))
-            .collect::<Option<_>>()?;
+            .map(|(id, slot)| {
+                let reason = if slot.tracking.enabled() {
+                    "unconfirmed"
+                } else {
+                    "journal_unavailable"
+                };
+                let expired = partial.then(|| Entry {
+                    id,
+                    path: slot.path.clone(),
+                    selected: slot.selected,
+                    size: slot.size,
+                    backing: None,
+                });
+                slot.seal(id).or_else(|| {
+                    crate::recheck::event(&self.hash, "checkpoint_file", reason, Some(id), 0, None);
+                    expired
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if entries.iter().all(|e| e.backing.is_none()) {
+            return None;
+        }
         Some(FileProof {
             hash: self.hash.clone(),
             entries,
@@ -372,11 +487,21 @@ impl Native {
 
     /// Validate under the same barrier as reads, writes and close. A failed
     /// restore leaves every slot untouched for the ordinary initial scan.
+    #[cfg(test)]
     pub(crate) fn restore(&self, proof: &FileProof) -> bool {
+        self.confirm(proof, false).is_ok()
+    }
+
+    pub(crate) fn confirm(
+        &self,
+        proof: &FileProof,
+        partial: bool,
+    ) -> Result<std::collections::BTreeSet<u32>> {
+        let mut confirmed = std::collections::BTreeSet::new();
         self.with_files(|files| {
             ensure!(
                 self.hash == proof.hash && files.slots.len() == proof.entries.len(),
-                "Изменился состав раздачи"
+                crate::i18n::text("Изменился состав раздачи")
             );
             let mut opened = Vec::with_capacity(files.slots.len());
             for ((&id, slot), entry) in files.slots.iter().zip(&proof.entries) {
@@ -387,26 +512,30 @@ impl Native {
                         && slot.size == entry.size
                         && slot.selected == entry.selected
                         && slot.path == entry.path,
-                    "Изменился состав раздачи"
+                    crate::i18n::text("Изменился состав раздачи")
                 );
-                let Some((stamp, marker)) = &entry.backing else {
-                    ensure!(
-                        !slot.selected
-                            && slot.expected.is_none()
-                            && inspect_file(&slot.path)?.is_none(),
-                        "Изменился служебный файл"
-                    );
-                    opened.push(None);
-                    continue;
-                };
-                let (reader, current) = open_released(&slot.path)?;
-                ensure!(
-                    slot.expected.as_ref() == Some(stamp)
-                        && current == *stamp
-                        && Marker::read(&reader) == Some(*marker),
-                    "Файл изменился во время остановки"
-                );
-                opened.push(Some((reader, *marker)));
+                match entry.confirm(slot) {
+                    Ok(Some(pair)) => {
+                        confirmed.insert(id);
+                        opened.push(Some(pair));
+                    }
+                    Ok(None) => opened.push(None),
+                    Err(reason) => {
+                        crate::recheck::event(
+                            &self.hash,
+                            "restore_file",
+                            reason,
+                            Some(id),
+                            0,
+                            None,
+                        );
+                        ensure!(
+                            partial,
+                            crate::i18n::text("Файл изменился во время остановки")
+                        );
+                        opened.push(None);
+                    }
+                }
             }
             for (slot, restored) in files.slots.values_mut().zip(opened) {
                 if let Some((reader, marker)) = restored {
@@ -415,7 +544,52 @@ impl Native {
                 }
             }
             Ok(())
+        })?;
+        Ok(confirmed)
+    }
+
+    /// Check the lengths already captured by the authorized plan. An old
+    /// seed must not trim surplus bytes as a freshly downloaded file would.
+    pub(crate) fn protect_seed(&self) -> Result<()> {
+        self.with_files(|files| {
+            for (&id, slot) in &files.slots {
+                if slot.selected && slot.expected.as_ref().is_some_and(|s| s.size > slot.size) {
+                    crate::recheck::event(&self.hash, "restore_file", "size", Some(id), 0, None);
+                    anyhow::bail!(crate::i18n::text(
+                        "Размер файла больше ожидаемого. Проверьте файлы"
+                    ));
+                }
+            }
+            Ok(())
         })
-        .is_ok()
+    }
+}
+
+impl Entry {
+    fn confirm(&self, slot: &Slot) -> std::result::Result<Option<(File, Marker)>, &'static str> {
+        let Some((stamp, marker)) = &self.backing else {
+            if !slot.selected
+                && slot.expected.is_none()
+                && inspect_file(&slot.path).map_err(|_| "access")?.is_none()
+            {
+                return Ok(None);
+            }
+            return Err("unconfirmed");
+        };
+        let (reader, current) = open_released(&slot.path).map_err(|_| "access")?;
+        if let Some(reason) = stamp.difference(&current) {
+            return Err(reason);
+        }
+        if slot.expected.as_ref() != Some(stamp) {
+            return Err("preflight_changed");
+        }
+        let actual = Marker::read(&reader).ok_or("journal_unavailable")?;
+        if marker.journal != actual.journal {
+            return Err("journal_changed");
+        }
+        if marker.revision != actual.revision {
+            return Err("usn");
+        }
+        Ok(Some((reader, actual)))
     }
 }

@@ -1,15 +1,18 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod creator;
+mod file_rows;
+mod importer;
 mod launch;
 mod locks;
 mod monitor;
+mod paste;
 mod selection;
 mod service;
 mod view;
 
 use anyhow::{Context, Result, ensure};
-use shardis::{metainfo::Source, update};
+use shardis::{i18n, metainfo::Source, tr_format, update};
 use slint::{
     ComponentHandle,
     winit_030::{
@@ -33,7 +36,6 @@ fn pasted_magnet(text: &str) -> Option<&str> {
 }
 
 fn inspect(app: &App, tx: &Sender, source: Source) {
-    app.invoke_clear_lookup();
     app.set_error_message("".into());
     app.set_lookup_status("".into());
     app.set_lookup_progress(0.);
@@ -45,14 +47,14 @@ fn inspect(app: &App, tx: &Sender, source: Source) {
 
 fn show_in_explorer(path: &str, select: bool) -> Result<()> {
     let path = std::path::Path::new(path);
-    ensure!(path.is_absolute(), "Папка не указана");
+    ensure!(path.is_absolute(), crate::i18n::text("Папка не указана"));
     ensure!(
         if select {
             path.is_file()
         } else {
             path.is_dir()
         },
-        "Файл или папка недоступны"
+        crate::i18n::text("Файл или папка недоступны")
     );
     let mut command = std::process::Command::new("explorer.exe");
     if select {
@@ -61,7 +63,7 @@ fn show_in_explorer(path: &str, select: bool) -> Result<()> {
     command
         .arg(path)
         .spawn()
-        .context("Не удалось открыть Проводник")?;
+        .context(crate::i18n::text("Не удалось открыть Проводник"))?;
     Ok(())
 }
 
@@ -91,13 +93,17 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
         }
         "folder" => return show_in_explorer(&row.path, false),
         "reveal" => return show_in_explorer(&file.path, true),
-        "magnet" | "file-path" | "file-name" => {
+        "magnet" | "file-path" | "file-name" | "copy-error" => {
             let value = match name {
                 "magnet" => row.magnet,
+                "copy-error" => row.note,
                 "file-path" => file.path,
                 _ => file.name.rsplit('/').next().unwrap_or_default().into(),
             };
-            ensure!(!value.is_empty(), "Нет данных для копирования");
+            ensure!(
+                !value.is_empty(),
+                crate::i18n::text("Нет данных для копирования")
+            );
             arboard::Clipboard::new()?.set_text(value.to_string())?;
             return Ok(());
         }
@@ -115,6 +121,10 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
 fn delete_shortcut(app: &App, modifiers: ModifiersState) -> bool {
     if app.get_modal() != 0
         || app.get_pending_action()
+        || (app.get_menu() == 0
+            && app.get_tab() == 1
+            && app.get_file_marks().cursor >= 0
+            && !app.get_file_marks().key.is_empty())
         || modifiers
             .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
     {
@@ -137,6 +147,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
     let key = app.get_current().key.to_string();
     let cmd = match name {
         "verify" => Command::Verify(key),
+        "suspect" if app.get_suspect_count() > 0 => Command::VerifySuspect,
         "resume" => Command::Queue(Input::Resume(key)),
         "stop" => Command::Queue(Input::Stop(key)),
         "up" => Command::Queue(Input::Move(key, Direction::Up)),
@@ -166,7 +177,11 @@ fn action(app: &App, tx: &Sender, name: &str) {
         "card" => Command::Card,
         "monitor" if app.get_modal() == 11 && !app.get_monitor_busy() => {
             app.set_monitor_busy(true);
-            Command::Monitor(!app.get_recording())
+            if app.get_monitor_restart() && !app.get_recording() {
+                Command::MonitorRestart
+            } else {
+                Command::Monitor(!app.get_recording())
+            }
         }
         "show-log" if app.get_modal() == 11 => Command::ShowLog,
         "file" => {
@@ -183,17 +198,10 @@ fn action(app: &App, tx: &Sender, name: &str) {
             app.set_magnet(uri.as_str().into());
             return inspect(app, tx, Source::Magnet(uri));
         }
-        "allow-lookup" if app.get_modal() == 12 => {
-            let request = app.get_lookup_request();
-            if app.get_preview_request() != request || app.get_lookup_hash().is_empty() {
-                return;
-            }
-            // Leave the confirmation dialog before another click can fire.
-            app.set_lookup_status("Публичный поиск в DHT…".into());
+        "continue-lookup" if app.get_modal() == 2 => {
+            app.set_lookup_status(crate::i18n::text("Публичный поиск в DHT…").into());
             app.set_lookup_progress(0.);
-            app.set_modal(2);
-            app.invoke_clear_lookup();
-            Command::AllowLookup(request, app.get_magnet().to_string())
+            Command::ContinueLookup(app.get_preview_request(), app.get_magnet().to_string())
         }
         "folder" => {
             let initial = if app.get_modal() == 4 {
@@ -222,12 +230,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
             }
             app.set_pending_action(true);
             let ids = selection::ids(app);
-            let key = app.get_edit_key();
-            if key.is_empty() {
-                Command::Confirm(app.get_folder().as_str().into(), ids, app.get_subfolder())
-            } else {
-                Command::ChangeFiles(key.to_string(), ids)
-            }
+            Command::Confirm(app.get_folder().as_str().into(), ids, app.get_subfolder())
         }
         "save-rules" if app.get_modal() == 15 && !app.get_pending_action() => {
             use slint::Model;
@@ -257,15 +260,21 @@ fn action(app: &App, tx: &Sender, name: &str) {
         "stable" => Command::Channel(UpdateChannel::Stable),
         "preview" => Command::Channel(UpdateChannel::PreRelease),
         "check" => Command::Check,
-        "install" if app.get_update_ready() && !app.get_updating() && !app.get_checking() => {
+        "install"
+            if app.get_modal() == 5
+                && app.get_update_ready()
+                && !app.get_updating()
+                && !app.get_checking() =>
+        {
             if app.get_waiting_documents() {
-                app.set_error_message("Сначала просмотрите торренты из Проводника.".into());
+                app.set_error_message(
+                    crate::i18n::text("Сначала просмотрите торренты из Проводника.").into(),
+                );
                 return;
             }
             // Lock the button synchronously, including a possible second click.
             app.set_updating(true);
             app.set_update_progress(0.);
-            app.set_modal(5);
             Command::Install(app.get_available_version().to_string())
         }
         _ => return,
@@ -281,7 +290,7 @@ fn bind(app: &App, tx: Sender) {
     app.set_installed_engines(update::installed_engines().into());
     app.set_licenses(include_str!("../../../THIRD_PARTY.txt").into());
     app.set_max_upload_mbps(stratum_core::UploadLimit::MAX_MBPS as i32);
-    app.set_update_text("Нажмите «Проверить», чтобы найти новую версию.".into());
+    app.set_update_text(crate::i18n::text("Нажмите «Проверить», чтобы найти новую версию.").into());
     app.set_counts(view::model(vec![0; 6]));
     app.set_columns(view::model(stratum_core::DEFAULT_COLUMNS.to_vec()));
     let send = tx.clone();
@@ -304,17 +313,18 @@ fn bind(app: &App, tx: Sender) {
     app.on_row_action(move |name, row, file| {
         if let Some(app) = weak.upgrade() {
             app.set_error_message("".into());
+            let key = row.key.clone();
             if let Err(e) = menu_action(&send, &name, row, file) {
                 app.set_error_message(format!("{e:#}").into());
+            } else if name == "copy-error" {
+                app.set_copied_error(key);
             }
         }
     });
     selection::bind(app);
     creator::bind(app, tx.clone());
-    let send = tx.clone();
-    app.on_edit_files(move |key| {
-        let _ = send.send(Command::EditFiles(key.to_string()));
-    });
+    importer::bind(app, tx.clone());
+    file_rows::bind(app, tx.clone());
     let send = tx.clone();
     app.on_set_limit(move |n| {
         let _ = send.send(Command::Limit(n));
@@ -334,9 +344,14 @@ fn bind(app: &App, tx: Sender) {
         if app.get_modal() != 4 || app.get_pending_action() || app.get_updating() {
             return;
         }
-        if p.engine != app.get_running_engine() && app.get_waiting_documents() {
+        if (p.engine != app.get_running_engine() || p.language != app.get_prefs().language)
+            && app.get_waiting_documents()
+        {
             app.set_error_message(
-                "Сначала закройте настройки и просмотрите торренты из Проводника.".into(),
+                crate::i18n::text(
+                    "Сначала закройте настройки и просмотрите торренты из Проводника.",
+                )
+                .into(),
             );
             return;
         }
@@ -371,7 +386,7 @@ fn bind(app: &App, tx: Sender) {
                 {
                     inspect(&app, &tx, Source::File(path.clone()));
                 } else {
-                    app.set_error_message("Перетащите файл .torrent".into());
+                    app.set_error_message(crate::i18n::text("Перетащите файл .torrent").into());
                 }
             }
             WindowEvent::ModifiersChanged(m) => modifiers = m.state(),
@@ -379,9 +394,11 @@ fn bind(app: &App, tx: Sender) {
                 modifiers = ModifiersState::empty();
                 app.set_menu(0);
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } if event.state == ElementState::Pressed && !event.repeat => {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) if app.get_menu() != 0 => app.set_menu(0),
                     Key::Named(NamedKey::Escape) if app.get_modal() != 0 => app.invoke_cancel(),
@@ -392,18 +409,11 @@ fn bind(app: &App, tx: Sender) {
                     {
                         app.invoke_creator("open".into());
                     }
-                    Key::Character(c)
-                        if modifiers.control_key()
-                            && app.get_modal() == 0
-                            && app.get_menu() == 0
-                            && c.eq_ignore_ascii_case("v") =>
+                    key if !*is_synthetic
+                        && paste::shortcut(&app, key, event.physical_key, modifiers) =>
                     {
-                        if let Ok(url) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
-                            && let Some(uri) = pasted_magnet(&url)
-                        {
-                            app.set_magnet(uri.into());
-                            app.set_modal(1);
-                        }
+                        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text());
+                        paste::open(&app, text);
                     }
                     Key::Character(c)
                         if modifiers.control_key()
@@ -486,17 +496,19 @@ mod tray {
         export component Tray inherits SystemTrayIcon {
             icon: @image-url("../ui/icons/shardis.svg");
             tooltip: "Shardis";
+            in property <bool> english;
             callback restore();
             callback quit();
             clicked => { root.restore(); }
             Menu {
-                MenuItem { title: "Открыть Shardis"; activated => { root.restore(); } }
-                MenuItem { title: "Выход"; activated => { root.quit(); } }
+                MenuItem { title: root.english ? "Open Shardis" : "Открыть Shardis"; activated => { root.restore(); } }
+                MenuItem { title: root.english ? "Exit" : "Выход"; activated => { root.quit(); } }
             }
         }
     }
     pub fn setup(app: &App) -> Result<Tray> {
         let tray = Tray::new()?;
+        tray.set_english(shardis::i18n::english());
         let weak = app.as_weak();
         tray.on_restore(move || {
             if let Some(app) = weak.upgrade() {
@@ -539,16 +551,19 @@ fn restart(
     mut command: std::process::Command,
 ) -> Result<std::process::Child> {
     // On Windows a lock released implicitly by closing a handle can linger.
-    fs2::FileExt::unlock(&guard).context("Не удалось освободить профиль для перезапуска")?;
+    fs2::FileExt::unlock(&guard).context(crate::i18n::text(
+        "Не удалось освободить профиль для перезапуска",
+    ))?;
     drop(guard);
-    command
-        .spawn()
-        .context("Настройки сохранены. Не удалось перезапустить Shardis. Запустите клиент вручную")
+    command.spawn().context(crate::i18n::text(
+        "Настройки сохранены. Не удалось перезапустить Shardis. Запустите клиент вручную",
+    ))
 }
 
 fn run() -> Result<()> {
     let document = launch::argument(std::env::args_os().skip(1))?;
-    let profile = profile_dir(&dirs::data_local_dir().context("Нет папки профиля")?);
+    let profile =
+        profile_dir(&dirs::data_local_dir().context(crate::i18n::text("Нет папки профиля"))?);
     std::fs::create_dir_all(&profile)?;
     let guard = std::fs::File::options()
         .read(true)
@@ -561,12 +576,20 @@ fn run() -> Result<()> {
         if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             return launch::pipe::forward(&profile, document.as_deref());
         }
-        return Err(e).context("Не удалось заблокировать профиль. Проверьте значок Shardis в трее");
+        return Err(e).context(crate::i18n::text(
+            "Не удалось заблокировать профиль. Проверьте значок Shardis в трее",
+        ));
     }
+    let queue = stratum_core::Queue::open(profile.join("queue.sqlite"))?;
+    i18n::init(queue.settings().language);
     let app = App::new()?;
+    slint::select_bundled_translation(if i18n::english() { "en" } else { "ru" })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx.clone());
     bind_documents(&app, tx.clone());
+    app.set_prefs(view::prefs(queue.settings()));
+    app.set_running_engine(queue.settings().engine.into());
     #[cfg(windows)]
     let _tray = tray::setup(&app)?;
     app.show()?;
@@ -577,7 +600,7 @@ fn run() -> Result<()> {
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Runtime::new()
             .map_err(anyhow::Error::from)
-            .and_then(|rt| rt.block_on(service::start(profile, ui.clone(), rx)));
+            .and_then(|rt| rt.block_on(service::start(profile, ui.clone(), rx, queue)));
         if !matches!(result, Ok(service::Exit::Quit)) {
             let _ = ui.upgrade_in_event_loop(|_| {
                 let _ = slint::quit_event_loop();
@@ -587,16 +610,18 @@ fn run() -> Result<()> {
     });
     let event_loop = slint::run_event_loop();
     let _ = tx.send(Command::Quit);
+    app.invoke_import_command("shutdown".into(), 0);
     app.invoke_creator("shutdown".into());
     let exit = worker
         .join()
-        .map_err(|_| anyhow::anyhow!("Поток загрузок завершился с ошибкой"))??;
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("Поток загрузок завершился с ошибкой")))??;
     event_loop?;
     match exit {
         service::Exit::Quit => (),
         service::Exit::Restart => {
             // The engine, SQLite session and pipe are gone. Never replay a .torrent argument.
-            let exe = std::env::current_exe().context("Не найден путь к Shardis")?;
+            let exe =
+                std::env::current_exe().context(crate::i18n::text("Не найден путь к Shardis"))?;
             restart(guard, std::process::Command::new(exe))?;
         }
         service::Exit::Install(package) => {
@@ -607,6 +632,7 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    i18n::init(stratum_core::Language::System);
     if let Err(e) = run() {
         let _ = rfd::MessageDialog::new()
             .set_title("Shardis")

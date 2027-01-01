@@ -1,6 +1,9 @@
-//! Opt-in recordings for a single process lifetime. Build a whitelist of
+//! Opt-in recordings for one session or a linked restart. Build a whitelist of
 //! metrics on the queue worker. Only those values cross to the file writer.
 mod process;
+mod restart;
+
+use shardis::recheck::{self, Capture, Decision};
 
 use std::{
     collections::HashMap,
@@ -42,6 +45,8 @@ struct Counts {
 
 #[derive(Serialize)]
 struct Sample {
+    #[serde(skip)]
+    decisions: Vec<Decision>,
     event: &'static str,
     elapsed_ms: u128,
     operation_ms: u128,
@@ -52,6 +57,7 @@ struct Sample {
     invalidated_sources: u32,
     error: bool,
     missed: u64,
+    missed_rechecks: u64,
     process: process::Process,
     download_limit_kib_s: Option<u32>,
     upload_limit_bytes_per_s: Option<u32>,
@@ -71,8 +77,12 @@ struct Sample {
 
 #[derive(Serialize)]
 struct Transfer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recheck_task: Option<u64>,
     id: u64,
     state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_state: Option<&'static str>,
     state_ms: u128,
@@ -303,6 +313,7 @@ struct Previous {
 // or omitted entries do not grow the map, and IDs are local to one recording.
 #[derive(Default)]
 struct Ids {
+    capture: Option<Capture>,
     last: u64,
     active: HashMap<String, Previous>,
 }
@@ -365,8 +376,14 @@ impl Ids {
                 last.progress = progress;
                 last.traffic = traffic;
                 rows.push(Transfer {
+                    recheck_task: self.capture.as_ref().map(|c| c.task(&key)),
                     id: last.id,
                     state,
+                    failure_reason: if state == "failed" {
+                        recheck::failure::reason(e)
+                    } else {
+                        None
+                    },
                     previous_state: change,
                     state_ms: now.duration_since(last.since).as_millis(),
                     inactive_ms: matches!(state, "downloading" | "seeding")
@@ -546,7 +563,9 @@ fn create_log(folder: &Path) -> io::Result<(File, PathBuf)> {
         return Err(e);
     }
     if !ordinary_path(folder, true) {
-        return Err(io::Error::other("Недопустимая папка журнала"));
+        return Err(io::Error::other(crate::i18n::text(
+            "Недопустимая папка журнала",
+        )));
     }
     tempfile::Builder::new()
         .prefix("Shardis-")
@@ -557,6 +576,42 @@ fn create_log(folder: &Path) -> io::Result<(File, PathBuf)> {
 }
 
 impl Recorder {
+    pub fn enable_checks(&mut self, folder: &Path, across: bool) -> io::Result<()> {
+        let salt = if across {
+            restart::arm(folder)?
+        } else {
+            restart::random()?
+        };
+        self.ids.capture = Some(Capture::begin(salt, self.started));
+        recheck::event(
+            "",
+            "capture",
+            if across { "before_restart" } else { "current" },
+            None,
+            0,
+            None,
+        );
+        Ok(())
+    }
+
+    pub fn disarm(folder: &Path) -> io::Result<()> {
+        restart::disarm(folder)
+    }
+
+    pub async fn resume(folder: &Path, engine: EngineKind) -> Result<Option<(Self, PathBuf)>> {
+        let Some(salt) = restart::consume(folder)? else {
+            return Ok(None);
+        };
+        let (mut recorder, path) = Self::start(folder.to_owned(), engine).await?;
+        recorder.ids.capture = Some(Capture::begin(salt, recorder.started));
+        recheck::event("", "capture", "after_restart", None, 0, None);
+        Ok(Some((recorder, path)))
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
     pub async fn start(folder: PathBuf, engine: EngineKind) -> Result<(Self, PathBuf)> {
         let (file, path) = task::spawn_blocking(move || create_log(&folder)).await??;
         let (tx, rx) = mpsc::channel(5);
@@ -614,6 +669,7 @@ impl Recorder {
             .map_or((0, 0), |t| (t.final_passes, t.finish_failures));
         let invalidated_sources = tick_us.as_ref().map_or(0, |t| t.invalidated_sources);
         let periodic = event == "tick"
+            && !self.ids.capture.as_ref().is_some_and(Capture::pending)
             && invalidated_sources == 0
             && final_passes == 0
             && finish_failures == 0
@@ -656,7 +712,15 @@ impl Recorder {
             return;
         }
         self.last = Some((Instant::now(), idle));
+        let (decisions, lost) = self
+            .ids
+            .capture
+            .as_ref()
+            .map(Capture::take)
+            .unwrap_or_default();
         slot.send(Sample {
+            missed_rechecks: lost,
+            decisions,
             event,
             elapsed_ms: self.started.elapsed().as_millis(),
             operation_ms: duration.as_millis(),
@@ -688,8 +752,11 @@ impl Recorder {
     }
 
     pub async fn finish(self) -> Result<End> {
+        drop(self.ids);
         drop(self.tx);
-        self.writer.await?.context("Ошибка записи журнала")
+        self.writer
+            .await?
+            .context(crate::i18n::text("Ошибка записи журнала"))
     }
 }
 
@@ -716,7 +783,18 @@ fn write_log(
     file.write_all(&line)?;
     let mut size = line.len();
     let mut end = End::Saved;
-    while let Some(sample) = rx.blocking_recv() {
+    'records: while let Some(sample) = rx.blocking_recv() {
+        for decision in &sample.decisions {
+            line.clear();
+            serde_json::to_writer(&mut line, decision)?;
+            line.push(b'\n');
+            if size + line.len() + 32 > limit {
+                end = End::Limit;
+                break 'records;
+            }
+            file.write_all(&line)?;
+            size += line.len();
+        }
         line.clear();
         serde_json::to_writer(&mut line, &sample)?;
         line.push(b'\n');

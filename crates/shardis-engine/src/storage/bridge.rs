@@ -7,7 +7,7 @@ use crate::metainfo::Info;
 
 use super::invalid;
 
-/// File ids are original, zero-based v1 indices, including gaps for padding.
+/// File ids are original, zero-based indices, including gaps for padding.
 /// The host must route unselected ids to private scratch space and serialize
 /// operations with finalization and close. A read fills the complete buffer
 /// or returns an error. Only UnexpectedEof means absent data during resume.
@@ -47,6 +47,9 @@ pub trait FileIo {
     fn resume_map(&self) -> Option<&ResumeMap> {
         None
     }
+
+    /// Called only when an initial read succeeded but the piece hash failed.
+    fn scan_mismatch(&self, _file: Option<u32>) {}
 
     /// Allow one write to cover adjacent queued blocks in the same piece.
     /// The host must support writes of up to 256 KiB. File boundaries,
@@ -90,13 +93,15 @@ struct Span {
 /// Previously verified parts of a specific layout, including scratch ranges.
 /// Only the host that established file continuity may supply this map.
 pub struct ResumeMap {
+    verified_import: bool,
     layout: Layout,
     have: Vec<bool>,
 }
 
 impl ResumeMap {
     pub(crate) fn for_layout(&self, layout: &Layout, meta: crate::wire::V1<'_>) -> Option<&[bool]> {
-        (&self.layout == layout
+        ((!layout.original || self.verified_import)
+            && &self.layout == layout
             && layout.piece_size == meta.piece_size
             && layout.piece_fingerprint == meta.piece_fingerprint())
         .then_some(&self.have)
@@ -164,11 +169,11 @@ impl Layout {
         })
     }
 
-    /// Require an entire v1 seed, including padding-only pieces. There is
-    /// no selectable subset, checkpoint restore or writable fallback.
+    /// Require an entire seed, including any v1 padding-only pieces. There is
+    /// no selectable subset, ordinary checkpoint or writable fallback.
     pub fn original(info: &Info, files: &[(u32, u64)]) -> io::Result<Self> {
-        if info.is_v2() {
-            return Err(invalid("original sources require v1"));
+        if info.is_hybrid() || (info.is_v2() && info.is_private()) {
+            return Err(invalid("original sources require v1 or public v2"));
         }
         let mut layout = Self::new(info, files, &[])?;
         layout.original = true;
@@ -182,14 +187,46 @@ impl Layout {
     pub fn resume_map(
         &self,
         have: Vec<bool>,
-        mut covered: impl FnMut(u32, u64) -> bool,
+        covered: impl FnMut(u32, u64) -> bool,
     ) -> Option<ResumeMap> {
-        let size = u64::from(self.piece_size);
-        if have.len() as u64 != self.length.div_ceil(size) || !have.contains(&true) {
+        self.filter_resume(have, covered, false)
+    }
+
+    /// Drop every piece crossing an expired file proof, including private
+    /// scratch spans. Structural errors still invalidate the whole map.
+    pub fn resume_subset(
+        &self,
+        have: Vec<bool>,
+        covered: impl FnMut(u32, u64) -> bool,
+    ) -> Option<ResumeMap> {
+        self.filter_resume(have, covered, true)
+    }
+
+    /// Only for a locally hashed import with its own immutable manifest.
+    /// The caller holds read handles and verifies the identity and journal
+    /// generation of every covered file. An ordinary resume map is rejected.
+    pub fn verified_import(&self, covered: impl FnMut(u32, u64) -> bool) -> Option<ResumeMap> {
+        if !self.original {
             return None;
         }
-        for (i, &present) in have.iter().enumerate() {
-            if !present {
+        let count = self.length.div_ceil(u64::from(self.piece_size)) as usize;
+        let mut map = self.resume_subset(vec![true; count], covered)?;
+        map.verified_import = true;
+        Some(map)
+    }
+
+    fn filter_resume(
+        &self,
+        mut have: Vec<bool>,
+        mut covered: impl FnMut(u32, u64) -> bool,
+        partial: bool,
+    ) -> Option<ResumeMap> {
+        let size = u64::from(self.piece_size);
+        if have.len() as u64 != self.length.div_ceil(size) {
+            return None;
+        }
+        for (i, present) in have.iter_mut().enumerate() {
+            if !*present {
                 continue;
             }
             let start = i as u64 * size;
@@ -198,14 +235,22 @@ impl Layout {
             for span in self.spans(start, len as usize).ok()? {
                 selected |= span.selected;
                 if !span.padding && !covered(span.id, span.offset + span.bytes.len() as u64) {
-                    return None;
+                    if !partial {
+                        return None;
+                    }
+                    *present = false;
                 }
             }
             if !selected {
-                return None;
+                if partial && self.original {
+                    *present = false;
+                } else {
+                    return None;
+                }
             }
         }
-        Some(ResumeMap {
+        have.contains(&true).then(|| ResumeMap {
+            verified_import: false,
             layout: self.clone(),
             have,
         })

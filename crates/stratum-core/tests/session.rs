@@ -639,6 +639,7 @@ fn replacing_files_releases_only_the_expected_run_and_preserves_intent() {
         key: "first".into(),
         files: vec![5, 1, 5],
         released,
+        resume: false,
     };
     q.apply(2, Report(old, Progress { downloaded: 200 }))
         .unwrap();
@@ -672,6 +673,7 @@ fn replacing_files_releases_only_the_expected_run_and_preserves_intent() {
             key: "first".into(),
             files: vec![],
             released: None,
+            resume: false,
         },
     )
     .unwrap();

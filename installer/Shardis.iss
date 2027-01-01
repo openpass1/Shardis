@@ -20,6 +20,10 @@ ChangesAssociations=yes
 CloseApplications=no
 RestartApplications=no
 WizardStyle=modern
+; Follow the Windows display language on each run unless the user overrides it.
+LanguageDetectionMethod=uilanguage
+UsePreviousLanguage=no
+ShowLanguageDialog=yes
 SetupIconFile={#ShardisIcon}
 OutputDir=..\target\installer
 OutputBaseFilename=Shardis-{#ShardisVersion}-Setup-x64
@@ -27,15 +31,43 @@ Compression=lzma2
 SolidCompression=yes
 
 [Languages]
+; The first language is the fallback for other Windows display languages.
+Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
-WizardInfoBefore=Лицензия Shardis
-InfoBeforeLabel=GNU General Public License, только версия 3 (GPL-3.0-only).
+english.WizardInfoBefore=Shardis license
+english.InfoBeforeLabel=GNU General Public License, version 3 only (GPL-3.0-only).
+russian.WizardInfoBefore=Лицензия Shardis
+russian.InfoBeforeLabel=GNU General Public License, только версия 3 (GPL-3.0-only).
+
+[CustomMessages]
+english.RegisterTorrents=Add Shardis to the list of apps for opening .torrent files and magnet links
+russian.RegisterTorrents=Добавить Shardis в список программ для открытия .torrent и magnet-ссылок
+english.DesktopShortcut=Create a desktop shortcut
+russian.DesktopShortcut=Создать ярлык на рабочем столе
+english.TorrentFile=BitTorrent file
+russian.TorrentFile=Файл BitTorrent
+english.AppDescription=BitTorrent client for downloading and seeding files
+russian.AppDescription=Торрент-клиент для загрузки и раздачи файлов
+english.LaunchShardis=Launch Shardis
+russian.LaunchShardis=Запустить Shardis
+english.ChooseDefaults=Open Windows Settings to select Shardis separately for .torrent and MAGNET
+russian.ChooseDefaults=Открыть параметры Windows для выбора Shardis отдельно для .torrent и MAGNET
+english.ChooseDefaultsHelp=Windows will open Default apps. Select Shardis separately for the .torrent file type and the MAGNET protocol.
+russian.ChooseDefaultsHelp=Откроется раздел «Приложения по умолчанию». Для типа файла .torrent и протокола MAGNET выберите Shardis по отдельности.
+english.CloseForUpdate=Close Shardis to update it? Shardis will stop transfers and save the queue.
+russian.CloseForUpdate=Закрыть Shardis для обновления? Клиент остановит передачи и сохранит очередь.
+english.UpdateCancelled=Setup was canceled. Shardis is still running.
+russian.UpdateCancelled=Установка отменена. Shardis продолжает работать.
+english.CannotReplace=The Shardis executable is in use or write-protected. Right-click the Shardis icon in the system tray and select Exit. Closing the window may just hide Shardis.
+russian.CannotReplace=Файл Shardis занят или недоступен для записи. Щёлкните правой кнопкой мыши по значку Shardis в трее и выберите «Выход». Крестик окна может только скрыть программу.
+english.RetryAfterExit=After Shardis exits, click Retry.
+russian.RetryAfterExit=После выхода нажмите «Повторить».
 
 [Tasks]
-Name: "torrent"; Description: "Добавить Shardis в список программ для открытия .torrent и magnet-ссылок"
-Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: unchecked
+Name: "torrent"; Description: "{cm:RegisterTorrents}"
+Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\shardis.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -55,12 +87,12 @@ Root: HKCU; Subkey: "Software\Classes\Shardis.Magnet.1\shell\open\command"; Valu
 Root: HKCU; Subkey: "Software\Shardis\Capabilities\URLAssociations"; ValueType: string; ValueName: "magnet"; ValueData: "Shardis.Magnet.1"; Tasks: torrent
 Root: HKCU; Subkey: "Software\Classes\Shardis.Magnet.1"; Flags: deletekey dontcreatekey; Tasks: not torrent
 ; Register a candidate for Default Apps without overriding another client or Windows UserChoice.
-Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1"; ValueType: string; ValueData: "Файл BitTorrent"; Flags: uninsdeletekey; Tasks: torrent
+Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1"; ValueType: string; ValueData: "{cm:TorrentFile}"; Flags: uninsdeletekey; Tasks: torrent
 Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1\DefaultIcon"; ValueType: string; ValueData: """{app}\shardis.exe"",0"; Tasks: torrent
 Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1\shell\open\command"; ValueType: string; ValueData: """{app}\shardis.exe"" ""%1"""; Tasks: torrent
 Root: HKCU; Subkey: "Software\Classes\.torrent\OpenWithProgids"; ValueType: string; ValueName: "Shardis.Torrent.1"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: torrent
 Root: HKCU; Subkey: "Software\Shardis\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Shardis"; Flags: uninsdeletekey; Tasks: torrent
-Root: HKCU; Subkey: "Software\Shardis\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Торрент-клиент для загрузки и раздачи файлов"; Tasks: torrent
+Root: HKCU; Subkey: "Software\Shardis\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "{cm:AppDescription}"; Tasks: torrent
 Root: HKCU; Subkey: "Software\Shardis\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\shardis.exe"",0"; Tasks: torrent
 Root: HKCU; Subkey: "Software\Shardis\Capabilities\FileAssociations"; ValueType: string; ValueName: ".torrent"; ValueData: "Shardis.Torrent.1"; Tasks: torrent
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Shardis"; ValueData: "Software\Shardis\Capabilities"; Flags: uninsdeletevalue; Tasks: torrent
@@ -72,8 +104,8 @@ Root: HKCU; Subkey: "Software\Shardis\Capabilities"; Flags: deletekey dontcreate
 Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1"; Flags: deletekey dontcreatekey; Tasks: not torrent
 
 [Run]
-Filename: "{app}\shardis.exe"; Description: "Запустить Shardis"; Flags: nowait postinstall skipifsilent
-Filename: "ms-settings:defaultapps"; Description: "Открыть параметры Windows, чтобы выбрать Shardis для .torrent и magnet"; Flags: shellexec nowait postinstall skipifsilent; Tasks: torrent
+Filename: "{app}\shardis.exe"; Description: "{cm:LaunchShardis}"; Flags: nowait postinstall skipifsilent
+Filename: "ms-settings:defaultapps"; Description: "{cm:ChooseDefaults}"; Flags: shellexec nowait postinstall skipifsilent unchecked; Tasks: torrent
 
 [Code]
 function OpenEvent(Access: Cardinal; Inherit: BOOL; Name: String): THandle;
@@ -82,6 +114,46 @@ function SetEvent(Event: THandle): BOOL;
   external 'SetEvent@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+
+function SupportsAppSettings: Boolean;
+var
+  Version: TWindowsVersion;
+  Revision: Cardinal;
+begin
+  { Windows 11 21H2 and 22H2 require the April 2023 cumulative update.
+    Later client releases support the per-user link out of the box. }
+  GetWindowsVersionEx(Version);
+  Result := False;
+  if Version.ProductType <> 1 then Exit;
+  Result := Version.Build >= 22631;
+  if Result then Exit;
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'UBR', Revision) then
+    Result := ((Version.Build = 22000) and (Revision >= 1817)) or
+              ((Version.Build = 22621) and (Revision >= 1555));
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  I, ErrorCode: Integer;
+begin
+  Result := True;
+  if (CurPageID <> wpFinished) or WizardSilent or not WizardIsTaskSelected('torrent') then Exit;
+  for I := 0 to WizardForm.RunList.Items.Count - 1 do begin
+    if WizardForm.RunList.Checked[I] and
+       (WizardForm.RunList.ItemCaption[I] = CustomMessage('ChooseDefaults')) then begin
+      { Keep the normal [Run] entry as the fallback. Only suppress it if
+        Windows accepted the direct link for our HKCU registration. }
+      if SupportsAppSettings then
+        if ShellExec('open', 'ms-settings:defaultapps?registeredAppUser=Shardis',
+                     '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then begin
+          WizardForm.RunList.Checked[I] := False;
+          Exit;
+        end;
+      MsgBox(CustomMessage('ChooseDefaultsHelp'), mbInformation, MB_OK);
+      Exit;
+    end;
+  end;
+end;
 
 function CanReplace(const Exe: String): Boolean;
 var
@@ -145,9 +217,8 @@ begin
   if Event <> 0 then begin
     try
       if not WizardSilent then
-        if MsgBox('Закрыть Shardis для обновления? Клиент остановит передачи и сохранит очередь.',
-                  mbConfirmation, MB_OKCANCEL) <> IDOK then begin
-          Result := 'Установка отменена. Shardis продолжает работать.';
+        if MsgBox(CustomMessage('CloseForUpdate'), mbConfirmation, MB_OKCANCEL) <> IDOK then begin
+          Result := CustomMessage('UpdateCancelled');
           Exit;
         end;
       if SetEvent(Event) then begin
@@ -165,11 +236,9 @@ begin
   { Older releases have no exit command. Keep the existing installation
     intact and let the user close the client before retrying. }
   while not CanReplace(Exe) do begin
-    Result := 'Файл Shardis занят или недоступен для записи. ' +
-      'Щёлкните правой кнопкой мыши по значку Shardis в трее и выберите «Выход». ' +
-      'Крестик окна может только скрыть программу.';
+    Result := CustomMessage('CannotReplace');
     if WizardSilent then Exit;
-    if MsgBox(Result + #13#10#13#10 + 'После выхода нажмите «Повторить».',
+    if MsgBox(Result + #13#10#13#10 + CustomMessage('RetryAfterExit'),
         mbInformation, MB_RETRYCANCEL) <> IDRETRY then Exit;
   end;
   Result := '';

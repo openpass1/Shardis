@@ -69,7 +69,9 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     assert_eq!(lines[1]["counts"]["downloading"], 1);
     assert_eq!(lines[1]["tasks"][0]["forced"], true);
     assert_eq!(lines[1]["tasks"][0]["progress_bytes"], 1024);
+    assert!(lines[1]["tasks"][0].get("failure_reason").is_none());
     assert_eq!(lines[2]["tasks"][0]["state"], "failed");
+    assert_eq!(lines[2]["tasks"][0]["failure_reason"], "unknown");
     assert_eq!(lines[2]["tasks"][0]["previous_state"], "downloading");
     assert!(lines[2]["tasks"][0].get("inactive_ms").is_none());
     assert!(lines[3]["tasks"][0].get("previous_state").is_none());
@@ -260,6 +262,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         totals: Default::default(),
     };
     let sample = Sample {
+        decisions: vec![],
         event: "tick",
         elapsed_ms: 5000,
         operation_ms: 50,
@@ -269,6 +272,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         invalidated_sources: 0,
         error: false,
         missed: 1,
+        missed_rechecks: 0,
         process: process::read(),
         download_limit_kib_s: None,
         upload_limit_bytes_per_s: Some(125000),
@@ -287,7 +291,9 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         omitted: 0,
         tasks: vec![Transfer {
             id: 1,
+            recheck_task: None,
             state: "seeding",
+            failure_reason: None,
             previous_state: None,
             state_ms: 5000,
             inactive_ms: Some(0),
@@ -422,7 +428,9 @@ fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
     };
     let mut jobs = [Transfer {
         id: 1,
+        recheck_task: None,
         state: "seeding",
+        failure_reason: None,
         previous_state: None,
         state_ms: 0,
         inactive_ms: Some(0),
@@ -497,5 +505,48 @@ async fn fast_file_results_survive_both_sampling_intervals() -> Result<()> {
     assert!(rows[2]["tick_us"].get("final_passes").is_none());
     assert_eq!(rows[3]["finish_failures"], 1);
     assert_eq!(rows[4]["invalidated_sources"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_links_decisions_once_without_exporting_identifiers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let folder = tmp.path().join("diagnostics");
+    let queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    let mut engine = Engine::open(queue, tmp.path()).await?;
+    let kind = engine.running_engine();
+    let key = "SECRET-test-queue-key";
+    engine
+        .queue
+        .apply(0, Input::Add(Torrent::new(key, "SECRET-site")))?;
+    assert!(Recorder::resume(&folder, kind).await?.is_none());
+    let (mut before, first) = Recorder::start(folder.clone(), kind).await?;
+    before.enable_checks(&folder, true)?;
+    before.record(&engine, "initial", Duration::ZERO, false, None);
+    recheck::event(key, "release", "test_stamp", Some(4), 0, None);
+    before.record(&engine, "final", Duration::ZERO, false, None);
+    before.finish().await?;
+    let a = read(&first);
+    let stamp = a.iter().find(|row| row["reason"] == "test_stamp").unwrap();
+    let snapshot = a.iter().find(|row| row["event"] == "initial").unwrap();
+    assert_eq!(snapshot["tasks"][0]["recheck_task"], stamp["task"]);
+    assert!(stamp["mismatched_pieces"].is_null());
+    let (mut after, second) = Recorder::resume(&folder, kind).await?.unwrap();
+    assert_ne!(first, second);
+    recheck::event(key, "verify", "test_result", Some(4), 123, Some(0));
+    after.record(&engine, "initial", Duration::ZERO, false, None);
+    after.finish().await?;
+    let b = read(&second);
+    let ok = b.iter().find(|row| row["reason"] == "test_result").unwrap();
+    assert_eq!(ok["bytes_read"], 123);
+    assert_eq!(ok["mismatched_pieces"], 0);
+    assert_eq!(stamp["session"], ok["session"]);
+    assert_eq!(stamp["task"], ok["task"]);
+    assert!(ok["task"].is_u64());
+    assert!(Recorder::resume(&folder, kind).await?.is_none());
+    restart::arm(&folder)?;
+    Recorder::disarm(&folder)?;
+    Recorder::disarm(&folder)?;
+    assert!(Recorder::resume(&folder, kind).await?.is_none());
     Ok(())
 }

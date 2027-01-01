@@ -44,13 +44,18 @@ pub enum Command {
     Inspect(Source, i32),
     OriginalContext(std::sync::mpsc::Sender<Result<OriginalContext>>),
     SeedOriginal(Box<CheckedOriginal>, std::sync::mpsc::Sender<Result<()>>),
-    AllowLookup(i32, String),
+    ImportOriginal(
+        Box<CheckedOriginal>,
+        bool,
+        bool,
+        std::sync::mpsc::Sender<Result<()>>,
+    ),
+    ContinueLookup(i32, String),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
-    EditFiles(String),
     Rules(String),
     SaveRules(String, shardis::engine::Rules),
-    ChangeFiles(String, Vec<u32>),
+    SetFiles(String, Vec<u32>, bool),
     Sort(i32),
     Verify(String),
     Repair(String, Option<u32>),
@@ -64,6 +69,8 @@ pub enum Command {
     Check,
     Install(String),
     Monitor(bool),
+    MonitorRestart,
+    VerifySuspect,
     ShowLog,
     Quit,
 }
@@ -79,10 +86,12 @@ impl Command {
             Self::Confirm(..) | Self::Overwrite => "add",
             Self::Remove(..) => "remove",
             Self::SeedOriginal(..) => "seed_original",
+            Self::ImportOriginal(..) => "import_original",
             Self::SaveRules(..) => "rules",
             Self::Verify(_) => "verify",
+            Self::VerifySuspect => "verify_suspect",
             Self::Repair(..) => "repair",
-            Self::ChangeFiles(..) => "selection",
+            Self::SetFiles(..) => "selection",
             Self::Save(_) | Self::Limit(_) => "settings",
             Self::Quit => "quit",
             _ => return None,
@@ -105,11 +114,13 @@ struct Worker {
     log_dir: PathBuf,
     log_file: Option<PathBuf>,
     recorder: Option<Recorder>,
+    before_restart: bool,
+    after_restart: bool,
     closing_logs: JoinSet<Result<End>>,
 }
 
-// A delayed click must not consume a newer prompt. A changed link for the
-// current request invalidates that prompt even if the old URL is restored.
+// A delayed callback must not consume a newer search. Only one public
+// lookup may follow an explicit submission of this exact magnet.
 pub(super) fn take_lookup(
     pending: &mut Option<(i32, PublicLookup)>,
     request: i32,
@@ -118,7 +129,10 @@ pub(super) fn take_lookup(
     let Some((_, lookup)) = pending.take_if(|(id, _)| *id == request) else {
         return Ok(None);
     };
-    ensure!(lookup.matches(uri), "Magnet-ссылка изменилась.");
+    ensure!(
+        lookup.matches(uri),
+        crate::i18n::text("Magnet-ссылка изменилась.")
+    );
     Ok(Some(lookup))
 }
 
@@ -129,16 +143,30 @@ fn error(ui: &Weak<App>, err: anyhow::Error) {
 impl Worker {
     fn monitor_status(&self, note: &'static str) {
         let recording = self.recorder.is_some();
+        let restart = self.before_restart || self.after_restart;
         let exists = ordinary_path(&self.log_dir, true);
         let _ = self.ui.upgrade_in_event_loop(move |app| {
             app.set_recording(recording);
+            app.set_monitor_restart(restart);
             app.set_monitor_busy(false);
             app.set_monitor_note(note.into());
             app.set_has_logs(exists);
         });
     }
 
-    fn stop_recording(&mut self) {
+    fn stop_recording(&mut self, exiting: bool) {
+        if self.before_restart
+            && !exiting
+            && let Err(e) = Recorder::disarm(&self.log_dir)
+        {
+            self.monitor_status(crate::i18n::text(
+                "Не удалось отменить запись следующего запуска. Повторите остановку.",
+            ));
+            error(&self.ui, e.into());
+            return;
+        }
+        self.before_restart = false;
+        self.after_restart = false;
         if let Some(mut recorder) = self.recorder.take() {
             recorder.record(&self.engine, "final", Duration::ZERO, false, None);
             self.closing_logs.spawn(recorder.finish());
@@ -146,7 +174,9 @@ impl Worker {
     }
 
     fn monitor_error(&self, err: anyhow::Error) {
-        self.monitor_status("Не удалось записать журнал. Проверьте доступ и место на диске.");
+        self.monitor_status(crate::i18n::text(
+            "Не удалось записать журнал. Проверьте доступ и место на диске.",
+        ));
         error(&self.ui, err);
     }
 
@@ -156,7 +186,7 @@ impl Worker {
         self.checks = JoinSet::new();
         self.update = None;
         let _ = self.ui.upgrade_in_event_loop(|app| {
-            app.set_update_text("Проверяем выпуски на GitHub…".into());
+            app.set_update_text(crate::i18n::text("Проверяем выпуски на GitHub…").into());
             app.set_checking(true);
             app.set_update_ready(false);
         });
@@ -171,16 +201,20 @@ impl Worker {
                 } else {
                     "Stable"
                 };
-                let message = format!(
+                let message = crate::tr_format!(
                     "Доступна версия {} · {channel}\n{}\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.",
+                    "Version {} available · {channel}\n{}\nAfter verifying SHA-256, Shardis will restart and restore the queue.",
                     update.version,
                     update.engine_summary()
                 );
                 self.update = Some(update);
                 message
             }
-            Ok(None) => "Новых сборок для этого канала нет.".to_owned(),
-            Err(e) => format!("Не удалось проверить обновления. {e}"),
+            Ok(None) => crate::i18n::text("Новых сборок для этого канала нет.").to_owned(),
+            Err(e) => crate::tr_format!(
+                "Не удалось проверить обновления. {e}",
+                "Could not check for updates. {e}"
+            ),
         };
         let available = self.update.as_ref().map(|u| u.version.to_string());
         let _ = self.ui.upgrade_in_event_loop(move |app| {
@@ -191,14 +225,10 @@ impl Worker {
         });
     }
 
-    fn offer_lookup(&mut self, request: i32, uri: String, lookup: PublicLookup, retry: bool) {
-        let hash = lookup.hash().to_owned();
+    fn continue_lookup(&mut self, request: i32, uri: String, lookup: PublicLookup) {
         self.lookup = Some((request, lookup));
         let _ = self.ui.upgrade_in_event_loop(move |app| {
-            if app.get_preview_request() == request && app.get_modal() == 2 {
-                app.set_lookup_retry(retry);
-                app.invoke_offer_lookup(request, uri.into(), hash.into());
-            }
+            app.invoke_continue_lookup(request, uri.into());
         });
     }
 
@@ -207,7 +237,13 @@ impl Worker {
         if let Some(recorder) = &mut self.recorder {
             recorder.end_lookup(&self.engine, "magnet_cancelled", false);
             if self.lookup.is_some() {
-                recorder.record(&self.engine, "magnet_declined", Duration::ZERO, false, None);
+                recorder.record(
+                    &self.engine,
+                    "magnet_cancelled",
+                    Duration::ZERO,
+                    false,
+                    None,
+                );
             }
         }
         self.lookup = None;
@@ -233,22 +269,30 @@ impl Worker {
                     return;
                 }
                 let source = if p.dht {
-                    "Публичный поиск в DHT".to_owned()
+                    crate::i18n::text("Публичный поиск в DHT").to_owned()
                 } else if p.trackers_total == 0 {
-                    "Прямое подключение".to_owned()
+                    crate::i18n::text("Прямое подключение").to_owned()
                 } else {
-                    format!(
+                    crate::tr_format!(
                         "Трекеры {}/{} · ответили {}",
-                        p.trackers_done, p.trackers_total, p.trackers_ok
+                        "Trackers {}/{} · responded {}",
+                        p.trackers_done,
+                        p.trackers_total,
+                        p.trackers_ok
                     )
                 };
-                let mut status = format!(
+                let mut status = crate::tr_format!(
                     "{source} · найдено адресов {}\nПопыток {} · подключено {} · µTP {}",
-                    p.peers_found, p.peers_tried, p.peers_connected, p.utp_attempts
+                    "{source} · {} addresses found\nAttempts {} · connected {} · µTP {}",
+                    p.peers_found,
+                    p.peers_tried,
+                    p.peers_connected,
+                    p.utp_attempts
                 );
                 if p.metadata_size > 0 {
-                    status.push_str(&format!(
+                    status.push_str(&crate::tr_format!(
                         "\nМетаданные {} из {}",
+                        "\nMetadata {} of {}",
                         view::bytes(p.metadata_bytes as u64),
                         view::bytes(p.metadata_size as u64)
                     ));
@@ -287,15 +331,15 @@ impl Worker {
                     app.set_folder(app.get_prefs().folder);
                     app.set_subfolder(subfolder);
                     app.set_subfolder_name(name.into());
-                    tree.show(&app, "");
+                    tree.show(&app);
                 });
             }
             Err(e) => {
                 if let Some((uri, lookup)) = self.engine.retry_lookup(&e) {
                     if let Some(recorder) = &mut self.recorder {
-                        recorder.end_lookup(&self.engine, "magnet_retry_prompt", true);
+                        recorder.end_lookup(&self.engine, "magnet_fallback", true);
                     }
-                    self.offer_lookup(request, uri, lookup, true);
+                    self.continue_lookup(request, uri, lookup);
                     return;
                 }
                 if let Some(recorder) = &mut self.recorder {
@@ -312,7 +356,10 @@ impl Worker {
     }
 
     async fn finish_add(&mut self, plan: Plan) -> Result<()> {
-        let preview = self.pending.as_ref().context("Снова откройте торрент")?;
+        let preview = self
+            .pending
+            .as_ref()
+            .context(crate::i18n::text("Снова откройте торрент"))?;
         self.engine.commit(preview, plan).await?;
         self.view.key = preview.meta.key.clone();
         self.view.filter = 0;
@@ -332,6 +379,15 @@ impl Worker {
             Command::OriginalContext(reply) => {
                 let _ = reply.send(self.engine.original_context());
             }
+            Command::ImportOriginal(checked, start, fast, reply) => {
+                let key = checked.key().to_owned();
+                let result = self.engine.import_original(*checked, start, fast).await;
+                if result.is_ok() {
+                    self.view.key = key;
+                    self.view.filter = 0;
+                }
+                let _ = reply.send(result);
+            }
             Command::SeedOriginal(checked, reply) => {
                 let key = checked.key().to_owned();
                 let result = self.engine.seed_original(*checked).await;
@@ -343,7 +399,14 @@ impl Worker {
                 }
                 let _ = reply.send(result);
             }
-            Command::Monitor(enabled) => {
+            Command::VerifySuspect => {
+                if self.engine.verify_suspect().await? != 0 {
+                    self.view.filter = 0;
+                }
+            }
+            Command::Monitor(_) | Command::MonitorRestart => {
+                let across = matches!(cmd, Command::MonitorRestart);
+                let enabled = !matches!(cmd, Command::Monitor(false));
                 if !self.closing_logs.is_empty() {
                     // The writer's completion will re-enable the button.
                     return Ok(None);
@@ -352,17 +415,24 @@ impl Worker {
                     match Recorder::start(self.log_dir.clone(), self.engine.running_engine()).await
                     {
                         Ok((mut recorder, path)) => {
+                            if let Err(e) = recorder.enable_checks(&self.log_dir, across) {
+                                self.monitor_error(e.into());
+                                return Ok(None);
+                            }
+                            self.before_restart = across;
                             recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
                             self.log_file = Some(path);
                             self.recorder = Some(recorder);
-                            self.monitor_status(
-                                "Идёт запись. Можно закрыть это окно и свернуть клиент в трей.",
-                            );
+                            self.monitor_status(if across {
+                                crate::i18n::text("Запись продолжится при следующем запуске. Сохраните оба файла JSONL.")
+                            } else {
+                                crate::i18n::text("Идёт запись. Можно закрыть это окно и свернуть клиент в трей.")
+                            });
                         }
                         Err(e) => self.monitor_error(e),
                     }
                 } else if !enabled && self.recorder.is_some() {
-                    self.stop_recording();
+                    self.stop_recording(false);
                 } else {
                     let _ = self
                         .ui
@@ -372,7 +442,7 @@ impl Worker {
             Command::ShowLog => {
                 ensure!(
                     ordinary_path(&self.log_dir, true),
-                    "Папка журналов недоступна"
+                    crate::i18n::text("Папка журналов недоступна")
                 );
                 let path = self.log_file.as_deref().filter(|p| ordinary_path(p, false));
                 crate::show_in_explorer(
@@ -389,10 +459,16 @@ impl Worker {
                 tokio::task::spawn_blocking(move || {
                     let names = match crate::locks::users(&path) {
                         Ok(owners) if owners.is_empty() => {
-                            vec!["Windows не сообщила об открытых приложениях.".to_string()]
+                            vec![
+                                crate::i18n::text("Windows не сообщила об открытых приложениях.")
+                                    .to_string(),
+                            ]
                         }
                         Ok(owners) => owners,
-                        Err(e) => vec![format!("Проверка не удалась. {e:#}")],
+                        Err(e) => vec![crate::tr_format!(
+                            "Проверка не удалась. {e:#}",
+                            "Check failed. {e:#}"
+                        )],
                     };
                     let _ = ui.upgrade_in_event_loop(move |app| {
                         if app.get_modal() == 9 && app.get_lock_request() == request {
@@ -406,7 +482,10 @@ impl Worker {
             }
             Command::Sort(index) => self.view.sort(index),
             Command::Verify(key) => {
-                self.engine.verify(key).await?;
+                self.engine.verify_and_resume(key.clone()).await?;
+                // Keep Stop targeting the same task while it changes state.
+                self.view.key = key;
+                self.view.filter = 0;
             }
             Command::Repair(key, file) => {
                 self.engine.repair(key, file).await?;
@@ -434,7 +513,10 @@ impl Worker {
                 save = true;
             }
             Command::Save(p) => {
-                ensure!(self.downloads.is_empty(), "Уже идёт установка обновления");
+                ensure!(
+                    self.downloads.is_empty(),
+                    crate::i18n::text("Уже идёт установка обновления")
+                );
                 let mut draft = view::settings(p)?;
                 draft.update_channel = settings.update_channel;
                 draft.check_updates = settings.check_updates;
@@ -442,7 +524,9 @@ impl Worker {
                 draft.create_subfolder = settings.create_subfolder;
                 self.engine.apply(Input::Configure(draft)).await?;
                 let saved = self.engine.queue.settings();
-                if saved.engine != self.engine.running_engine() {
+                if saved.engine != self.engine.running_engine()
+                    || saved.language != settings.language
+                {
                     return Ok(Some(Exit::Restart));
                 }
                 saved_prefs = Some(view::prefs(saved));
@@ -455,16 +539,7 @@ impl Worker {
                 let check = self.engine.public_lookup(&source);
                 match (source, check) {
                     (Source::Magnet(uri), Ok(Some(lookup))) => {
-                        if let Some(recorder) = &mut self.recorder {
-                            recorder.record(
-                                &self.engine,
-                                "magnet_prompt",
-                                Duration::ZERO,
-                                false,
-                                None,
-                            );
-                        }
-                        self.offer_lookup(request, uri, lookup, false);
+                        self.continue_lookup(request, uri, lookup);
                     }
                     (source, Ok(None)) => {
                         let magnet = matches!(source, Source::Magnet(_));
@@ -487,11 +562,16 @@ impl Worker {
                         self.preview(request, Err(e));
                     }
                     (Source::File(_), Ok(Some(_))) => {
-                        self.preview(request, Err(anyhow::anyhow!("Ожидалась magnet-ссылка")));
+                        self.preview(
+                            request,
+                            Err(anyhow::anyhow!(crate::i18n::text(
+                                "Ожидалась magnet-ссылка"
+                            ))),
+                        );
                     }
                 }
             }
-            Command::AllowLookup(request, uri) => {
+            Command::ContinueLookup(request, uri) => {
                 let consent = take_lookup(&mut self.lookup, request, &uri);
                 match consent {
                     Ok(Some(lookup)) => {
@@ -519,7 +599,7 @@ impl Worker {
                     .engine
                     .meta
                     .get(&key)
-                    .context("Нет метаданных торрента")?
+                    .context(crate::i18n::text("Нет метаданных торрента"))?
                     .clone();
                 let _ = self.ui.upgrade_in_event_loop(move |app| {
                     if app.get_modal() != 0 || app.get_updating() || app.get_pending_action() {
@@ -551,41 +631,20 @@ impl Worker {
                     app.set_modal(15);
                 });
             }
-            Command::EditFiles(key) => {
-                let meta = self
-                    .engine
-                    .meta
-                    .get(&key)
-                    .context("Нет метаданных торрента")?;
-                let torrent = self
-                    .engine
-                    .queue
-                    .entries()
-                    .iter()
-                    .map(|e| e.torrent())
-                    .find(|t| t.key == key)
-                    .context("Торрент удалён")?;
-                ensure!(
-                    torrent.original.is_none(),
-                    "Состав оригиналов менять нельзя"
-                );
-                let ids = &torrent.files;
-                let tree = Tree::new(&meta.files, (!ids.is_empty()).then_some(ids));
-                let title = meta.name.clone();
-                let _ = self.ui.upgrade_in_event_loop(move |app| {
-                    app.set_pending_action(false);
-                    if app.get_modal() == 0 {
-                        app.set_incoming(title.into());
-                        tree.show(&app, &key);
-                    }
-                });
-            }
-            Command::ChangeFiles(key, ids) => {
-                self.engine.change_files(&key, ids).await?;
-                close = true;
+            Command::SetFiles(key, ids, download) => {
+                self.engine.set_files(&key, ids, download).await?;
+                if download && self.view.key == key {
+                    self.view.filter = 0;
+                }
+                let _ = self
+                    .ui
+                    .upgrade_in_event_loop(|app| app.set_pending_action(false));
             }
             Command::Confirm(folder, files, subfolder) => {
-                let preview = self.pending.as_ref().context("Снова откройте торрент")?;
+                let preview = self
+                    .pending
+                    .as_ref()
+                    .context(crate::i18n::text("Снова откройте торрент"))?;
                 let plan = self.engine.plan(preview, &folder, files, subfolder)?;
                 let conflicts = plan.conflicts(&preview.meta);
                 if conflicts.is_empty() {
@@ -607,7 +666,10 @@ impl Worker {
                 }
             }
             Command::Overwrite => {
-                let plan = self.replacement.take().context("Повторите выбор папки")?;
+                let plan = self
+                    .replacement
+                    .take()
+                    .context(crate::i18n::text("Повторите выбор папки"))?;
                 if let Err(e) = self.finish_add(plan).await {
                     let _ = self.ui.upgrade_in_event_loop(|app| app.set_modal(3));
                     return Err(e);
@@ -620,7 +682,10 @@ impl Worker {
                 save = true;
             }
             Command::Channel(channel) => {
-                ensure!(self.downloads.is_empty(), "Уже идёт установка");
+                ensure!(
+                    self.downloads.is_empty(),
+                    crate::i18n::text("Уже идёт установка")
+                );
                 settings.update_channel = channel;
                 save = true;
                 recheck = true;
@@ -634,16 +699,24 @@ impl Worker {
                 let update = self
                     .update
                     .clone()
-                    .context("Сначала проверьте обновления")?;
-                ensure!(self.downloads.is_empty(), "Загрузка уже запущена");
-                ensure!(update.version.to_string() == version, "Выпуск изменился");
+                    .context(crate::i18n::text("Сначала проверьте обновления"))?;
+                ensure!(
+                    self.downloads.is_empty(),
+                    crate::i18n::text("Загрузка уже запущена")
+                );
+                ensure!(
+                    update.version.to_string() == version,
+                    crate::i18n::text("Выпуск изменился")
+                );
                 ensure!(
                     !update.preview || settings.update_channel == UpdateChannel::PreRelease,
-                    "Канал изменён"
+                    crate::i18n::text("Канал изменён")
                 );
                 let ui = self.ui.clone();
                 let _ = ui.upgrade_in_event_loop(|app| {
-                    app.set_update_text("Скачиваем и проверяем файл обновления…".into());
+                    app.set_update_text(
+                        crate::i18n::text("Скачиваем и проверяем файл обновления…").into(),
+                    );
                 });
                 self.downloads.spawn(async move {
                     update
@@ -665,7 +738,6 @@ impl Worker {
         if close {
             self.lookup = None;
             let _ = self.ui.upgrade_in_event_loop(move |app| {
-                app.invoke_clear_lookup();
                 // End the live preview and publish the saved colors in a single frame.
                 if let Some(prefs) = saved_prefs {
                     app.set_prefs(prefs);
@@ -681,8 +753,25 @@ impl Worker {
     }
 
     async fn run(&mut self, mut rx: UnboundedReceiver<Command>) -> Result<Exit> {
-        self.monitor_status("Запись выключена.");
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
+            self.monitor_status(crate::i18n::text(
+                "Идёт запись второго запуска. После сверки запись остановится.",
+            ));
+        } else {
+            self.monitor_status(crate::i18n::text("Запись выключена."));
+        }
         self.engine.tick().await?;
+        // Scope the opt-in to work already admitted at startup. A new task
+        // or a later manual check must not extend the recording.
+        let startup_runs: std::collections::HashSet<_> = self
+            .engine
+            .queue
+            .entries()
+            .iter()
+            .filter(|_| self.after_restart)
+            .filter_map(|entry| entry.run_id())
+            .collect();
         if self.engine.queue.settings().check_updates {
             self.check();
         }
@@ -733,8 +822,8 @@ impl Worker {
                 Some(c)=self.checks.join_next(), if !self.checks.is_empty()=>{self.checked(c?);continue},
                 Some(log)=self.closing_logs.join_next(), if !self.closing_logs.is_empty()=>{
                     match log.map_err(anyhow::Error::from).and_then(|r| r) {
-                        Ok(End::Saved) => self.monitor_status("Журнал сохранён. Проводник выделит файл последнего сеанса."),
-                        Ok(End::Limit) => self.monitor_status("Достигнут предел 64 МиБ. Журнал сохранён, запись остановлена."),
+                        Ok(End::Saved) => self.monitor_status(crate::i18n::text("Журнал сохранён. Проводник выделит файл последнего сеанса.")),
+                        Ok(End::Limit) => self.monitor_status(crate::i18n::text("Достигнут предел 64 МиБ. Журнал сохранён, запись остановлена.")),
                         Err(e) => self.monitor_error(e),
                     }
                     continue
@@ -742,13 +831,13 @@ impl Worker {
                 Some(d)=self.downloads.join_next(), if !self.downloads.is_empty()=>match d? {
                     Ok(file)=>{
                         let _=self.ui.upgrade_in_event_loop(|app|{
-                            app.set_update_text("Сохраняем очередь и перезапускаем клиент…".into());
+                            app.set_update_text(crate::i18n::text("Сохраняем очередь и перезапускаем клиент…").into());
                         });
                         return Ok(Exit::Install(file))
                     }
                     Err(e)=>{
                         let _=self.ui.upgrade_in_event_loop(|app|{
-                            app.set_updating(false);app.set_update_text("Обновление не установлено. Можно повторить попытку.".into());
+                            app.set_updating(false);app.set_update_text(crate::i18n::text("Обновление не установлено. Можно повторить попытку.").into());
                         });
                         Err(e)
                     }
@@ -764,8 +853,24 @@ impl Worker {
                         tick_us,
                     );
                 }
-                if recorder.finished() {
-                    self.stop_recording();
+                let restored = self.after_restart
+                    && sample
+                    && recorder.elapsed() >= Duration::from_secs(5)
+                    && !self.engine.queue.entries().iter().any(|entry| {
+                        entry.run_id().is_some_and(|id| {
+                            startup_runs.contains(&id)
+                                && (self.engine.entry_needs_recheck(entry)
+                                    || self.engine.snapshot(id).is_none_or(|s| {
+                                        matches!(
+                                            s.phase,
+                                            shardis::engine::Phase::Checking
+                                                | shardis::engine::Phase::Ready
+                                        )
+                                    }))
+                        })
+                    });
+                if recorder.finished() || restored {
+                    self.stop_recording(false);
                 }
             }
             match result {
@@ -793,15 +898,26 @@ pub async fn start(
     profile: PathBuf,
     ui: Weak<App>,
     rx: UnboundedReceiver<Command>,
+    queue: Queue,
 ) -> Result<Exit> {
     #[cfg(windows)]
     let _documents = crate::launch::pipe::serve(&profile, ui.clone())?;
-    let queue = Queue::open(profile.join("queue.sqlite"))?;
+    // Consume the opt-in before opening the engine. Opening it can already
+    // restore failed jobs and take the one-use verified piece maps.
+    let log_dir = profile.join("diagnostics");
+    let (recorder, log_file) = match Recorder::resume(&log_dir, queue.settings().engine).await {
+        Ok(Some((recorder, path))) => (Some(recorder), Some(path)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            error(&ui, e);
+            (None, None)
+        }
+    };
     let mut engine = Engine::open(queue, &profile).await?;
     if engine.queue.settings().default_directory.is_none() {
         let folder = dirs::download_dir()
             .or_else(|| dirs::home_dir().map(|dir| dir.join("Downloads")))
-            .context("Не удалось определить папку загрузок")?;
+            .context(crate::i18n::text("Не удалось определить папку загрузок"))?;
         std::fs::create_dir_all(&folder)?;
         let mut s = engine.queue.settings().clone();
         s.default_directory = Some(folder.to_string_lossy().into_owned());
@@ -819,24 +935,46 @@ pub async fn start(
         last_check: Instant::now(),
         update: None,
         downloads: JoinSet::new(),
-        log_dir: profile.join("diagnostics"),
-        log_file: None,
-        recorder: None,
+        log_dir,
+        log_file,
+        before_restart: false,
+        after_restart: recorder.is_some(),
+        recorder,
         closing_logs: JoinSet::new(),
     };
     let result = worker.run(rx).await;
-    worker.stop_recording();
     worker.previews.shutdown().await;
-    if result.is_ok() {
-        worker.engine.shutdown().await?;
+    let reason = match &result {
+        Ok(Exit::Quit) => "quit",
+        Ok(Exit::Install(_)) => "install",
+        Ok(Exit::Restart) => "restart",
+        Err(_) => "error",
+    };
+    shardis::recheck::event("", "shutdown", reason, None, 0, None);
+    let saved = if result.is_ok() {
+        worker.engine.shutdown().await
     } else {
-        worker.engine.shutdown_after_error().await?;
-    }
+        worker.engine.shutdown_after_error().await
+    };
+    shardis::recheck::event(
+        "",
+        "shutdown",
+        if saved.is_ok() {
+            "queue_saved"
+        } else {
+            "save_failed"
+        },
+        None,
+        0,
+        None,
+    );
+    worker.stop_recording(true);
     // Saving a diagnostic file must never delay stopping transfers or saving the queue.
     while let Some(log) = worker.closing_logs.join_next().await {
         if let Err(e) = log.map_err(anyhow::Error::from).and_then(|r| r) {
             error(&worker.ui, e);
         }
     }
+    saved?;
     result
 }

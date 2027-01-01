@@ -12,6 +12,7 @@ export component Creator inherits VerticalLayout {
     in-out property <string> tracker;
     in-out property <string> comment;
     in-out property <int> piece;
+    in-out property <bool> v2;
     in property <[Choice]> rows;
     in property <string> summary;
     in property <int> marked;
@@ -26,14 +27,26 @@ export component Creator inherits VerticalLayout {
         vertical-stretch: 1; spacing: 8px;
         HorizontalLayout {
             height: 35px; spacing: 8px; cross-axis-alignment: center;
-            Action { width: 100px; label: "Файл…"; glyph: @image-url("icons/file.svg"); selected: true; clicked => { root.request("file"); } }
-            Action { width: 100px; label: "Папка…"; glyph: @image-url("icons/folder.svg"); selected: true; clicked => { root.request("folder"); } }
+            Action { width: 100px; label: @tr("File…"); glyph: @image-url("icons/file.svg"); selected: true; clicked => { root.request("file"); } }
+            Action { width: 100px; label: @tr("Folder…"); glyph: @image-url("icons/folder.svg"); selected: true; clicked => { root.request("folder"); } }
             Label { text: root.source-name; font-weight: 600; min-width: 0px; horizontal-stretch: 1; }
-            Hint { text: "Размер части"; }
             ComboBox {
-                width: 160px; accessible-label: "Размер части";
-                model: ["Авто", "16 КиБ", "32 КиБ", "64 КиБ", "128 КиБ", "256 КиБ", "512 КиБ",
-                        "1 МиБ", "2 МиБ", "4 МиБ", "8 МиБ", "16 МиБ"];
+                width: 88px; accessible-label: @tr("Torrent format");
+                model: ["v1", "v2"];
+                current-index: root.v2 ? 1 : 0;
+                selected(_) => {
+                    root.v2 = self.current-index == 1;
+                    if (root.v2 && root.piece > 9) { root.piece = 0; }
+                }
+            }
+            Hint { text: @tr("Piece size"); }
+            ComboBox {
+                width: 160px; accessible-label: @tr("Piece size");
+                model: root.v2
+                    ? [@tr("Auto"), @tr("16 KiB"), @tr("32 KiB"), @tr("64 KiB"), @tr("128 KiB"), @tr("256 KiB"),
+                       @tr("512 KiB"), @tr("1 MiB"), @tr("2 MiB"), @tr("4 MiB")]
+                    : [@tr("Auto"), @tr("16 KiB"), @tr("32 KiB"), @tr("64 KiB"), @tr("128 KiB"), @tr("256 KiB"), @tr("512 KiB"),
+                        @tr("1 MiB"), @tr("2 MiB"), @tr("4 MiB"), @tr("8 MiB"), @tr("16 MiB")];
                 current-index: root.piece;
                 selected(_) => { root.piece = self.current-index; }
             }
@@ -47,8 +60,8 @@ export component Creator inherits VerticalLayout {
                     source: @image-url("icons/torrent.svg"); width: 38px; height: 38px;
                     colorize: Colors.ink; cross-axis-self-alignment: center;
                 }
-                Label { text: "Выберите файл или папку"; font-size: 15px; font-weight: 600; horizontal-alignment: center; }
-                Hint { text: "Перед сохранением можно исключить лишние файлы."; horizontal-alignment: center; }
+                Label { text: @tr("Choose a file or folder"); font-size: 15px; font-weight: 600; horizontal-alignment: center; }
+                Hint { text: @tr("You can exclude files before saving."); horizontal-alignment: center; }
             }
         }
         if root.source-name != "": FileSelection {
@@ -58,19 +71,19 @@ export component Creator inherits VerticalLayout {
         }
         HorizontalLayout {
             spacing: 8px; height: 34px;
-            Label { text: "Трекер"; width: 102px; }
+            Label { text: @tr("Tracker"); width: 102px; }
             LineEdit {
-                text <=> root.tracker; accessible-label: "Трекер";
-                placeholder-text: "Необязательно. Публичный трекер HTTP, HTTPS или UDP с путём / или /announce";
+                text <=> root.tracker; accessible-label: @tr("Tracker");
+                placeholder-text: @tr("Optional. Public HTTP, HTTPS or UDP tracker with the path / or /announce");
                 min-width: 0px; horizontal-stretch: 1;
             }
         }
         HorizontalLayout {
             spacing: 8px; height: 34px;
-            Label { text: "Комментарий"; width: 102px; }
+            Label { text: @tr("Comment"); width: 102px; }
             LineEdit {
-                text <=> root.comment; accessible-label: "Комментарий";
-                placeholder-text: "Необязательное описание раздачи";
+                text <=> root.comment; accessible-label: @tr("Comment");
+                placeholder-text: @tr("Optional torrent description");
                 min-width: 0px; horizontal-stretch: 1;
             }
         }
@@ -78,7 +91,7 @@ export component Creator inherits VerticalLayout {
             spacing: 8px; cross-axis-alignment: center;
             Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.ink; }
             Hint {
-                text: "Получатели увидят весь адрес трекера и комментарий. Без трекера они могут не найти источник.";
+                text: @tr("Recipients will see the full tracker URL and comment. Without a tracker, they may be unable to find a seed.");
                 wrap: word-wrap; min-width: 0px; horizontal-stretch: 1;
             }
         }
@@ -91,7 +104,7 @@ export component Creator inherits VerticalLayout {
             colorize: root.done ? Colors.green : Colors.ink;
         }
         Label {
-            text: root.done ? "Файл .torrent сохранён" : root.source-name != "" ? root.source-name : "Подготовка файлов";
+            text: root.done ? @tr(".torrent file saved") : root.source-name != "" ? root.source-name : @tr("Preparing files");
             font-weight: 600; font-size: 16px; horizontal-alignment: center;
             min-width: 0px; wrap: char-wrap; max-height: 64px;
         }
@@ -107,30 +120,30 @@ export component Creator inherits VerticalLayout {
         spacing: 8px; cross-axis-alignment: center;
         if root.error-message != "": Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.red; }
         if root.error-message != "": TextEdit {
-            text: root.error-message; accessible-label: "Ошибка создания раздачи";
+            text: root.error-message; accessible-label: @tr("Error creating torrent");
             read-only: true; wrap: char-wrap; height: 64px; min-width: 0px; horizontal-stretch: 1;
         }
         if root.error-message == "": Hint {
             horizontal-stretch: 1; min-width: 0px; wrap: char-wrap; max-height: 37px;
-            text: root.done ? "Раздача не запущена." : root.busy ? "Создание .torrent на этом компьютере"
-                : root.source-name != "" && !root.has-data ? "Выберите хотя бы один непустой файл."
-                : root.status != "" ? root.status : "Сохранится только файл .torrent v1. Раздача не запустится.";
+            text: root.done ? @tr("Seeding hasn’t started.") : root.busy ? @tr("Creating the .torrent file on this computer")
+                : root.source-name != "" && !root.has-data ? @tr("Select at least one non-empty file.")
+                : root.status != "" ? root.status : @tr("Only the .torrent file will be saved. Seeding won’t start.");
         }
         if root.done && !root.busy: Action {
-            label: "Начать раздачу…"; width: 176px; glyph: @image-url("icons/upload.svg");
+            label: @tr("Start seeding…"); width: 176px; glyph: @image-url("icons/upload.svg");
             clicked => { root.request("own"); }
         }
         if root.done && !root.busy: Action {
-            label: "Файл с сайта…"; width: 158px; glyph: @image-url("icons/file.svg");
+            label: @tr("File from site…"); width: 158px; glyph: @image-url("icons/file.svg");
             clicked => { root.request("site"); }
         }
         Action {
-            label: root.done ? "Закрыть" : "Отмена"; has-icon: false; width: 116px;
+            label: root.done ? @tr("Close") : @tr("Cancel"); has-icon: false; width: 116px;
             primary: root.done; selected: root.busy;
             clicked => { root.cancel(); }
         }
         if root.editable: Action {
-            label: "Сохранить .torrent…"; glyph: @image-url("icons/disk.svg"); width: 186px;
+            label: @tr("Save .torrent…"); glyph: @image-url("icons/disk.svg"); width: 186px;
             primary: true; enabled: root.source-name != "" && root.has-data;
             clicked => { root.request("save"); }
         }

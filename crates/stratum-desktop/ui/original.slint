@@ -20,33 +20,33 @@ export component Original inherits VerticalLayout {
         vertical-stretch: 1; spacing: 8px;
         HorizontalLayout {
             height: 35px; spacing: 8px;
-            Label { text: "Сведения о раздаче"; font-weight: 600; horizontal-stretch: 1; }
+            Label { text: @tr("Torrent details"); font-weight: 600; horizontal-stretch: 1; }
             Action {
-                label: "Сравнить с .torrent…"; width: 206px; glyph: @image-url("icons/verify.svg");
+                label: @tr("Compare with .torrent…"); width: 206px; glyph: @image-url("icons/verify.svg");
                 clicked => { root.request("compare"); }
             }
         }
         TextEdit {
-            text: root.summary; accessible-label: "Метаданные и различия между файлами .torrent";
+            text: root.summary; accessible-label: @tr("Metadata and differences between .torrent files");
             read-only: true; wrap: char-wrap; min-width: 0px; min-height: 90px; vertical-stretch: 1;
         }
         if root.error-message != "": HorizontalLayout {
             height: 104px; spacing: 8px;
             Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.red; cross-axis-self-alignment: center; }
             TextEdit {
-                text: root.error-message; accessible-label: "Ошибки проверки исходных файлов";
+                text: root.error-message; accessible-label: @tr("Source file verification errors");
                 read-only: true; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1;
             }
         }
         HorizontalLayout {
             height: 62px; spacing: 8px;
             TextEdit {
-                text: root.source-path; accessible-label: "Расположение исходных данных";
-                placeholder-text: "Укажите существующий файл или папку с данными этой раздачи.";
+                text: root.source-path; accessible-label: @tr("Source data location");
+                placeholder-text: @tr("Choose an existing file or folder containing this torrent’s data.");
                 read-only: true; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1;
             }
             Action {
-                label: "Выбрать данные…"; width: 206px; glyph: @image-url("icons/folder.svg");
+                label: @tr("Select data…"); width: 206px; glyph: @image-url("icons/folder.svg");
                 selected: true; cross-axis-self-alignment: center;
                 clicked => { root.request("source"); }
             }
@@ -59,11 +59,11 @@ export component Original inherits VerticalLayout {
                 VerticalLayout {
                     horizontal-stretch: 1; alignment: center; spacing: 3px;
                     Label {
-                        text: "Файл .torrent с сайта может содержать личный ключ. Не передавайте этот файл другим людям.";
+                        text: @tr("A .torrent file from a website may contain your personal passkey. Do not share it with anyone.");
                         wrap: word-wrap; font-weight: 600;
                     }
                     Hint {
-                        text: "Перед отдачей Shardis повторно проверит все части. Исходные файлы откроются только для чтения.";
+                        text: @tr("Shardis will recheck every piece before seeding and open the source files in read-only mode.");
                         wrap: word-wrap;
                     }
                 }
@@ -73,7 +73,7 @@ export component Original inherits VerticalLayout {
     if root.running: VerticalLayout {
         vertical-stretch: 1; alignment: center; spacing: 16px;
         Label {
-            text: root.status != "" ? root.status : root.committing ? "Добавляем раздачу…" : "Проверяем файлы…";
+            text: root.status != "" ? root.status : root.committing ? @tr("Adding torrent…") : @tr("Verifying files…");
             font-weight: 600; font-size: 15px; horizontal-alignment: center;
             min-width: 0px; wrap: char-wrap; max-height: 180px;
         }
@@ -86,19 +86,19 @@ export component Original inherits VerticalLayout {
         if !root.running: Hint {
             horizontal-stretch: 1; min-width: 0px; wrap: char-wrap;
             color: root.verified ? Colors.green : Colors.muted;
-            text: root.status != "" ? root.status : root.verified ? "Все части совпали."
-                : root.source-path == "" ? "Выберите данные для проверки." : "Проверьте файлы перед запуском.";
+            text: root.status != "" ? root.status : root.verified ? @tr("All pieces match.")
+                : root.source-path == "" ? @tr("Select data to verify.") : @tr("Verify the files before seeding.");
         }
         if !root.running: Action {
-            label: "Проверить"; width: 145px; glyph: @image-url("icons/verify.svg");
+            label: @tr("Check"); width: 145px; glyph: @image-url("icons/verify.svg");
             enabled: root.source-path != ""; primary: !root.verified;
             clicked => { root.request("check"); }
         }
         if !root.running: Action {
-            label: "Начать раздачу"; width: 178px; glyph: @image-url("icons/upload.svg");
+            label: @tr("Start seeding"); width: 178px; glyph: @image-url("icons/upload.svg");
             enabled: root.verified; primary: root.verified;
             clicked => { root.request("seed"); }
         }
-        Action { label: "Отмена"; has-icon: false; width: 106px; clicked => { root.cancel(); } }
+        Action { label: @tr("Cancel"); has-icon: false; width: 106px; clicked => { root.cancel(); } }
     }
 }

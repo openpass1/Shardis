@@ -761,6 +761,30 @@ fn only_a_full_check_can_complete_the_selection_after_a_single_file_repair() {
 }
 
 #[test]
+fn downloading_skipped_files_from_pause_respects_an_occupied_slot() -> Result<(), Error> {
+    let mut q = queue(&["a", "b"]);
+    q.apply(0, limit(1))?;
+    let old = run(&q, "a");
+    q.apply(1, Stop("a".into()))?;
+    q.apply(2, Report(old, Stopped))?;
+    let current = run(&q, "b");
+    let effects = q.apply(
+        3,
+        ChangeFiles {
+            key: "a".into(),
+            files: vec![1, 2],
+            released: None,
+            resume: true,
+        },
+    )?;
+    assert!(effects.is_empty());
+    assert_eq!(run(&q, "b"), current);
+    assert_eq!(entry(&q, "a").status(), Status::Queued);
+    assert_eq!(entry(&q, "a").torrent().files, [1, 2]);
+    Ok(())
+}
+
+#[test]
 fn uploads_follow_the_job_across_selection_stop_and_resume() -> Result<(), Error> {
     let mut q = queue(&["a"]);
     let first = run(&q, "a");
@@ -776,6 +800,7 @@ fn uploads_follow_the_job_across_selection_stop_and_resume() -> Result<(), Error
             key: "a".into(),
             files: vec![1],
             released: Some(first),
+            resume: false,
         },
     )?;
     let second = run(&q, "a");
@@ -892,4 +917,88 @@ fn losing_a_repair_source_only_revokes_the_repair_counter() {
     assert_eq!(job.repair_downloaded(), Some(0));
     assert_eq!(job.repair_file(), Some(2));
     assert!(!job.complete());
+}
+#[test]
+fn an_uncertain_seed_keeps_history_and_never_uses_a_download_slot() -> Result<(), Error> {
+    for stopped in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("queue.sqlite");
+        let mut q = Queue::open(&db)?;
+        q.apply(
+            0,
+            Configure(Settings {
+                seed_after_completion: true,
+                ..Settings::default()
+            }),
+        )?;
+        q.apply(0, add("a"))?;
+        let seed = run(&q, "a");
+        q.apply(1, Report(seed, Completed { downloaded: 123 }))?;
+        if stopped {
+            q.apply(2, Stop("a".into()))?;
+        }
+        assert!(q.apply(3, Report(seed, NeedsRecheck))?.is_empty());
+        drop(q);
+        let mut q = Queue::open(&db)?;
+        assert_eq!(entry(&q, "a").last_known_downloaded(), Some(123));
+        assert_eq!(entry(&q, "a").downloaded(), 0);
+        assert!(entry(&q, "a").needs_verification());
+        assert!(!entry(&q, "a").complete());
+        let next = q.apply(4, Tick)?;
+        if stopped {
+            assert!(next.is_empty());
+            assert_eq!(entry(&q, "a").status(), Status::Stopped);
+        } else {
+            assert!(matches!(
+                next.as_slice(),
+                [Effect::Start {
+                    transfer: Transfer::Seed,
+                    ..
+                }]
+            ));
+            let check = run(&q, "a");
+            assert!(
+                q.apply(5, Report(check, RecheckMismatch { downloaded: 10 }))?
+                    .is_empty()
+            );
+            assert_eq!(entry(&q, "a").downloaded(), 10);
+            assert_eq!(entry(&q, "a").last_known_downloaded(), Some(123));
+            assert!(q.apply(6, Tick)?.is_empty());
+            assert!(matches!(entry(&q, "a").status(), Status::Failed(_)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resuming_an_audited_partial_file_keeps_its_progress_while_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("queue.sqlite");
+    let mut q = Queue::open(&db).unwrap();
+    q.apply(0, limit(1)).unwrap();
+    q.apply(0, add("first")).unwrap();
+    q.apply(0, add("partial")).unwrap();
+    q.apply(1, Stop("partial".into())).unwrap();
+    q.apply(
+        2,
+        Checked {
+            key: "partial".into(),
+            downloaded: 987,
+            problem: Some("two missing pieces".into()),
+            seed: false,
+        },
+    )
+    .unwrap();
+    let effects = q.apply(3, ResumeChecked("partial".into())).unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(entry(&q, "partial").status(), Status::Queued);
+    assert_eq!(entry(&q, "partial").downloaded(), 987);
+    assert!(q.apply(4, ResumeChecked("partial".into())).is_err());
+    drop(q);
+
+    let mut q = Queue::open(&db).unwrap();
+    q.apply(5, Tick).unwrap();
+    assert_eq!(entry(&q, "partial").status(), Status::Queued);
+    assert_eq!(entry(&q, "partial").downloaded(), 987);
+    assert_eq!(entry(&q, "partial").last_known_downloaded(), None);
 }

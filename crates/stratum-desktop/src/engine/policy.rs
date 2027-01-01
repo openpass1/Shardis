@@ -132,11 +132,11 @@ impl SeedClock {
             && size != 0
             && u128::from(uploaded) * 100 >= u128::from(size) * u128::from(rules.ratio_percent)
         {
-            Some("достигнут коэффициент отдачи")
+            Some(crate::i18n::text("достигнут коэффициент отдачи"))
         } else if reached(rules.seed_minutes, self.start) {
-            Some("истекло время раздачи")
+            Some(crate::i18n::text("истекло время раздачи"))
         } else if reached(rules.idle_minutes, self.last) {
-            Some("нет отдачи за указанный период")
+            Some(crate::i18n::text("нет отдачи за указанный период"))
         } else {
             None
         }
@@ -176,7 +176,7 @@ impl Engine {
             }
         }
         if failed {
-            self.record("Не удалось удалить устаревшие адреса пиров".into());
+            self.record(crate::i18n::text("Не удалось удалить устаревшие адреса пиров").into());
         }
     }
 
@@ -189,7 +189,7 @@ impl Engine {
             }
         }
         if failed {
-            self.record("Не удалось удалить устаревшие адреса пиров".into());
+            self.record(crate::i18n::text("Не удалось удалить устаревшие адреса пиров").into());
         }
     }
 
@@ -206,7 +206,7 @@ impl Engine {
         };
         policy.prune(now(), false);
         if policy.save(&self.cache, key).is_err() {
-            self.record("Не удалось сохранить локальные источники".into());
+            self.record(crate::i18n::text("Не удалось сохранить локальные источники").into());
         }
         self.policies.insert(key.clone(), policy);
     }
@@ -217,7 +217,10 @@ impl Engine {
     }
 
     pub fn rules(&self, key: &str) -> Result<Rules> {
-        ensure!(self.meta.contains_key(key), "Нет метаданных торрента");
+        ensure!(
+            self.meta.contains_key(key),
+            crate::i18n::text("Нет метаданных торрента")
+        );
         Ok(self
             .policies
             .get(key)
@@ -226,18 +229,21 @@ impl Engine {
     }
 
     pub fn set_rules(&mut self, key: &str, rules: Rules) -> Result<()> {
-        let meta = self.meta.get(key).context("Нет метаданных торрента")?;
+        let meta = self
+            .meta
+            .get(key)
+            .context(crate::i18n::text("Нет метаданных торрента"))?;
         let mut policy = self.policies.get(key).cloned().unwrap_or_default();
         policy.rules = rules;
         policy.prune(now(), meta.private);
         let known: HashSet<_> = meta.files.iter().map(|f| f.id).collect();
         ensure!(
             policy.rules.high.iter().all(|id| known.contains(id)),
-            "Нет такого файла"
+            crate::i18n::text("Нет такого файла")
         );
         policy
             .save(&self.cache, key)
-            .context("Не удалось сохранить правила раздачи")?;
+            .context(crate::i18n::text("Не удалось сохранить правила раздачи"))?;
         self.policies.insert(key.to_owned(), policy);
         Ok(())
     }
@@ -277,7 +283,7 @@ impl Engine {
             }
         }
         if (expired || previous != policy.recent) && policy.save(&self.cache, key).is_err() {
-            self.record("Не удалось сохранить адреса пиров".into());
+            self.record(crate::i18n::text("Не удалось сохранить адреса пиров").into());
         }
     }
 
@@ -312,7 +318,10 @@ impl Engine {
         }
         for (key, reason) in stop {
             self.apply(Input::Stop(key)).await?;
-            self.record(format!("Раздача остановлена — {reason}"));
+            self.record(crate::tr_format!(
+                "Раздача остановлена — {reason}",
+                "Seeding stopped — {reason}"
+            ));
         }
         Ok(())
     }

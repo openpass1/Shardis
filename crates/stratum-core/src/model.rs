@@ -13,6 +13,14 @@ pub enum Theme {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    System,
+    Russian,
+    English,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdateChannel {
     #[default]
     Stable,
@@ -121,6 +129,7 @@ pub struct Settings {
     /// None preserves the initial single-file / folder default.
     pub create_subfolder: Option<bool>,
     pub theme: Theme,
+    pub language: Language,
     pub palette: Palette,
     pub columns: [bool; 9],
     pub show_card: bool,
@@ -149,6 +158,7 @@ impl Default for Settings {
             default_directory: None,
             create_subfolder: None,
             theme: Theme::System,
+            language: Language::System,
             palette: Palette::Ocean,
             columns: DEFAULT_COLUMNS,
             show_card: false,
@@ -204,7 +214,7 @@ impl OriginalSource {
         let mut fields = stem.split('.');
         if torrent.directory.is_none()
             || !torrent.files.is_empty()
-            || !hex(&torrent.key, 40)
+            || !(hex(&torrent.key, 40) || hex(&torrent.key, 64))
             || !hex(&self.digest, 64)
             || !hex(&self.manifest_digest, 64)
             || fields.next() != Some(torrent.key.as_str())
@@ -309,6 +319,8 @@ pub(crate) enum Intent {
     Failed(String),
 }
 
+pub(crate) const RECHECK_PENDING: &str = "Требуется проверка";
+
 /// The display counter is not a trusted piece map. The backend must verify
 /// existing data or load its own validated resume information before use.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +332,12 @@ pub(crate) struct Job {
     pub uploaded: u64,
     pub complete: bool,
     pub intent: Intent,
+    /// Informational only. Never used to grant seeding or choose pieces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_known_downloaded: Option<u64>,
+    /// A previously enabled seed must pass a read-only scan before restart.
+    #[serde(default)]
+    pub rechecking: bool,
     /// Limit a recovery run to one file without losing the original selection.
     #[serde(default)]
     pub repair_file: Option<u32>,
@@ -331,6 +349,9 @@ pub(crate) struct Job {
 
 impl Job {
     pub(crate) fn clear_verification(&mut self) {
+        if self.torrent.original.is_some() && self.complete && self.downloaded > 0 {
+            self.last_known_downloaded = Some(self.downloaded);
+        }
         self.downloaded = 0;
         self.complete = false;
     }
@@ -421,6 +442,15 @@ impl Entry {
         self.repair_downloaded().unwrap_or(self.downloaded())
     }
 
+    pub fn last_known_downloaded(&self) -> Option<u64> {
+        self.job.last_known_downloaded
+    }
+
+    pub fn needs_verification(&self) -> bool {
+        self.job.rechecking
+            && !matches!(&self.job.intent, Intent::Failed(reason) if reason != RECHECK_PENDING)
+    }
+
     pub fn repair_file(&self) -> Option<u32> {
         self.job.repair_file
     }
@@ -467,6 +497,8 @@ pub enum Direction {
 pub enum Input {
     /// For an original this is explicit consent to verify and seed in Shardis.
     Add(Torrent),
+    /// A locally verified read-only import. Never schedule network access.
+    ImportPaused(Torrent, u64),
     AddAt {
         torrent: Torrent,
         parent: String,
@@ -478,6 +510,8 @@ pub enum Input {
         key: String,
         files: Vec<u32>,
         released: Option<RunId>,
+        /// An explicit download command enables the new selection atomically.
+        resume: bool,
     },
     /// Move to the target's slot in queue order, skipping ineligible jobs.
     Reorder {
@@ -500,6 +534,9 @@ pub enum Input {
         key: String,
         file: Option<u32>,
     },
+    /// Immediately after a partial Checked result and a successful reservation.
+    /// Keep the audited bytes while waiting for a regular download slot.
+    ResumeChecked(String),
     Stop(String),
     Resume(String),
     /// Run this job outside the download count and idle rotation. All
@@ -537,6 +574,10 @@ pub enum Report {
     /// The worker stopped because its storage could no longer vouch for
     /// previously verified bytes. An ordinary transport error is not enough.
     Invalidated(String),
+    /// Lost a file proof on release. Keep the existing stop/seed intent.
+    NeedsRecheck,
+    /// A local scan of a former seed failed. Never grant a download slot.
+    RecheckMismatch { downloaded: u64 },
     /// Terminal failure, including a failed start. No worker remains alive.
     Failed(String),
 }

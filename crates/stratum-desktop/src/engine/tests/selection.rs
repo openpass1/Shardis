@@ -118,15 +118,17 @@ async fn exercise(kind: EngineKind) -> Result<()> {
     let mut engine = client(&db, &session, cache.clone(), kind)?;
     engine.add(&preview, &target, vec![0]).await?;
     let original = engine.queue.entries()[0].run_id();
-    assert!(engine.change_files(&key, vec![]).await.is_err());
-    assert!(engine.change_files(&key, vec![3]).await.is_err());
+    assert!(engine.set_files(&key, vec![], true).await.is_err());
+    assert!(engine.set_files(&key, vec![3], true).await.is_err());
+    assert!(engine.set_files(&key, vec![0], false).await.is_err());
     fs::write(&second, b"unrelated")?;
-    assert!(engine.change_files(&key, vec![1]).await.is_err());
+    assert!(engine.set_files(&key, vec![1], true).await.is_err());
     assert_eq!(fs::read(&second)?, b"unrelated");
     assert_eq!(engine.queue.entries()[0].run_id(), original);
     fs::remove_file(&second)?;
     wait_for_seed(&mut engine).await?;
-    engine.change_files(&key, vec![1, 0]).await?;
+    engine.apply(Input::Stop(key.clone())).await?;
+    engine.set_files(&key, vec![1, 1], true).await?;
     assert!(engine.queue.entries()[0].torrent().files.is_empty());
     assert!(!engine.queue.entries()[0].complete());
     wait_for_seed(&mut engine).await?;
@@ -138,12 +140,14 @@ async fn exercise(kind: EngineKind) -> Result<()> {
     engine.peers.clear();
 
     // Both halves of the shared piece must still verify offline.
-    engine.change_files(&key, vec![0]).await?;
+    engine.set_files(&key, vec![1], false).await?;
     wait_for_seed(&mut engine).await?;
     assert_eq!(engine.queue.entries()[0].downloaded(), one.len() as u64);
     assert_eq!(fs::read(&second)?, two);
+    engine.set_files(&key, vec![1], true).await?;
+    wait_for_seed(&mut engine).await?;
     engine.apply(Input::Stop(key.clone())).await?;
-    engine.change_files(&key, vec![1]).await?;
+    engine.set_files(&key, vec![0], false).await?;
     assert_eq!(engine.queue.entries()[0].status(), Status::Stopped);
     assert!(engine.active.is_empty());
     engine.shutdown().await?;
@@ -152,11 +156,13 @@ async fn exercise(kind: EngineKind) -> Result<()> {
     let session = local(&target).await?;
     let mut engine = client(&db, &session, cache, kind)?;
     assert_eq!(engine.queue.entries()[0].torrent().files, [1]);
-    engine.apply(Input::Resume(key.clone())).await?;
+    // The row is already part of the selection. Download still needs to
+    // restart the paused transfer after a session change.
+    engine.set_files(&key, vec![1], true).await?;
     wait_for_seed(&mut engine).await?;
     assert_eq!(engine.queue.entries()[0].downloaded(), two.len() as u64);
     fs::write(&first, b"external edit")?;
-    assert!(engine.change_files(&key, vec![0, 1]).await.is_err());
+    assert!(engine.set_files(&key, vec![0, 1], true).await.is_err());
     assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
     engine.remove(key, true).await?;
     assert!(!second.exists());
@@ -206,7 +212,7 @@ async fn expanding_shared_piece_reuses_private_bytes_offline() -> Result<()> {
     assert!(!second.exists());
     server.stop().await;
     engine.peers.clear();
-    engine.change_files(&key, vec![0, 1]).await?;
+    engine.set_files(&key, vec![0, 1], true).await?;
     tokio::time::timeout(Duration::from_secs(8), wait_for_seed(&mut engine)).await??;
     assert_eq!(engine.queue.entries()[0].downloaded(), 859);
     assert_eq!(
@@ -251,7 +257,7 @@ async fn edit_an_unfinished_download_without_keeping_its_old_worker() -> Result<
     let key = preview.meta.key.clone();
     engine.add(&preview, &target, vec![0, 1]).await?;
     let old = super::resume::wait_live(&mut engine).await?;
-    engine.change_files(&key, vec![1]).await?;
+    engine.set_files(&key, vec![0], false).await?;
     let new = super::resume::wait_live(&mut engine).await?;
     assert_ne!(old, new);
     assert!(!engine.active.contains_key(&old));

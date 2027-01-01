@@ -2,6 +2,10 @@
 //! resolution, including storage for the skipped half of a shared piece.
 mod proof;
 
+pub(super) fn verified_marker(file: &std::fs::File) -> Option<(u64, i128)> {
+    proof::verified_marker(file)
+}
+
 pub(crate) use proof::FileProof;
 use proof::Tracking;
 use std::{
@@ -43,10 +47,14 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
     let mut slots = BTreeMap::new();
     let mut layout = Vec::with_capacity(meta.files.len());
     let scratch_exists = plan.scratch.try_exists()?;
+    let mut oversized = false;
     for f in &meta.files {
         layout.push((f.id, f.size));
         let (path, expected, selected) = match plan.paths.remove(&(f.id as usize)) {
-            Some((path, stamp)) => (path, Some(stamp), true),
+            Some((path, stamp)) => {
+                oversized |= stamp.size > f.size;
+                (path, Some(stamp), true)
+            }
             None => {
                 let path = plan.scratch.join(f.id.to_string());
                 let stamp = if scratch_exists {
@@ -66,6 +74,7 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
                 size: f.size,
                 access: Access::Idle,
                 tracking: Tracking::new(shardis),
+                trim: plan.pending_trims.remove(&(f.id as usize)),
             },
         );
     }
@@ -73,8 +82,10 @@ fn prepare_native(t: &Torrent, meta: &Meta, shardis: bool) -> Result<Arc<Native>
         hash: meta.key.clone(),
         layout,
         files: Mutex::new(Some(Files {
+            read_only: false,
             slots,
             guard: plan.guard,
+            oversized: oversized.then(|| t.clone()),
         })),
     }))
 }
@@ -88,8 +99,10 @@ pub(crate) struct Native {
 }
 
 struct Files {
+    read_only: bool,
     slots: BTreeMap<u32, Slot>,
     guard: Option<Arc<WriteLog>>,
+    oversized: Option<Torrent>,
 }
 
 impl Native {
@@ -97,8 +110,10 @@ impl Native {
         let mut files = self
             .files
             .lock()
-            .map_err(|_| anyhow::anyhow!("Ошибка дискового потока"))?;
-        op(files.as_mut().context("Передача остановлена")?)
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("Ошибка дискового потока")))?;
+        op(files
+            .as_mut()
+            .context(crate::i18n::text("Передача остановлена"))?)
     }
 }
 
@@ -107,10 +122,10 @@ impl Files {
         let slot = self
             .slots
             .get_mut(&id)
-            .context("Неизвестный индекс файла")?;
+            .context(crate::i18n::text("Неизвестный индекс файла"))?;
         ensure!(
             offset <= slot.size && len as u64 <= slot.size - offset,
-            "Запрос за границей файла"
+            crate::i18n::text("Запрос за границей файла")
         );
         Ok(slot)
     }
@@ -143,10 +158,11 @@ impl Storage for Native {
                 let slot = files
                     .slots
                     .get_mut(&id)
-                    .context("Неизвестный индекс файла")?;
+                    .context(crate::i18n::text("Неизвестный индекс файла"))?;
                 slot.validate_cached().with_context(|| {
-                    format!(
+                    crate::tr_format!(
                         "Не удалось подтвердить состояние файла при смене пиров — {}",
+                        "Could not verify the file state when switching peers — {}",
                         display_path(&slot.path)
                     )
                 })
@@ -155,15 +171,36 @@ impl Storage for Native {
         Ok(())
     }
     fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.with_files(|files| files.slot(file, offset, buf.len())?.read(offset, buf))
+        self.with_files(|files| {
+            let slot = files.slot(file, offset, buf.len())?;
+            let pending = matches!(slot.tracking, Tracking::Pending);
+            let result = slot.read_with(offset, buf, |reason| {
+                crate::recheck::event(&self.hash, "source_file", reason, Some(file), 0, None);
+            });
+            if pending && !slot.tracking.enabled() {
+                crate::recheck::event(
+                    &self.hash,
+                    "scan_file",
+                    "journal_unavailable",
+                    Some(file),
+                    0,
+                    None,
+                );
+            }
+            result
+        })
     }
     fn write(&self, file: u32, offset: u64, data: &[u8]) -> Result<()> {
         self.with_files(|files| {
+            ensure!(
+                !files.read_only,
+                crate::i18n::text("Запись во время проверки запрещена")
+            );
             let guard = files.guard.clone();
             let slot = files.slot(file, offset, data.len())?;
             ensure!(
                 !matches!(slot.access, Access::Verified),
-                "Файл уже завершён"
+                crate::i18n::text("Файл уже завершён")
             );
             if data.is_empty() {
                 return Ok(());
@@ -191,23 +228,35 @@ fn record(guard: Option<&WriteLog>, id: u32) -> Result<()> {
 }
 
 impl HandleControl for Native {
+    fn guard_seed(&self, read_only: bool) -> Result<()> {
+        self.protect_seed()?;
+        self.with_files(|files| {
+            files.read_only = read_only;
+            Ok(())
+        })
+    }
+
     fn validate_released(&self) -> Result<()> {
         let mut guard = self
             .files
             .lock()
-            .map_err(|_| anyhow::anyhow!("Ошибка дискового потока"))?;
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("Ошибка дискового потока")))?;
         // A failed writer may already have closed its storage. Merely
         // losing the handle set is not evidence of a changed file.
         let Some(files) = guard.as_mut() else {
             return Ok(());
         };
-        for slot in files.slots.values_mut() {
+        for (&id, slot) in &mut files.slots {
             if matches!(slot.access, Access::Verified)
                 && (slot.selected || matches!(slot.tracking, Tracking::Known(_)))
             {
-                slot.validate_cached().with_context(|| {
-                    format!(
+                slot.validate_with(|reason| {
+                    crate::recheck::event(&self.hash, "release_file", reason, Some(id), 0, None);
+                })
+                .with_context(|| {
+                    crate::tr_format!(
                         "Не удалось подтвердить готовый файл — {}",
+                        "Could not verify the completed file — {}",
                         display_path(&slot.path)
                     )
                 })?;
@@ -234,7 +283,74 @@ impl HandleControl for Native {
     }
 
     fn close(&self) {
-        self.files.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut locked = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut files) = locked.take() {
+            files.preserve_oversized();
+        }
+    }
+}
+
+impl Files {
+    fn preserve_oversized(&mut self) {
+        if let Some(t) = self.oversized.take()
+            && self.save_pending_trims(&t).is_err()
+        {
+            crate::recheck::event(&t.key, "release", "trim_unconfirmed", None, 0, None);
+        }
+    }
+
+    // Only writers admitted with a confirmed oversized original get here.
+    // Close our append log before atomically folding it into the manifest.
+    // A failed save leaves the old stamp in place and cannot authorize a trim.
+    fn save_pending_trims(&mut self, t: &Torrent) -> Result<()> {
+        self.guard = None;
+        let mut ownership = super::Ownership::load(t)?;
+        let mut changed = false;
+        for (&id, slot) in &mut self.slots {
+            if !slot.selected || ownership.reused.contains(&id) {
+                continue;
+            }
+            let Some(stamp) = slot.expected.clone() else {
+                continue;
+            };
+            if stamp.size <= slot.size {
+                changed |= ownership.pending_trims.remove(&id).is_some();
+                continue;
+            }
+            if !matches!(slot.access, Access::Writing { .. }) {
+                continue;
+            }
+            slot.validate_with(|_| {})?;
+            // The writer still excludes edits here. In particular, never
+            // take a digest of a tail first seen after releasing the handle.
+            if cfg!(windows) && !slot.tracking.enabled() {
+                slot.tracking = Tracking::new(true);
+            }
+            let tracking = slot.before_release()?;
+            let Access::Writing { file, .. } = &slot.access else {
+                continue;
+            };
+            let mut trim = super::PendingTrim::capture(file, stamp, slot.size, tracking.marker())
+                .context(crate::i18n::text("Файл изменился после проверки"))?;
+            slot.tracking = Tracking::Off;
+            slot.access = Access::Idle;
+            // Windows publishes our last write time on handle close.
+            let size = trim.stamp.size;
+            let reader = trim.stamp.update_after_write(&slot.path, Some(size))?;
+            ensure!(
+                trim.matches(&reader, &trim.stamp),
+                crate::i18n::text("Файл изменился после проверки")
+            );
+            ownership.verify(id, &trim.stamp, &slot.path)?;
+            slot.expected = Some(trim.stamp.clone());
+            slot.tracking = tracking;
+            ownership.pending_trims.insert(id, trim);
+            changed = true;
+        }
+        if changed {
+            ownership.save(t)?;
+        }
+        Ok(())
     }
 }
 
@@ -246,6 +362,7 @@ struct Slot {
     size: u64,
     access: Access,
     tracking: Tracking,
+    trim: Option<super::PendingTrim>,
 }
 
 enum Access {
@@ -272,10 +389,13 @@ pub(crate) fn active_options(write: bool) -> OpenOptions {
 // Inspect the actual handle. Exclude editors of released files whose
 // LastWriteTime Windows may defer until they close the writer.
 fn open_current(path: &Path, writing: bool) -> Result<(File, Stamp)> {
-    check_directory(path.parent().context("У файла нет папки")?)?;
+    check_directory(
+        path.parent()
+            .context(crate::i18n::text("У файла нет папки"))?,
+    )?;
     ensure!(
         attributes(path)?.is_some_and(|attr| attr.is_file()),
-        "Файл отсутствует"
+        crate::i18n::text("Файл отсутствует")
     );
     let file = if writing {
         // A second read handle must allow our existing Windows writer.
@@ -289,11 +409,28 @@ fn open_current(path: &Path, writing: bool) -> Result<(File, Stamp)> {
 
 pub(crate) fn open_released(path: &Path) -> Result<(File, Stamp)> {
     open_current(path, false).with_context(|| {
-        format!(
+        crate::tr_format!(
             "Не удалось подтвердить готовый файл — {}",
+            "Could not verify the completed file — {}",
             display_path(path)
         )
     })
+}
+
+impl Stamp {
+    pub(super) fn difference(&self, current: &Self) -> Option<&'static str> {
+        if self.identity != current.identity {
+            Some("file_id")
+        } else if self.created != current.created {
+            Some("created")
+        } else if self.size != current.size {
+            Some("size")
+        } else if self.modified != current.modified {
+            Some("mtime")
+        } else {
+            None
+        }
+    }
 }
 
 impl Slot {
@@ -329,17 +466,29 @@ impl Slot {
     // Follow the authorized path again, even when a handle is still open:
     // on some systems it may now point to an unlinked file.
     fn validate_cached(&mut self) -> Result<()> {
+        self.validate_with(|_| {})
+    }
+
+    fn validate_with(&mut self, log: impl Fn(&'static str)) -> Result<()> {
         let Some(expected) = &self.expected else {
             // Unallocated scratch contains no cached bytes. Its first write
             // still requires an exclusive create.
             return Ok(());
         };
         let writing = matches!(self.access, Access::Writing { .. });
-        let (reader, current) = open_current(&self.path, writing)?;
+        let (reader, current) = open_current(&self.path, writing).inspect_err(|_| log("access"))?;
         if matches!(self.access, Access::Verified) {
-            self.tracking.check_released(&reader)?;
+            let tracked = matches!(self.tracking, Tracking::Known(_));
+            self.tracking.check_released(&reader).inspect_err(|_| {
+                log(expected.difference(&current).unwrap_or("usn"));
+            })?;
+            if tracked && !self.tracking.enabled() {
+                log("journal_unavailable");
+            }
         } else if !writing {
-            self.tracking.check(&reader)?;
+            self.tracking.check(&reader).inspect_err(|_| {
+                log(expected.difference(&current).unwrap_or("usn_unconfirmed"));
+            })?;
         }
         let unchanged = if cfg!(windows) && writing {
             // The writer already denies external writes and renames. Windows
@@ -348,16 +497,28 @@ impl Slot {
         } else {
             expected == &current
         };
-        ensure!(unchanged, "Файл изменился после проверки");
+        if !unchanged {
+            log(expected.difference(&current).unwrap_or("unknown"));
+            anyhow::bail!(crate::i18n::text("Файл изменился после проверки"));
+        }
         Ok(())
     }
 
     fn checked_open(&mut self, write: bool) -> Result<File> {
-        if self.tracking.enabled() {
-            check_directory(self.path.parent().context("У файла нет папки")?)?;
+        self.checked_open_with(write, |_| {})
+    }
+
+    fn checked_open_with(&mut self, write: bool, log: impl Fn(&'static str)) -> Result<File> {
+        let tracked = self.tracking.enabled();
+        if tracked {
+            check_directory(
+                self.path
+                    .parent()
+                    .context(crate::i18n::text("У файла нет папки"))?,
+            )?;
             ensure!(
                 attributes(&self.path)?.is_some_and(|attr| attr.is_file()),
-                "Файл отсутствует"
+                crate::i18n::text("Файл отсутствует")
             );
         }
         let file = if matches!(self.access, Access::Verified) && !self.tracking.enabled() {
@@ -366,20 +527,47 @@ impl Slot {
             active_options(write).open(&self.path)?
         };
         let stamp = read_stamp(&self.path, &file.metadata()?, Some(&file))?;
-        ensure!(
-            self.expected.as_ref() == Some(&stamp),
-            "Файл раздачи изменён — {}",
-            display_path(&self.path)
-        );
+        if write
+            && self
+                .trim
+                .as_ref()
+                .is_some_and(|p| !p.matches(&file, &stamp))
+        {
+            log("trim_unconfirmed");
+            anyhow::bail!(crate::i18n::text("Файл изменился после проверки"));
+        }
+        if self.expected.as_ref() != Some(&stamp) {
+            log(self
+                .expected
+                .as_ref()
+                .and_then(|s| s.difference(&stamp))
+                .unwrap_or("unknown"));
+            anyhow::bail!(crate::tr_format!(
+                "Файл раздачи изменён — {}",
+                "A file in the torrent has changed — {}",
+                display_path(&self.path)
+            ));
+        }
         if matches!(self.access, Access::Verified) {
-            self.tracking.check_released(&file)?;
+            self.tracking
+                .check_released(&file)
+                .inspect_err(|_| log("usn"))?;
+            if tracked && !self.tracking.enabled() {
+                log("journal_unavailable");
+            }
         } else {
-            self.tracking.check(&file)?;
+            self.tracking
+                .check(&file)
+                .inspect_err(|_| log("usn_unconfirmed"))?;
         }
         Ok(file)
     }
 
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_with(offset, buf, |_| {})
+    }
+
+    fn read_with(&mut self, offset: u64, buf: &mut [u8], log: impl Fn(&'static str)) -> Result<()> {
         // A short read during libtorrent's initial check means a missing
         // piece. Do not invent bytes by sizing a new file to its final length.
         if !matches!(self.access, Access::Writing { .. })
@@ -393,17 +581,17 @@ impl Slot {
         // Shardis uses a zero-length read to revalidate an immutable
         // per-connection snapshot without reading or hashing the payload.
         if buf.is_empty() {
-            return self.validate_cached();
+            return self.validate_with(log);
         }
         if matches!(self.access, Access::Idle) {
-            let file = self.checked_open(false)?;
+            let file = self.checked_open_with(false, &log)?;
             self.tracking.opened(&file);
             self.access = Access::Reading(file);
         }
         match &self.access {
             Access::Reading(file) | Access::Writing { file, .. } => file.pread_exact(offset, buf),
             // Do not keep a handle between requests while seeding.
-            Access::Verified => self.checked_open(false)?.pread_exact(offset, buf),
+            Access::Verified => self.checked_open_with(false, log)?.pread_exact(offset, buf),
             Access::Idle => unreachable!(),
         }
     }
@@ -413,7 +601,10 @@ impl Slot {
         file.pwrite_all(offset, data)?;
         #[cfg(not(windows))]
         let modified = file.metadata()?.modified()?;
-        let expected = self.expected.as_mut().context("Нет сведений о файле")?;
+        let expected = self
+            .expected
+            .as_mut()
+            .context(crate::i18n::text("Нет сведений о файле"))?;
         // Account for our own successful random writes, including sparse
         // scratch tails. Existing oversized targets are trimmed only at finish.
         expected.size = expected.size.max(offset + data.len() as u64);
@@ -433,8 +624,14 @@ impl Slot {
             let file = if self.expected.is_some() {
                 self.checked_open(true)?
             } else {
-                ensure!(!self.selected, "Нет разрешения на создание файла");
-                let dir = self.path.parent().context("Не задана служебная папка")?;
+                ensure!(
+                    !self.selected,
+                    crate::i18n::text("Нет разрешения на создание файла")
+                );
+                let dir = self
+                    .path
+                    .parent()
+                    .context(crate::i18n::text("Не задана служебная папка"))?;
                 check_directory(dir)?;
                 fs::create_dir_all(dir)?;
                 check_directory(dir)?;
@@ -456,7 +653,7 @@ impl Slot {
         // Never allocate its entire prefix on a volume without sparse holes.
         ensure!(
             *sparse || self.selected || offset <= file.metadata()?.len(),
-            "Файловая система не поддерживает разреженные служебные файлы"
+            crate::i18n::text("Файловая система не поддерживает разреженные служебные файлы")
         );
         Ok(file)
     }
@@ -475,20 +672,31 @@ impl Slot {
             record(guard, id)?;
         }
         let wrote = matches!(self.access, Access::Writing { .. });
-        self.tracking = self
-            .before_release()
-            .with_context(|| format!("Не удалось записать файл — {}", display_path(&self.path)))?;
+        self.tracking = self.before_release().with_context(|| {
+            crate::tr_format!(
+                "Не удалось записать файл — {}",
+                "Could not write the file — {}",
+                display_path(&self.path)
+            )
+        })?;
         self.access = Access::Verified; // Windows finalizes last-write time on close.
-        let current = inspect_file(&self.path)?.context("Файл исчез во время загрузки")?;
-        let expected = self.expected.as_ref().context("Нет сведений о файле")?;
+        let current =
+            inspect_file(&self.path)?.context(crate::i18n::text("Файл исчез во время загрузки"))?;
+        let expected = self
+            .expected
+            .as_ref()
+            .context(crate::i18n::text("Нет сведений о файле"))?;
         ensure!(
             (if wrote {
                 expected.same_file(&current)
             } else {
                 expected == &current
             }) && (!self.selected || current.size == self.size),
-            "Файл изменился во время загрузки — {}",
-            display_path(&self.path)
+            crate::tr_format!(
+                "Файл изменился во время загрузки — {}",
+                "The file changed during download — {}",
+                display_path(&self.path)
+            )
         );
         self.expected = Some(current);
         Ok(())
@@ -540,6 +748,7 @@ mod tests {
             size: 6,
             access: Access::Idle,
             tracking: Tracking::new(false),
+            trim: None,
         })
     }
 
@@ -614,6 +823,17 @@ mod tests {
             editor.set_modified(modified + Duration::from_secs(60))?;
         }
         assert!(slot.validate_cached().is_err());
+        // A cached request checks the source without reading any payload.
+        // Both that path and a new read report the actual stamp difference.
+        for len in [0, 1] {
+            let observed = std::cell::Cell::new("");
+            let mut buf = vec![0; len];
+            assert!(
+                slot.read_with(0, &mut buf, |reason| observed.set(reason))
+                    .is_err()
+            );
+            assert_eq!(observed.get(), "mtime");
+        }
         Ok(())
     }
 

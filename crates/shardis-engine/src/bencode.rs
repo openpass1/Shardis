@@ -12,7 +12,7 @@ const MAX_DEPTH: usize = 32;
 pub(crate) const MAX_VALUES: usize = 65_536; // Includes dictionary keys.
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Value<'a> {
+pub enum Value<'a> {
     Int(i64),
     Bytes(&'a [u8]),
     List(Vec<Value<'a>>),
@@ -20,28 +20,28 @@ pub(crate) enum Value<'a> {
 }
 
 impl<'a> Value<'a> {
-    pub(crate) fn get(&self, key: &[u8]) -> Option<&Self> {
+    pub fn get(&self, key: &[u8]) -> Option<&Self> {
         match self {
             Self::Dict(fields) => fields.get(key),
             _ => None,
         }
     }
 
-    pub(crate) fn int(&self) -> Option<i64> {
+    pub fn int(&self) -> Option<i64> {
         match self {
             Self::Int(value) => Some(*value),
             _ => None,
         }
     }
 
-    pub(crate) fn bytes(&self) -> Option<&'a [u8]> {
+    pub fn bytes(&self) -> Option<&'a [u8]> {
         match self {
             Self::Bytes(value) => Some(value),
             _ => None,
         }
     }
 
-    pub(crate) fn list(&self) -> Option<&[Value<'a>]> {
+    pub fn list(&self) -> Option<&[Value<'a>]> {
         match self {
             Self::List(values) => Some(values),
             _ => None,
@@ -62,6 +62,21 @@ pub(crate) fn parse(data: &[u8]) -> io::Result<Value<'_>> {
         return Err(invalid());
     }
     Ok(value)
+}
+
+/// Local resume files can describe thousands of jobs in one dictionary.
+/// Keep the tighter network and torrent budgets independent from this one.
+pub fn parse_resume(data: &[u8]) -> io::Result<Value<'_>> {
+    if data.len() > 32 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    let mut decoder = Decoder::new(data);
+    decoder.budget = 500_000;
+    let fields = decoder.value(0)?;
+    if !decoder.rest.is_empty() || !matches!(fields, Value::Dict(_)) {
+        return Err(invalid());
+    }
+    Ok(fields)
 }
 
 /// Extract the original info bytes while decoding. BEP 52 also requires
@@ -184,6 +199,18 @@ impl<'a> Decoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_profiles_keep_the_network_limits_separate() {
+        let mut bytes = format!("d1:x{}:", MAX_BYTES).into_bytes();
+        bytes.resize(bytes.len() + MAX_BYTES, 0);
+        bytes.push(b'e');
+        assert!(parse_resume(&bytes).is_ok());
+        assert!(parse(&bytes).is_err());
+        assert!(parse_resume(b"d1:xi1e1:xi2ee").is_err());
+        assert!(parse_resume(b"deextra").is_err());
+        assert!(parse_resume(b"le").is_err());
+    }
 
     #[test]
     fn header_length_preserves_opaque_bytes_and_unsorted_fields() {

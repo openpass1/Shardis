@@ -28,8 +28,11 @@ fn name(session: &Session) -> String {
 pub fn forward(profile: &Path, path: Option<&Path>) -> Result<()> {
     let path = path
         .map_or(Some(""), Path::to_str)
-        .context("Недопустимый путь")?;
-    ensure!(path.len() <= MAX_PATH_BYTES, "Слишком длинный путь");
+        .context(crate::i18n::text("Недопустимый путь"))?;
+    ensure!(
+        path.len() <= MAX_PATH_BYTES,
+        crate::i18n::text("Слишком длинный путь")
+    );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -45,17 +48,17 @@ pub fn forward(profile: &Path, path: Option<&Path>) -> Result<()> {
                         client.write_all(&session[16..32]).await?;
                         let mut reply = [0; 16];
                         client.read_exact(&mut reply).await?;
-                        ensure!(reply == session[32..], "Сеанс Shardis изменился");
+                        ensure!(reply == session[32..], crate::i18n::text("Сеанс Shardis изменился"));
                         client.write_u32(path.len() as u32).await?;
                         client.write_all(path.as_bytes()).await?;
-                        ensure!(client.read_u8().await? == 1, "Окно занято. Повторите попытку позже");
+                        ensure!(client.read_u8().await? == 1, crate::i18n::text("Окно занято. Повторите попытку позже"));
                         return Ok(());
                     }
                     sleep(Duration::from_millis(50)).await;
                 }
             })
             .await
-            .context("Shardis не ответил. Закройте старую версию через «Выход» в трее и повторите попытку")?
+            .context(crate::i18n::text("Shardis не ответил. Закройте старую версию через «Выход» в трее и повторите попытку"))?
         })
 }
 
@@ -66,10 +69,16 @@ async fn receive(
 ) -> Result<()> {
     let mut client = [0; 16];
     pipe.read_exact(&mut client).await?;
-    ensure!(client == session[16..32], "Нет доступа к сеансу");
+    ensure!(
+        client == session[16..32],
+        crate::i18n::text("Нет доступа к сеансу")
+    );
     pipe.write_all(&session[32..]).await?;
     let len = pipe.read_u32().await? as usize;
-    ensure!(len <= MAX_PATH_BYTES, "Слишком длинный путь");
+    ensure!(
+        len <= MAX_PATH_BYTES,
+        crate::i18n::text("Слишком длинный путь")
+    );
     let mut bytes = vec![0; len];
     pipe.read_exact(&mut bytes).await?;
     let path = String::from_utf8(bytes)?;
@@ -91,7 +100,8 @@ async fn receive(
 
 fn publish(profile: &Path) -> Result<(NamedPipeServer, Session)> {
     let mut session = [0; 48];
-    getrandom::fill(&mut session).map_err(|_| anyhow::anyhow!("Не удалось создать сеанс"))?;
+    getrandom::fill(&mut session)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("Не удалось создать сеанс")))?;
     let pipe = ServerOptions::new()
         .first_pipe_instance(true)
         .reject_remote_clients(true)

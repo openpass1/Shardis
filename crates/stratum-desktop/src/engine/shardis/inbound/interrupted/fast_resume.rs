@@ -165,3 +165,63 @@ async fn damaged_checkpoint_and_intervening_engine_revert_to_verification() -> R
     }
     Ok(())
 }
+
+async fn interrupted_writer_and_two_seeds(home: &Path) -> Result<()> {
+    let mut engine = open(home)?;
+    let mut settings = engine.queue.settings().clone();
+    settings.engine = EngineKind::Shardis;
+    settings.seed_after_completion = true;
+    settings.max_downloads = NonZeroU32::new(3);
+    engine.apply(Input::Configure(settings)).await?;
+    let first = add(&mut engine, home, 0).await?;
+    let second = add(&mut engine, home, 1).await?;
+    let third = add(&mut engine, home, 2).await?;
+    let start = Arc::new(Barrier::new(2));
+    let (_a, _b, ()) = tokio::try_join!(
+        serve(second, start.clone()),
+        serve(third, start),
+        wait_for_seeds(&mut engine, 2)
+    )?;
+    interrupt(&mut engine, &first, End::PowerLoss).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abrupt_exit_rechecks_the_writer_but_reuses_unchanged_seeds() -> Result<()> {
+    const CHILD: &str = "SHARDIS_TEST_ABRUPT_EXIT";
+    if let Some(home) = std::env::var_os(CHILD) {
+        return timeout(
+            Duration::from_secs(30),
+            interrupted_writer_and_two_seeds(Path::new(&home)),
+        )
+        .await?;
+    }
+    let dir = tempfile::tempdir()?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("abrupt_exit_rechecks_the_writer_but_reuses_unchanged_seeds")
+        .env(CHILD, dir.path())
+        .status()?;
+    assert_eq!(status.code(), Some(42));
+    // Simulate one torn write. The two bytes-counted blocks are not a
+    // license to skip the scan, even if the file length did not change.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("inbound-0.bin"))?
+        .write_all(&[0xff])?;
+    let mut engine = open(dir.path())?;
+    let key = engine.queue.entries()[0].torrent().key.clone();
+    assert_eq!(scan(&mut engine, &key, BLOCK as u64).await?, 0);
+    timeout(Duration::from_secs(12), wait_for_seeds(&mut engine, 2)).await??;
+    for entry in &engine.queue.entries()[1..] {
+        let run = entry.run_id().context("missing seed")?;
+        let Running::Shardis(task) = &engine.active[&run].handle else {
+            unreachable!()
+        };
+        if cfg!(all(unix, not(feature = "engine-lab")))
+            || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some()
+        {
+            assert_eq!(task.restored, PIECES, "an unchanged seed was scanned");
+        }
+        assert_eq!(entry.status(), Status::Seeding);
+    }
+    engine.shutdown().await
+}

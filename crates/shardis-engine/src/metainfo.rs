@@ -3,7 +3,7 @@
 
 mod hybrid;
 mod torrent;
-mod v2;
+pub(crate) mod v2;
 pub use torrent::TorrentFile;
 pub(crate) use v2::{LayerPlan, V2File, V2Pieces};
 

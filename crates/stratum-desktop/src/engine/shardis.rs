@@ -72,22 +72,29 @@ fn listen(scope: Scope) -> io::Result<TcpListener> {
     listen_from(scope, 0)
 }
 
-// Windows can exclude different port ranges for TCP and UDP. Ask the OS
-// for an available UDP port, then try TCP while the probe still owns it.
+// Windows can exclude different port ranges for TCP and UDP. A run of
+// adjacent ephemeral ports allocated for one protocol can all be forbidden
+// for the other. Alternate which protocol asks the OS for the candidate.
 #[cfg(test)]
 fn loopback_listener() -> io::Result<TcpListener> {
     use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+    use std::net::UdpSocket;
 
-    let bind_pair = || {
-        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let tcp = TcpListener::bind(probe.local_addr()?);
-        // The local check owns only TCP. A test may occupy UDP before seeding.
-        drop(probe);
-        tcp
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let bind_pair = |tcp_first: bool| {
+        if tcp_first {
+            let tcp = TcpListener::bind(local)?;
+            let _probe = UdpSocket::bind(tcp.local_addr()?)?;
+            Ok(tcp)
+        } else {
+            let probe = UdpSocket::bind(local)?;
+            TcpListener::bind(probe.local_addr()?)
+        }
     };
-    let mut retries = 63;
+    // Only keep TCP. A test may occupy UDP before seeding.
+    let mut retries = 511;
     let listener = loop {
-        match bind_pair() {
+        match bind_pair(retries & 1 == 0) {
             Ok(tcp) => break tcp,
             Err(e) if retries > 0 && matches!(e.kind(), AddrInUse | PermissionDenied) => {
                 retries -= 1;
@@ -182,9 +189,15 @@ pub(super) async fn preview(
         let preview = match source {
             Source::File(path) => metainfo::inspect_shardis_file(&path)?,
             Source::Magnet(uri) => {
-                ensure!(!stop.load(Ordering::Acquire), "Поиск отменён");
-                let magnet = Magnet::parse_in(scope, &uri)
-                    .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка, BTIH или BTMH"))?;
+                ensure!(
+                    !stop.load(Ordering::Acquire),
+                    crate::i18n::text("Поиск отменён")
+                );
+                let magnet = Magnet::parse_in(scope, &uri).map_err(|_| {
+                    anyhow::anyhow!(crate::i18n::text(
+                        "Некорректная magnet-ссылка, BTIH или BTMH"
+                    ))
+                })?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
                 let timeout = Duration::from_secs(60);
                 let (resolved, direct) = if let Some(search) = search {
@@ -196,10 +209,15 @@ pub(super) async fn preview(
                             &search.enabled,
                             progress,
                         )
-                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?;
+                        .context(crate::i18n::text(
+                            "Нет проверенных метаданных из DHT. Откройте .torrent",
+                        ))?;
                     (data, Vec::new())
                 } else {
-                    ensure!(magnet.has_sources(), "Нужен трекер (tr) или пир (x.pe)");
+                    ensure!(
+                        magnet.has_sources(),
+                        crate::i18n::text("Нужен трекер (tr) или пир (x.pe)")
+                    );
                     let listener = listen(scope)?;
                     let port = listener.local_addr()?.port();
                     match magnet.resolve_with_hints(port, timeout, &stop, progress) {
@@ -252,9 +270,11 @@ pub(super) fn validated(
     metainfo::check_metadata_size(bytes, TorrentFile::MAX_BYTES as u64)?;
     let torrent = admission.parse(bytes, scope).map_err(|error| {
         let context = if meta.private {
-            "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров"
+            crate::i18n::text(
+                "Для приватной раздачи Shardis нужен файл .torrent с корректным списком трекеров",
+            )
         } else {
-            "Для Shardis нужен корректный торрент v1, v2 или гибрид v1 и v2"
+            crate::i18n::text("Для Shardis нужен корректный торрент v1, v2 или гибрид v1 и v2")
         };
         metainfo::shardis_parse_error(error, context)
     })?;
@@ -276,25 +296,37 @@ pub(super) fn validated(
                     .files
                     .iter()
                     .map(|f| (f.id as usize, f.name.clone(), f.size))),
-        "Хеш или состав файлов не совпадает с метаданными Shardis"
+        crate::i18n::text("Хеш или состав файлов не совпадает с метаданными Shardis")
     );
     torrent.info.torrent()?;
     Ok(torrent)
 }
 
-// Only writable storage has a completion journal and can produce or use a
-// resume proof. Both storage types participate in the same shutdown barrier.
+// Writable and imported files use separate sources of continuity evidence.
+// Both storage types participate in the same shutdown barrier.
 struct Opened {
     disk: Arc<dyn Storage>,
     handles: Handles,
     native: Option<Arc<files::Native>>,
+    verified_import: std::collections::HashSet<u32>,
+    import_proof: Option<files::original::ImportProof>,
 }
 
 impl Opened {
-    fn open(t: &Torrent, meta: &Meta) -> Result<Self> {
+    fn open(
+        t: &Torrent,
+        meta: &Meta,
+        previous: Option<&files::original::ImportProof>,
+    ) -> Result<Self> {
         if t.original.is_some() {
-            let original = files::original::Original::open(t, meta)?;
+            let original = if previous.is_some() {
+                files::original::Original::open_with_proof(t, meta, previous)?
+            } else {
+                files::original::Original::open(t, meta)?
+            };
             Ok(Self {
+                verified_import: original.verified_import.clone(),
+                import_proof: original.import_proof.clone(),
                 disk: original.clone(),
                 handles: original,
                 native: None,
@@ -305,6 +337,8 @@ impl Opened {
                 disk: storage.clone(),
                 handles: storage.clone(),
                 native: Some(storage),
+                verified_import: Default::default(),
+                import_proof: None,
             })
         }
     }
@@ -387,21 +421,47 @@ impl Session {
         let listener = listen_from(scope, self.first_port)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
+        let binding = fast_resume::Binding::new(t, bytes)?;
+        let previous = checkpoint
+            .as_deref()
+            .filter(|_| t.original.is_some())
+            .and_then(|data| binding.decode_import(data));
         let Opened {
             disk,
             handles,
             native,
-        } = Opened::open(t, meta)?;
+            verified_import,
+            import_proof,
+        } = Opened::open(t, meta, previous.as_ref())?;
         let layout = if t.original.is_some() {
             Layout::original(&torrent.info, &disk.layout())?
         } else {
             Layout::new(&torrent.info, &disk.layout(), &t.files)?
         };
-        let binding = fast_resume::Binding::new(t, bytes)?;
-        let resume = checkpoint
-            .as_deref()
-            .zip(native.as_deref())
-            .and_then(|(bytes, storage)| binding.restore(bytes, &layout, storage));
+        let resume = match (checkpoint.as_deref(), native.as_deref()) {
+            (Some(data), Some(storage)) => binding.restore(data, &layout, storage, &t.key),
+            (_, None) if !verified_import.is_empty() => {
+                let map = layout.verified_import(|id, _| verified_import.contains(&id));
+                let reason = if map.is_none() {
+                    "unconfirmed"
+                } else if verified_import.len() == meta.files.len() {
+                    "accepted"
+                } else {
+                    "partial"
+                };
+                crate::recheck::event(&t.key, "restore", reason, None, 0, None);
+                map
+            }
+            (_, storage) => {
+                let reason = if storage.is_none() {
+                    "original"
+                } else {
+                    "no_map"
+                };
+                crate::recheck::event(&t.key, "restore", reason, None, 0, None);
+                None
+            }
+        };
         let restored = resume.as_ref().map_or(0, |map| map.verified_count());
         let mut state = State::for_torrent(
             scope,
@@ -431,27 +491,25 @@ impl Session {
         }
         state.extend(peers);
         let shared = state.clone();
+        let scan = disk::ScanReport::new(t.key.clone());
         let stopping = Arc::new(AtomicBool::new(false));
         let requested = stopping.clone();
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("shardis-transfer".into())
             .spawn(move || {
-                let result = run(
-                    scope,
-                    &torrent,
-                    listener,
-                    &layout,
-                    &Disk(disk, shared.stop.clone(), resume),
-                    &shared,
-                    rx,
-                );
+                let disk = Disk(disk, shared.stop.clone(), resume, scan);
+                let result = run(scope, &torrent, listener, &layout, &disk, &shared, rx);
+                disk.3.interrupted(requested.load(Ordering::Acquire));
                 if let Err(e) = result
                     && !(e.kind() == io::ErrorKind::Interrupted
                         && requested.load(Ordering::Acquire))
                 {
                     if shared.original {
-                        shared.invalidate_source(format!("Не удалось раздать исходные файлы. {e}"));
+                        shared.invalidate_source(crate::tr_format!(
+                            "Не удалось раздать исходные файлы. {e}",
+                            "Could not seed the source files. {e}"
+                        ));
                     } else {
                         shared.fail(format!("Shardis · {e}"));
                     }
@@ -463,6 +521,7 @@ impl Session {
             Task {
                 key: t.key.clone(),
                 storage: native,
+                import_proof,
                 binding,
                 restored,
                 stopping,
@@ -480,6 +539,7 @@ impl Session {
 pub(super) struct Task {
     key: String,
     storage: Option<Arc<files::Native>>,
+    import_proof: Option<files::original::ImportProof>,
     binding: fast_resume::Binding,
     pub(super) restored: usize,
     stopping: Arc<AtomicBool>,
@@ -491,6 +551,13 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub(super) fn protect_seed(&self) -> Result<()> {
+        if let Some(native) = &self.storage {
+            native.protect_seed()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_times(&self) -> Option<(Instant, Instant)> {
         let verified = *self.state.verified_at.get()?;
         Some((verified, *self.state.ready_at.get()?))
@@ -517,7 +584,7 @@ impl Task {
             .as_ref()
             .is_some_and(|j| j.is_finished());
         let snapshot = self.state.snapshot()?;
-        ensure!(!finished, "Передача Shardis прервана");
+        ensure!(!finished, crate::i18n::text("Передача Shardis прервана"));
         Ok(snapshot)
     }
     pub fn pieces(&self) -> Vec<bool> {
@@ -550,7 +617,7 @@ impl Task {
         self.state.resume();
         if self.tx.send(()).is_err() {
             self.state.snapshot()?;
-            anyhow::bail!("Передача уже остановлена");
+            anyhow::bail!(crate::i18n::text("Передача уже остановлена"));
         }
         Ok(())
     }
@@ -576,8 +643,9 @@ impl Task {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if let Some(join) = self.join.lock().unwrap().take() {
-            join.join()
-                .map_err(|_| anyhow::anyhow!("Поток Shardis аварийно завершился"))?;
+            join.join().map_err(|_| {
+                anyhow::anyhow!(crate::i18n::text("Поток Shardis аварийно завершился"))
+            })?;
         }
         Ok(())
     }
@@ -613,7 +681,10 @@ fn watch_original(disk: &Disk, state: &State) {
     while !state.stopped() {
         if let Err(e) = disk.0.validate_cached(&state.stop) {
             if !state.stopped() {
-                state.invalidate_source(format!("Ошибка проверки исходных файлов. {e}"));
+                state.invalidate_source(crate::tr_format!(
+                    "Ошибка проверки исходных файлов. {e}",
+                    "Could not verify the source files. {e}"
+                ));
                 state.stop.store(true, Ordering::Release);
             }
             return;
@@ -682,7 +753,10 @@ fn run(
                 while !state.stopped() {
                     if state.started.load(Ordering::Acquire) {
                         if let Err(e) = seed::serve(&listener, scope, &transfer, state) {
-                            state.fail(format!("Shardis · Ошибка раздачи. {e}"));
+                            state.fail(crate::tr_format!(
+                                "Shardis · Ошибка раздачи. {e}",
+                                "Shardis · Seeding failed. {e}"
+                            ));
                             state.stop.store(true, Ordering::Release);
                         }
                         return;
@@ -695,11 +769,15 @@ fn run(
         let report = |p: &shardis_engine::wire::Progress| {
             let checked = checking && !p.checking;
             let done = p.selected_bytes == p.verified_bytes;
+            if checked {
+                disk.3.finish(done);
+            }
             if checked && state.original && (!done || p.verified_piece_bytes != length) {
                 // No transition into the ordinary download workflow. Neither
                 // discovery nor inbound handlers have been allowed to start.
                 state.invalidate_source(
-                    "Исходные файлы не прошли проверку. Докачка отключена.".into(),
+                    crate::i18n::text("Исходные файлы не прошли проверку. Докачка отключена.")
+                        .into(),
                 );
                 state.stop.store(true, Ordering::Release);
                 return;
@@ -751,7 +829,7 @@ fn run(
         })?;
         uploads
             .join()
-            .map_err(|_| io::Error::other("Ошибка потока раздачи"))
+            .map_err(|_| io::Error::other(crate::i18n::text("Ошибка потока раздачи")))
     })
 }
 

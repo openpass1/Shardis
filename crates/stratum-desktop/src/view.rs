@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use shardis::engine::{Engine, Phase, now};
 use slint::{Model, ModelRc, SharedString, VecModel};
 use stratum_core::{
-    EngineKind, Entry, Palette, Settings, Status, Theme, UpdateChannel, UploadLimit,
+    EngineKind, Entry, Language, Palette, Settings, Status, Theme, UpdateChannel, UploadLimit,
 };
 
 use crate::{App, EngineChoice, Line, Options, Row, Sample, UploadMode};
@@ -71,6 +71,11 @@ pub fn prefs(s: &Settings) -> Options {
             Theme::Light => 1,
             Theme::Dark => 2,
         },
+        language: match s.language {
+            Language::System => 0,
+            Language::Russian => 1,
+            Language::English => 2,
+        },
         accent: s.palette as i32,
         motion: s.animations,
         map: s.piece_map,
@@ -84,15 +89,15 @@ pub fn prefs(s: &Settings) -> Options {
 pub fn settings(p: Options) -> Result<Settings> {
     ensure!(
         Path::new(p.folder.as_str()).is_absolute() && Path::new(p.folder.as_str()).is_dir(),
-        "Выберите существующую папку загрузок"
+        crate::i18n::text("Выберите существующую папку загрузок")
     );
     ensure!(
         p.download == 0 || (16..=4194303).contains(&p.download),
-        "Допустимый лимит приёма от 16 до 4 194 303 КиБ/с или 0"
+        crate::i18n::text("Допустимый лимит приёма от 16 до 4 194 303 КиБ/с или 0")
     );
     ensure!(
         p.shardis_port == 0 || (1024..=65535).contains(&p.shardis_port),
-        "Выберите порт от 1024 до 65535 или 0 для автоматического выбора"
+        crate::i18n::text("Выберите порт от 1024 до 65535 или 0 для автоматического выбора")
     );
     let upload = match p.upload_mode {
         UploadMode::Auto => UploadLimit::Auto,
@@ -100,15 +105,18 @@ pub fn settings(p: Options) -> Result<Settings> {
         UploadMode::Manual => {
             ensure!(
                 (1..=UploadLimit::MAX_MBPS as i32).contains(&p.upload_mbps),
-                "Лимит отдачи от 1 до {} Мбит/с",
-                UploadLimit::MAX_MBPS
+                crate::tr_format!(
+                    "Лимит отдачи от 1 до {} Мбит/с",
+                    "Set an upload limit of 1 to {} Mbps",
+                    UploadLimit::MAX_MBPS
+                )
             );
             UploadLimit::Mbps(NonZeroU32::new(p.upload_mbps as u32).unwrap())
         }
         UploadMode::Legacy => UploadLimit::LegacyKib(
             p.legacy_kib
                 .parse()
-                .context("Некорректный прежний лимит отдачи")?,
+                .context(crate::i18n::text("Некорректный прежний лимит отдачи"))?,
         ),
     };
     let mut s = Settings {
@@ -127,6 +135,11 @@ pub fn settings(p: Options) -> Result<Settings> {
             1 => Theme::Light,
             2 => Theme::Dark,
             _ => Theme::System,
+        },
+        language: match p.language {
+            1 => Language::Russian,
+            2 => Language::English,
+            _ => Language::System,
         },
         palette: match p.accent {
             1 => Palette::Graphite,
@@ -154,16 +167,28 @@ pub fn settings(p: Options) -> Result<Settings> {
 
 pub fn upload_label(rate: Option<NonZeroU32>) -> SharedString {
     match rate.map(NonZeroU32::get) {
-        None => "без ограничений".into(),
-        Some(rate) if rate.is_multiple_of(125_000) => format!("{} Мбит/с", rate / 125_000).into(),
-        Some(rate) if rate.is_multiple_of(1024) => format!("{} КиБ/с", rate / 1024).into(),
-        Some(rate) => format!("{} Б/с", rate).into(),
+        None => crate::i18n::text("без ограничений").into(),
+        Some(rate) if rate.is_multiple_of(125_000) => {
+            crate::tr_format!("{} Мбит/с", "{} Mbps", rate / 125_000).into()
+        }
+        Some(rate) if rate.is_multiple_of(1024) => {
+            crate::tr_format!("{} КиБ/с", "{} KiB/s", rate / 1024).into()
+        }
+        Some(rate) => crate::tr_format!("{} Б/с", "{} B/s", rate).into(),
     }
 }
 
 pub fn bytes(n: u64) -> String {
     let mut v = n as f64;
-    let mut units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"].into_iter();
+    let mut units = [
+        crate::i18n::text("Б"),
+        crate::i18n::text("КБ"),
+        crate::i18n::text("МБ"),
+        crate::i18n::text("ГБ"),
+        crate::i18n::text("ТБ"),
+        crate::i18n::text("ПБ"),
+    ]
+    .into_iter();
     let mut unit = units.next().unwrap();
     while v >= 1024.0
         && let Some(next) = units.next()
@@ -174,7 +199,7 @@ pub fn bytes(n: u64) -> String {
     if v >= 100. || v.fract() < 0.05 {
         format!("{v:.0} {unit}")
     } else {
-        format!("{v:.1} {unit}").replace('.', ",")
+        format!("{v:.1} {unit}").replace('.', if crate::i18n::english() { "." } else { "," })
     }
 }
 
@@ -182,26 +207,32 @@ fn upload_summary(uploaded: u64, verified: u64) -> SharedString {
     let ratio = if verified == 0 {
         "—".to_owned()
     } else {
-        format!("{:.2}", uploaded as f64 / verified as f64).replace('.', ",")
+        format!("{:.2}", uploaded as f64 / verified as f64)
+            .replace('.', if crate::i18n::english() { "." } else { "," })
     };
-    format!("Отдано {}   ·   Коэффициент {ratio}", bytes(uploaded)).into()
+    crate::tr_format!(
+        "Отдано {}   ·   Коэффициент {ratio}",
+        "Uploaded {}   ·   Ratio {ratio}",
+        bytes(uploaded)
+    )
+    .into()
 }
 
 fn speed(n: u64) -> SharedString {
     if n == 0 {
         "—".into()
     } else {
-        format!("{}/с", bytes(n)).into()
+        crate::tr_format!("{}/с", "{}/s", bytes(n)).into()
     }
 }
 
 fn time(n: u64) -> String {
     if n >= 3600 {
-        format!("{} ч {} м", n / 3600, n % 3600 / 60)
+        crate::tr_format!("{} ч {} м", "{} h {} min", n / 3600, n % 3600 / 60)
     } else if n >= 60 {
-        format!("{} м {} с", n / 60, n % 60)
+        crate::tr_format!("{} м {} с", "{} min {} s", n / 60, n % 60)
     } else {
-        format!("{n} с")
+        crate::tr_format!("{n} с", "{n} s")
     }
 }
 
@@ -325,6 +356,7 @@ impl View {
             let total = meta.map_or(0, |m| m.selected_size(&t.files));
             let stats = entry.run_id().and_then(|id| engine.snapshot(id));
             let auditing = engine.checking(&t.key);
+            let suspect = engine.entry_needs_recheck(entry);
             let audit = engine.audit(&t.key);
             let missing = audit.is_some_and(|a| !a.missing.is_empty());
             let mismatch = audit.is_some_and(|a| !a.mismatched.is_empty());
@@ -342,34 +374,41 @@ impl View {
             let (state, label) = match status {
                 Status::Downloading if entry.forced() => {
                     forced_downloads += 1;
-                    (1, "Вне очереди")
+                    (1, crate::i18n::text("Вне очереди"))
                 }
-                Status::Downloading => (1, "Загрузка"),
-                Status::Queued => (2, "В очереди"),
-                Status::RetryAt(_) => (2, "Ожидание"),
-                Status::Seeding => (3, "Раздача"),
-                Status::Stopping => (4, "Остановка"),
+                Status::Downloading => (1, crate::i18n::text("Загрузка")),
+                Status::Queued => (2, crate::i18n::text("В очереди")),
+                Status::RetryAt(_) => (2, crate::i18n::text("Ожидание")),
+                Status::Seeding => (3, crate::i18n::text("Раздача")),
+                Status::Stopping => (4, crate::i18n::text("Остановка")),
                 Status::Stopped => (
                     4,
                     if entry.complete() {
-                        "Готово"
+                        crate::i18n::text("Готово")
                     } else {
-                        "Остановлено"
+                        crate::i18n::text("Остановлено")
                     },
                 ),
                 Status::Failed(_) if missing && audit.is_some_and(|a| a.missing.len() == 1) => {
-                    (5, "Нет файла")
+                    (5, crate::i18n::text("Нет файла"))
                 }
-                Status::Failed(_) if missing => (5, "Нет файлов"),
-                Status::Failed(_) if mismatch => (5, "Расхождение"),
-                Status::Failed(_) => (5, "Ошибка"),
+                Status::Failed(_) if missing => (5, crate::i18n::text("Нет файлов")),
+                Status::Failed(_) if mismatch => (5, crate::i18n::text("Расхождение")),
+                Status::Failed(_) => (5, crate::i18n::text("Ошибка")),
             };
             counts[0] += 1;
             counts[state] += 1;
             if self.filter != 0 && self.filter != state as i32 {
                 continue;
             }
-            let stored = entry.downloaded().min(total);
+            // A paused original has no live verification until it starts again.
+            let previous = t.original.is_some() && status == Status::Stopped && !checking;
+            let stored = if previous {
+                entry.last_known_downloaded().unwrap_or(entry.downloaded())
+            } else {
+                entry.downloaded()
+            }
+            .min(total);
             // Padding entries are absent from the file list. Look up the
             // original torrent ID, not the visible row number.
             let repair_size = entry.repair_file().and_then(|id| {
@@ -380,25 +419,32 @@ impl View {
             let eta = remaining_time(entry, total, repair_size, d);
             let path = t.directory.as_deref().unwrap_or_default();
             let label = if checking {
-                "Проверка"
+                crate::i18n::text("Проверка")
+            } else if suspect {
+                crate::i18n::text("Нужна сверка")
             } else if entry.repair_file().is_some() && state == 1 {
-                "Докачка"
+                crate::i18n::text("Докачка")
             } else {
                 label
             };
             let mut note = match status {
-                Status::RetryAt(at) => format!(
+                Status::RetryAt(at) => crate::tr_format!(
                     "Нет новых данных. Возврат в очередь через {}",
+                    "No new data. Returning to the queue in {}",
                     time(at.saturating_sub(now()))
                 ),
-                Status::Failed(msg) => msg.to_string(),
-                _ if checking => "Проверяем файлы на диске".into(),
-                _ if t.original.is_some() => "Исходные файлы • только чтение".into(),
-                _ if entry.complete() && audit.is_some() => {
-                    "Проверено · все выбранные файлы совпадают".into()
+                Status::Failed(msg) => crate::i18n::saved_message(msg),
+                _ if checking => crate::i18n::text("Проверяем файлы на диске").into(),
+                _ if t.original.is_some() => {
+                    crate::i18n::text("Исходные файлы • только чтение").into()
                 }
-                Status::Queued if entry.forced() => "Ожидает остановки предыдущей загрузки".into(),
-                Status::Queued => "Ожидает свободного места в очереди".into(),
+                _ if entry.complete() && audit.is_some() => {
+                    crate::i18n::text("Проверено · все выбранные файлы совпадают").into()
+                }
+                Status::Queued if entry.forced() => {
+                    crate::i18n::text("Ожидает остановки предыдущей загрузки").into()
+                }
+                Status::Queued => crate::i18n::text("Ожидает свободного места в очереди").into(),
                 Status::Downloading
                     if connected == 0
                         || live
@@ -407,17 +453,34 @@ impl View {
                     peers::status(status, live, now())
                 }
                 _ if entry.repair_file().is_some() => label.into(),
-                _ => format!("Папка загрузки   ·   {path}"),
+                _ => crate::tr_format!(
+                    "Папка загрузки   ·   {path}",
+                    "Download folder   ·   {path}"
+                ),
             };
+            if let Some(last) = entry.last_known_downloaded() {
+                note = crate::tr_format!(
+                    "Ранее подтверждено {}. {note}",
+                    "Previously verified {}. {note}",
+                    bytes(last)
+                );
+            }
+            if suspect {
+                note = crate::tr_format!(
+                    "Требуется проверка. {note}",
+                    "Verification required. {note}"
+                );
+            }
             if let (Some(n), Some(size)) = (entry.repair_downloaded(), repair_size) {
-                note.push_str(&format!(
+                note.push_str(&crate::tr_format!(
                     " · выбранный файл {} из {}",
+                    " · selected file {} of {}",
                     bytes(n.min(size)),
                     bytes(size)
                 ));
             }
             if entry.forced() {
-                note.insert_str(0, "Принудительная загрузка · ");
+                note.insert_str(0, crate::i18n::text("Принудительная загрузка · "));
             }
             let progress = if total > 0 {
                 stored as f64 / total as f64
@@ -459,14 +522,20 @@ impl View {
                     } else {
                         progress as f32
                     },
-                    percent: format!(
-                        "{}%",
-                        if entry.complete() && !verifying {
-                            100
-                        } else {
-                            (progress * 100.).floor().min(99.) as u32
-                        }
-                    )
+                    percent: if suspect && stored == 0 {
+                        "—".to_owned()
+                    } else {
+                        format!(
+                            "{}%",
+                            if (entry.complete() || (previous && stored == total && total > 0))
+                                && !verifying
+                            {
+                                100
+                            } else {
+                                (progress * 100.).floor().min(99.) as u32
+                            }
+                        )
+                    }
                     .into(),
                     state: state as i32,
                     status: label.into(),
@@ -479,7 +548,13 @@ impl View {
                     peers: member_count(live.map(|_| peers), totals.peers),
                     magnet: meta.map(|m| m.magnet_for(t).into()).unwrap_or_default(),
                     original: t.original.is_some(),
-                    can_choose: t.original.is_none() && meta.is_some_and(|m| m.files.len() > 1),
+                    can_choose: t.original.is_none()
+                        && meta.is_some()
+                        && status != Status::Stopping
+                        && entry.repair_file().is_none()
+                        && !suspect
+                        && !missing
+                        && !mismatch,
                     file_count: meta.map_or(0, |m| {
                         if t.files.is_empty() {
                             m.files.len()
@@ -569,17 +644,17 @@ impl View {
                                 && !mismatch
                                 && (entry.complete() || count == Some(file.size));
                             let status = if !selected {
-                                "Пропущен"
+                                crate::i18n::text("Пропущен")
                             } else if checking {
-                                "Проверка"
+                                crate::i18n::text("Проверка")
                             } else if missing {
-                                "Отсутствует"
+                                crate::i18n::text("Отсутствует")
                             } else if mismatch {
-                                "Расхождение"
+                                crate::i18n::text("Расхождение")
                             } else if done {
-                                "Готово"
+                                crate::i18n::text("Готово")
                             } else if !in_scope {
-                                "Ожидает"
+                                crate::i18n::text("Ожидает")
                             } else {
                                 current.status.as_str()
                             };
@@ -600,6 +675,8 @@ impl View {
                             };
                             item.file = true;
                             item.selected = selected;
+                            item.complete = done;
+                            item.empty_file = file.size == 0;
                             let local = t
                                 .original
                                 .as_ref()
@@ -648,7 +725,8 @@ impl View {
                                 }
                                 lines.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
                             }
-                            Err(_) => lines.push(line("Список подключений недоступен", "")),
+                            Err(_) => lines
+                                .push(line(crate::i18n::text("Список подключений недоступен"), "")),
                         }
                     }
                 }
@@ -663,10 +741,10 @@ impl View {
         if self.tab != 0 && lines.is_empty() {
             lines.push(line(
                 match self.tab {
-                    2 => "Нет подключённых пиров",
-                    3 => "Трекеры не указаны",
-                    4 => "Событий пока нет",
-                    _ => "Метаданные недоступны",
+                    2 => crate::i18n::text("Нет подключённых пиров"),
+                    3 => crate::i18n::text("Трекеры не указаны"),
+                    4 => crate::i18n::text("Событий пока нет"),
+                    _ => crate::i18n::text("Метаданные недоступны"),
                 },
                 "",
             ));
@@ -701,15 +779,20 @@ impl View {
             .max_downloads
             .map_or_else(|| "∞".into(), |n| n.to_string());
         let hint = if self.column != 0 && self.tab != 1 {
-            "Для перетаскивания нажмите «№»   ·   "
+            crate::i18n::text("Для перетаскивания нажмите «№»   ·   ")
         } else {
             ""
         };
         let summary = if forced_downloads == 0 {
-            format!("{hint}Активных загрузок   {} из {limit}", counts[1])
+            crate::tr_format!(
+                "{hint}Активных загрузок   {} из {limit}",
+                "{hint}Active downloads   {} of {limit}",
+                counts[1]
+            )
         } else {
-            format!(
+            crate::tr_format!(
                 "Загрузки   {} из {limit} + {forced_downloads} вне лимита",
+                "Downloads   {} of {limit} + {forced_downloads} forced",
                 counts[1] - forced_downloads
             )
         };
@@ -729,6 +812,7 @@ impl View {
 
     pub fn render(&mut self, engine: &Engine, ui: &slint::Weak<App>, sample: bool) {
         let snap = self.snapshot(engine, sample);
+        let suspect_count = engine.suspect_count() as i32;
         let options = prefs(engine.queue.settings());
         let running_engine = engine.running_engine().into();
         let active_upload = upload_label(engine.upload_limit_bps());
@@ -740,6 +824,7 @@ impl View {
                 app.set_prefs(options);
             }
             app.set_running_engine(running_engine);
+            app.set_suspect_count(suspect_count);
             app.set_active_upload(active_upload);
             if !app.get_columns().iter().eq(columns) {
                 app.set_columns(model(columns.to_vec()));
@@ -765,13 +850,14 @@ impl View {
             if !app.get_lines().iter().eq(snap.lines.iter().cloned()) {
                 app.set_lines(model(snap.lines));
             }
+            crate::file_rows::sync(&app);
             if !app.get_pieces().iter().eq(snap.pieces.iter().copied()) {
                 app.set_pieces(model(snap.pieces));
             }
             app.set_counts(model(snap.counts));
             app.set_history(model(snap.history));
-            app.set_down(format!("{}/с", bytes(snap.down)).into());
-            app.set_up(format!("{}/с", bytes(snap.up)).into());
+            app.set_down(crate::tr_format!("{}/с", "{}/s", bytes(snap.down)).into());
+            app.set_up(crate::tr_format!("{}/с", "{}/s", bytes(snap.up)).into());
             app.set_space(snap.space.into());
             app.set_summary(snap.summary.into());
         });

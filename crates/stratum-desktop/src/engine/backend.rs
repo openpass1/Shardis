@@ -148,10 +148,14 @@ impl Backend {
             return Ok(());
         }
         if meta.is_v2() {
-            bail!("Для v2 и гибридных раздач выберите движок Shardis");
+            bail!(crate::i18n::text(
+                "Для v2 и гибридных раздач выберите движок Shardis"
+            ));
         }
         if meta.private {
-            bail!("Для приватной раздачи выберите движок Shardis");
+            bail!(crate::i18n::text(
+                "Для приватной раздачи выберите движок Shardis"
+            ));
         }
         Ok(())
     }
@@ -177,7 +181,8 @@ impl Backend {
             EngineKind::Shardis => Ok(Self::Shardis(shardis::Session::new(local))),
             EngineKind::Rqbit => Ok(Self::Rqbit(rqbit_session(profile).await?)),
             EngineKind::Libtorrent => Ok(Self::Libtorrent(
-                lt::Session::new(local).context("Не удалось запустить libtorrent")?,
+                lt::Session::new(local)
+                    .context(crate::i18n::text("Не удалось запустить libtorrent"))?,
             )),
         }
     }
@@ -204,12 +209,18 @@ impl Backend {
         bytes: Vec<u8>,
         peers: &[SocketAddr],
         checkpoint: Option<Vec<u8>>,
+        read_only_seed: Option<bool>,
     ) -> Result<(Running, Handles)> {
         self.check_format(meta)?;
         if t.original.is_some() && !matches!(self, Self::Shardis(_)) {
-            bail!("Исходные файлы можно раздавать только через Shardis");
+            bail!(crate::i18n::text(
+                "Исходные файлы можно раздавать только через Shardis"
+            ));
         }
-        let folder = t.directory.as_deref().context("Не указана папка")?;
+        let folder = t
+            .directory
+            .as_deref()
+            .context(crate::i18n::text("Не указана папка"))?;
         match self {
             Self::Shardis(session) => {
                 let peers = if meta.private { &[][..] } else { peers };
@@ -218,11 +229,17 @@ impl Backend {
             }
             Self::Libtorrent(session) => {
                 let (storage, handles) = files::before_native_start(t, meta)?;
+                if let Some(read_only) = read_only_seed {
+                    handles.guard_seed(read_only)?;
+                }
                 let handle = session.add(&bytes, &t.files, peers, storage)?;
                 Ok((Running::Libtorrent(handle), handles))
             }
             Self::Rqbit(session) => {
                 let (storage, handles) = files::before_start(t, meta)?;
+                if let Some(read_only) = read_only_seed {
+                    handles.guard_seed(read_only)?;
+                }
                 let options = AddTorrentOptions {
                     // The queue authorizes network activity after local verification.
                     paused: true,
@@ -238,7 +255,7 @@ impl Backend {
                     .add_torrent(AddTorrent::from_bytes(bytes), Some(options))
                     .await?;
                 let AddTorrentResponse::Added(_, handle) = response else {
-                    bail!("Движок уже обслуживает этот торрент")
+                    bail!(crate::i18n::text("Движок уже обслуживает этот торрент"))
                 };
                 Ok((Running::Rqbit(session.clone(), handle), handles))
             }
@@ -290,7 +307,11 @@ impl Running {
                     TorrentStatsState::Paused => Phase::Ready,
                     TorrentStatsState::Live => Phase::Live,
                     TorrentStatsState::Error => {
-                        bail!("{}", s.error.unwrap_or_else(|| "Ошибка librqbit".into()))
+                        bail!(
+                            "{}",
+                            s.error
+                                .unwrap_or_else(|| crate::i18n::text("Ошибка librqbit").into())
+                        )
                     }
                 };
                 let (seeds, peers, discovered) = rqbit_peers(&s);

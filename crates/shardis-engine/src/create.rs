@@ -1,12 +1,15 @@
-//! Build public BEP 3 metadata offline. The caller owns the source files,
-//! verifies their identities and hashes their concatenation in the given order.
+//! Build public BEP 3 or BEP 52 metadata offline. The caller owns the
+//! source files, checks their identities and streams them in the given order.
 
+mod hasher;
 mod tracker;
+mod v2;
+pub use hasher::Hasher;
 pub use tracker::PublicTracker;
 
 use std::io::{self, Write};
 
-use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use url::Url;
 
 use crate::{
@@ -53,6 +56,23 @@ fn string(out: &mut Vec<u8>, value: &str) -> io::Result<()> {
     }
     out.extend_from_slice(value.as_bytes());
     Ok(())
+}
+
+fn header(name: &str, tracker: Option<(Scope, &str)>, comment: &str) -> io::Result<Vec<u8>> {
+    public_name(name)?;
+    let mut data = vec![b'd'];
+    if let Some((scope, text)) = tracker {
+        let url = Url::parse(text).map_err(|_| invalid("invalid tracker"))?;
+        crate::tracker::validate_in(scope, &url)?;
+        data.extend_from_slice(b"8:announce");
+        string(&mut data, text)?;
+    }
+    if !comment.is_empty() {
+        data.extend_from_slice(b"7:comment");
+        string(&mut data, comment)?;
+    }
+    data.extend_from_slice(b"4:info");
+    Ok(data)
 }
 
 fn layout(out: &mut Vec<u8>, multi: bool, files: &[FileSpec]) -> io::Result<u64> {
@@ -129,11 +149,13 @@ pub struct Plan {
     header: Box<[u8]>,
     info_start: usize,
     count: usize,
+    // V2 only. Each nonempty file has a fixed-width root in the header.
+    roots: Vec<usize>,
     layout: Info,
 }
 
 impl Plan {
-    /// Validate the complete metadata budget before hashing any file.
+    /// Validate the complete v1 metadata budget before hashing any file.
     /// A single file must have exactly the root name as its path.
     pub fn new(
         name: &str,
@@ -162,19 +184,7 @@ impl Plan {
         tracker: Option<(Scope, &str)>,
         comment: &str,
     ) -> io::Result<Self> {
-        public_name(name)?;
-        let mut data = vec![b'd'];
-        if let Some((scope, text)) = tracker {
-            let url = Url::parse(text).map_err(|_| invalid("invalid tracker"))?;
-            crate::tracker::validate_in(scope, &url)?;
-            data.extend_from_slice(b"8:announce");
-            string(&mut data, text)?;
-        }
-        if !comment.is_empty() {
-            data.extend_from_slice(b"7:comment");
-            string(&mut data, comment)?;
-        }
-        data.extend_from_slice(b"4:info");
+        let mut data = header(name, tracker, comment)?;
         let info_start = data.len();
         data.push(b'd');
         let total = layout(&mut data, multi, files)?;
@@ -205,6 +215,7 @@ impl Plan {
             header: data.into_boxed_slice(),
             info_start,
             count,
+            roots: Vec::new(),
             layout: info,
         })
     }
@@ -214,12 +225,15 @@ impl Plan {
     }
 
     pub fn total(&self) -> u64 {
-        self.layout.length()
+        self.layout.payload_length()
     }
 
-    /// Supply exactly one SHA-1 per piece, including a nonempty final
-    /// fragment. A zero digest denotes a missing piece in libtorrent.
+    /// Supply exactly one SHA-1 per v1 piece, including a nonempty final
+    /// fragment. Use [Self::hasher] for streaming either format.
     pub fn encode(&self, pieces: &[[u8; 20]]) -> io::Result<Vec<u8>> {
+        if self.layout.is_v2() {
+            return Err(invalid("v2 requires per-file SHA-256 trees"));
+        }
         if pieces.len() != self.count || pieces.contains(&[0; 20]) {
             return Err(invalid("missing or unexpected piece hashes"));
         }
@@ -227,19 +241,30 @@ impl Plan {
         data.extend_from_slice(&self.header);
         data.extend_from_slice(pieces.as_flattened());
         data.extend_from_slice(b"ee");
+        self.verify(&data, data.len() - 1)?;
+        Ok(data)
+    }
 
-        let parsed = TorrentFile::parse(&data)?;
-        let raw = &data[self.info_start..data.len() - 1];
-        if parsed.info.full_hash() != digest(&SHA1_FOR_LEGACY_USE_ONLY, raw).as_ref()
+    fn verify(&self, data: &[u8], info_end: usize) -> io::Result<()> {
+        let (parsed, algorithm) = if self.layout.is_v2() {
+            (
+                TorrentFile::parse_for_session(data, Scope::Public)?,
+                &SHA256,
+            )
+        } else {
+            (TorrentFile::parse(data)?, &SHA1_FOR_LEGACY_USE_ONLY)
+        };
+        let raw = &data[self.info_start..info_end];
+        if parsed.info.full_hash() != digest(algorithm, raw).as_ref()
             || parsed.info.name() != self.layout.name()
             || parsed.info.is_multi() != self.layout.is_multi()
             || parsed.info.files() != self.layout.files()
-            || parsed.info.length() != self.total()
+            || parsed.info.payload_length() != self.total()
             || parsed.info.piece_size() != self.piece_size()
         {
             return Err(invalid("encoded torrent differs from the checked plan"));
         }
-        Ok(data)
+        Ok(())
     }
 }
 
@@ -247,3 +272,5 @@ impl Plan {
 mod interop;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v2_tests;

@@ -1,0 +1,913 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: Shardis\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgctxt "import"
+msgid "Cancel"
+msgstr "Отменить"
+
+msgid "     Peers   "
+msgstr "     Пиры   "
+
+msgid "    ·    Selected "
+msgstr "    ·    Выбрано "
+
+msgid "    ·    Verified "
+msgstr "    ·    Проверено "
+
+msgid " KiB/s. Select Manual to set a new speed."
+msgstr " КиБ/с. Для новой скорости выберите «Вручную»."
+
+msgid " of "
+msgstr " из "
+
+msgid "#"
+msgstr "№"
+
+msgid ". Changing engines will restart Shardis."
+msgstr ". При смене движка клиент перезапустится."
+
+msgid ". Saving will restart Shardis with "
+msgstr ". После сохранения клиент перезапустится с "
+
+msgid ".torrent file saved"
+msgstr "Файл .torrent сохранён"
+
+msgid "0 for unlimited, minimum 16 KiB/s"
+msgstr "0 — без ограничений, минимум 16 КиБ/с"
+
+msgid "1 MiB"
+msgstr "1 МиБ"
+
+msgid "100% is a ratio of 1.0. All data uploaded since you added the torrent counts toward the ratio."
+msgstr "100 % соответствует коэффициенту 1,0. Учитывается вся отдача с момента добавления торрента."
+
+msgid "128 KiB"
+msgstr "128 КиБ"
+
+msgid "16 KiB"
+msgstr "16 КиБ"
+
+msgid "16 MiB"
+msgstr "16 МиБ"
+
+msgid "2 MiB"
+msgstr "2 МиБ"
+
+msgid "256 KiB"
+msgstr "256 КиБ"
+
+msgid "32 KiB"
+msgstr "32 КиБ"
+
+msgid "4 MiB"
+msgstr "4 МиБ"
+
+msgid "50 Mbps if all active torrents are on SSDs.\n10 Mbps if any drive is an HDD or its type is unknown."
+msgstr "50 Мбит/с, если все активные торренты на SSD.\n10 Мбит/с, если есть HDD или тип диска неизвестен."
+
+msgid "512 KiB"
+msgstr "512 КиБ"
+
+msgid "60 s"
+msgstr "60 с"
+
+msgid "64 KiB"
+msgstr "64 КиБ"
+
+msgid "8 MiB"
+msgstr "8 МиБ"
+
+msgid "A .torrent file from a website may contain your personal passkey. Do not share it with anyone."
+msgstr "Файл .torrent с сайта может содержать личный ключ. Не передавайте этот файл другим людям."
+
+msgid "About"
+msgstr "О программе"
+
+msgid "Add torrent — Shardis"
+msgstr "Добавить торрент — Shardis"
+
+msgid "Add torrent"
+msgstr "Добавить торрент"
+
+msgid "Add your first download"
+msgstr "Добавьте первую загрузку"
+
+msgid "Add"
+msgstr "Добавить"
+
+msgid "Adding torrent…"
+msgstr "Добавляем раздачу…"
+
+msgid "All pieces match."
+msgstr "Все части совпали."
+
+msgid "All"
+msgstr "Все"
+
+msgid "Appearance"
+msgstr "Оформление"
+
+msgid "Auto"
+msgstr "Авто"
+
+msgid "Back to Network"
+msgstr "Назад к сети"
+
+msgid "Back"
+msgstr "Назад"
+
+msgid "BitTorrent engine"
+msgstr "Движок BitTorrent"
+
+msgid "Both engines update with Shardis. No separate installation is needed."
+msgstr "Оба движка обновляются вместе с Shardis. Отдельная установка не требуется."
+
+msgid "Browse"
+msgstr "Обзор"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Changes take effect the next time this torrent starts."
+msgstr "Изменения вступят в силу при следующем запуске задачи."
+
+msgid "Check again"
+msgstr "Проверить снова"
+
+msgid "Check at startup and every 6 hours"
+msgstr "Проверять при запуске и каждые 6 часов"
+
+msgid "Check"
+msgstr "Проверить"
+
+msgid "Checking open files…"
+msgstr "Проверяем открытые файлы…"
+
+msgid "Choose a file or folder"
+msgstr "Выберите файл или папку"
+
+msgid "Choose a port from 1024 to 65535. Each torrent uses a separate port. If a port is busy, Shardis tries the next one. Use 0 to let the system choose."
+msgstr "От 1024 до 65535. Каждая задача занимает отдельный порт. Если он занят, Shardis ищет следующий. При значении 0 порт выбирает система."
+
+msgid "Choose an existing file or folder containing this torrent’s data."
+msgstr "Укажите существующий файл или папку с данными этой раздачи."
+
+msgid "Choose the client’s profile folder"
+msgstr "Укажите папку профиля клиента"
+
+msgid "Close"
+msgstr "Закрыть"
+
+msgid "Collapse folder"
+msgstr "Свернуть папку"
+
+msgid "Comment"
+msgstr "Комментарий"
+
+msgid "Compare with .torrent…"
+msgstr "Сравнить с .torrent…"
+
+msgid "Component licenses"
+msgstr "Лицензии компонентов"
+
+msgid "Concurrent downloads   ·   0 for unlimited"
+msgstr "Одновременные загрузки   ·   0 без ограничений"
+
+msgid "Connected"
+msgstr "Подключено"
+
+msgid "Cool blue-gray tones"
+msgstr "Холодные серо-синие тона"
+
+msgid "Copy magnet link"
+msgstr "Копировать magnet-ссылку"
+
+msgid "Copy name"
+msgstr "Копировать имя"
+
+msgid "Copy path"
+msgstr "Копировать путь"
+
+msgid "Counts are separate"
+msgstr "Счётчики не суммируются"
+
+msgid "Create subfolder"
+msgstr "Создать подпапку"
+
+msgid "Create torrent — Shardis"
+msgstr "Создать раздачу — Shardis"
+
+msgid "Create torrent"
+msgstr "Создать раздачу"
+
+msgid "Create torrent…  Ctrl+N"
+msgstr "Создать раздачу…  Ctrl+N"
+
+msgid "Creating the .torrent file on this computer"
+msgstr "Создание .torrent на этом компьютере"
+
+msgid "Ctrl for individual rows, Shift for a range"
+msgstr "Ctrl — отдельные строки, Shift — диапазон"
+
+msgid "Current   "
+msgstr "Сейчас   "
+
+msgid "Currently using "
+msgstr "Сейчас работает "
+
+msgid "DHT for magnet links"
+msgstr "DHT для magnet"
+
+msgid "DHT is for public torrents only."
+msgstr "DHT только для публичных раздач."
+
+msgid "DHT lookup is off. Magnet links need a tracker (tr) or a peer address (x.pe)."
+msgstr "Поиск DHT выключен. Для magnet нужен трекер (tr) или адрес пира (x.pe)."
+
+msgid "Dark"
+msgstr "Тёмная"
+
+msgid "Default folder"
+msgstr "Папка по умолчанию"
+
+msgid "Deselect all"
+msgstr "Снять все"
+
+msgid "Details"
+msgstr "Карточка"
+
+msgid "Don’t overwrite"
+msgstr "Не перезаписывать"
+
+msgid "Double-click"
+msgstr "Двойной клик"
+
+msgid "Down"
+msgstr "Ниже"
+
+msgid "Download folder"
+msgstr "Папка загрузки"
+
+msgid "Download limit (KiB/s)"
+msgstr "Лимит приёма, КиБ/с"
+
+msgid "Download limit in KiB/s"
+msgstr "Лимит приёма в КиБ/с"
+
+msgid "Download selected"
+msgstr "Скачать выделенные"
+
+msgid "Download"
+msgstr "Приём"
+
+msgid "Downloading"
+msgstr "Загрузка"
+
+msgid "Downloads"
+msgstr "Загрузки"
+
+msgid "Drop a .torrent file here or paste a magnet link"
+msgstr "Перетащите файл .torrent или вставьте magnet-ссылку"
+
+msgid "Emerald"
+msgstr "Изумруд"
+
+msgid "Error creating torrent"
+msgstr "Ошибка создания раздачи"
+
+msgid "Errors"
+msgstr "Ошибки"
+
+msgid "Exclude selected"
+msgstr "Исключить выделенные"
+
+msgid "Expand folder"
+msgstr "Развернуть папку"
+
+msgid "Experimental Shardis engine"
+msgstr "Экспериментальный движок Shardis"
+
+msgid "Fast resume on NTFS"
+msgstr "Быстрый повторный запуск на NTFS"
+
+msgid "Fetching metadata…"
+msgstr "Получаем метаданные…"
+
+msgid "File from site…"
+msgstr "Файл с сайта…"
+
+msgid "File name"
+msgstr "Имя файла"
+
+msgid "Files already exist"
+msgstr "Файлы уже существуют"
+
+msgid "Files selected   "
+msgstr "Выделено файлов   "
+
+msgid "Files tab"
+msgstr "Вкладка «Файлы»"
+
+msgid "Files"
+msgstr "Файлы"
+
+msgid "File…"
+msgstr "Файл…"
+
+msgid "Finding peers may take up to 60 seconds."
+msgstr "Поиск пиров может занять до 60 секунд."
+
+msgid "First TCP and µTP port"
+msgstr "Начальный порт TCP и µTP"
+
+msgid "First port"
+msgstr "Начальный порт"
+
+msgid "Folder…"
+msgstr "Папка…"
+
+msgid "For Search only. Background DHT stays unchanged."
+msgstr "По кнопке «Искать». Фоновая DHT движка не меняется."
+
+msgid "Force download"
+msgstr "Принудительная загрузка"
+
+msgid "Found "
+msgstr "Найдено "
+
+msgid "Free space "
+msgstr "Свободно "
+
+msgid "Free up the slot after (s)"
+msgstr "Передать место через, с"
+
+msgid "Give uploads priority when seeds are scarce"
+msgstr "Повысить приоритет отдачи при нехватке сидов"
+
+msgid "Global upload limit"
+msgstr "Общий лимит отдачи"
+
+msgid "Graphite"
+msgstr "Графит"
+
+msgid "Grayscale"
+msgstr "Оттенки серого"
+
+msgid "If Shardis is listed, click Stop for the torrent. If the file is still in use, search for its name on the CPU tab in Resource Monitor."
+msgstr "Если в списке есть Shardis, нажмите «Стоп» у раздачи. Если файл по-прежнему занят, проверьте его имя в «Мониторе ресурсов» на вкладке «ЦП»."
+
+msgid "If a download stalls, the next one temporarily takes its slot."
+msgstr "Если данные перестали поступать, место временно займёт следующая загрузка."
+
+msgid "If no sources respond, the search will continue via DHT."
+msgstr "Без ответа от источников поиск продолжится в DHT."
+
+msgid "If your .torrent files are stored separately, select their folder"
+msgstr "Если файлы .torrent хранятся отдельно, выберите их папку"
+
+msgid "Import completed v1 torrents"
+msgstr "Импорт готовых раздач v1"
+
+msgid "Import torrents"
+msgstr "Импорт раздач"
+
+msgid "Import"
+msgstr "Импортировать"
+
+msgid "Include selected"
+msgstr "Включить выделенные"
+
+msgid "Include the next startup in the recording"
+msgstr "Записать до следующего запуска включительно"
+
+msgid "Incoming connections in Shardis"
+msgstr "Входящие подключения Shardis"
+
+msgid "Indigo"
+msgstr "Индиго"
+
+msgid "Installed version "
+msgstr "Установлена версия "
+
+msgid "JSONL   ·   up to 64 MiB"
+msgstr "JSONL   ·   до 64 МиБ"
+
+msgid "Known addresses"
+msgstr "Известно адресов"
+
+msgid "Keep the other client closed during import."
+msgstr "Не открывайте исходный клиент до конца импорта."
+
+msgid "Language"
+msgstr "Язык"
+
+msgid "License texts"
+msgstr "Тексты лицензий"
+
+msgid "Light"
+msgstr "Светлая"
+
+msgid "Log"
+msgstr "Журнал"
+
+msgid "Manual"
+msgstr "Вручную"
+
+msgid "Match Windows"
+msgstr "Как в Windows"
+
+msgid "Matches   "
+msgstr "Совпадений   "
+
+msgid "Max active"
+msgstr "Одновременно"
+
+msgid "Metadata and differences between .torrent files"
+msgstr "Метаданные и различия между файлами .torrent"
+
+msgid "Minimize to the system tray on close"
+msgstr "Сворачивать в трей при закрытии окна"
+
+msgid "Monitoring"
+msgstr "Мониторинг"
+
+msgid "More…"
+msgstr "Ещё…"
+
+msgid "Move down in queue"
+msgstr "Ниже в очереди"
+
+msgid "Move to the back of the queue after (s)"
+msgstr "Вернуть в конец очереди через, с"
+
+msgid "Move up in queue"
+msgstr "Выше в очереди"
+
+msgid "Name"
+msgstr "Название"
+
+msgid "Network"
+msgstr "Сеть"
+
+msgid "Neutral"
+msgstr "Нейтральная"
+
+msgid "Nothing here yet"
+msgstr "Здесь пока пусто"
+
+msgid "Ocean"
+msgstr "Океан"
+
+msgid "Open .torrent file"
+msgstr "Открыть файл .torrent"
+
+msgid "Open folder"
+msgstr "Открыть папку"
+
+msgid "Open router ports via UPnP or NAT-PMP"
+msgstr "Открывать порты на роутере через UPnP или NAT-PMP"
+
+msgid "Optional torrent description"
+msgstr "Необязательное описание раздачи"
+
+msgid "Optional. Public HTTP, HTTPS or UDP tracker with the path / or /announce"
+msgstr "Необязательно. Публичный трекер HTTP, HTTPS или UDP с путём / или /announce"
+
+msgid "Overview"
+msgstr "Обзор"
+
+msgid "Overwrite"
+msgstr "Перезаписать"
+
+msgid "Palette"
+msgstr "Палитра"
+
+msgid "Partial"
+msgstr "Частично"
+
+msgid "Pause"
+msgstr "Пауза"
+
+msgid "Peer addresses are stored locally. Turn off this option to clear the list of helpful peers."
+msgstr "Адреса хранятся локально. Отключите запоминание, чтобы удалить список полезных пиров."
+
+msgid "Peers and DHT nodes may see your IP and the info hash. Use a .torrent file for private torrents."
+msgstr "Пиры и узлы DHT могут увидеть ваш IP и хеш. Для приватных раздач используйте .torrent."
+
+msgid "Peers"
+msgstr "Пиры"
+
+msgid "Piece size"
+msgstr "Размер части"
+
+msgid "Please wait…"
+msgstr "Подождите…"
+
+msgid "Ports…"
+msgstr "Порты…"
+
+msgid "Preparing files"
+msgstr "Подготовка файлов"
+
+msgid "Preview builds are enabled. They may contain bugs."
+msgstr "Включены предварительные сборки. В них возможны ошибки."
+
+msgid "Previous limit"
+msgstr "Прежний лимит"
+
+msgid "Prioritize the first and last pieces for previews"
+msgstr "Сначала начало и конец файла для просмотра"
+
+msgid "Private torrents get peer addresses only from the tracker."
+msgstr "Для приватной раздачи адреса выдаёт только трекер."
+
+msgid "Profile…"
+msgstr "Профиль…"
+
+msgid "Progress"
+msgstr "Прогресс"
+
+msgid "Queue"
+msgstr "Очередь"
+
+msgid "Queued"
+msgstr "В очереди"
+
+msgid "Received"
+msgstr "Скачано"
+
+msgid "Recheck errors ("
+msgstr "Сверить ошибки ("
+
+msgid "Recipients will see the full tracker URL and comment. Without a tracker, they may be unable to find a seed."
+msgstr "Получатели увидят весь адрес трекера и комментарий. Без трекера они могут не найти источник."
+
+msgid "Recording is off."
+msgstr "Запись выключена."
+
+msgid "Recording off"
+msgstr "Запись выключена"
+
+msgid "Recording stops when you exit or reach the size limit."
+msgstr "Запись завершится при выходе или достижении лимита."
+
+msgid "Recording"
+msgstr "Идёт запись"
+
+msgid "Remaining"
+msgstr "Осталось"
+
+msgid "Remember helpful peers for 24 hours"
+msgstr "Запоминать полезных пиров на сутки"
+
+msgid "Remove and delete files"
+msgstr "Удалить с файлами"
+
+msgid "Remove and delete files…"
+msgstr "Удалить с файлами…"
+
+msgid "Remove from list"
+msgstr "Удалить из списка"
+
+msgid "Remove from list…"
+msgstr "Удалить из списка…"
+
+msgid "Remove torrent and delete its files?"
+msgstr "Удалить торрент вместе с файлами?"
+
+msgid "Remove torrent from the list?"
+msgstr "Удалить торрент из списка?"
+
+msgid "Remove"
+msgstr "Удалить"
+
+msgid "Repair file"
+msgstr "Восстановить файл"
+
+msgid "Repair"
+msgstr "Восстановить"
+
+msgid "Reported by Windows Restart Manager"
+msgstr "По данным Windows Restart Manager"
+
+msgid "Reset"
+msgstr "Сбросить"
+
+msgid "Resume active torrents after import"
+msgstr "Запустить активные после импорта"
+
+msgid "Resume"
+msgstr "Продолжить"
+
+msgid "Return to queue"
+msgstr "Вернуть в очередь"
+
+msgid "Save .torrent…"
+msgstr "Сохранить .torrent…"
+
+msgid "Save and restart"
+msgstr "Сохранить и перезапустить"
+
+msgid "Save"
+msgstr "Сохранить"
+
+msgid "Saved limit of "
+msgstr "Сохранён лимит "
+
+msgid "Search"
+msgstr "Искать"
+
+msgid "Seed completed downloads"
+msgstr "Раздавать после завершения загрузки"
+
+msgid "Seed existing files — Shardis"
+msgstr "Раздавать имеющиеся файлы — Shardis"
+
+msgid "Seed existing files"
+msgstr "Раздавать имеющиеся файлы"
+
+msgid "Seed existing files…"
+msgstr "Раздавать имеющиеся файлы…"
+
+msgid "Seeding hasn’t started."
+msgstr "Раздача не запущена."
+
+msgid "Seeding stops when any condition is met. Set a value to zero to disable that condition. Files stay on disk."
+msgstr "Раздача остановится при первом выполненном условии. Ноль отключает условие. Файлы останутся на диске."
+
+msgid "Seeding time per session (min)"
+msgstr "Время раздачи за сеанс, мин"
+
+msgid "Seeding"
+msgstr "Раздача"
+
+msgid "Seeds   "
+msgstr "Сиды   "
+
+msgid "Seeds"
+msgstr "Сиды"
+
+msgid "Select a torrent from the list"
+msgstr "Выберите торрент в списке"
+
+msgid "Select a torrent"
+msgstr "Выберите торрент"
+
+msgid "Select at least one non-empty file"
+msgstr "Выберите хотя бы один непустой файл"
+
+msgid "Select at least one non-empty file."
+msgstr "Выберите хотя бы один непустой файл."
+
+msgid "Select data to verify."
+msgstr "Выберите данные для проверки."
+
+msgid "Select data…"
+msgstr "Выбрать данные…"
+
+msgid "Select files to give them high priority. Excluded files will still be skipped."
+msgstr "Отметьте файлы с высоким приоритетом. Исключённые файлы по-прежнему пропускаются."
+
+msgid "Settings"
+msgstr "Настройки"
+
+msgid "Shardis records snapshots every 5 seconds during transfers and once a minute when idle. Reasons for rechecks are logged separately."
+msgstr "Снимки каждые 5 секунд при передаче и раз в минуту в простое. Причины перепроверки записываются отдельно."
+
+msgid "Shardis scans the selected profile automatically. Your files stay in place."
+msgstr "Поиск в выбранном профиле запускается автоматически. Файлы останутся на месте."
+
+msgid "Shardis will ask before overwriting files"
+msgstr "Перед перезаписью клиент запросит подтверждение"
+
+msgid "Shardis will check the data and may overwrite pieces that don’t match. If you decline, the files will stay unchanged."
+msgstr "Клиент проверит данные и сможет перезаписать несовпадающие части. При отказе файлы останутся без изменений."
+
+msgid "Shardis will create two logs. The second will show the results of torrent checks after restart."
+msgstr "Будут созданы два журнала. Во втором сохранится результат проверки раздач после перезапуска."
+
+msgid "Shardis will permanently delete files it created or overwrote, including partial downloads. Skipped files and unchanged originals will stay on disk. Files selected — "
+msgstr "Клиент безвозвратно удалит созданные и перезаписанные файлы, включая недокачанные. Пропущенные файлы и неизменённые оригиналы останутся на диске. Выбрано файлов — "
+
+msgid "Shardis will recheck every piece before seeding and open the source files in read-only mode."
+msgstr "Перед отдачей Shardis повторно проверит все части. Исходные файлы откроются только для чтения."
+
+msgid "Shardis will stop the torrent and remove it from the list. All files will stay on disk."
+msgstr "Клиент остановит раздачу и уберёт её из списка. Все файлы останутся на диске."
+
+msgid "Shardis won’t limit your upload speed."
+msgstr "Shardis не будет ограничивать скорость отдачи."
+
+msgid "Show in File Explorer"
+msgstr "Показать в Проводнике"
+
+msgid "Show in folder"
+msgstr "Показать в папке"
+
+msgid "Show piece map"
+msgstr "Показывать карту частей"
+
+msgid "Size"
+msgstr "Размер"
+
+msgid "Skip selected"
+msgstr "Пропустить выделенные"
+
+msgid "Smart queue"
+msgstr "Умная очередь"
+
+msgid "Smooth transitions and animated download progress"
+msgstr "Плавные переходы и живой индикатор загрузки"
+
+msgid "Source data location"
+msgstr "Расположение исходных данных"
+
+msgid "Source file verification errors"
+msgstr "Ошибки проверки исходных файлов"
+
+msgid "Speed"
+msgstr "Скорость"
+
+msgid "Stable releases only. Switching channels won’t downgrade Shardis."
+msgstr "Только стабильные выпуски. Смена канала не понизит версию."
+
+msgid "Start new downloads automatically"
+msgstr "Запускать новые загрузки автоматически"
+
+msgid "Start recording"
+msgstr "Начать запись"
+
+msgid "Start seeding"
+msgstr "Начать раздачу"
+
+msgid "Start seeding…"
+msgstr "Начать раздачу…"
+
+msgid "Status"
+msgstr "Состояние"
+
+msgid "Stop recording"
+msgstr "Остановить запись"
+
+msgid "Stop"
+msgstr "Стоп"
+
+msgid "Stopped"
+msgstr "Остановлено"
+
+msgid "Stopping manually also cancels recording at the next startup."
+msgstr "Остановка вручную отменяет запись следующего запуска."
+
+msgid "Stopping"
+msgstr "Остановка"
+
+msgid "Table columns"
+msgstr "Столбцы таблицы"
+
+msgid "The log excludes names, paths, links, addresses and error messages. It stays on this computer unless you share it manually."
+msgstr "Имена, пути, ссылки, адреса и тексты ошибок в журнал не попадают. Файл остаётся на компьютере. Поделиться им можно вручную."
+
+msgid "Theme"
+msgstr "Тема"
+
+msgid "This setting applies the next time a torrent starts. See the Peers tab for the current port."
+msgstr "Номер применяется при следующем запуске задачи. Текущий порт виден на вкладке «Пиры»."
+
+msgid "Time without uploads (min)"
+msgstr "Без отдачи, мин"
+
+msgid "Torrent details"
+msgstr "Сведения о раздаче"
+
+msgid "Tracker estimates in parentheses"
+msgstr "В скобках — оценка трекеров"
+
+msgid "Tracker estimates"
+msgstr "Оценка трекеров"
+
+msgid "Tracker"
+msgstr "Трекер"
+
+msgid "Trackers"
+msgstr "Трекеры"
+
+msgid "Transfer rules"
+msgstr "Правила передачи"
+
+msgid "Transfer rules…"
+msgstr "Правила передачи…"
+
+msgid "Transfer"
+msgstr "Передача"
+
+msgid "Unlimited"
+msgstr "Без ограничений"
+
+msgid "Up"
+msgstr "Выше"
+
+msgid "Update and restart"
+msgstr "Обновить и перезапустить"
+
+msgid "Updates"
+msgstr "Обновления"
+
+msgid "Upload limit in Mbps"
+msgstr "Лимит отдачи в Мбит/с"
+
+msgid "Upload speed (Mbps)"
+msgstr "Скорость отдачи, Мбит/с"
+
+msgid "Upload"
+msgstr "Отдача"
+
+msgid "Uploaded (% of download size)"
+msgstr "Отдано от размера загрузки, %"
+
+msgid "Use only on a trusted network. Your router can forward incoming connections to your computer. This may fail if your ISP uses carrier-grade NAT."
+msgstr "Разрешайте только в доверенной сети. Роутер сможет направлять входящие подключения к вашему компьютеру. Для работы за NAT провайдера этого может быть недостаточно."
+
+msgid "Use super seeding for the first full copy"
+msgstr "Суперсид для первичной раздачи полной копии"
+
+msgid "Verified"
+msgstr "Проверено"
+
+msgid "To import, select the Shardis engine and enable seeding after completion in Settings."
+msgstr "Для импорта выберите в настройках движок Shardis и включите раздачу после завершения."
+
+msgid "Verify and resume"
+msgstr "Проверить и продолжить"
+
+msgid "Verify files, then resume seeding or download missing pieces."
+msgstr "Проверить файлы и продолжить раздачу или докачать недостающие части."
+
+msgid "Verify files"
+msgstr "Проверить файлы"
+
+msgid "Verify the files before seeding."
+msgstr "Проверьте файлы перед запуском."
+
+msgid "Verifying files…"
+msgstr "Проверяем файлы…"
+
+msgid "Who’s using this file?"
+msgstr "Кто использует файл?"
+
+msgid "You can exclude files before saving."
+msgstr "Перед сохранением можно исключить лишние файлы."
+
+msgid "v1, v2 and hybrids"
+msgstr "v1, v2 и гибриды"
+
+msgid "v2, hybrid and private torrents need a .torrent file. No DHT or PEX for private torrents."
+msgstr "Для v2, гибридов и приватных раздач нужен .torrent. В приватных нет DHT и PEX."
+
+msgid "Copied"
+msgstr "Скопировано"
+
+msgid "Copy error"
+msgstr "Копировать ошибку"
+
+msgid "Undo"
+msgstr "Отменить"
+
+msgid "Redo"
+msgstr "Повторить"
+
+msgid "Cut"
+msgstr "Вырезать"
+
+msgid "Copy"
+msgstr "Копировать"
+
+msgid "Paste"
+msgstr "Вставить"
+
+msgid "Select All"
+msgstr "Выделить всё"
+
+msgid "Version {}"
+msgstr "Версия {}"
+
+msgid "Torrent format"
+msgstr "Формат торрента"
+
+msgid "Only the .torrent file will be saved. Seeding won’t start."
+msgstr "Сохранится только файл .torrent. Раздача не запустится."
+
+msgid "Manual setup"
+msgstr "Настроить вручную"
+
+msgid "Skip"
+msgstr "Пропустить"
+
+msgctxt "files"
+msgid "Download"
+msgstr "Скачать"

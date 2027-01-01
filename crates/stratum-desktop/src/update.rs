@@ -184,14 +184,14 @@ impl Update {
     pub fn engine_summary(&self) -> String {
         match &self.engines {
             Some(engines) => engines.summary(Some(&Engines::installed())),
-            None => "Версии движков в выпуске не указаны".to_owned(),
+            None => crate::i18n::text("Версии движков в выпуске не указаны").to_owned(),
         }
     }
 
     fn verify(&self, len: u64, hash: Sha256) -> Result<()> {
         ensure!(
             len == self.size && format!("{:x}", hash.finalize()) == self.digest,
-            "Размер или SHA-256 не совпадает. Установка отменена"
+            crate::i18n::text("Размер или SHA-256 не совпадает. Установка отменена")
         );
         Ok(())
     }
@@ -199,7 +199,7 @@ impl Update {
     pub async fn download(&self, mut progress: impl FnMut(u8)) -> Result<Package> {
         ensure!(
             cfg!(all(windows, target_arch = "x86_64")),
-            "Требуется Windows x64"
+            crate::i18n::text("Требуется Windows x64")
         );
         let mut response = client()?
             .get(download_url(&self.version))
@@ -216,7 +216,10 @@ impl Update {
         let mut percent = 0;
         while let Some(chunk) = response.chunk().await? {
             len += chunk.len() as u64;
-            ensure!(len <= self.size, "Превышен размер пакета");
+            ensure!(
+                len <= self.size,
+                crate::i18n::text("Превышен размер пакета")
+            );
             file.write_all(&chunk)?;
             hash.update(chunk);
             let next = (len * 100 / self.size) as u8;
@@ -254,24 +257,31 @@ impl Update {
 pub fn install(package: Package, guard: std::fs::File) -> Result<()> {
     package.release.verify_file(&package.file)?;
     let exe = std::env::current_exe()?;
-    let folder = exe.parent().context("Не найдена папка приложения")?;
+    let folder = exe
+        .parent()
+        .context(crate::i18n::text("Не найдена папка приложения"))?;
     let backup = tempfile::Builder::new()
         .prefix("Shardis-")
         .suffix(".previous")
         .tempfile_in(folder)
-        .context("Для обновления нужна запись в папку программы")?
+        .context(crate::i18n::text(
+            "Для обновления нужна запись в папку программы",
+        ))?
         .into_temp_path();
     std::fs::copy(&exe, &backup)?;
     let swap = || -> Result<()> {
-        self_replace::self_replace(&package.file).context("Не удалось заменить программу")?;
+        self_replace::self_replace(&package.file)
+            .context(crate::i18n::text("Не удалось заменить программу"))?;
         package.release.verify_file(&exe)?;
         // Keep the profile locked through verification and replacement.
         // On Windows closing a handle may release the lock asynchronously.
-        fs2::FileExt::unlock(&guard).context("Не удалось освободить профиль для перезапуска")?;
+        fs2::FileExt::unlock(&guard).context(crate::i18n::text(
+            "Не удалось освободить профиль для перезапуска",
+        ))?;
         drop(guard);
         std::process::Command::new(&exe)
             .spawn()
-            .context("Не удалось запустить новую версию")?;
+            .context(crate::i18n::text("Не удалось запустить новую версию"))?;
         Ok(())
     };
     if let Err(e) = swap() {
@@ -279,10 +289,14 @@ pub fn install(package: Package, guard: std::fs::File) -> Result<()> {
             let path = err
                 .path
                 .keep()
-                .context("Не удалось восстановить программу")?;
-            anyhow::bail!("{e:#}. Резервная копия сохранена в {}", path.display());
+                .context(crate::i18n::text("Не удалось восстановить программу"))?;
+            anyhow::bail!(crate::tr_format!(
+                "{e:#}. Резервная копия сохранена в {}",
+                "{e:#}. Backup saved in {}",
+                path.display()
+            ));
         }
-        return Err(e.context("Предыдущая версия восстановлена"));
+        return Err(e.context(crate::i18n::text("Предыдущая версия восстановлена")));
     }
     Ok(())
 }

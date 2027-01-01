@@ -32,10 +32,13 @@ async fn hold(engine: &mut Engine, dir: &Path, key: &str) -> Result<mpsc::Sender
         result
     });
     started.await?;
-    engine
-        .integrity
-        .checks
-        .insert(key.into(), Check { seed: true, scan });
+    engine.integrity.checks.insert(
+        key.into(),
+        Check {
+            after: AfterCheck::Resume,
+            scan,
+        },
+    );
     Ok(release)
 }
 

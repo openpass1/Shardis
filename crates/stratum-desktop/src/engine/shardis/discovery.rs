@@ -331,7 +331,9 @@ fn discover_with(
                         // A tracker explicitly denied this client. Revoke
                         // the entire run, including any live uploaders.
                         state.discovery(Discovery::Tracker, None);
-                        state.fail("Shardis · Приватный трекер отклонил запрос".into());
+                        state.fail(
+                            crate::i18n::text("Shardis · Приватный трекер отклонил запрос").into(),
+                        );
                         state.stop.store(true, Ordering::Release);
                         return;
                     }

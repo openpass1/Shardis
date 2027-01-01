@@ -233,3 +233,291 @@ async fn rqbit_completion_allows_an_empty_skipped_neighbor() -> Result<()> {
     engine.shutdown().await?;
     result?
 }
+async fn offline_pair(home: &Path) -> Result<(Engine, Fixture)> {
+    {
+        let mut queue = Queue::open(home.join("queue.sqlite"))?;
+        let mut settings = queue.settings().clone();
+        settings.engine = stratum_core::EngineKind::Shardis;
+        settings.auto_start = false;
+        settings.seed_after_completion = true;
+        queue.apply(crate::engine::now(), Input::Configure(settings))?;
+    }
+    let mut engine = open(home)?;
+    let job = add_pair(&mut engine, home, vec![0, 1]).await?;
+    engine.peers.remove(&job.key);
+    fs::write(&job.path, &job.data[..BLOCK])?;
+    fs::write(home.join("pair/b.bin"), &job.data[BLOCK..])?;
+    engine.apply(Input::Resume(job.key.clone())).await?;
+    offline_ready(&mut engine).await?;
+    Ok((engine, job))
+}
+
+async fn offline_ready(engine: &mut Engine) -> Result<usize> {
+    timeout(Duration::from_secs(8), async {
+        let mut ticks = interval(Duration::from_millis(10));
+        loop {
+            ticks.tick().await;
+            engine.tick().await?;
+            let entry = &engine.queue.entries()[0];
+            if let Status::Failed(reason) = entry.status() {
+                bail!("seed did not resume: {reason}");
+            }
+            if entry.complete()
+                && let Some(id) = entry.run_id()
+                && let Running::Shardis(task) = &engine.active[&id].handle
+                && task.snapshot()?.phase == crate::engine::Phase::Live
+            {
+                return Ok(task.restored);
+            }
+        }
+    })
+    .await?
+}
+
+fn assert_restored(actual: usize, expected: usize) {
+    if cfg!(all(unix, not(feature = "engine-lab")))
+        || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some()
+    {
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let (mut engine, job) = offline_pair(home).await?;
+    let modified = job.path.metadata()?.modified()? + Duration::from_secs(60);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&job.path)?
+        .set_modified(modified)?;
+    engine.shutdown().await?;
+    drop(engine);
+    let mut engine = open(home)?;
+    assert!(engine.entry_needs_recheck(&engine.queue.entries()[0]));
+    assert_eq!(
+        engine.queue.entries()[0].last_known_downloaded(),
+        Some(job.data.len() as u64)
+    );
+    assert_restored(offline_ready(&mut engine).await?, 1);
+    assert!(!engine.entry_needs_recheck(&engine.queue.entries()[0]));
+    assert_eq!(fs::read(&job.path)?, job.data[..BLOCK]);
+
+    // The dedicated NTFS run is serial, so its process-wide observation
+    // cannot pick up another fixture with the same torrent key.
+    let journal = std::env::var_os("SHARDIS_TEST_JOURNAL").is_some();
+    let capture = || crate::recheck::Capture::begin([7; 32], std::time::Instant::now());
+    let before = journal.then(capture);
+    engine.shutdown().await?;
+    drop(engine);
+    let after = journal.then(capture);
+    let mut engine = open(home)?;
+    assert_restored(offline_ready(&mut engine).await?, 2);
+    if let (Some(before), Some(after)) = (before, after) {
+        let task = before.task(&job.key);
+        assert_eq!(task, after.task(&job.key));
+        let events = |log: &crate::recheck::Capture| {
+            let (rows, missed) = log.take();
+            assert_eq!(missed, 0);
+            serde_json::to_value(rows).unwrap()
+        };
+        let first = events(&before);
+        let last = events(&after);
+        let has = |rows: &serde_json::Value, stage: &str, reason: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["task"] == task && r["stage"] == stage && r["reason"] == reason)
+        };
+        assert!(has(&first, "exit", "release"));
+        assert!(has(&first, "save", "committed"));
+        assert!(has(&last, "restore", "accepted"));
+        assert!(last.as_array().unwrap().iter().any(|r| {
+            r["task"] == task
+                && r["stage"] == "scan_result"
+                && r["reason"] == "verified"
+                && r["bytes_read"] == 0
+                && r["mismatched_pieces"] == 0
+        }));
+    }
+    engine.shutdown().await?;
+    drop(engine);
+
+    let mut damaged = job.data[..BLOCK].to_vec();
+    damaged[0] ^= 1;
+    fs::write(&job.path, &damaged)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&job.path)?
+        .set_modified(modified)?;
+    let mut engine = open(home)?;
+    timeout(Duration::from_secs(8), async {
+        let mut ticks = interval(Duration::from_millis(10));
+        loop {
+            ticks.tick().await;
+            engine.tick().await?;
+            let entry = &engine.queue.entries()[0];
+            assert_ne!(entry.status(), Status::Downloading);
+            if matches!(entry.status(), Status::Failed(_)) {
+                assert_eq!(entry.downloaded(), TAIL as u64);
+                assert_eq!(entry.last_known_downloaded(), Some(job.data.len() as u64));
+                break;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert!(engine.active.is_empty());
+    assert_eq!(fs::read(&job.path)?, damaged);
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_batch_checks_only_eligible_failures_and_resumes_verified_seeds() -> Result<()> {
+    for reason in [
+        "Не удалось подтвердить готовый файл — local: Файл изменился после проверки",
+        "Shardis · Не удалось проверить файлы раздачи. Файл изменился после проверки",
+        "Shardis · Could not verify the torrent files. The file changed after verification",
+    ] {
+        check_saved_failure(reason).await?;
+    }
+    Ok(())
+}
+
+async fn check_saved_failure(reason: &str) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let (mut engine, job) = offline_pair(home).await?;
+    let id = engine.queue.entries()[0].run_id().unwrap();
+    engine.release(id, false).await?;
+    engine
+        .apply(Input::Report(
+            id,
+            stratum_core::Report::Invalidated(reason.into()),
+        ))
+        .await?;
+    engine.shutdown().await?;
+    drop(engine);
+    let mut engine = open(home)?;
+    assert_eq!(engine.suspect_count(), 1);
+    assert_eq!(engine.verify_suspect().await?, 1);
+    assert_eq!(engine.verify_suspect().await?, 0);
+    timeout(Duration::from_secs(8), async {
+        let mut ticks = interval(Duration::from_millis(10));
+        while engine.checking(&job.key) {
+            ticks.tick().await;
+            engine.tick().await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    assert_restored(offline_ready(&mut engine).await?, 2);
+    let entry = &engine.queue.entries()[0];
+    assert!(entry.complete());
+    assert_eq!(entry.status(), Status::Seeding);
+    let audit = engine.audit(&job.key).unwrap();
+    assert_eq!(audit.bytes_read, job.data.len() as u64);
+    assert_eq!(audit.mismatched_pieces, 0);
+    engine.apply(Input::Stop(job.key.clone())).await?;
+    engine.shutdown().await?;
+    drop(engine);
+    let mut engine = open(home)?;
+    engine.tick().await?;
+    assert!(engine.active.is_empty());
+    engine.apply(Input::Resume(job.key)).await?;
+    assert_restored(offline_ready(&mut engine).await?, 2);
+    engine.shutdown().await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_resume_never_discards_a_new_trailing_range() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut engine, job) = offline_pair(dir.path()).await?;
+    engine.apply(Input::Stop(job.key.clone())).await?;
+    let mut extended = job.data[..BLOCK].to_vec();
+    extended.extend_from_slice(b"keep");
+    fs::write(&job.path, &extended)?;
+    engine.apply(Input::Resume(job.key.clone())).await?;
+    let entry = &engine.queue.entries()[0];
+    assert!(matches!(entry.status(), Status::Failed(_)));
+    assert_eq!(entry.last_known_downloaded(), Some(job.data.len() as u64));
+    assert!(!entry.complete());
+    assert!(engine.active.is_empty());
+    assert_eq!(fs::read(&job.path)?, extended);
+    assert!(engine.apply(Input::Resume(job.key)).await.is_err());
+    engine.shutdown().await
+}
+
+async fn check_and_wait(engine: &mut Engine, key: &str) -> Result<()> {
+    engine.verify_and_resume(key.into()).await?;
+    timeout(Duration::from_secs(8), async {
+        let mut ticks = interval(Duration::from_millis(10));
+        while engine.checking(key) {
+            ticks.tick().await;
+            engine.tick().await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_check_follows_settings_and_resumes_selected_data_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut engine, job) = offline_pair(dir.path()).await?;
+    engine.apply(Input::Stop(job.key.clone())).await?;
+    let mut settings = engine.queue.settings().clone();
+    settings.seed_after_completion = false;
+    engine.apply(Input::Configure(settings.clone())).await?;
+    check_and_wait(&mut engine, &job.key).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Stopped);
+    assert!(engine.queue.entries()[0].complete());
+    settings.seed_after_completion = true;
+    engine.apply(Input::Configure(settings)).await?;
+    check_and_wait(&mut engine, &job.key).await?;
+    offline_ready(&mut engine).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Seeding);
+    engine.apply(Input::Stop(job.key.clone())).await?;
+    let mut data = job.data[..BLOCK].to_vec();
+    data[0] ^= 1;
+    fs::write(&job.path, &data)?;
+    check_and_wait(&mut engine, &job.key).await?;
+    let entry = &engine.queue.entries()[0];
+    assert_eq!(entry.status(), Status::Downloading);
+    assert!(!entry.complete());
+    assert!(engine.audit(&job.key).is_none());
+    engine.apply(Input::Stop(job.key.clone())).await?;
+    fs::remove_file(&job.path)?;
+    check_and_wait(&mut engine, &job.key).await?;
+    assert_eq!(engine.queue.entries()[0].status(), Status::Downloading);
+    assert!(job.path.is_file());
+    assert_eq!(fs::read(dir.path().join("pair/b.bin"))?, job.data[BLOCK..]);
+    engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_never_truncates_an_extended_file_or_replaces_a_new_owner() -> Result<()> {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (mut engine, job) = offline_pair(dir.path()).await?;
+        engine.apply(Input::Stop(job.key.clone())).await?;
+        let mut data = job.data[..BLOCK].to_vec();
+        if replace {
+            fs::rename(&job.path, dir.path().join("previous.bin"))?;
+            data[0] ^= 1;
+        } else {
+            data.extend_from_slice(b"keep");
+        }
+        fs::write(&job.path, &data)?;
+        check_and_wait(&mut engine, &job.key).await?;
+        assert!(matches!(
+            engine.queue.entries()[0].status(),
+            Status::Failed(_)
+        ));
+        assert!(engine.active.is_empty());
+        assert_eq!(fs::read(&job.path)?, data);
+        engine.shutdown().await?;
+    }
+    Ok(())
+}

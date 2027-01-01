@@ -205,3 +205,37 @@ fn restored_reader_does_not_authorize_an_edit_on_upgrade_to_writer() -> Result<(
     assert_eq!(fs::read(&path)?, b"no");
     Ok(())
 }
+#[test]
+fn expired_revision_revokes_only_its_file_and_never_grants_write_consent() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let preview = preview();
+    let t = reserve_native(home.path(), &preview, vec![0, 1])?;
+    let start = || before_shardis_start(&t, &preview.meta);
+    let source = start()?;
+    source.write(0, 0, b"ok")?;
+    source.write(1, 0, b"data")?;
+    let Some(mut proof) = seal(&source) else {
+        return Ok(());
+    };
+    proof.entries[0].backing.as_mut().unwrap().1.journal ^= 1;
+    let target = start()?;
+    let confirmed = target.confirm(&proof, true)?;
+    assert_eq!(confirmed.into_iter().collect::<Vec<_>>(), [1]);
+    target.close();
+    proof.entries[0].backing.as_mut().unwrap().1.journal ^= 1;
+    let first = home.path().join("first.dat");
+    edit_preserving_time(&first)?;
+    let target = start()?;
+    assert_eq!(
+        target
+            .confirm(&proof, true)?
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    target.close();
+    fs::rename(&first, home.path().join("moved"))?;
+    fs::write(&first, b"ok")?;
+    assert!(start().is_err());
+    Ok(())
+}

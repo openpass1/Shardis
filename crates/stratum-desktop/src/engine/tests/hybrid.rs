@@ -99,7 +99,7 @@ async fn hybrid_audit_requires_both_hashes_and_uses_v1_file_indices() -> Result<
         } else {
             assert!(report.problem().is_none());
             assert_eq!(report.verified, 5);
-            engine.change_files(&key, vec![3]).await?;
+            engine.set_files(&key, vec![0, 2], false).await?;
             fs::remove_file(home.join("a"))?;
             v2::audit(&mut engine, &key).await?;
             let report = engine.audit(&key).unwrap();
@@ -221,7 +221,8 @@ async fn private_hybrid_blocks_both_wire_ids_without_cache_across_backends() -> 
     let preview = engine.preview(Source::File(input.clone())).await?;
     assert!(preview.meta.private && preview.meta.magnet().is_empty());
     engine.add(&preview, &home, vec![0]).await?;
-    engine.change_files(&key, vec![0, 3]).await?;
+    engine.set_files(&key, vec![3], true).await?;
+    engine.apply(Input::Stop(key.clone())).await?;
     let saved = engine.queue.entries()[0].torrent().clone();
     assert!(saved.source.encode_utf16().count() > 260);
     assert!(!saved.source.contains("original"));

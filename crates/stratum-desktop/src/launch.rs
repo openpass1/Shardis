@@ -10,7 +10,7 @@ pub fn argument(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Op
     };
     ensure!(
         args.next().is_none(),
-        "Откройте один торрент или magnet-ссылку за раз"
+        crate::i18n::text("Откройте один торрент или magnet-ссылку за раз")
     );
     if let Some(text) = arg.to_str()
         && crate::pasted_magnet(text).is_some()
@@ -21,7 +21,10 @@ pub fn argument(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Op
     let path = PathBuf::from(arg);
     let absolute = std::path::absolute(path)?;
     validate(&absolute)?;
-    ensure!(absolute.is_file(), "Файл .torrent недоступен");
+    ensure!(
+        absolute.is_file(),
+        crate::i18n::text("Файл .torrent недоступен")
+    );
     Ok(Some(absolute))
 }
 
@@ -29,7 +32,7 @@ fn validate_magnet(text: &str) -> Result<()> {
     // Protocol activation is untrusted. Parsing performs no I/O and the
     // normal confirmation dialog still precedes every network operation.
     shardis_engine::magnet::Magnet::parse_in(shardis_engine::network::Scope::Public, text)
-        .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка"))?;
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("Некорректная magnet-ссылка")))?;
     Ok(())
 }
 
@@ -44,20 +47,22 @@ fn validate(path: &Path) -> Result<()> {
             && path
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case("torrent")),
-        "Для открытия нужен файл .torrent"
+        crate::i18n::text("Для открытия нужен файл .torrent")
     );
-    let text = path.to_str().context("Не удалось прочитать имя файла")?;
-    ensure!(!text.contains('\0'), "Недопустимый путь");
+    let text = path
+        .to_str()
+        .context(crate::i18n::text("Не удалось прочитать имя файла"))?;
+    ensure!(!text.contains('\0'), crate::i18n::text("Недопустимый путь"));
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
         let Some(Component::Prefix(prefix)) = path.components().next() else {
-            anyhow::bail!("Укажите путь к локальному файлу");
+            anyhow::bail!(crate::i18n::text("Укажите путь к локальному файлу"));
         };
         ensure!(
             matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
                 && !text[prefix.as_os_str().len()..].contains(':'),
-            "Откройте локальный файл .torrent"
+            crate::i18n::text("Откройте локальный файл .torrent")
         );
     }
     Ok(())
