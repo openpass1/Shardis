@@ -198,6 +198,7 @@ fn direction_specific_ids_bitfield_and_short_final_block() -> io::Result<()> {
             .as_bytes(),
         )?;
         p.expect(243, "d8:msg_typei0e5:piecei0ee")?;
+        p.expect(243, "d8:msg_typei0e5:piecei1ee")?;
         p.send(&[20, 243, 0xff])?; // Unknown local extension.
         p.send(b"\x14\x01d8:msg_typei99ee")?;
         p.send(b"\x14\x01d8:msg_typei0e5:piecei0ee")?;
@@ -205,7 +206,7 @@ fn direction_specific_ids_bitfield_and_short_final_block() -> io::Result<()> {
         // A later extended handshake updates the remote mapping.
         p.send(b"\x14\x00d1:md11:ut_metadatai7eee")?;
         for (index, block) in data.chunks(BLOCK).enumerate() {
-            if index != 0 {
+            if index >= 2 {
                 p.expect(7, &format!("d8:msg_typei0e5:piecei{index}ee"))?;
             }
             p.block(index, data.len(), block)?;
@@ -214,6 +215,53 @@ fn direction_specific_ids_bitfield_and_short_final_block() -> io::Result<()> {
     })?;
     assert_eq!(fetched, data);
     Ok(())
+}
+
+#[test]
+fn replenishes_two_requests_and_reassembles_reordered_blocks() -> io::Result<()> {
+    let data = padded_info(3 * BLOCK + 37);
+    let fetched = run(&data, |p| {
+        p.hello()?;
+        p.send(b"\x14\x00d1:md11:ut_metadatai2eee")?;
+        p.expect(2, "d8:msg_typei0e5:piecei0ee")?;
+        // A later handshake supplies the size without re-requesting zero.
+        let size = data.len();
+        p.send(format!("\x14\x00d13:metadata_sizei{size}ee").as_bytes())?;
+        p.expect(2, "d8:msg_typei0e5:piecei1ee")?;
+        // An unrelated request must be answered before we ask for piece 2.
+        p.send(b"\x14\x01d8:msg_typei0e5:piecei5ee")?;
+        p.expect(2, "d8:msg_typei2e5:piecei5ee")?;
+        p.block(1, size, &data[BLOCK..2 * BLOCK])?;
+        p.expect(2, "d8:msg_typei0e5:piecei2ee")?;
+        p.block(2, size, &data[2 * BLOCK..3 * BLOCK])?;
+        p.expect(2, "d8:msg_typei0e5:piecei3ee")?;
+        p.block(3, size, &data[3 * BLOCK..])?;
+        p.block(0, size, &data[..BLOCK])
+    })?;
+    assert_eq!(fetched, data);
+    Ok(())
+}
+
+#[test]
+fn duplicate_or_unsolicited_blocks_cannot_fill_the_window() {
+    let data = padded_info(2 * BLOCK + 7);
+    for duplicate in [true, false] {
+        let result = run(&data, |p| {
+            p.hello()?;
+            let size = data.len();
+            p.send(format!("\x14\x00d1:md11:ut_metadatai2ee13:metadata_sizei{size}ee").as_bytes())?;
+            p.expect(2, "d8:msg_typei0e5:piecei0ee")?;
+            p.expect(2, "d8:msg_typei0e5:piecei1ee")?;
+            if duplicate {
+                p.block(1, size, &data[BLOCK..2 * BLOCK])?;
+                p.expect(2, "d8:msg_typei0e5:piecei2ee")?;
+                p.block(1, size, &data[BLOCK..2 * BLOCK])
+            } else {
+                p.block(2, size, &data[2 * BLOCK..])
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    }
 }
 
 #[test]
