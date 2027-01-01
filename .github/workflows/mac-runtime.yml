@@ -1,0 +1,117 @@
+name: Shardis macOS runtime libraries and isolated UDP behavior
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/mac-runtime.yml]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - name: Identify native host and check core libraries
+        run: |
+          sw_vers
+          uname -m
+          rustc -vV
+          xcodebuild -version
+          cat >"$RUNNER_TEMP/connected.rs" <<'RS'
+          use std::{net::UdpSocket, time::Duration};
+          fn main() -> std::io::Result<()> {
+              for ip in ["127.0.0.1", "::1"] {
+                  let receiver = UdpSocket::bind((ip,0))?;
+                  receiver.set_read_timeout(Some(Duration::from_secs(2)))?;
+                  let sender = UdpSocket::bind((ip,0))?;
+                  let destination = receiver.local_addr()?;
+                  let mut data = [0;16];
+                  sender.send_to(b"before",destination)?;
+                  assert_eq!(receiver.recv(&mut data)?,6);
+                  sender.connect(destination)?;
+                  let explicit = sender.send_to(b"explicit",destination);
+                  println!("{ip} connected send_to = {explicit:?}");
+                  if explicit.is_ok() { assert_eq!(receiver.recv(&mut data)?,8); }
+                  sender.send(b"bound")?;
+                  assert_eq!(receiver.recv(&mut data)?,5);
+                  println!("{ip} connected send delivered, unconnected send_to delivered");
+              }
+              Ok(())
+          }
+          RS
+          rustc --edition 2024 "$RUNNER_TEMP/connected.rs" -o "$RUNNER_TEMP/connected"
+          "$RUNNER_TEMP/connected"
+          cargo test --locked -p stratum-core --tests --no-fail-fast
+      - name: Prepare the pkg-config development route with upstream libtorrent 2.0.16
+        if: success() || failure()
+        run: |
+          cd "$RUNNER_TEMP"
+          brew list --versions openssl@3 || brew install openssl@3
+          ssl=$(brew --prefix openssl@3)
+          curl -fLsS --retry 3 https://github.com/boostorg/boost/releases/download/boost-1.89.0/boost-1.89.0-b2-nodocs.tar.xz -o boost.tar.xz
+          curl -fLsS --retry 3 https://github.com/arvidn/libtorrent/releases/download/v2.0.16/libtorrent-rasterbar-2.0.16.tar.gz -o libtorrent.tar.gz
+          echo '875cc413afa6b86922b6df3b2ad23dec4511c8a741753e57c1129e7fa753d700  boost.tar.xz' | shasum -a 256 -c -
+          echo '8463b8d786141c3923dbf54ab34e5c3312af9913b591239cb0e30f66ead34b9b  libtorrent.tar.gz' | shasum -a 256 -c -
+          mkdir headers upstream
+          tar xf boost.tar.xz -C headers --strip-components=1
+          tar xf libtorrent.tar.gz -C upstream --strip-components=1
+          test -f headers/boost/version.hpp
+          cmake -S upstream -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O0 -DNDEBUG" \
+            -DCMAKE_POLICY_DEFAULT_CMP0167=OLD -DBoost_NO_BOOST_CMAKE=ON -DBoost_INCLUDE_DIR="$PWD/headers" \
+            -DOPENSSL_ROOT_DIR="$ssl" -DCMAKE_INSTALL_PREFIX="$PWD/prefix" -DCMAKE_INSTALL_LIBDIR=lib -Dbuild_examples=OFF
+          cmake --build build --parallel 3 --target install
+          export PKG_CONFIG_PATH="$PWD/prefix/lib/pkgconfig:$ssl/lib/pkgconfig"
+          pkg-config --modversion libtorrent-rasterbar openssl
+          pkg-config --cflags --libs libtorrent-rasterbar openssl
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          echo "CPLUS_INCLUDE_PATH=$PWD/headers:$ssl/include" >> "$GITHUB_ENV"
+          echo "OPENSSL_DIR=$ssl" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=$ssl/lib -C link-arg=-Wl,-rpath,$PWD/prefix/lib" >> "$GITHUB_ENV"
+      - name: Link unmodified desktop on native host
+        if: (success() || failure()) && env.PKG_CONFIG_PATH != ''
+        run: |
+          cargo build --locked -p shardis
+          file target/debug/shardis
+          otool -L target/debug/shardis
+      - name: Check client startup and app window on the disposable Mac
+        if: (success() || failure()) && hashFiles('target/debug/shardis') != ''
+        run: |
+          cat >"$RUNNER_TEMP/window.swift" <<'SWIFT'
+          import Foundation
+          import CoreGraphics
+          let pid = Int(CommandLine.arguments[1])!
+          let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+          for w in windows where (w[kCGWindowOwnerPID as String] as? Int) == pid {
+              if let b = w[kCGWindowBounds as String] as? [String:Any], let width = b["Width"] as? NSNumber, let height = b["Height"] as? NSNumber {
+                  print("Shardis PID matched visible window \(width)x\(height)")
+                  if width.intValue >= 900 && height.intValue >= 550 {exit(0)}
+              }
+          }
+          exit(1)
+          SWIFT
+          swiftc "$RUNNER_TEMP/window.swift" -o "$RUNNER_TEMP/window"
+          export HOME=$(mktemp -d)
+          mkdir -p "$HOME/Downloads"
+          target/debug/shardis &
+          app=$!
+          sleep 10
+          kill -0 "$app"
+          "$RUNNER_TEMP/window" "$app"
+          kill -TERM "$app"
+          wait "$app" || true
+      - name: Exercise restart without a simulated Unix journal
+        if: (success() || failure()) && hashFiles('target/debug/shardis') != ''
+        run: cargo test --locked -p shardis --lib --features engine-lab stop_then_clean_restart_reuses_only_confirmed_pieces -- --nocapture
