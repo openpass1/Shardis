@@ -1,4 +1,4 @@
-//! BEP 9 on an existing, extension-capable incoming connection. The socket
+//! BEP 9 on an existing, extension-capable peer connection. The socket
 //! owner retains the normal transfer deadlines, cancellation and framing.
 use std::{
     fmt, io,
@@ -41,6 +41,40 @@ impl fmt::Debug for PublicInfo {
 // Remote extension ID, encoded reply and whether it carries actual data.
 type Reply = (u8, Vec<u8>, bool);
 
+// Hold just the request coordinates while a duplex upload is waiting.
+// The remote id and retry quota are captured together, in wire order.
+#[derive(Clone, Copy)]
+pub(crate) struct MetadataRequest {
+    piece: i64,
+    remote: u8,
+    data: bool,
+}
+
+impl MetadataRequest {
+    pub(crate) fn reply(self, info: &PublicInfo) -> Reply {
+        let Self {
+            piece,
+            remote,
+            data,
+        } = self;
+        let size = info.0.len();
+        if data
+            && let Ok(index) = usize::try_from(piece)
+            && index < size.div_ceil(BLOCK)
+        {
+            let start = index * BLOCK;
+            let bytes = &info.0[start..(start + BLOCK).min(size)];
+            let header = format!("d8:msg_typei1e5:piecei{piece}e10:total_sizei{size}ee");
+            let mut out = Vec::with_capacity(header.len() + bytes.len());
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(bytes);
+            return (remote, out, true);
+        }
+        let reject = format!("d8:msg_typei2e5:piecei{piece}ee");
+        (remote, reject.into_bytes(), false)
+    }
+}
+
 pub(crate) struct Responder {
     info: PublicInfo,
     remote: Option<u8>,
@@ -65,22 +99,21 @@ impl Responder {
     }
 
     pub(crate) fn handshake(&self, duplex: bool) -> String {
+        self.handshake_with_pex(false, duplex)
+    }
+
+    pub(crate) fn handshake_with_pex(&self, pex: bool, duplex: bool) -> String {
         let size = self.info.0.len();
-        if size == 0 {
-            return pex::handshake(false, duplex);
-        }
-        let mut hello = format!("d1:md11:ut_metadatai{LOCAL_ID}ee13:metadata_sizei{size}e");
-        if duplex {
-            hello.push_str(&format!("4:reqqi{}e", pex::UPLOAD_REQUESTS));
-        }
-        crate::identify(&mut hello);
-        hello.push('e');
-        hello
+        pex::handshake_with_metadata(pex, duplex, (size != 0).then_some((LOCAL_ID, size)))
     }
 
     /// Input starts with the extension ID, just after the BEP 10 message
     /// byte. The reply uses the peer's ID and contains no wire framing.
     pub(crate) fn receive(&mut self, data: &[u8]) -> io::Result<Option<Reply>> {
+        Ok(self.prepare(data)?.map(|request| request.reply(&self.info)))
+    }
+
+    pub(crate) fn prepare(&mut self, data: &[u8]) -> io::Result<Option<MetadataRequest>> {
         let (&id, body) = data
             .split_first()
             .ok_or_else(|| invalid("missing extension id"))?;
@@ -120,33 +153,27 @@ impl Responder {
             return Err(invalid("trailing metadata request bytes"));
         }
         let piece = integer(&header, b"piece")?;
-        let (body, data) = self.reply(piece)?;
-        Ok(Some((remote, body, data)))
-    }
-
-    fn reply(&mut self, piece: i64) -> io::Result<(Vec<u8>, bool)> {
         // Permit one retry per block plus two bounded REJECT replies in
         // total. Repeated requests for one piece cannot drain another's quota.
         let size = self.info.0.len();
-        if let Ok(index) = usize::try_from(piece)
+        let data = if let Ok(index) = usize::try_from(piece)
             && index < size.div_ceil(BLOCK)
             && self.copies[index] < 2
         {
             self.copies[index] += 1;
-            let start = index * BLOCK;
-            let bytes = &self.info.0[start..(start + BLOCK).min(size)];
-            let header = format!("d8:msg_typei1e5:piecei{piece}e10:total_sizei{size}ee");
-            let mut out = Vec::with_capacity(header.len() + bytes.len());
-            out.extend_from_slice(header.as_bytes());
-            out.extend_from_slice(bytes);
-            return Ok((out, true));
-        }
-        if self.rejects >= 2 {
-            return Err(invalid("excessive metadata requests"));
-        }
-        self.rejects += 1;
-        let reject = format!("d8:msg_typei2e5:piecei{piece}ee");
-        Ok((reject.into_bytes(), false))
+            true
+        } else {
+            if self.rejects >= 2 {
+                return Err(invalid("excessive metadata requests"));
+            }
+            self.rejects += 1;
+            false
+        };
+        Ok(Some(MetadataRequest {
+            piece,
+            remote,
+            data,
+        }))
     }
 }
 

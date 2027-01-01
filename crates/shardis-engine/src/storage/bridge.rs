@@ -211,6 +211,10 @@ impl Layout {
         io.check_torrent(&data_encoding::HEXLOWER.encode(&self.hash))
     }
 
+    pub(crate) fn full_selection(&self) -> bool {
+        self.entries.iter().all(|e| e.padding || e.selected)
+    }
+
     pub fn selected_bytes(&self) -> u64 {
         self.selected
     }

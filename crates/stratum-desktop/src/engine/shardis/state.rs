@@ -681,7 +681,7 @@ impl State {
         }
     }
     pub fn wait_candidates(&self, incoming: impl Fn() -> bool) {
-        while !self.stopped() && !incoming() {
+        while self.web_seeds.is_empty() && !self.stopped() && !incoming() {
             let mut pool = self.pool.lock().unwrap();
             pool.quarantine.retain(|_, until| *until > Instant::now());
             if pool
@@ -734,6 +734,14 @@ impl State {
 }
 
 impl Monitor for State {
+    fn super_seed(&self) -> bool {
+        self.rules.super_seed && !self.private
+    }
+
+    fn web_seeds(&self) -> Vec<String> {
+        self.web_seeds.clone()
+    }
+
     fn download_priorities(&self) -> (Vec<u32>, bool) {
         (self.rules.high.clone(), self.rules.video)
     }

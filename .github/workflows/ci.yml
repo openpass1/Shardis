@@ -14,6 +14,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  formatting:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+      - run: cargo +stable fmt --all --check
+
   interoperability:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -45,8 +55,7 @@ jobs:
           persist-credentials: false
           # Include the PR merge commit's first parent for the wire comparison.
           fetch-depth: 2
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
-      - run: cargo +stable fmt --all --check
+      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
       - uses: ./.github/actions/libtorrent
       - uses: Swatinem/rust-cache@v2
         with:
@@ -197,7 +206,7 @@ jobs:
           $env:CARGO_TARGET_DIR = "$env:GITHUB_WORKSPACE/target"
           python -B $driver --build-only "$env:RUNNER_TEMP/after.exe"
           python -B $driver --adapter Shardis --desktop-pair "$env:RUNNER_TEMP/before.exe" "$env:RUNNER_TEMP/after.exe" `
-            --output $out --mib 32 --repeats 4 --storage github-hosted-windows
+            --output $out --mib 32 --repeats 20 --storage github-hosted-windows
           Get-Content "$out/raw.csv"
           $env:BASE_SHA | Set-Content "$out/base.txt"
           "measured=true" >> $env:GITHUB_OUTPUT

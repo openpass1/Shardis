@@ -40,7 +40,7 @@ use anyhow::{Context, Result, ensure};
 use shardis_engine::{
     magnet::Magnet,
     metainfo::TorrentFile,
-    network::{Network, Scope},
+    network::{Network, Scope, validate_web_seed},
     storage::Layout,
     tracker::Announce,
     wire::{LiveStorage, SwarmOptions},
@@ -197,13 +197,9 @@ pub(super) async fn preview(
                                 preview.direct.push(addr);
                             }
                         } else if key.eq_ignore_ascii_case("ws")
-                            && value.len() <= 4096
                             && preview.web_seeds.len() < 8
-                            && let Ok(url) = reqwest::Url::parse(&value)
-                            && matches!(url.scheme(), "http" | "https")
-                            && url.username().is_empty()
-                            && url.password().is_none()
-                            && url.fragment().is_none()
+                            && let Ok(url) = validate_web_seed(scope, &value)
+                            && !preview.web_seeds.iter().any(|u| u == url.as_str())
                         {
                             preview.web_seeds.push(url.to_string());
                         } else if key.eq_ignore_ascii_case("tr")
@@ -408,7 +404,11 @@ impl Session {
         let policy = std::mem::take(&mut self.next_policy);
         state.rules = policy.rules;
         if !meta.private {
-            state.web_seeds = policy.web_seeds;
+            state.web_seeds = policy
+                .web_seeds
+                .iter()
+                .filter_map(|u| validate_web_seed(scope, u).ok().map(|u| u.to_string()))
+                .collect();
         }
         let state = Arc::new(state);
         if let Some(blocked) = self.quarantines.get(&t.key) {

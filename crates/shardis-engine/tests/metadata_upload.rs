@@ -273,7 +273,9 @@ fn no_metadata(file: &TorrentFile, wire: V1<'_>, verify: bool, mask: u8) -> io::
         let mut peer = connect(addr, file, mask, true)?;
         if !file.info.is_private() {
             let hello = frame(&mut peer)?;
-            assert_eq!(&hello[..], b"\x14\0d1:mde4:reqqi2048ee");
+            let v = concat!("Shardis ", env!("CARGO_PKG_VERSION"));
+            let expected = format!("\x14\0d1:mde4:reqqi2048e1:v{}:{v}e", v.len());
+            assert_eq!(hello, expected.as_bytes());
         }
         peer.shutdown(Shutdown::Write)?;
         assert_eq!(peer.read(&mut [0])?, 0);

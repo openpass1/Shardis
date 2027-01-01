@@ -1,6 +1,7 @@
 //! Return traffic on a downloading connection. The socket reader and writer
 //! must stay runnable even when the host throttles a disk read or an upload.
 use super::{Block, Policy, codec, invalid};
+use crate::metadata::MetadataRequest;
 use crate::wire::{PieceLog, hashes, memory::PieceCache};
 use std::{
     collections::VecDeque,
@@ -43,7 +44,7 @@ impl UploadIdle {
 #[derive(Clone)]
 pub(in crate::wire) struct Duplex {
     pub(in crate::wire) offers: super::Offers,
-    pieces: PieceLog,
+    pub(super) pieces: PieceLog,
     count: usize,
     pub(in crate::wire) work: mpsc::Sender<Work>,
 }
@@ -78,6 +79,7 @@ impl Duplex {
 #[derive(Clone, Copy)]
 pub(in crate::wire) enum Query {
     Piece(Block),
+    Metadata(MetadataRequest),
     Hashes(hashes::Request),
 }
 
@@ -103,6 +105,32 @@ pub(in crate::wire) struct Work {
     pub(in crate::wire) reply: oneshot::Sender<Response>,
 }
 
+impl Work {
+    pub(in crate::wire) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self.detached.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+
+    // The disk callback needs an exclusive cache lease while observing the
+    // socket, feed and cancellation flags without locking the connection.
+    pub(in crate::wire) fn read_guard<'a>(
+        &'a mut self,
+        stop: &'a AtomicBool,
+    ) -> (&'a mut PieceCache, impl Fn() -> io::Result<()> + 'a) {
+        let check = || {
+            if self.reply.is_closed()
+                || self.detached.as_ref().is_some_and(|t| t.is_cancelled())
+                || self.cancelled.load(Ordering::Acquire)
+                || stop.load(Ordering::Acquire)
+            {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        };
+        (&mut self.cache, check)
+    }
+}
+
 // A full return queue contains only block coordinates. Keep the 48-byte
 // proof requests out of line and allocate a cancellation flag only for
 // the single query actually being served. No per-request payload or task.
@@ -111,6 +139,7 @@ enum Queued {
     Piece(Block),
     Cancelled(Block),
     Hashes(Box<hashes::Request>),
+    Metadata(Box<MetadataRequest>),
 }
 
 enum Input {
@@ -183,6 +212,10 @@ impl Waiting {
                 }
                 Input::Interest(yes)
             }
+            Queued::Metadata(request) => {
+                self.controls -= 1;
+                Input::Query(Query::Metadata(*request), Arc::new(AtomicBool::new(false)))
+            }
             Queued::Hashes(request) => {
                 self.controls -= 1;
                 Input::Query(Query::Hashes(*request), Arc::new(AtomicBool::new(false)))
@@ -237,6 +270,15 @@ impl Inbox {
             codec::Event::HashRequest(request) => Queued::Hashes(Box::new(**request)),
             _ => return Ok(false),
         };
+        self.enqueue(item)?;
+        Ok(true)
+    }
+
+    pub(super) fn metadata(&self, request: MetadataRequest) -> io::Result<()> {
+        self.enqueue(Queued::Metadata(Box::new(request)))
+    }
+
+    fn enqueue(&self, item: Queued) -> io::Result<()> {
         let mut waiting = self.waiting.lock().unwrap();
         if matches!(item, Queued::Interest(false)) {
             waiting.disinterest(self.strict);
@@ -249,7 +291,10 @@ impl Inbox {
         if waiting.queue.len() >= limit {
             return Err(invalid("upload queue full"));
         }
-        if matches!(item, Queued::Interest(_) | Queued::Hashes(_)) {
+        if matches!(
+            item,
+            Queued::Interest(_) | Queued::Hashes(_) | Queued::Metadata(_)
+        ) {
             if waiting.controls >= super::CONTROL_QUEUE {
                 return Err(invalid("upload control queue full"));
             }
@@ -261,7 +306,7 @@ impl Inbox {
         waiting.queue.push_back(item);
         drop(waiting);
         self.ready.notify_one();
-        Ok(true)
+        Ok(())
     }
 
     fn unchoked(&self, yes: bool) {
@@ -300,6 +345,12 @@ pub(super) async fn serve(
     let mut idle = tokio::time::Instant::now();
     let mut retry = idle;
     loop {
+        if let Some(receiver) = &policy.selective {
+            let announce = receiver.lock().unwrap().next(std::time::Instant::now());
+            if let Some(index) = announce {
+                send(&ready, Packet::control(codec::have(index))).await?;
+            }
+        }
         if interested && slot.is_none() && tokio::time::Instant::now() >= retry {
             slot = monitor.try_upload();
             if slot.is_some() {
@@ -320,7 +371,7 @@ pub(super) async fn serve(
                 send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
                 continue;
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)), if interested && slot.is_none() => continue,
+            _ = tokio::time::sleep(Duration::from_millis(250)), if policy.selective.is_some() || (interested && slot.is_none()) => continue,
         };
         match input {
             Input::Interest(yes) => {
@@ -342,6 +393,17 @@ pub(super) async fn serve(
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 }
+                // A negotiated fast allowance cannot bypass selective HAVEs.
+                if let Query::Piece(b) = query
+                    && policy.selective.as_ref().is_some_and(|receiver| {
+                        !receiver.lock().unwrap().allows(b.index)
+                    })
+                {
+                    if strict {
+                        send(&ready, Packet::control(codec::reject(b))).await?;
+                    }
+                    continue;
+                }
                 // BEP 52 hashes may be requested even before INTERESTED.
                 let _temporary = match query {
                     Query::Piece(b)
@@ -359,6 +421,14 @@ pub(super) async fn serve(
                     Query::Piece(b) if slot.is_none() => {
                         let Some(lease) = monitor.try_upload() else {
                             send(&ready, Packet::control(codec::reject(b))).await?;
+                            continue;
+                        };
+                        Some(lease)
+                    }
+                    Query::Metadata(_) if slot.is_none() => {
+                        // Metadata requests are independent of file interest.
+                        // A saturated seed must not create an extra sender.
+                        let Some(lease) = monitor.try_upload() else {
                             continue;
                         };
                         Some(lease)

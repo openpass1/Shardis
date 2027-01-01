@@ -204,6 +204,7 @@ impl Returns {
         }
         let item = match q {
             Query::Piece(b) => Queued::Piece(b),
+            Query::Metadata(_) => return Err(invalid("metadata handled by the listener")),
             Query::Hashes(req) => {
                 if !retry && self.proofs >= super::CONTROL_QUEUE {
                     return Err(invalid("upload proof queue full"));

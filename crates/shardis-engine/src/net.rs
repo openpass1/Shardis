@@ -38,6 +38,7 @@ use super::{
     invalid,
 };
 use crate::{
+    metadata::Responder,
     network::{Network, Scope},
     pex,
 };
@@ -156,6 +157,8 @@ impl Receipts {
 
 struct Policy {
     seeding: bool,
+    metadata: Option<Responder>,
+    selective: Option<std::sync::Mutex<super::super_seed::Peer>>,
     duplex: Option<Duplex>,
     upload_idle: Option<UploadIdle>,
     // BEP 6 and 52 require one PIECE or REJECT, even after CANCEL or
@@ -180,6 +183,8 @@ impl Policy {
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
         Self {
             seeding: false,
+            metadata: None,
+            selective: None,
             duplex: None,
             upload_idle: None,
             pending: Default::default(),
@@ -279,6 +284,12 @@ pub(super) fn spawn_seed(
     source: Duplex,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let mut policy = Policy::new(network, addr, meta.private_scope);
+    // Only new dials after host admission negotiate an outgoing metadata
+    // service. A retained downloading socket keeps its original extensions.
+    policy.metadata = meta.seed_info(&source.pieces).map(Responder::new);
+    if meta.private_scope.is_none() {
+        policy.selective = source.pieces.receiver().map(std::sync::Mutex::new);
+    }
     policy.duplex = Some(source);
     policy.seeding = true;
     spawn_peer(id, meta, events, policy)
@@ -350,16 +361,20 @@ async fn handshake(
     remote[0] = first;
     socket.read_exact(&mut remote[1..]).await?;
     geometry.negotiate(hello, &remote, true)?;
-    let initial = geometry.initial_map(
-        policy.duplex.as_ref().and_then(Duplex::bitfield),
-        policy.addr.ip(),
-        false,
-    );
+    let mut field = policy.duplex.as_ref().and_then(Duplex::bitfield);
+    let selective = policy.selective.is_some();
+    if selective && let Some(map) = &mut field {
+        map[5..].fill(0);
+    }
+    let initial = geometry.initial_map(field, policy.addr.ip(), selective);
     if !initial.is_empty() {
         policy.write(socket, &initial).await?;
     }
     let exchange = if hello[25] & remote[25] & pex::EXTENDED != 0 {
-        let hello = pex::handshake(policy.network.pex, policy.duplex.is_some());
+        let hello = match &policy.metadata {
+            Some(server) => server.handshake_with_pex(policy.network.pex, true),
+            None => pex::handshake(policy.network.pex, policy.duplex.is_some()),
+        };
         policy
             .write(socket, &codec::extension(0, hello.as_bytes()))
             .await?;
@@ -385,9 +400,10 @@ async fn session(
     events: &Events,
     commands: mpsc::Receiver<Command>,
     exchange: Option<Exchange>,
-    policy: Policy,
+    mut policy: Policy,
 ) -> io::Result<()> {
     let (receiver, publisher) = exchange.unzip();
+    let receiver = receiver.map(|receiver| (receiver, policy.metadata.take()));
     let publisher = publisher.flatten();
     let inbox = duplex::Inbox::for_peer(&geometry);
     let (ready, replies) = mpsc::channel(1);
@@ -427,7 +443,7 @@ async fn receive(
     geometry: Geometry,
     id: usize,
     events: &Events,
-    mut pex: Option<pex::Receiver>,
+    mut pex: Option<(pex::Receiver, Option<Responder>)>,
     policy: &Policy,
     inbox: &duplex::Inbox,
 ) -> io::Result<()> {
@@ -457,9 +473,14 @@ async fn receive(
         // An extended handshake may precede the initial bitfield. It must
         // not consume the optional first BEP 3 message slot.
         if let [20, data @ ..] = &buffer[..len]
-            && let Some(receiver) = &mut pex
+            && let Some((receiver, metadata)) = &mut pex
         {
             let peers = receiver.receive(data, Instant::now())?;
+            if let Some(server) = metadata
+                && let Some(request) = server.prepare(data)?
+            {
+                inbox.metadata(request)?;
+            }
             if let Some(limit) = receiver.take_request_limit()
                 && events.send((id, Event::RequestLimit(limit))).await.is_err()
             {
@@ -473,6 +494,9 @@ async fn receive(
         let frame = geometry.decode(&mut first, &buffer[..len])?;
         if !hints.accept(&frame)? {
             continue;
+        }
+        if let Some(receiver) = &policy.selective {
+            receiver.lock().unwrap().observe(&frame);
         }
         if policy.duplex.is_some() && inbox.accept(&frame)? {
             if let Some(status) = &policy.upload_idle

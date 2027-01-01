@@ -9,16 +9,13 @@ use std::{
 };
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
-use reqwest::{
-    Client, ClientBuilder, StatusCode,
-    dns::{Addrs, Name, Resolve, Resolving},
-};
+use reqwest::{Client, ClientBuilder, StatusCode};
 use url::Url;
 
 use super::{Announce, Event, Reply, compact, invalid};
 use crate::{
     bencode::{Value, parse},
-    network::cancel,
+    network::{cancel, http::Pinned},
 };
 
 const BODY_LIMIT: usize = 128 * 1024;
@@ -31,24 +28,6 @@ pub(super) fn announce(
     stop: &AtomicBool,
 ) -> io::Result<Reply> {
     send(url, request, timeout, remotes, stop, Client::builder())
-}
-
-// A conventional override falls back to system DNS for unexpected names.
-// This per-announce resolver has no fallback, even on a connection retry.
-struct Pinned {
-    name: String,
-    addresses: Vec<SocketAddr>,
-}
-
-impl Resolve for Pinned {
-    fn resolve(&self, name: Name) -> Resolving {
-        let result = if self.name.eq_ignore_ascii_case(name.as_str()) {
-            Ok(Box::new(self.addresses.clone().into_iter()) as Addrs)
-        } else {
-            Err(invalid("unexpected tracker hostname").into())
-        };
-        Box::pin(std::future::ready(result))
-    }
 }
 
 // Preserve the tracker-specific query and encode the identifiers directly
@@ -114,22 +93,7 @@ async fn exchange(
     timeout: Duration,
     pins: Arc<Pinned>,
 ) -> io::Result<Reply> {
-    let client = builder
-        .tls_backend_rustls()
-        .tls_sslkeylogfile(false)
-        .dns_resolver(pins.clone())
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .http1_only()
-        .http1_max_headers(64)
-        .no_gzip()
-        .no_brotli()
-        .no_zstd()
-        .no_deflate()
-        .timeout(timeout)
-        .build()
-        .map_err(transport)?;
+    let client = pins.client(builder, timeout).map_err(transport)?;
     let mut response = client.get(url).send().await.map_err(transport)?;
     if !response
         .remote_addr()

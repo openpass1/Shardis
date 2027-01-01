@@ -4,7 +4,7 @@
 mod layers;
 mod responder;
 mod seed;
-pub(crate) use responder::{PublicInfo, Responder};
+pub(crate) use responder::{MetadataRequest, PublicInfo, Responder};
 pub use seed::serve_one;
 
 use std::{
