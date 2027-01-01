@@ -65,13 +65,15 @@ jobs:
               Ok(())
           }
           '@ | Add-Content -LiteralPath crates/stratum-desktop/src/update.rs -Encoding utf8
-          $exe = @(cargo +stable test --locked -p shardis --bin shardis --no-run --message-format=json-render-diagnostics | ForEach-Object {
+          $exe = @(cargo +stable test --locked -p shardis --lib --no-run --message-format=json-render-diagnostics | ForEach-Object {
             $row = ConvertFrom-Json -InputObject $_
             if ($row.reason -eq 'compiler-artifact' -and $row.target.name -eq 'shardis' -and $row.profile.test -and $row.executable) { $row.executable }
           })
           if ($exe.Count -ne 1) { throw "Unexpected number of test runners $($exe.Count)" }
           Copy-Item -LiteralPath $exe[0] -Destination 'UpgradeCheck.exe'
-          .\UpgradeCheck.exe --list --exact update::verify_stable_from_alpha
+          $list = .\UpgradeCheck.exe --list --exact update::verify_stable_from_alpha
+          Write-Host "$list"
+          if ($list -notcontains 'update::verify_stable_from_alpha: test') { throw 'Upgrade test not present' }
           Write-Host "UpgradeCheck.exe SHA256=$((Get-FileHash UpgradeCheck.exe -Algorithm SHA256).Hash)"
       - uses: actions/upload-artifact@v6
         with:
