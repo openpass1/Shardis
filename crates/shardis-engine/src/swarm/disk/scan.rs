@@ -15,11 +15,9 @@ pub(in crate::wire::swarm) fn scan(
 ) -> io::Result<(Vec<Option<Piece>>, Vec<bool>)> {
     let count = meta.hashes.len();
     let original = matches!(storage, Target::Host { layout, .. } if layout.original);
-    let resume = if original {
-        None
-    } else {
-        storage.resume(meta).filter(|map| map.len() == count)
-    };
+    // ResumeMap::for_layout rejects ordinary checkpoints for read-only
+    // originals. Only a pinned, independently verified import may resume.
+    let resume = storage.resume(meta).filter(|map| map.len() == count);
     let mut pieces = Vec::with_capacity(count);
     let mut have = vec![false; count];
     let scratch = hash::scratch(buffer);
@@ -87,7 +85,16 @@ pub(in crate::wire::swarm) fn scan(
                 buffer.read_check(meta, index, storage, clock)
             };
             let valid = match result {
-                Ok(valid) => valid,
+                Ok(valid) => {
+                    if !valid && let Target::Host { io, layout, .. } = storage {
+                        let mut first = None;
+                        layout.selected(meta.piece_offset(index), len, |file, _| {
+                            first.get_or_insert(file as u32);
+                        })?;
+                        io.scan_mismatch(first);
+                    }
+                    valid
+                }
                 Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
                 Err(e) => return Err(e),
             };

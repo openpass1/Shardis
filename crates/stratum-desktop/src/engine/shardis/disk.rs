@@ -3,7 +3,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -13,7 +13,44 @@ pub(super) struct Disk(
     pub(super) Arc<dyn shardis_libtorrent::Storage>,
     pub(super) Arc<AtomicBool>,
     pub(super) Option<ResumeMap>,
+    pub(super) ScanReport,
 );
+
+#[derive(Default)]
+pub(super) struct ScanReport {
+    key: String,
+    first_bad: AtomicU32,
+    done: AtomicBool,
+    read: AtomicU64,
+    mismatched: AtomicU64,
+}
+
+impl ScanReport {
+    pub fn new(key: String) -> Self {
+        Self { key, ..Self::default() }
+    }
+
+    pub fn finish(&self, complete: bool) {
+        if self.done.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let mismatched = self.mismatched.load(Ordering::Relaxed);
+        let reason = if mismatched != 0 {
+            "hash_mismatch"
+        } else if complete {
+            "verified"
+        } else {
+            "incomplete"
+        };
+        crate::recheck::event(&self.key, "scan_result", reason, self.first_bad.load(Ordering::Relaxed).checked_sub(1), self.read.load(Ordering::Relaxed), Some(mismatched));
+    }
+
+    pub fn interrupted(&self, cancelled: bool) {
+        if !self.done.swap(true, Ordering::Relaxed) {
+            crate::recheck::event(&self.key, "scan_result", if cancelled { "cancelled" } else { "read_error" }, None, self.read.load(Ordering::Relaxed), Some(self.mismatched.load(Ordering::Relaxed)));
+        }
+    }
+}
 
 fn failure(error: anyhow::Error) -> io::Error {
     // A missing range is recoverable during the initial piece check.
@@ -25,6 +62,12 @@ fn failure(error: anyhow::Error) -> io::Error {
 }
 
 impl FileIo for Disk {
+    fn scan_mismatch(&self, file: Option<u32>) {
+        if self.3.mismatched.fetch_add(1, Ordering::Relaxed) == 0 && let Some(id) = file {
+            self.3.first_bad.store(id.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
     fn coalesce_writes(&self) -> bool {
         true
     }
@@ -63,7 +106,11 @@ impl FileIo for Disk {
         if self.1.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        self.0.read(id, offset, buf).map_err(failure)
+        self.0.read(id, offset, buf).map_err(failure)?;
+        if !self.3.done.load(Ordering::Relaxed) {
+            self.3.read.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn write(&self, id: u32, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -112,7 +159,7 @@ mod tests {
         let layout = Layout::new(&parsed.info, &storage.layout(), &plan.torrent.files)?;
         let torrent = parsed.info.torrent()?;
         let opts = SwarmOptions::default();
-        let disk = Disk(storage, opts.stop.clone(), None);
+        let disk = Disk(storage, opts.stop.clone(), None, ScanReport::default());
         assert!(disk.check_torrent(&"0".repeat(40)).is_err());
         disk.validate_cached()?;
         opts.stop.store(true, std::sync::atomic::Ordering::Release);

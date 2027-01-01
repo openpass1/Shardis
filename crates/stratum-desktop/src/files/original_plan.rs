@@ -86,6 +86,7 @@ fn local(path: &Path) -> Result<()> {
 struct Snapshot {
     stamp: Stamp,
     revision: Option<i128>,
+    marker: Option<(u64, i128)>,
 }
 
 struct Paths<'a> {
@@ -149,7 +150,8 @@ impl<'a> Paths<'a> {
         let (file, stamp) = open_released(&path).map_err(|_| anyhow!(UNAVAILABLE))?;
         ensure!(stamp == prior, CHANGED);
         let revision = revision(&file);
-        Ok((file, Snapshot { stamp, revision }))
+        let marker = super::native::verified_marker(&file);
+        Ok((file, Snapshot { stamp, revision, marker }))
     }
 }
 
@@ -354,6 +356,19 @@ impl OriginalPlan {
         };
         plan.recheck(preview, &paths, stop)?;
         Ok(plan)
+    }
+
+    /// Only attach evidence gathered by our own full scan. The source
+    /// client's bitmap and advertised progress are never persisted.
+    pub(crate) fn keep_proof(&mut self) -> Result<()> {
+        let markers: Vec<_> = self.snapshots.iter().map(|s| s.marker).collect();
+        if markers.iter().any(Option::is_some) {
+            let mut ownership: Ownership = serde_json::from_slice(&self.manifest)?;
+            ownership.imported = Some(markers);
+            self.manifest = serde_json::to_vec(&ownership)?;
+            self.torrent.original.as_mut().context(CHANGED)?.manifest_digest = metadata_digest(&self.manifest);
+        }
+        Ok(())
     }
 
     pub fn torrent(&self) -> &Torrent {

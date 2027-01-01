@@ -113,6 +113,7 @@ struct Readers {
 pub(crate) struct Original {
     hash: String,
     layout: Vec<(u32, u64)>,
+    pub(crate) verified_import: HashSet<u32>,
     readers: Mutex<Option<Readers>>,
 }
 
@@ -142,6 +143,7 @@ impl Original {
         let mut names = HashSet::new();
         let mut files = Vec::with_capacity(count);
         let mut layout = Vec::with_capacity(count);
+        let mut verified_import = HashSet::new();
         for (f, name) in meta.files.iter().zip(&original.files) {
             if meta.multi {
                 ensure!(name == &f.name, INVALID);
@@ -160,6 +162,23 @@ impl Original {
             ensure!(names.insert(name.to_uppercase()), INVALID);
             let reader = Reader::open(path)?;
             ensure!(&reader.stamp == expected, CHANGED);
+            if let Some(markers) = &map.imported {
+                ensure!(markers.len() == count, INVALID);
+                // The digest of this manifest is pinned in the queue. Certify
+                // only the exact file and journal version held by this reader.
+                let saved = markers[files.len()];
+                let current = super::native::verified_marker(&reader.file);
+                if current.is_some() && current == saved {
+                    verified_import.insert(f.id);
+                } else {
+                    let reason = match (saved, current) {
+                        (Some((a, _)), Some((b, _))) if a != b => "journal_changed",
+                        (Some(_), Some(_)) => "usn",
+                        _ => "journal_unavailable",
+                    };
+                    crate::recheck::event(&t.key, "restore_file", reason, Some(f.id), 0, None);
+                }
+            }
             files.push(reader);
             layout.push((f.id, f.size));
         }
@@ -170,6 +189,7 @@ impl Original {
         let storage = Arc::new(Self {
             hash: t.key.clone(),
             layout,
+            verified_import,
             readers: Mutex::new(Some(readers)),
         });
         storage.validate_released()?;

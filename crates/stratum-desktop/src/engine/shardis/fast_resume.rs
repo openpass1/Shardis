@@ -39,28 +39,53 @@ impl Checkpoints {
     }
 
     pub fn remember(&mut self, task: &super::Task) {
+        let event = |reason| crate::recheck::event(&task.key, "checkpoint", reason, None, 0, None);
         if !self.enabled || task.failure().is_some() {
+            event("disabled");
             return;
         }
         let Some(snapshot) = task.state.snapshot().ok() else {
+            event("no_snapshot");
             return;
         };
         if snapshot.phase == super::Phase::Checking || snapshot.progress_bytes == 0 {
+            event("no_verified_parts");
             return;
         }
         let have = task.pieces();
         if have.contains(&true)
-            && let Some(proof) = task.storage.as_ref().and_then(|s| s.seal())
+            && let Some(proof) = task.storage.as_ref().and_then(|s| s.seal_available(true))
             && let Some(data) = task.binding.encode(have, proof)
             && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
         {
             self.maps.insert(task.key.clone(), data);
+            event("saved");
+        } else {
+            event("unavailable");
+        }
+    }
+
+    /// A successful offline scan can supply the next start even when the
+    /// user opted to leave the verified job stopped.
+    pub fn audited(&mut self, t: &Torrent, audit: &mut crate::files::Audit) {
+        let Some((digest, have, proof)) = audit.resume.take() else { return };
+        if self.enabled && t.original.is_none()
+            && let Ok(binding) = Binding::for_digest(t, digest)
+            && let Some(data) = binding.encode(have, proof)
+            && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
+        {
+            self.maps.insert(t.key.clone(), data);
+            crate::recheck::event(&t.key, "checkpoint", "audit", None, 0, None);
         }
     }
 
     pub fn save(&self, queue: &mut Queue) -> Result<(), stratum_core::Error> {
         if self.enabled {
-            queue.save_shardis_checkpoints(&self.maps)?;
+            let saved = queue.save_shardis_checkpoints(&self.maps);
+            for key in self.maps.keys() {
+                crate::recheck::event(key, "save", if saved.is_ok() { "committed" } else { "write_error" }, None, 0, None);
+            }
+            saved?;
         }
         Ok(())
     }
@@ -80,9 +105,13 @@ struct Record {
 
 impl Binding {
     pub(super) fn new(t: &Torrent, metadata: &[u8]) -> anyhow::Result<Self> {
+        Self::for_digest(t, Sha256::digest(metadata).into())
+    }
+
+    fn for_digest(t: &Torrent, digest: [u8; 32]) -> anyhow::Result<Self> {
         let mut hash = Sha256::new();
         hash.update(FORMAT);
-        hash.update(Sha256::digest(metadata));
+        hash.update(digest);
         hash.update(serde_json::to_vec(t)?);
         Ok(Self(hash.finalize().into()))
     }
@@ -111,16 +140,33 @@ impl Binding {
         data: &[u8],
         layout: &Layout,
         storage: &Native,
+        key: &str,
     ) -> Option<ResumeMap> {
-        if data.len() > ENTRY_LIMIT {
+        let event = |reason| crate::recheck::event(key, "restore", reason, None, 0, None);
+        if !(32..=ENTRY_LIMIT).contains(&data.len()) {
+            event("incompatible");
             return None;
         }
-        let (tag, body) = data.split_at_checked(32)?;
+        let (tag, body) = data.split_at(32);
         if tag != self.checksum(body) {
+            event("checksum_or_binding");
             return None;
         }
-        let Record { have, files } = serde_json::from_slice(body).ok()?;
-        let map = layout.resume_map(have, |index, end| files.covers(index, end))?;
-        storage.restore(&files).then_some(map)
+        let Ok(Record { have, files }) = serde_json::from_slice(body) else {
+            event("incompatible");
+            return None;
+        };
+        let Ok(confirmed) = storage.confirm(&files, true) else {
+            event("layout_changed");
+            return None;
+        };
+        let prior = have.iter().filter(|&&b| b).count();
+        let map = layout.resume_subset(have, |id, end| confirmed.contains(&id) && files.covers(id, end));
+        event(match &map {
+            None => "unconfirmed",
+            Some(m) if m.verified_count() < prior => "partial",
+            Some(_) => "accepted",
+        });
+        map
     }
 }

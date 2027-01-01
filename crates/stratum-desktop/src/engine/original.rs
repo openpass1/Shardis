@@ -8,6 +8,7 @@ use crate::files::OriginalPlan;
 pub struct OriginalContext {
     cache: PathBuf,
     busy: HashSet<String>,
+    keys: HashSet<String>,
 }
 
 pub struct CheckedOriginal {
@@ -22,9 +23,23 @@ impl CheckedOriginal {
 }
 
 impl OriginalContext {
+    pub fn contains(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+
+    /// Check queue reservations without opening any data from a foreign profile.
+    pub fn preview_import(&self, preview: &Preview, path: &Path) -> Result<()> {
+        ensure!(!self.contains(&preview.meta.key), "Уже есть в Shardis");
+        for file in &preview.meta.files {
+            let target = if preview.meta.multi { path.join(&file.name) } else { path.to_owned() };
+            ensure!(!self.busy.contains(&files::normalized(&target)), "Путь занят другой раздачей");
+        }
+        Ok(())
+    }
+
     /// Run on the creator's background thread, without a live session.
     pub fn check(
-        self,
+        &self,
         preview: Preview,
         path: &Path,
         stop: &AtomicBool,
@@ -85,6 +100,7 @@ impl Engine {
             files::mark_busy(&mut busy, t, self.meta.get(&t.key).map(Arc::as_ref))?;
         }
         Ok(OriginalContext {
+            keys: self.queue.entries().iter().map(|e| e.torrent().key.clone()).collect(),
             cache: self.cache.clone(),
             busy,
         })
@@ -94,6 +110,17 @@ impl Engine {
     /// particular result, recheck conflicts and persist the original mode in
     /// the same transaction as the new entry. The worker rehashes on startup.
     pub async fn seed_original(&mut self, checked: CheckedOriginal) -> Result<()> {
+        self.commit_original(checked, true).await
+    }
+
+    pub async fn import_original(&mut self, mut checked: CheckedOriginal, start: bool, fast: bool) -> Result<()> {
+        if fast {
+            checked.plan.keep_proof()?;
+        }
+        self.commit_original(checked, start).await
+    }
+
+    async fn commit_original(&mut self, checked: CheckedOriginal, start: bool) -> Result<()> {
         self.drain().await?;
         let CheckedOriginal { preview, plan } = checked;
         self.ensure_new(&preview)?;
@@ -111,7 +138,14 @@ impl Engine {
         );
         let mut guard = plan.reserve(&preview, &context.cache, &context.busy)?;
         self.checkpoints.take(&key);
-        let effects = self.queue.apply(now(), Input::Add(torrent.clone()))?;
+        let input = if start {
+            Input::Add(torrent.clone())
+        } else {
+            // Commit directly as stopped. Adding then stopping can already
+            // start discovery and can leave an enabled job after a crash.
+            Input::ImportPaused(torrent.clone(), preview.meta.selected_size(&[]))
+        };
+        let effects = self.queue.apply(now(), input)?;
         guard.committed = true;
         self.invalidate_lookups();
         self.meta.insert(key, preview.meta);

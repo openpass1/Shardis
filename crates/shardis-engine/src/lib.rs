@@ -2,7 +2,7 @@
 //! deterministic model so cancellation and disk completion can be reordered
 //! freely in tests.
 
-mod bencode;
+pub mod bencode;
 pub mod create;
 pub mod dht;
 pub mod magnet;

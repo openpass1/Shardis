@@ -73,6 +73,7 @@ impl Failure {
 
 #[derive(Default)]
 struct FinalState {
+    lost_seed_proof: bool,
     verified: Option<u64>,
     failure: Option<Failure>,
 }
@@ -187,6 +188,7 @@ impl Engine {
             last_upload_save: Instant::now(),
             log: VecDeque::new(),
         };
+        engine.restore_checks();
         engine.load_policies();
         engine.sync_dht();
         engine.sync_limits()?;
@@ -268,10 +270,11 @@ impl Engine {
         }
         self.integrity.shutdown().await;
         for (run, terminating) in runs {
+            self.release_event(run, "exit");
             let last = self.release(run, !terminating).await?;
             if let Some(Failure::Invalidated(reason)) = last.failure {
-                self.pending
-                    .push_back(Input::Report(run, Report::Invalidated(reason)));
+                let report = self.released_error(run, reason, last.lost_seed_proof);
+                self.pending.push_back(Input::Report(run, report));
             } else if terminating && let Some(Failure::Transfer(reason)) = last.failure {
                 let report = terminal(last.verified, Some(reason));
                 self.pending.push_back(Input::Report(run, report));
@@ -536,6 +539,9 @@ impl Engine {
             .backend
             .start(t, &meta, bytes, &peers, checkpoint)
             .await?;
+        if self.integrity.protected.contains(&t.key) && let Running::Shardis(task) = &handle {
+            task.protect_seed()?;
+        }
         if let Running::Shardis(task) = &handle
             && task.restored > 0
         {
@@ -626,9 +632,14 @@ impl Engine {
         };
         // Only after all writes and uploads have stopped, while the file
         // owner can still flush its own writers and prove file identity.
+        // A quiet seed may have lost just one NTFS proof. seal_available
+        // independently certifies every remaining file. Never reuse a
+        // snapshot from a failed writer, reader or upload worker.
+        let salvage = entry.is_some_and(|e| e.complete() && e.torrent().original.is_none())
+            && changed.is_some() && !incomplete;
         if checkpoint
             && active.invalidated.is_none()
-            && changed.is_none()
+            && (changed.is_none() || salvage)
             && let Running::Shardis(task) = &active.handle
             && entry.is_some_and(|e| e.repair_file().is_none() && e.torrent().original.is_none())
         {
@@ -637,20 +648,27 @@ impl Engine {
         active.handles.close();
         let mut last = match &active.handle {
             Running::Shardis(task) => FinalState {
+                lost_seed_proof: false,
                 verified: task.last_verified(),
                 failure: task.failure(),
             },
             _ => FinalState {
+                lost_seed_proof: false,
                 verified: counters.verified,
                 failure: None,
             },
         };
+        let lost_seed_proof = changed.is_some() && entry.is_some_and(|e| e.complete() && e.torrent().original.is_none());
+        if let Some(entry) = entry {
+            self.integrity.protected.remove(&entry.torrent().key);
+        }
         let invalidated = self.active.remove(&run).and_then(|a| a.invalidated);
         // The upload worker can report a source failure before the final
         // check notices the same edit. Preserve the original diagnostic.
         if !matches!(last.failure, Some(Failure::Invalidated(_)))
             && let Some(reason) = invalidated.or_else(|| changed.map(|error| format!("{error:#}")))
         {
+            last.lost_seed_proof = lost_seed_proof;
             last.failure = Some(Failure::Invalidated(reason));
         }
         // Failed sources no longer have a live snapshot. Count each released
@@ -663,10 +681,29 @@ impl Engine {
         Ok(last)
     }
 
+    fn release_event(&self, run: RunId, stage: &'static str) {
+        if let Some(entry) = self.queue.entries().iter().find(|e| e.run_id() == Some(run)) {
+            crate::recheck::event(&entry.torrent().key, stage, "release", None, 0, None);
+        }
+    }
+
+    fn released_error(&self, run: RunId, reason: String, lost_seed_proof: bool) -> Report {
+        if let Some(entry) = self.queue.entries().iter().find(|e| e.run_id() == Some(run)) {
+            let key = &entry.torrent().key;
+            if lost_seed_proof {
+                crate::recheck::event(key, "release", "recheck_required", None, 0, None);
+                return Report::NeedsRecheck;
+            }
+            crate::recheck::event(key, "release", "invalidated", None, 0, None);
+        }
+        Report::Invalidated(reason)
+    }
+
     async fn end_run(&mut self, run: RunId, failure: Option<String>) -> Result<()> {
+        self.release_event(run, if failure.is_some() { "failure" } else { "stop" });
         let last = self.release(run, failure.is_none()).await?;
         let report = match last.failure {
-            Some(Failure::Invalidated(reason)) => Report::Invalidated(reason),
+            Some(Failure::Invalidated(reason)) => self.released_error(run, reason, last.lost_seed_proof),
             _ => terminal(last.verified, failure),
         };
         self.pending.push_back(Input::Report(run, report));
@@ -814,6 +851,12 @@ impl Engine {
                         .iter()
                         .find(|e| e.run_id() == Some(run))
                         .and_then(|e| e.repair_file());
+                    if self.queue.entries().iter().any(|e| e.run_id() == Some(run) && e.needs_verification()) {
+                        self.integrity.protected.insert(torrent.key.clone());
+                    }
+                    if self.integrity.protected.contains(&torrent.key) {
+                        crate::recheck::event(&torrent.key, "check", "automatic", None, 0, None);
+                    }
                     let start = self.measuring.as_ref().map(|_| Instant::now());
                     let result = self.start(&torrent, repair).await;
                     if let (Some(t), Some(start)) = (&mut self.measuring, start) {
@@ -830,6 +873,8 @@ impl Engine {
                             self.record(format!("{action} · {name}"));
                         }
                         Err(e) => {
+                            self.integrity.protected.remove(&torrent.key);
+                            crate::recheck::event(&torrent.key, "start", "access_or_metadata", None, 0, None);
                             self.record(format!("{name} · {e:#}"));
                             let failure = if transfer == Transfer::Seed
                                 && matches!(self.backend, Backend::Shardis(_))
@@ -896,6 +941,7 @@ impl Engine {
             }
             // Resample after a successful pass. A transfer can fail or
             // complete more files while the disk worker holds its snapshot.
+            let protected = self.integrity.protected.contains(&entry.torrent().key);
             let stats = completed.and_then(|previous| {
                 let s = active.handle.snapshot()?;
                 if s.phase == Phase::Checking {
@@ -915,6 +961,11 @@ impl Engine {
                     }
                 };
                 let downloaded = bytes(&s)?;
+                if protected && s.phase == Phase::Ready && !s.finished {
+                    // Nothing may acquire a writer, finalize a partial file
+                    // or resume network activity on a failed seed check.
+                    return Ok(Some((s, downloaded)));
+                }
                 let start = self.measuring.as_ref().map(|_| Instant::now());
                 let prior = previous.as_ref().or(active.latest.as_ref());
                 let result = if finish::needed(meta, prior, &s) {
@@ -953,6 +1004,18 @@ impl Engine {
                     .await?;
                 continue;
             }
+            if protected && stats.phase != Phase::Checking {
+                let key = &entry.torrent().key;
+                self.integrity.protected.remove(key);
+                if !stats.finished {
+                    crate::recheck::event(key, "check_end", "repair_required", None, 0, None);
+                    let _ = self.release(run, false).await?;
+                    self.pending.push_back(Input::Report(run, Report::RecheckMismatch { downloaded }));
+                    self.drain().await?;
+                    continue;
+                }
+                crate::recheck::event(key, "check_end", "verified", None, 0, None);
+            }
             let already_complete = entry.complete();
             if stats.uploaded_bytes > prior_upload {
                 self.queue.note_uploaded(run, stats.uploaded_bytes);
@@ -965,6 +1028,7 @@ impl Engine {
                 Phase::Ready
                     if stats.finished
                         && !already_complete
+                        && !entry.needs_verification()
                         && !self.queue.settings().seed_after_completion =>
                 {
                     Report::Completed { downloaded }

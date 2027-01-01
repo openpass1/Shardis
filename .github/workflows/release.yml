@@ -30,6 +30,11 @@ jobs:
           if ($LASTEXITCODE -or !$engines) { throw 'Check engine pins before packaging' }
           "VERSION=$version" >> $env:GITHUB_ENV
           "ENGINES=$engines" >> $env:GITHUB_ENV
+      - name: Validate and extract the bilingual notes for this tag
+        shell: pwsh
+        run: |
+          python -B .github/scripts/release_notes.py "$env:VERSION" --output "$env:RUNNER_TEMP/release-notes.md"
+          if ($LASTEXITCODE) { throw 'Check the release notes in docs/releases' }
       - uses: ./.github/actions/libtorrent
       - run: cargo +stable build -p shardis --locked --release
       - uses: ./.github/actions/installer
@@ -43,7 +48,8 @@ jobs:
           $compat = "StratumBiT-$env:VERSION-windows-x64.exe"
           Copy-Item target/release/shardis.exe $asset
           Copy-Item target/release/shardis.exe $compat
-          $flags = @('--draft', '--verify-tag', '--generate-notes')
+          $flags = @('--draft', '--verify-tag', '--title', "Shardis $env:VERSION",
+                     '--notes-file', "$env:RUNNER_TEMP/release-notes.md")
           if ($env:VERSION.Contains('-')) { $flags += '--prerelease' }
           $setup = "target/installer/Shardis-$env:VERSION-Setup-x64.exe"
           # gh uses the text after '#' as the label, leaving asset names and URLs unchanged.

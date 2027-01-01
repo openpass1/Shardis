@@ -22,6 +22,7 @@ impl Entry {
         !self.is_original()
             && !self.forced
             && !self.job.complete
+            && !self.job.rechecking
             && self.job.intent == Intent::Enabled
     }
 
@@ -77,6 +78,11 @@ impl State {
 
     pub fn step(&mut self, now: u64, input: Input) -> Result<Vec<Effect>, Error> {
         let check_stalls = matches!(input, Input::Tick);
+        let paused_size = match &input {
+            Input::ImportPaused(t, size) if t.original.is_some() => Some(*size),
+            Input::ImportPaused(..) => return Err(Error::Invalid("expected a read-only import")),
+            _ => None,
+        };
         match input {
             Input::AddAt {
                 torrent,
@@ -91,7 +97,7 @@ impl State {
                 self.settings.validate()?;
                 return self.step(now, Input::Add(torrent));
             }
-            Input::Add(mut torrent) => {
+            Input::Add(mut torrent) | Input::ImportPaused(mut torrent, _) => {
                 torrent.validate()?;
                 if self.index(&torrent.key).is_ok() {
                     return Err(Error::Duplicate);
@@ -110,12 +116,16 @@ impl State {
                 self.entries.push(Entry {
                     job: Job {
                         torrent: torrent.into(),
-                        downloaded: 0,
+                        downloaded: paused_size.unwrap_or(0),
                         uploaded: 0,
+                        last_known_downloaded: None,
+                        rechecking: false,
                         repair_file: None,
                         repair_downloaded: None,
-                        complete: false,
-                        intent: if original || self.settings.auto_start {
+                        complete: paused_size.is_some(),
+                        intent: if paused_size.is_some() {
+                            Intent::Stopped
+                        } else if original || self.settings.auto_start {
                             Intent::Enabled
                         } else {
                             Intent::Stopped
@@ -143,6 +153,8 @@ impl State {
                 // authorize seeding. A scheduled start will verify the new set.
                 job.downloaded = 0;
                 job.complete = false;
+                job.rechecking = false;
+                job.last_known_downloaded = None;
                 job.repair_file = None;
                 job.repair_downloaded = None;
                 if matches!(job.intent, Intent::Failed(_)) {
@@ -178,8 +190,18 @@ impl State {
                 }
                 entry.job.repair_file = None;
                 entry.job.repair_downloaded = None;
+                if problem.is_some() && entry.job.complete {
+                    entry
+                        .job
+                        .last_known_downloaded
+                        .get_or_insert(entry.job.downloaded);
+                }
                 entry.job.downloaded = downloaded;
                 entry.job.complete = problem.is_none();
+                entry.job.rechecking = false;
+                if entry.job.complete {
+                    entry.job.last_known_downloaded = None;
+                }
                 entry.job.intent = match problem {
                     Some(reason) => Intent::Failed(reason),
                     None if seed => Intent::Enabled,
@@ -204,6 +226,8 @@ impl State {
                     return Err(Error::Invalid("repair file is outside the selection"));
                 }
                 entry.job.repair_file = file;
+                entry.job.rechecking = false;
+                entry.job.last_known_downloaded = None;
                 entry.forced = false;
                 entry.job.repair_downloaded = file.map(|_| 0);
                 entry.job.complete = false;
@@ -311,7 +335,33 @@ impl State {
                         // connect to peers again. Reconcile will restart it.
                     }
                     Report::Stopped if run.stopping => entry.finish_run(),
+                    Report::NeedsRecheck | Report::RecheckMismatch { .. }
+                        if !original && (entry.job.complete || entry.job.rechecking) =>
+                    {
+                        let job = &mut entry.job;
+                        job.last_known_downloaded.get_or_insert(job.downloaded);
+                        job.complete = false;
+                        job.downloaded = 0;
+                        job.rechecking = true;
+                        // The terminal report can be the last transaction of
+                        // shutdown. Delay admission until a real scheduler tick.
+                        if job.intent == Intent::Enabled {
+                            job.intent = Intent::Failed(crate::RECHECK_PENDING.into());
+                        }
+                        if let Report::RecheckMismatch { downloaded } = report {
+                            job.downloaded = downloaded;
+                            if job.intent != Intent::Stopped {
+                                job.intent = Intent::Failed(
+                                    "Есть расхождения. Для докачки выберите «Восстановить»".into(),
+                                );
+                            }
+                        }
+                        entry.finish_run();
+                    }
                     Report::Invalidated(reason) => {
+                        if !original && entry.job.repair_file.is_none() && entry.job.downloaded > 0 {
+                            entry.job.last_known_downloaded.get_or_insert(entry.job.downloaded);
+                        }
                         entry.job.complete = false;
                         *entry.job.transfer_counter() = 0;
                         // An explicit Stop takes priority, but it must not
@@ -337,8 +387,10 @@ impl State {
                     Report::Completed { downloaded } if !entry.job.complete => {
                         entry.job.complete = true;
                         entry.job.downloaded = downloaded;
+                        let was_seed = std::mem::take(&mut entry.job.rechecking);
+                        entry.job.last_known_downloaded = None;
                         // A racing completion must not undo the user's Stop.
-                        if !self.settings.seed_after_completion {
+                        if !self.settings.seed_after_completion && !was_seed {
                             entry.job.intent = Intent::Stopped;
                         } else if entry.job.intent != Intent::Stopped {
                             entry.job.intent = Intent::Enabled;
@@ -352,7 +404,14 @@ impl State {
                     _ => return Ok(vec![]),
                 }
             }
-            Input::Tick => {}
+            Input::Tick => {
+                for entry in &mut self.entries {
+                    if !entry.is_original() && entry.job.rechecking && entry.run.is_none()
+                        && matches!(&entry.job.intent, Intent::Failed(s) if s == crate::RECHECK_PENDING) {
+                        entry.job.intent = Intent::Enabled;
+                    }
+                }
+            }
         }
 
         self.release_retries(now);
@@ -427,7 +486,7 @@ impl State {
             // transitions that leave a worker draining or switch to seeding.
             entry.forced &= entry.job.intent == Intent::Enabled && !entry.job.complete;
             let wanted = match entry.job.intent {
-                Intent::Enabled if original || entry.job.complete => Some(Transfer::Seed),
+                Intent::Enabled if original || entry.job.complete || entry.job.rechecking => Some(Transfer::Seed),
                 Intent::Enabled if entry.forced => Some(Transfer::Download),
                 Intent::Enabled if remaining > 0 => {
                     remaining -= 1;

@@ -12,11 +12,18 @@ $local = [Environment]::GetFolderPath('LocalApplicationData')
 $homeDir = Join-Path $local 'Shardis'
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Shardis.lnk'
 $progId = 'Shardis.Torrent.1'
+$magnetId = 'Shardis.Magnet.1'
+$uri = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=A%20B'
+$addTitle = 'Добавить торрент — Shardis'
 $classes = 'HKEY_CURRENT_USER\Software\Classes'
 $registered = 'HKEY_CURRENT_USER\Software\RegisteredApplications'
 $capabilities = 'Software\Shardis\Capabilities'
 $openWith = "$classes\.torrent\OpenWithProgids"
 $choice = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.torrent\UserChoice'
+$urlChoice = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\magnet\UserChoice'
+$initialUrlChoice = [Microsoft.Win32.Registry]::GetValue($urlChoice, 'ProgId', $null)
+$initialProtocol = [Microsoft.Win32.Registry]::GetValue("$classes\magnet", '', $null)
+$initialProtocolCommand = [Microsoft.Win32.Registry]::GetValue("$classes\magnet\shell\open\command", '', $null)
 $initialChoice = [Microsoft.Win32.Registry]::GetValue($choice, 'ProgId', $null)
 $initialDefault = [Microsoft.Win32.Registry]::GetValue("$classes\.torrent", '', $null)
 if ($null -ne [Microsoft.Win32.Registry]::GetValue($registered, 'Shardis', $null) -or
@@ -24,7 +31,7 @@ if ($null -ne [Microsoft.Win32.Registry]::GetValue($registered, 'Shardis', $null
     throw 'Existing shell registration, refusing smoke test'
 }
 foreach ($path in @($homeDir, "$local\StratumBiT", "$local\Programs\Shardis", $link,
-        "HKCU:\Software\Classes\$progId", "HKCU:\$capabilities",
+        "HKCU:\Software\Classes\$progId", "HKCU:\Software\Classes\$magnetId", "HKCU:\$capabilities",
         'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{A6C70CF8-EF40-4AA2-B9BC-1F7D965C0E90}_is1')) {
     if (Test-Path -LiteralPath $path) { throw 'Existing installation or profile, refusing smoke test' }
 }
@@ -57,21 +64,30 @@ function Assert-InstalledNotices {
 
 function Assert-Registration([bool]$Enabled) {
     $magnet = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\URLAssociations", 'magnet', $null)
-    $magnetCommand = [Microsoft.Win32.Registry]::GetValue("$classes\Shardis.Magnet.1\shell\open\command", '', $null)
+    $magnetCommand = [Microsoft.Win32.Registry]::GetValue("$classes\$magnetId\shell\open\command", '', $null)
+    $urlMarker = [Microsoft.Win32.Registry]::GetValue("$classes\$magnetId", 'URL Protocol', $null)
+    $appName = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities", 'ApplicationName', $null)
     $command = [Microsoft.Win32.Registry]::GetValue("$classes\$progId\shell\open\command", '', $null)
     $handler = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$capabilities\FileAssociations", '.torrent', $null)
     $registeredApp = [Microsoft.Win32.Registry]::GetValue($registered, 'Shardis', $null)
     $entry = [Microsoft.Win32.Registry]::GetValue($openWith, $progId, $null)
     if ($Enabled) {
         if ($command -ne ('"' + $exe + '" "%1"')) { throw 'Incorrect Open command' }
-        if ($magnet -ne 'Shardis.Magnet.1' -or $magnetCommand -ne ('"' + $exe + '" "%1"')) { throw 'Incorrect magnet registration' }
+        if ($magnet -ne $magnetId -or $null -eq $urlMarker -or $magnetCommand -ne ('"' + $exe + '" "%1"')) {
+            throw 'Incorrect magnet registration'
+        }
+        if ($appName -cne 'Shardis') { throw 'Missing app name in Default Apps' }
         if ($handler -ne $progId) { throw 'Missing Capabilities association' }
         if ($registeredApp -ne $capabilities) { throw 'Missing RegisteredApplications entry' }
         if ($null -eq $entry) { throw 'Missing OpenWithProgids registration' }
-    } elseif ($magnet -or $magnetCommand -or $command -or $handler -or $registeredApp -or $null -ne $entry) {
+    } elseif ($magnet -or $magnetCommand -or $null -ne $urlMarker -or $appName -or
+              $command -or $handler -or $registeredApp -or $null -ne $entry) {
         throw 'Unexpected Shardis registration'
     }
     if ([Microsoft.Win32.Registry]::GetValue($choice, 'ProgId', $null) -ne $initialChoice -or
+        [Microsoft.Win32.Registry]::GetValue($urlChoice, 'ProgId', $null) -ne $initialUrlChoice -or
+        [Microsoft.Win32.Registry]::GetValue("$classes\magnet", '', $null) -ne $initialProtocol -or
+        [Microsoft.Win32.Registry]::GetValue("$classes\magnet\shell\open\command", '', $null) -ne $initialProtocolCommand -or
         [Microsoft.Win32.Registry]::GetValue("$classes\.torrent", '', $null) -ne $initialDefault -or
         [Microsoft.Win32.Registry]::GetValue($openWith, 'Other.TestHandler', $null) -ne 'sentinel') {
         throw 'Registration changed a user choice or another application'
@@ -118,6 +134,58 @@ public static class ShardisShell {
             return GetProcessId(info.process);
         } finally { CloseHandle(info.process); }
     }
+    // Exercise the real Windows input path, including Winit's keyboard layout.
+    // The setup and CI runner are both x64. INPUT's union starts after 8 bytes.
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    struct Input {
+        [FieldOffset(0)] public uint type;
+        [FieldOffset(10)] public ushort scan;
+        [FieldOffset(12)] public uint flags;
+    }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, IntPtr process);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr LoadKeyboardLayout(string name, uint flags);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    public static bool Activate(IntPtr window) {
+        if (!Environment.UserInteractive) return false;
+        SetForegroundWindow(window);
+        for (int i = 0; i < 50; i++) {
+            if (GetForegroundWindow() == window) return true;
+            System.Threading.Thread.Sleep(50);
+        }
+        if (GetForegroundWindow() == IntPtr.Zero) return false;
+        throw new Exception("Cannot focus the installed Shardis window");
+    }
+    public static void Layout(IntPtr window, string name) {
+        var layout = LoadKeyboardLayout(name, 0);
+        uint thread = GetWindowThreadProcessId(window, IntPtr.Zero);
+        if (thread == 0 || (layout.ToInt64() & 0xffff) != Convert.ToInt32(name, 16) ||
+            !PostMessageW(window, 0x50, IntPtr.Zero, layout))
+            throw new Exception("Cannot request keyboard layout " + name);
+        for (int i = 0; i < 50; i++) {
+            if (GetKeyboardLayout(thread) == layout) return;
+            System.Threading.Thread.Sleep(50);
+        }
+        throw new Exception("Layout did not change to " + name);
+    }
+    public static void Ctrl(IntPtr window, ushort scan) {
+        if (GetForegroundWindow() != window) throw new Exception("Lost Shardis focus");
+        const uint down = 8, up = 10; // KEYEVENTF_SCANCODE, optionally KEYEVENTF_KEYUP
+        uint extended = scan == 0x4f ? 1u : 0u; // End
+        var keys = new[] {
+            new Input { type = 1, scan = 0x1d, flags = down },
+            new Input { type = 1, scan = scan, flags = down | extended },
+            new Input { type = 1, scan = scan, flags = up | extended },
+            new Input { type = 1, scan = 0x1d, flags = up },
+        };
+        if (SendInput(4, keys, Marshal.SizeOf<Input>()) != 4)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
     public static void Escape(IntPtr window) {
         if (!PostMessageW(window, 0x100, (IntPtr)27, (IntPtr)0x10001) ||
             !PostMessageW(window, 0x101, (IntPtr)27, new IntPtr(unchecked((int)0xC0010001))))
@@ -135,6 +203,38 @@ function Wait-ShardisTitle($Process, $Expected) {
         Start-Sleep -Milliseconds 100
     }
     throw "Timeout waiting for '$Expected', last title '$($Process.MainWindowTitle)'"
+}
+
+function Test-MagnetPaste($Process) {
+    $window = $Process.MainWindowHandle
+    if (![ShardisShell]::Activate($window)) {
+        Write-Warning 'No interactive Windows desktop. Physical Ctrl+V requires a desktop runner.'
+        return
+    }
+    foreach ($layout in '00000409', '00000419') {
+        [ShardisShell]::Layout($window, $layout)
+        Set-Clipboard -Value $uri
+        [ShardisShell]::Ctrl($window, 0x2f) # V
+        Wait-ShardisTitle $Process $addTitle
+        # The field should already have focus. Append once at the end and
+        # copy back in English to verify the whole link, including the query.
+        $suffix = '&xl=17'
+        Set-Clipboard -Value $suffix
+        [ShardisShell]::Ctrl($window, 0x4f) # End
+        [ShardisShell]::Ctrl($window, 0x2f)
+        Start-Sleep -Milliseconds 250
+        [ShardisShell]::Layout($window, '00000409')
+        [ShardisShell]::Ctrl($window, 0x1e) # A
+        [ShardisShell]::Ctrl($window, 0x2e) # C
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 100
+            if ($clock.Elapsed.TotalSeconds -gt 5) { throw "Incorrect pasted magnet for $layout" }
+        } while ((Get-Clipboard -Raw) -cne ($uri + $suffix))
+        [ShardisShell]::Escape($window)
+        Wait-ShardisTitle $Process $mainTitle
+        Write-Output "Ctrl+V opened Add and pasted once in the focused field for $layout"
+    }
 }
 
 # Seed a fresh, empty profile with update checks disabled. The Shardis backend
@@ -184,7 +284,13 @@ if ($forwarder -eq $app.Id) { throw 'Expected a separate forwarding process' }
 Wait-ShardisTitle $app 'Добавить торрент — Shardis'
 [ShardisShell]::Escape($app.MainWindowHandle)
 Wait-ShardisTitle $app $mainTitle
-Write-Output 'Shell previews passed for cold launch and forwarding to the same window'
+$forwarder = [ShardisShell]::Open($uri, $magnetId, $true)
+if ($forwarder -eq $app.Id) { throw 'Expected a separate magnet forwarding process' }
+Wait-ShardisTitle $app $addTitle
+[ShardisShell]::Escape($app.MainWindowHandle)
+Wait-ShardisTitle $app $mainTitle
+Write-Output 'File and protocol activation reached the running client'
+Test-MagnetPaste $app
 
 # Track the specific document window. Process.MainWindowHandle can select
 # another top-level window after a close and is not a visibility test.
@@ -247,9 +353,21 @@ Assert-Registration $false
 if ((Get-FileHash $exe).Hash -ne (Get-FileHash target/release/shardis.exe).Hash) { throw 'Upgrade changed the binary' }
 Write-Output 'Upgrade gracefully closed the installed tray client and respected incompatible sessions'
 
-# Reinstall and restore the handler before testing its removal on uninstall.
+# An EXE-only update cannot register a missing protocol. Repair with Setup.
+Copy-Item -LiteralPath 'target/release/shardis.exe' -Destination $exe -Force
+Assert-Registration $false
 Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
 Assert-Registration $true
+$app = Get-Process -Id ([ShardisShell]::Open($uri, $magnetId, $false))
+$null = $app.Handle
+Wait-ShardisTitle $app $addTitle
+if ($app.Path -ne $exe) { throw 'Magnet protocol activated the wrong binary' }
+[ShardisShell]::Escape($app.MainWindowHandle)
+Wait-ShardisTitle $app $mainTitle
+Invoke-Installer $setup[0].FullName ($destination + '/TASKS=torrent')
+if (!$app.WaitForExit(30000) -or $app.ExitCode -ne 0) { throw 'Magnet client did not exit cleanly for setup' }
+Assert-Registration $true
+Write-Output 'Setup repaired registration and cold protocol activation opened Add'
 $before = (Get-FileHash $database).Hash
 Invoke-Installer "$appDir\unins000.exe" ''
 Assert-Registration $false
@@ -263,8 +381,8 @@ with sqlite3.connect(sys.argv[1]) as con:
     settings, = con.execute("SELECT settings FROM profile").fetchone()
     if json.loads(settings).get("engine") != "Shardis":
         raise SystemExit("Upgrade must preserve the engine selected by the offline test profile")
-    if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(1,0)]:
-        raise SystemExit("Expected one profile session and no committed jobs")
+    if con.execute("SELECT session, (SELECT count(*) FROM queue) FROM profile").fetchall() != [(2,0)]:
+        raise SystemExit("Expected two profile sessions and no committed jobs")
 '@ | python - $database
 if ($LASTEXITCODE) { throw 'Profile check failed' }
 Write-Output 'Uninstall preserved the profile, user choice and other handlers'

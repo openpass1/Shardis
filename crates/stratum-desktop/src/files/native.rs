@@ -2,6 +2,10 @@
 //! resolution, including storage for the skipped half of a shared piece.
 mod proof;
 
+pub(super) fn verified_marker(file: &std::fs::File) -> Option<(u64, i128)> {
+    proof::verified_marker(file)
+}
+
 pub(crate) use proof::FileProof;
 use proof::Tracking;
 use std::{
@@ -155,7 +159,15 @@ impl Storage for Native {
         Ok(())
     }
     fn read(&self, file: u32, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.with_files(|files| files.slot(file, offset, buf.len())?.read(offset, buf))
+        self.with_files(|files| {
+            let slot = files.slot(file, offset, buf.len())?;
+            let pending = matches!(slot.tracking, Tracking::Pending);
+            let result = slot.read(offset, buf);
+            if pending && !slot.tracking.enabled() {
+                crate::recheck::event(&self.hash, "scan_file", "journal_unavailable", Some(file), 0, None);
+            }
+            result
+        })
     }
     fn write(&self, file: u32, offset: u64, data: &[u8]) -> Result<()> {
         self.with_files(|files| {
@@ -201,11 +213,13 @@ impl HandleControl for Native {
         let Some(files) = guard.as_mut() else {
             return Ok(());
         };
-        for slot in files.slots.values_mut() {
+        for (&id, slot) in &mut files.slots {
             if matches!(slot.access, Access::Verified)
                 && (slot.selected || matches!(slot.tracking, Tracking::Known(_)))
             {
-                slot.validate_cached().with_context(|| {
+                slot.validate_with(|reason| {
+                    crate::recheck::event(&self.hash, "release_file", reason, Some(id), 0, None);
+                }).with_context(|| {
                     format!(
                         "Не удалось подтвердить готовый файл — {}",
                         display_path(&slot.path)
@@ -296,6 +310,22 @@ pub(crate) fn open_released(path: &Path) -> Result<(File, Stamp)> {
     })
 }
 
+impl Stamp {
+    pub(super) fn difference(&self, current: &Self) -> Option<&'static str> {
+        if self.identity != current.identity {
+            Some("file_id")
+        } else if self.created != current.created {
+            Some("created")
+        } else if self.size != current.size {
+            Some("size")
+        } else if self.modified != current.modified {
+            Some("mtime")
+        } else {
+            None
+        }
+    }
+}
+
 impl Slot {
     #[cfg(any(windows, test))]
     fn protected_upload(&mut self) -> bool {
@@ -329,15 +359,26 @@ impl Slot {
     // Follow the authorized path again, even when a handle is still open:
     // on some systems it may now point to an unlinked file.
     fn validate_cached(&mut self) -> Result<()> {
+        self.validate_with(|_| {})
+    }
+
+    fn validate_with(&mut self, log: impl Fn(&'static str)) -> Result<()> {
         let Some(expected) = &self.expected else {
             // Unallocated scratch contains no cached bytes. Its first write
             // still requires an exclusive create.
             return Ok(());
         };
         let writing = matches!(self.access, Access::Writing { .. });
-        let (reader, current) = open_current(&self.path, writing)?;
+        let (reader, current) = open_current(&self.path, writing)
+            .inspect_err(|_| log("access"))?;
         if matches!(self.access, Access::Verified) {
-            self.tracking.check_released(&reader)?;
+            let tracked = matches!(self.tracking, Tracking::Known(_));
+            self.tracking.check_released(&reader).inspect_err(|_| {
+                log(expected.difference(&current).unwrap_or("usn"));
+            })?;
+            if tracked && !self.tracking.enabled() {
+                log("journal_unavailable");
+            }
         } else if !writing {
             self.tracking.check(&reader)?;
         }
@@ -348,7 +389,10 @@ impl Slot {
         } else {
             expected == &current
         };
-        ensure!(unchanged, "Файл изменился после проверки");
+        if !unchanged {
+            log(expected.difference(&current).unwrap_or("unknown"));
+            anyhow::bail!("Файл изменился после проверки");
+        }
         Ok(())
     }
 

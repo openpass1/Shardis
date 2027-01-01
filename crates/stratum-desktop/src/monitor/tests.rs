@@ -260,6 +260,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         totals: Default::default(),
     };
     let sample = Sample {
+        decisions: vec![],
         event: "tick",
         elapsed_ms: 5000,
         operation_ms: 50,
@@ -287,6 +288,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         omitted: 0,
         tasks: vec![Transfer {
             id: 1,
+            recheck_task: None,
             state: "seeding",
             previous_state: None,
             state_ms: 5000,
@@ -422,6 +424,7 @@ fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
     };
     let mut jobs = [Transfer {
         id: 1,
+        recheck_task: None,
         state: "seeding",
         previous_state: None,
         state_ms: 0,
@@ -497,5 +500,45 @@ async fn fast_file_results_survive_both_sampling_intervals() -> Result<()> {
     assert!(rows[2]["tick_us"].get("final_passes").is_none());
     assert_eq!(rows[3]["finish_failures"], 1);
     assert_eq!(rows[4]["invalidated_sources"], 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_links_decisions_once_without_exporting_identifiers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let folder = tmp.path().join("diagnostics");
+    let queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    let mut engine = Engine::open(queue, tmp.path()).await?;
+    let kind = engine.running_engine();
+    let key = "SECRET-test-queue-key";
+    engine.queue.apply(0, Input::Add(Torrent::new(key, "SECRET-site")))?;
+    assert!(Recorder::resume(&folder, kind).await?.is_none());
+    let (mut before, first) = Recorder::start(folder.clone(), kind).await?;
+    before.enable_checks(&folder, true)?;
+    before.record(&engine, "initial", Duration::ZERO, false, None);
+    recheck::event(key, "release", "test_stamp", Some(4), 0, None);
+    before.record(&engine, "final", Duration::ZERO, false, None);
+    before.finish().await?;
+    let a = read(&first);
+    let stamp = a.iter().find(|row| row["reason"] == "test_stamp").unwrap();
+    let snapshot = a.iter().find(|row| row["event"] == "initial").unwrap();
+    assert_eq!(snapshot["tasks"][0]["recheck_task"], stamp["task"]);
+    assert!(stamp["mismatched_pieces"].is_null());
+    let (mut after, second) = Recorder::resume(&folder, kind).await?.unwrap();
+    assert_ne!(first, second);
+    recheck::event(key, "verify", "test_result", Some(4), 123, Some(0));
+    after.record(&engine, "initial", Duration::ZERO, false, None);
+    after.finish().await?;
+    let b = read(&second);
+    let ok = b.iter().find(|row| row["reason"] == "test_result").unwrap();
+    assert_eq!(ok["bytes_read"], 123);
+    assert_eq!(ok["mismatched_pieces"], 0);
+    assert_eq!(stamp["session"], ok["session"]);
+    assert_eq!(stamp["task"], ok["task"]);
+    assert!(ok["task"].is_u64());
+    assert!(Recorder::resume(&folder, kind).await?.is_none());
+    restart::arm(&folder)?;
+    Recorder::disarm(&folder)?;
+    assert!(Recorder::resume(&folder, kind).await?.is_none());
     Ok(())
 }

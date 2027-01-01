@@ -3,6 +3,17 @@
 use super::*;
 
 impl Preview {
+    /// Parse the profile's metainfo in memory. Never resolve a magnet,
+    /// contact a tracker or borrow the other client's completion flags.
+    pub fn import_original(bytes: Vec<u8>) -> Result<Self> {
+        let preview = shardis_preview(bytes, Vec::new(), None)?;
+        ensure!(
+            !preview.meta.is_v2() && preview.hybrid_btih.is_none(),
+            "Для импорта нужен .torrent v1"
+        );
+        Ok(preview)
+    }
+
     pub fn open_original(path: &Path) -> Result<Self> {
         let preview = inspect_shardis_file(path)?;
         ensure!(

@@ -325,6 +325,7 @@ impl View {
             let total = meta.map_or(0, |m| m.selected_size(&t.files));
             let stats = entry.run_id().and_then(|id| engine.snapshot(id));
             let auditing = engine.checking(&t.key);
+            let suspect = engine.needs_recheck(&t.key);
             let audit = engine.audit(&t.key);
             let missing = audit.is_some_and(|a| !a.missing.is_empty());
             let mismatch = audit.is_some_and(|a| !a.mismatched.is_empty());
@@ -381,6 +382,8 @@ impl View {
             let path = t.directory.as_deref().unwrap_or_default();
             let label = if checking {
                 "Проверка"
+            } else if suspect {
+                "Нужна сверка"
             } else if entry.repair_file().is_some() && state == 1 {
                 "Докачка"
             } else {
@@ -409,6 +412,13 @@ impl View {
                 _ if entry.repair_file().is_some() => label.into(),
                 _ => format!("Папка загрузки   ·   {path}"),
             };
+            if suspect {
+                note = if let Some(last) = entry.last_known_downloaded() {
+                    format!("Требуется проверка. Ранее подтверждено {}. {note}", bytes(last))
+                } else {
+                    format!("Требуется проверка. {note}")
+                };
+            }
             if let (Some(n), Some(size)) = (entry.repair_downloaded(), repair_size) {
                 note.push_str(&format!(
                     " · выбранный файл {} из {}",
@@ -459,14 +469,14 @@ impl View {
                     } else {
                         progress as f32
                     },
-                    percent: format!(
+                    percent: if suspect && stored == 0 { "—".to_owned() } else { format!(
                         "{}%",
                         if entry.complete() && !verifying {
                             100
                         } else {
                             (progress * 100.).floor().min(99.) as u32
                         }
-                    )
+                    ) }
                     .into(),
                     state: state as i32,
                     status: label.into(),
@@ -729,6 +739,7 @@ impl View {
 
     pub fn render(&mut self, engine: &Engine, ui: &slint::Weak<App>, sample: bool) {
         let snap = self.snapshot(engine, sample);
+        let suspect_count = engine.suspect_count() as i32;
         let options = prefs(engine.queue.settings());
         let running_engine = engine.running_engine().into();
         let active_upload = upload_label(engine.upload_limit_bps());
@@ -740,6 +751,7 @@ impl View {
                 app.set_prefs(options);
             }
             app.set_running_engine(running_engine);
+            app.set_suspect_count(suspect_count);
             app.set_active_upload(active_upload);
             if !app.get_columns().iter().eq(columns) {
                 app.set_columns(model(columns.to_vec()));

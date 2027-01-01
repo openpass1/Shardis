@@ -33,6 +33,9 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 WizardInfoBefore=Лицензия Shardis
 InfoBeforeLabel=GNU General Public License, только версия 3 (GPL-3.0-only).
 
+[CustomMessages]
+ChooseDefaults=Открыть параметры Windows для выбора Shardis отдельно для .torrent и MAGNET
+
 [Tasks]
 Name: "torrent"; Description: "Добавить Shardis в список программ для открытия .torrent и magnet-ссылок"
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: unchecked
@@ -73,7 +76,7 @@ Root: HKCU; Subkey: "Software\Classes\Shardis.Torrent.1"; Flags: deletekey dontc
 
 [Run]
 Filename: "{app}\shardis.exe"; Description: "Запустить Shardis"; Flags: nowait postinstall skipifsilent
-Filename: "ms-settings:defaultapps"; Description: "Открыть параметры Windows, чтобы выбрать Shardis для .torrent и magnet"; Flags: shellexec nowait postinstall skipifsilent; Tasks: torrent
+Filename: "ms-settings:defaultapps"; Description: "{cm:ChooseDefaults}"; Flags: shellexec nowait postinstall skipifsilent unchecked; Tasks: torrent
 
 [Code]
 function OpenEvent(Access: Cardinal; Inherit: BOOL; Name: String): THandle;
@@ -82,6 +85,48 @@ function SetEvent(Event: THandle): BOOL;
   external 'SetEvent@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+
+function SupportsAppSettings: Boolean;
+var
+  Version: TWindowsVersion;
+  Revision: Cardinal;
+begin
+  { Windows 11 21H2 and 22H2 require the April 2023 cumulative update.
+    Later client releases support the per-user link out of the box. }
+  GetWindowsVersionEx(Version);
+  Result := False;
+  if Version.ProductType <> 1 then Exit;
+  Result := Version.Build >= 22631;
+  if Result then Exit;
+  if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'UBR', Revision) then
+    Result := ((Version.Build = 22000) and (Revision >= 1817)) or
+              ((Version.Build = 22621) and (Revision >= 1555));
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  I, ErrorCode: Integer;
+begin
+  Result := True;
+  if (CurPageID <> wpFinished) or WizardSilent or not WizardIsTaskSelected('torrent') then Exit;
+  for I := 0 to WizardForm.RunList.Items.Count - 1 do begin
+    if WizardForm.RunList.Checked[I] and
+       (WizardForm.RunList.ItemCaption[I] = CustomMessage('ChooseDefaults')) then begin
+      { Keep the normal [Run] entry as the fallback. Only suppress it if
+        Windows accepted the direct link for our HKCU registration. }
+      if SupportsAppSettings then
+        if ShellExec('open', 'ms-settings:defaultapps?registeredAppUser=Shardis',
+                     '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then begin
+          WizardForm.RunList.Checked[I] := False;
+          Exit;
+        end;
+      MsgBox('Откроется раздел «Приложения по умолчанию». ' +
+             'Для типа файла .torrent и протокола MAGNET выберите Shardis по отдельности.',
+             mbInformation, MB_OK);
+      Exit;
+    end;
+  end;
+end;
 
 function CanReplace(const Exe: String): Boolean;
 var

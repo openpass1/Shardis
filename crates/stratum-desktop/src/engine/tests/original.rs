@@ -26,6 +26,44 @@ fn create(path: &Path, ids: &[u32], output: &Path) -> Result<Preview> {
 }
 
 #[tokio::test]
+async fn paused_import_never_starts_or_owns_payload_even_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let data = home.join("оригинал.bin");
+    fs::write(&data, b"imported")?;
+    let source = home.join("source.torrent");
+    create(&data, &[0], &source)?;
+    let preview = Preview::import_original(fs::read(&source)?)?;
+    let key = preview.meta.key.clone();
+    let renamed = home.join("другое имя.bin");
+    fs::rename(&data, &renamed)?;
+    let mut engine = open(home)?;
+    let context = engine.original_context()?;
+    let stop = AtomicBool::new(false);
+    let checked = context.check(preview.clone(), &renamed, &stop, |_| {})?;
+    engine.import_original(checked, false, true).await?;
+    assert!(engine.active.is_empty());
+    assert!(engine.original_context()?.contains(&key));
+    let duplicate = context.check(preview, &renamed, &stop, |_| {})?;
+    assert!(engine.import_original(duplicate, true, true).await.is_err());
+    engine.shutdown().await?;
+    drop(engine);
+    let mut engine = open(home)?;
+    engine.tick().await?;
+    let entry = &engine.queue.entries()[0];
+    assert_eq!(entry.status(), Status::Stopped);
+    assert_eq!(entry.downloaded(), 8);
+    assert!(entry.complete() && engine.active.is_empty());
+    engine.apply(Input::Resume(key.clone())).await?;
+    super::resume::wait_live(&mut engine).await?;
+    engine.apply(Input::Stop(key.clone())).await?;
+    engine.remove(key, false).await?;
+    assert_eq!(fs::read(renamed)?, b"imported");
+    assert!(source.exists());
+    engine.shutdown().await
+}
+
+#[tokio::test]
 async fn original_survives_stop_and_restart_and_cannot_be_edited_or_deleted() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();

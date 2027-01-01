@@ -44,6 +44,7 @@ pub enum Command {
     Inspect(Source, i32),
     OriginalContext(std::sync::mpsc::Sender<Result<OriginalContext>>),
     SeedOriginal(Box<CheckedOriginal>, std::sync::mpsc::Sender<Result<()>>),
+    ImportOriginal(Box<CheckedOriginal>, bool, bool, std::sync::mpsc::Sender<Result<()>>),
     AllowLookup(i32, String),
     Cancel,
     Confirm(PathBuf, Vec<u32>, bool),
@@ -64,6 +65,8 @@ pub enum Command {
     Check,
     Install(String),
     Monitor(bool),
+    MonitorRestart,
+    VerifySuspect,
     ShowLog,
     Quit,
 }
@@ -79,8 +82,10 @@ impl Command {
             Self::Confirm(..) | Self::Overwrite => "add",
             Self::Remove(..) => "remove",
             Self::SeedOriginal(..) => "seed_original",
+            Self::ImportOriginal(..) => "import_original",
             Self::SaveRules(..) => "rules",
             Self::Verify(_) => "verify",
+            Self::VerifySuspect => "verify_suspect",
             Self::Repair(..) => "repair",
             Self::ChangeFiles(..) => "selection",
             Self::Save(_) | Self::Limit(_) => "settings",
@@ -105,6 +110,8 @@ struct Worker {
     log_dir: PathBuf,
     log_file: Option<PathBuf>,
     recorder: Option<Recorder>,
+    before_restart: bool,
+    after_restart: bool,
     closing_logs: JoinSet<Result<End>>,
 }
 
@@ -129,16 +136,25 @@ fn error(ui: &Weak<App>, err: anyhow::Error) {
 impl Worker {
     fn monitor_status(&self, note: &'static str) {
         let recording = self.recorder.is_some();
+        let restart = self.before_restart || self.after_restart;
         let exists = ordinary_path(&self.log_dir, true);
         let _ = self.ui.upgrade_in_event_loop(move |app| {
             app.set_recording(recording);
+            app.set_monitor_restart(restart);
             app.set_monitor_busy(false);
             app.set_monitor_note(note.into());
             app.set_has_logs(exists);
         });
     }
 
-    fn stop_recording(&mut self) {
+    fn stop_recording(&mut self, exiting: bool) {
+        if self.before_restart && !exiting
+            && let Err(e) = Recorder::disarm(&self.log_dir)
+        {
+            error(&self.ui, e.into());
+        }
+        self.before_restart = false;
+        self.after_restart = false;
         if let Some(mut recorder) = self.recorder.take() {
             recorder.record(&self.engine, "final", Duration::ZERO, false, None);
             self.closing_logs.spawn(recorder.finish());
@@ -332,6 +348,15 @@ impl Worker {
             Command::OriginalContext(reply) => {
                 let _ = reply.send(self.engine.original_context());
             }
+            Command::ImportOriginal(checked, start, fast, reply) => {
+                let key = checked.key().to_owned();
+                let result = self.engine.import_original(*checked, start, fast).await;
+                if result.is_ok() {
+                    self.view.key = key;
+                    self.view.filter = 0;
+                }
+                let _ = reply.send(result);
+            }
             Command::SeedOriginal(checked, reply) => {
                 let key = checked.key().to_owned();
                 let result = self.engine.seed_original(*checked).await;
@@ -343,7 +368,12 @@ impl Worker {
                 }
                 let _ = reply.send(result);
             }
-            Command::Monitor(enabled) => {
+            Command::VerifySuspect => {
+                self.engine.verify_suspect().await?;
+            }
+            Command::Monitor(_) | Command::MonitorRestart => {
+                let across = matches!(cmd, Command::MonitorRestart);
+                let enabled = !matches!(cmd, Command::Monitor(false));
                 if !self.closing_logs.is_empty() {
                     // The writer's completion will re-enable the button.
                     return Ok(None);
@@ -352,17 +382,24 @@ impl Worker {
                     match Recorder::start(self.log_dir.clone(), self.engine.running_engine()).await
                     {
                         Ok((mut recorder, path)) => {
+                            if let Err(e) = recorder.enable_checks(&self.log_dir, across) {
+                                self.monitor_error(e.into());
+                                return Ok(None);
+                            }
+                            self.before_restart = across;
                             recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
                             self.log_file = Some(path);
                             self.recorder = Some(recorder);
-                            self.monitor_status(
-                                "Идёт запись. Можно закрыть это окно и свернуть клиент в трей.",
-                            );
+                            self.monitor_status(if across {
+                                "Запись продолжится при следующем запуске. Сохраните оба файла JSONL."
+                            } else {
+                                "Идёт запись. Можно закрыть это окно и свернуть клиент в трей."
+                            });
                         }
                         Err(e) => self.monitor_error(e),
                     }
                 } else if !enabled && self.recorder.is_some() {
-                    self.stop_recording();
+                    self.stop_recording(false);
                 } else {
                     let _ = self
                         .ui
@@ -681,7 +718,12 @@ impl Worker {
     }
 
     async fn run(&mut self, mut rx: UnboundedReceiver<Command>) -> Result<Exit> {
-        self.monitor_status("Запись выключена.");
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
+            self.monitor_status("Идёт запись второго запуска. После сверки запись остановится.");
+        } else {
+            self.monitor_status("Запись выключена.");
+        }
         self.engine.tick().await?;
         if self.engine.queue.settings().check_updates {
             self.check();
@@ -764,8 +806,21 @@ impl Worker {
                         tick_us,
                     );
                 }
-                if recorder.finished() {
-                    self.stop_recording();
+                let restored = self.after_restart
+                    && sample
+                    && recorder.elapsed() >= Duration::from_secs(5)
+                    && !self.engine.queue.entries().iter().any(|entry| {
+                        let key = &entry.torrent().key;
+                        self.engine.checking(key)
+                            || entry.run_id().is_some_and(|id| {
+                                self.engine.needs_recheck(key)
+                                    || self.engine.snapshot(id).is_some_and(|s| {
+                                        s.phase == shardis::engine::Phase::Checking
+                                    })
+                            })
+                    });
+                if recorder.finished() || restored {
+                    self.stop_recording(false);
                 }
             }
             match result {
@@ -797,6 +852,17 @@ pub async fn start(
     #[cfg(windows)]
     let _documents = crate::launch::pipe::serve(&profile, ui.clone())?;
     let queue = Queue::open(profile.join("queue.sqlite"))?;
+    // Consume the opt-in before opening the engine. Opening it can already
+    // restore failed jobs and take the one-use verified piece maps.
+    let log_dir = profile.join("diagnostics");
+    let (recorder, log_file) = match Recorder::resume(&log_dir, queue.settings().engine).await {
+        Ok(Some((recorder, path))) => (Some(recorder), Some(path)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            error(&ui, e);
+            (None, None)
+        }
+    };
     let mut engine = Engine::open(queue, &profile).await?;
     if engine.queue.settings().default_directory.is_none() {
         let folder = dirs::download_dir()
@@ -819,24 +885,35 @@ pub async fn start(
         last_check: Instant::now(),
         update: None,
         downloads: JoinSet::new(),
-        log_dir: profile.join("diagnostics"),
-        log_file: None,
-        recorder: None,
+        log_dir,
+        log_file,
+        before_restart: false,
+        after_restart: recorder.is_some(),
+        recorder,
         closing_logs: JoinSet::new(),
     };
     let result = worker.run(rx).await;
-    worker.stop_recording();
     worker.previews.shutdown().await;
-    if result.is_ok() {
-        worker.engine.shutdown().await?;
+    let reason = match &result {
+        Ok(Exit::Quit) => "quit",
+        Ok(Exit::Install(_)) => "install",
+        Ok(Exit::Restart) => "restart",
+        Err(_) => "error",
+    };
+    shardis::recheck::event("", "shutdown", reason, None, 0, None);
+    let saved = if result.is_ok() {
+        worker.engine.shutdown().await
     } else {
-        worker.engine.shutdown_after_error().await?;
-    }
+        worker.engine.shutdown_after_error().await
+    };
+    shardis::recheck::event("", "shutdown", if saved.is_ok() { "queue_saved" } else { "save_failed" }, None, 0, None);
+    worker.stop_recording(true);
     // Saving a diagnostic file must never delay stopping transfers or saving the queue.
     while let Some(log) = worker.closing_logs.join_next().await {
         if let Err(e) = log.map_err(anyhow::Error::from).and_then(|r| r) {
             error(&worker.ui, e);
         }
     }
+    saved?;
     result
 }

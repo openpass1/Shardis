@@ -209,7 +209,7 @@ pub fn check_source(t: &Torrent, cache: &Path) -> Result<()> {
     Ok(())
 }
 
-fn normalized(path: &Path) -> String {
+pub(crate) fn normalized(path: &Path) -> String {
     path.components()
         .collect::<PathBuf>()
         .to_string_lossy()
@@ -586,6 +586,8 @@ impl Drop for Reservations {
 struct Ownership {
     files: BTreeMap<u32, Stamp>,
     reused: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported: Option<Vec<Option<(u64, i128)>>>,
     owns_root: bool,
 }
 
@@ -731,13 +733,23 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
     let mut paths = BTreeMap::new();
     for f in meta.files.iter().filter(|f| selected(&t.files, f.id)) {
         let path = root.join(&f.name);
-        let current = inspect_file(&path)?
-            .with_context(|| format!("Нет файла {}. Нажмите «Восстановить»", f.name))?;
+        let note = |reason| crate::recheck::event(&t.key, "preflight", reason, Some(f.id), 0, None);
+        let current = inspect_file(&path)
+            .inspect_err(|_| note("access"))?
+            .with_context(|| {
+                note("missing");
+                format!("Нет файла {}. Нажмите «Восстановить»", f.name)
+            })?;
         if legacy {
             ownership.files.insert(f.id, current.clone());
         } else {
-            ownership.verify(f.id, &current, &path)?;
+            ownership.verify(f.id, &current, &path).inspect_err(|_| {
+                note(ownership.files.get(&f.id).and_then(|s| s.difference(&current)).unwrap_or("unknown"));
+            })?;
             if ownership.reused.contains(&f.id) {
+                if let Some(reason) = ownership.files.get(&f.id).and_then(|s| s.difference(&current)) {
+                    note(reason);
+                }
                 ensure!(
                     ownership.files.get(&f.id) == Some(&current),
                     "Файл изменился после подтверждения. Добавьте торрент заново — {}",

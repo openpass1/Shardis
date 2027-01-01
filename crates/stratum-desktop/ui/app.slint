@@ -1,3 +1,4 @@
+import { Importer, ImportRow } from "importer.slint";
 import { Creator } from "creator.slint";
 import { Original } from "original.slint";
 import { Context } from "menus.slint";
@@ -6,7 +7,7 @@ import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, 
 import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
 import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
 import { FileSelection, Choice, ChoiceAction } from "selection.slint";
-export { Row, Line, Sample, Colors, Choice, ChoiceAction }
+export { Row, Line, Sample, Colors, Choice, ChoiceAction, ImportRow }
 
 export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
@@ -26,7 +27,8 @@ export struct Options {
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
 export component App inherits Window {
-    title: root.modal == 3 ? root.choice-title + " — Shardis"
+    title: root.modal == 1 ? "Добавить торрент — Shardis"
+        : root.modal == 3 ? root.choice-title + " — Shardis"
         : root.modal == 13 ? "Создать раздачу — Shardis"
         : root.modal == 14 ? "Раздавать имеющиеся файлы — Shardis" : logo.product + " " + root.version;
     icon: logo.mark;
@@ -103,6 +105,21 @@ export component App inherits Window {
     in property <bool> recording;
     in property <bool> has-logs;
     in-out property <bool> monitor-busy;
+    in-out property <bool> monitor-restart;
+    in property <int> suspect-count;
+    in property <int> import-client;
+    in property <string> import-profile;
+    in property <string> import-torrents;
+    in property <[ImportRow]> import-rows;
+    in property <int> import-count;
+    in property <int> import-ready;
+    in property <string> import-status;
+    in property <int> import-work;
+    in property <bool> import-paused;
+    in property <float> import-progress;
+    in-out property <bool> import-start;
+    in-out property <bool> import-proof;
+    callback import-command(string, int);
     in property <string> monitor-note: "Запись выключена.";
     in property <string> licenses;
     in property <EngineChoice> running-engine;
@@ -215,6 +232,7 @@ export component App inherits Window {
     init => { style(); }
     public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
     public function cancel() {
+        if modal == 16 { import-command("cancel", 0); return; }
         if modal == 14 && origin-committing { return; }
         if modal == 13 || modal == 14 { creator("cancel"); return; }
         if !updating && !pending-action {
@@ -276,6 +294,11 @@ export component App inherits Window {
                     installing: root.updating || root.checking;
                     install => { root.action("install"); }
                     select(i) => { root.set-filter(i); }
+                }
+                if root.suspect-count > 0: Action {
+                    height: 33px; width: 177px; glyph: @image-url("icons/verify.svg");
+                    label: "Сверить ошибки (" + root.suspect-count + ")";
+                    clicked => { root.action("suspect"); }
                 }
                 Action { height: 33px; width: 177px; glyph: @image-url("icons/pulse.svg"); label: root.recording ? "Идёт запись" : "Мониторинг"; selected: root.recording; clicked => { root.modal = 11; } }
                 if !root.update-ready: Action { height: 33px; width: 177px; glyph: @image-url("icons/refresh.svg"); label: "Обновления"; clicked => { root.modal = 5; } }
@@ -348,11 +371,11 @@ export component App inherits Window {
         background: (Colors.dark ? #000000 : Colors.text).transparentize(root.modal == 4 && root.settings-tab == 3 ? 0.8 : 0.56);
         TouchArea { clicked => { root.cancel(); } }
         Panel {
-            width: root.modal == 13 || root.modal == 14 ? min(900px, root.width - 80px)
+            width: root.modal == 13 || root.modal == 14 || root.modal == 16 ? min(900px, root.width - 80px)
                 : root.modal == 3 ? min(900px, root.width - 130px)
                 : root.modal == 1 ? 688px : root.modal == 10 ? 726px : 596px;
             height: root.modal == 15 ? min(514px, root.height - 42px)
-                : root.modal == 13 || root.modal == 14 ? min(720px, root.height - 44px)
+                : root.modal == 13 || root.modal == 14 || root.modal == 16 ? min(720px, root.height - 44px)
                 : root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 || root.modal == 12 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
@@ -360,13 +383,13 @@ export component App inherits Window {
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 15 ? "Правила передачи" : root.modal == 14 ? "Раздавать имеющиеся файлы"
+                        text: root.modal == 16 ? "Импорт раздач" : root.modal == 15 ? "Правила передачи" : root.modal == 14 ? "Раздавать имеющиеся файлы"
                             : root.modal == 13 ? "Создать раздачу" : root.modal == 12 ? "Разрешить публичный поиск в DHT?" : root.modal == 11 ? "Мониторинг" : root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
                     Action {
                         width: 32px; height: 32px; glyph: @image-url("icons/close.svg");
-                        enabled: !root.updating && !root.pending-action && !(root.modal == 14 && root.origin-committing);
+                        enabled: !root.updating && !root.pending-action && !(root.modal == 14 && root.origin-committing) && !(root.modal == 16 && root.import-work == 3);
                         clicked => { root.cancel(); }
                     }
                 }
@@ -432,15 +455,28 @@ export component App inherits Window {
                     HorizontalLayout {
                         alignment: start; spacing: 14px;
                         Action { label: "Открыть файл .torrent"; glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
-                        if root.running-engine == EngineChoice.shardis: Hint {
-                            text: "Файлы .torrent v1, v2 и гибридные";
-                        }
+                        Action { label: "Импорт из других клиентов…"; glyph: @image-url("icons/upload.svg"); width: 242px; clicked => { root.import-command("open", 0); } }
+                        if root.running-engine == EngineChoice.shardis: Hint { text: "v1, v2 и гибриды"; }
                     }
                     Hint {
                         text: root.prefs.shardis-dht ? root.magnet-hint
                             : "Поиск DHT выключен. Для magnet нужен трекер (tr) или адрес пира (x.pe).";
                     }
-                    LineEdit { text <=> root.magnet; placeholder-text: "magnet:?xt=urn:btih:…"; accepted => { root.action("magnet"); } }
+                    LineEdit {
+                        text <=> root.magnet;
+                        placeholder-text: "magnet:?xt=urn:btih:…";
+                        init => { self.focus(); }
+                        accepted => { root.action("magnet"); }
+                        key-pressed(event) => {
+                            // Slint's built-in Ctrl+V only recognizes a Latin v.
+                            if event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift && !event.modifiers.meta
+                                && (event.text == "v" || event.text == "V" || event.text == "м" || event.text == "М") {
+                                if !event.repeat { self.paste(); }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
                     HorizontalLayout {
                         spacing: 6px;
                         Action { width: 227px; label: "Создать раздачу…  Ctrl+N"; glyph: @image-url("icons/torrent.svg"); clicked => { root.creator("open"); } }
@@ -448,6 +484,21 @@ export component App inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                         Action { primary: true; width: 140px; label: "Продолжить"; glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
                     }
+                }
+                if root.modal == 16: Importer {
+                    client: root.import-client;
+                    profile: root.import-profile;
+                    torrents: root.import-torrents;
+                    rows: root.import-rows;
+                    selected-count: root.import-count;
+                    ready-count: root.import-ready;
+                    status: root.import-status;
+                    work: root.import-work;
+                    paused: root.import-paused;
+                    progress: root.import-progress;
+                    start-active <=> root.import-start;
+                    keep-proof <=> root.import-proof;
+                    request(op, index) => { root.import-command(op, index); }
                 }
                 if root.modal == 13: Creator {
                     vertical-stretch: 1;
@@ -739,11 +790,12 @@ export component App inherits Window {
                         Label { text: root.engine-name(root.running-engine) + "   ·   " + (root.recording ? "Идёт запись" : "Запись выключена"); font-weight: 600; horizontal-stretch: 1; }
                         Hint { text: "JSONL   ·   до 64 МиБ"; }
                     }
-                    Label { text: "При передаче данных запись идёт раз в 5 секунд, в простое — раз в минуту. Действия с очередью и ошибки записываются отдельно."; wrap: word-wrap; }
+                    Toggle { text: "Записать до следующего запуска включительно"; checked: root.monitor-restart; enabled: !root.recording && !root.monitor-busy; toggled(value) => { root.monitor-restart = value; } }
+                    Label { text: root.monitor-restart ? "Будут созданы два журнала. Во втором сохранится результат проверки раздач после перезапуска." : "Снимки каждые 5 секунд при передаче и раз в минуту в простое. Причины перепроверки записываются отдельно."; wrap: word-wrap; }
                     Hint { text: "Имена, пути, ссылки, адреса и тексты ошибок в журнал не попадают. Файл остаётся на компьютере. Поделиться им можно вручную."; wrap: word-wrap; }
                     Rule {}
                     Label { text: root.monitor-busy ? "Подождите…" : root.monitor-note; wrap: word-wrap; vertical-stretch: 1; color: root.recording ? Colors.green : Colors.text; }
-                    Hint { text: "Запись завершится при выходе, перезапуске или достижении лимита."; }
+                    Hint { text: root.monitor-restart ? "Остановка вручную отменяет запись следующего запуска." : "Запись завершится при выходе или достижении лимита."; }
                     HorizontalLayout {
                         height: 37px;
                         Action { label: "Показать в папке"; width: 181px; glyph: @image-url("icons/folder.svg"); enabled: root.has-logs && !root.monitor-busy; clicked => { root.action("show-log"); } }

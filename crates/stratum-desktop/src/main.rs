@@ -1,9 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod creator;
+mod importer;
 mod launch;
 mod locks;
 mod monitor;
+mod paste;
 mod selection;
 mod service;
 mod view;
@@ -137,6 +139,7 @@ fn action(app: &App, tx: &Sender, name: &str) {
     let key = app.get_current().key.to_string();
     let cmd = match name {
         "verify" => Command::Verify(key),
+        "suspect" if app.get_suspect_count() > 0 => Command::VerifySuspect,
         "resume" => Command::Queue(Input::Resume(key)),
         "stop" => Command::Queue(Input::Stop(key)),
         "up" => Command::Queue(Input::Move(key, Direction::Up)),
@@ -166,7 +169,11 @@ fn action(app: &App, tx: &Sender, name: &str) {
         "card" => Command::Card,
         "monitor" if app.get_modal() == 11 && !app.get_monitor_busy() => {
             app.set_monitor_busy(true);
-            Command::Monitor(!app.get_recording())
+            if app.get_monitor_restart() && !app.get_recording() {
+                Command::MonitorRestart
+            } else {
+                Command::Monitor(!app.get_recording())
+            }
         }
         "show-log" if app.get_modal() == 11 => Command::ShowLog,
         "file" => {
@@ -311,6 +318,7 @@ fn bind(app: &App, tx: Sender) {
     });
     selection::bind(app);
     creator::bind(app, tx.clone());
+    importer::bind(app, tx.clone());
     let send = tx.clone();
     app.on_edit_files(move |key| {
         let _ = send.send(Command::EditFiles(key.to_string()));
@@ -379,8 +387,11 @@ fn bind(app: &App, tx: Sender) {
                 modifiers = ModifiersState::empty();
                 app.set_menu(0);
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } if event.state == ElementState::Pressed && !event.repeat =>
             {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) if app.get_menu() != 0 => app.set_menu(0),
@@ -392,18 +403,11 @@ fn bind(app: &App, tx: Sender) {
                     {
                         app.invoke_creator("open".into());
                     }
-                    Key::Character(c)
-                        if modifiers.control_key()
-                            && app.get_modal() == 0
-                            && app.get_menu() == 0
-                            && c.eq_ignore_ascii_case("v") =>
+                    key if !*is_synthetic
+                        && paste::shortcut(&app, key, event.physical_key, modifiers) =>
                     {
-                        if let Ok(url) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
-                            && let Some(uri) = pasted_magnet(&url)
-                        {
-                            app.set_magnet(uri.into());
-                            app.set_modal(1);
-                        }
+                        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text());
+                        paste::open(&app, text);
                     }
                     Key::Character(c)
                         if modifiers.control_key()
@@ -587,6 +591,7 @@ fn run() -> Result<()> {
     });
     let event_loop = slint::run_event_loop();
     let _ = tx.send(Command::Quit);
+    app.invoke_import_command("shutdown".into(), 0);
     app.invoke_creator("shutdown".into());
     let exit = worker
         .join()

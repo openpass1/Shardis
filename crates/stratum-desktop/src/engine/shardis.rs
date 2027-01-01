@@ -282,12 +282,13 @@ pub(super) fn validated(
     Ok(torrent)
 }
 
-// Only writable storage has a completion journal and can produce or use a
-// resume proof. Both storage types participate in the same shutdown barrier.
+// Writable and imported files use separate sources of continuity evidence.
+// Both storage types participate in the same shutdown barrier.
 struct Opened {
     disk: Arc<dyn Storage>,
     handles: Handles,
     native: Option<Arc<files::Native>>,
+    verified_import: std::collections::HashSet<u32>,
 }
 
 impl Opened {
@@ -295,6 +296,7 @@ impl Opened {
         if t.original.is_some() {
             let original = files::original::Original::open(t, meta)?;
             Ok(Self {
+                verified_import: original.verified_import.clone(),
                 disk: original.clone(),
                 handles: original,
                 native: None,
@@ -305,6 +307,7 @@ impl Opened {
                 disk: storage.clone(),
                 handles: storage.clone(),
                 native: Some(storage),
+                verified_import: Default::default(),
             })
         }
     }
@@ -391,6 +394,7 @@ impl Session {
             disk,
             handles,
             native,
+            verified_import,
         } = Opened::open(t, meta)?;
         let layout = if t.original.is_some() {
             Layout::original(&torrent.info, &disk.layout())?
@@ -398,10 +402,20 @@ impl Session {
             Layout::new(&torrent.info, &disk.layout(), &t.files)?
         };
         let binding = fast_resume::Binding::new(t, bytes)?;
-        let resume = checkpoint
-            .as_deref()
-            .zip(native.as_deref())
-            .and_then(|(bytes, storage)| binding.restore(bytes, &layout, storage));
+        let resume = match (checkpoint.as_deref(), native.as_deref()) {
+            (Some(data), Some(storage)) => binding.restore(data, &layout, storage, &t.key),
+            (_, None) if !verified_import.is_empty() => {
+                let map = layout.verified_import(|id, _| verified_import.contains(&id));
+                let reason = if map.is_none() { "unconfirmed" } else if verified_import.len() == meta.files.len() { "accepted" } else { "partial" };
+                crate::recheck::event(&t.key, "restore", reason, None, 0, None);
+                map
+            }
+            (_, storage) => {
+                let reason = if storage.is_none() { "original" } else { "no_map" };
+                crate::recheck::event(&t.key, "restore", reason, None, 0, None);
+                None
+            }
+        };
         let restored = resume.as_ref().map_or(0, |map| map.verified_count());
         let mut state = State::for_torrent(
             scope,
@@ -431,21 +445,24 @@ impl Session {
         }
         state.extend(peers);
         let shared = state.clone();
+        let scan = disk::ScanReport::new(t.key.clone());
         let stopping = Arc::new(AtomicBool::new(false));
         let requested = stopping.clone();
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("shardis-transfer".into())
             .spawn(move || {
+                let disk = Disk(disk, shared.stop.clone(), resume, scan);
                 let result = run(
                     scope,
                     &torrent,
                     listener,
                     &layout,
-                    &Disk(disk, shared.stop.clone(), resume),
+                    &disk,
                     &shared,
                     rx,
                 );
+                disk.3.interrupted(requested.load(Ordering::Acquire));
                 if let Err(e) = result
                     && !(e.kind() == io::ErrorKind::Interrupted
                         && requested.load(Ordering::Acquire))
@@ -491,6 +508,13 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub(super) fn protect_seed(&self) -> Result<()> {
+        if let Some(native) = &self.storage {
+            native.protect_seed()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_times(&self) -> Option<(Instant, Instant)> {
         let verified = *self.state.verified_at.get()?;
         Some((verified, *self.state.ready_at.get()?))
@@ -695,6 +719,9 @@ fn run(
         let report = |p: &shardis_engine::wire::Progress| {
             let checked = checking && !p.checking;
             let done = p.selected_bytes == p.verified_bytes;
+            if checked {
+                disk.3.finish(done);
+            }
             if checked && state.original && (!done || p.verified_piece_bytes != length) {
                 // No transition into the ordinary download workflow. Neither
                 // discovery nor inbound handlers have been allowed to start.

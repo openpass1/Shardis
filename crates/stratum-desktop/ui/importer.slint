@@ -1,0 +1,107 @@
+import { ListView, CheckBox } from "std-widgets.slint";
+import { Action, Label, Hint, Rule, Colors, Meter, Toggle } from "controls.slint";
+
+export struct ImportRow {
+    name: string, path: string, detail: string, size: string,
+    selected: bool, available: bool, verified: bool,
+}
+
+export component Importer inherits VerticalLayout {
+    in property <int> client;
+    in property <string> profile;
+    in property <string> torrents;
+    in property <[ImportRow]> rows;
+    in property <int> selected-count;
+    in property <int> ready-count;
+    in property <string> status;
+    in property <int> work;
+    in property <bool> paused;
+    in property <float> progress;
+    in-out property <bool> start-active;
+    in-out property <bool> keep-proof;
+    callback request(string, int);
+    private property <bool> idle: work == 0;
+    spacing: 9px;
+    HorizontalLayout {
+        height: 34px; spacing: 6px;
+        for title[i] in ["qBittorrent", "µTorrent Classic", "BitTorrent Classic"]: Action {
+            label: title; has-icon: false; selected: root.client == i;
+            enabled: root.idle; width: 156px;
+            clicked => { root.request("client", i); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Action {
+            label: "Найти раздачи"; width: 159px; glyph: @image-url("icons/refresh.svg");
+            enabled: root.idle && root.profile != ""; clicked => { root.request("scan", 0); }
+        }
+    }
+    HorizontalLayout {
+        height: 32px; spacing: 9px;
+        Action {
+            label: "Профиль…"; width: 138px; glyph: @image-url("icons/folder.svg");
+            enabled: root.idle; clicked => { root.request("profile", 0); }
+        }
+        Label { text: root.profile == "" ? "Укажите папку профиля клиента" : root.profile; min-width: 0px; horizontal-stretch: 1; }
+        Action { label: "Авто"; has-icon: false; width: 64px; enabled: root.idle; clicked => { root.request("client", root.client); } }
+    }
+    if root.client != 0: HorizontalLayout {
+        height: 32px; spacing: 9px;
+        Action {
+            label: ".torrent…"; width: 138px; glyph: @image-url("icons/folder.svg");
+            enabled: root.idle; clicked => { root.request("torrents", 0); }
+        }
+        Hint { text: root.torrents == "" ? "Если файлы .torrent хранятся отдельно, выберите их папку" : root.torrents; horizontal-stretch: 1; min-width: 0px; }
+    }
+    HorizontalLayout {
+        height: 30px; spacing: 6px;
+        Label { font-weight: 600; horizontal-stretch: 1; text: "Найдено " + root.rows.length + "    ·    Выбрано " + root.selected-count + "    ·    Проверено " + root.ready-count; }
+        Action { label: "Все"; width: 56px; has-icon: false; enabled: root.idle; clicked => { root.request("all", 0); } }
+        Action { label: "Снять все"; width: 93px; has-icon: false; enabled: root.idle; clicked => { root.request("none", 0); } }
+    }
+    Rule {}
+    Rectangle {
+        vertical-stretch: 1; min-height: 66px;
+        if root.rows.length == 0: VerticalLayout {
+            alignment: center; spacing: 7px;
+            Label { horizontal-alignment: center; font-weight: 600; text: "Импорт готовых раздач v1"; }
+            Hint { horizontal-alignment: center; text: "Закройте исходный клиент и нажмите «Найти раздачи». Файлы останутся на месте."; }
+        }
+        ListView {
+            for row[i] in root.rows: Rectangle {
+                height: 65px; border-radius: 6px;
+                background: row.selected ? Colors.selected : transparent;
+                HorizontalLayout {
+                    padding: 5px; padding-right: 22px; spacing: 10px;
+                    CheckBox {
+                        cross-axis-self-alignment: center; accessible-label: row.name;
+                        enabled: root.idle && row.available; checked: row.selected;
+                        toggled => { root.request("toggle", i); }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; min-width: 0px;
+                        Label { text: row.name; font-weight: 600; min-width: 0px; }
+                        Hint { text: row.path; min-width: 0px; }
+                        Hint { text: row.detail; min-width: 0px; color: row.verified ? Colors.green : row.available ? Colors.text : Colors.muted; }
+                    }
+                    Label { width: 90px; horizontal-alignment: right; text: row.size; }
+                }
+            }
+        }
+    }
+    Meter { tone: Colors.ink; progress: root.progress; live: root.work == 2 && !root.paused; }
+    Label { height: 40px; wrap: word-wrap; text: root.status; }
+    HorizontalLayout {
+        height: 27px; spacing: 24px;
+        Toggle { text: "Запустить активные после импорта"; checked: root.start-active; enabled: root.idle; toggled(value) => { root.start-active = value; } }
+        Toggle { text: "Быстрый повторный запуск на NTFS"; checked: root.keep-proof; enabled: root.idle; toggled(value) => { root.keep-proof = value; } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        height: 37px; spacing: 8px;
+        if root.work == 2: Action { label: root.paused ? "Продолжить" : "Пауза"; width: 136px; has-icon: false; clicked => { root.request("pause", 0); } }
+        Action { label: root.idle ? "Закрыть" : "Отменить"; enabled: root.work != 3; has-icon: false; width: 114px; clicked => { root.request("cancel", 0); } }
+        Rectangle { horizontal-stretch: 1; }
+        Action { label: "Проверить файлы"; width: 174px; glyph: @image-url("icons/verify.svg"); enabled: root.idle && root.selected-count > 0; clicked => { root.request("verify", 0); } }
+        Action { primary: true; label: "Импортировать"; width: 164px; glyph: @image-url("icons/plus.svg"); enabled: root.idle && root.ready-count > 0 && root.ready-count == root.selected-count; clicked => { root.request("commit", 0); } }
+    }
+}

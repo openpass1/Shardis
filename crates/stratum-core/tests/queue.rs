@@ -893,3 +893,39 @@ fn losing_a_repair_source_only_revokes_the_repair_counter() {
     assert_eq!(job.repair_file(), Some(2));
     assert!(!job.complete());
 }
+#[test]
+fn an_uncertain_seed_keeps_history_and_never_uses_a_download_slot() -> Result<(), Error> {
+    for stopped in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("queue.sqlite");
+        let mut q = Queue::open(&db)?;
+        q.apply(0, Configure(Settings { seed_after_completion: true, ..Settings::default() }))?;
+        q.apply(0, add("a"))?;
+        let seed = run(&q, "a");
+        q.apply(1, Report(seed, Completed { downloaded: 123 }))?;
+        if stopped {
+            q.apply(2, Stop("a".into()))?;
+        }
+        assert!(q.apply(3, Report(seed, NeedsRecheck))?.is_empty());
+        drop(q);
+        let mut q = Queue::open(&db)?;
+        assert_eq!(entry(&q, "a").last_known_downloaded(), Some(123));
+        assert_eq!(entry(&q, "a").downloaded(), 0);
+        assert!(entry(&q, "a").needs_verification());
+        assert!(!entry(&q, "a").complete());
+        let next = q.apply(4, Tick)?;
+        if stopped {
+            assert!(next.is_empty());
+            assert_eq!(entry(&q, "a").status(), Status::Stopped);
+        } else {
+            assert!(matches!(next.as_slice(), [Effect::Start { transfer: Transfer::Seed, .. }]));
+            let check = run(&q, "a");
+            assert!(q.apply(5, Report(check, RecheckMismatch { downloaded: 10 }))?.is_empty());
+            assert_eq!(entry(&q, "a").downloaded(), 10);
+            assert_eq!(entry(&q, "a").last_known_downloaded(), Some(123));
+            assert!(q.apply(6, Tick)?.is_empty());
+            assert!(matches!(entry(&q, "a").status(), Status::Failed(_)));
+        }
+    }
+    Ok(())
+}

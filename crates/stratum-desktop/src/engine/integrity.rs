@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -47,6 +47,8 @@ type Probe = Vec<(Arc<Meta>, BTreeSet<u32>)>;
 #[derive(Default)]
 pub(super) struct Integrity {
     reports: HashMap<String, Audit>,
+    pub(super) protected: HashSet<String>,
+    pending: VecDeque<String>,
     checks: HashMap<String, Check>,
     probe: Option<Scan<Probe>>,
     next_probe: Option<Instant>,
@@ -56,6 +58,7 @@ impl Integrity {
     // Keep ownership across await, even if a Stop or shutdown future is
     // dropped. Removing a live spawn_blocking handle detaches the reader.
     async fn stop_check(&mut self, key: &str) {
+        self.pending.retain(|item| item != key);
         if let Some(check) = self.checks.get_mut(key) {
             check.scan.cancel.store(true, Ordering::Relaxed);
             let _ = (&mut check.scan.task).await;
@@ -84,7 +87,7 @@ impl Integrity {
             Input::Stop(key) | Input::Forget(key) => self.stop_check(key).await,
             Input::Resume(key) | Input::SetForced { key, enabled: true } => {
                 ensure!(
-                    !self.checks.contains_key(key),
+                    !self.checks.contains_key(key) && !self.pending.iter().any(|k| k == key),
                     "Дождитесь окончания проверки"
                 );
                 ensure!(
@@ -99,6 +102,8 @@ impl Integrity {
 
     pub(super) fn clear(&mut self, key: &str) {
         self.reports.remove(key);
+        self.protected.remove(key);
+        self.pending.retain(|item| item != key);
         self.next_probe = None;
     }
 }
@@ -114,7 +119,69 @@ impl Engine {
     }
 
     pub fn checking(&self, key: &str) -> bool {
-        self.integrity.checks.contains_key(key)
+        self.integrity.checks.contains_key(key) || self.integrity.pending.iter().any(|k| k == key)
+    }
+
+    pub fn needs_recheck(&self, key: &str) -> bool {
+        self.integrity.protected.contains(key) || self.queue.entries().iter().any(|e| {
+            e.torrent().key == key && (e.needs_verification() || Self::legacy_error(e))
+        })
+    }
+
+    fn legacy_error(entry: &stratum_core::Entry) -> bool {
+        entry.torrent().original.is_none() && entry.repair_file().is_none() && matches!(entry.status(),
+            Status::Failed(reason) if reason.starts_with("Не удалось подтвердить готовый файл — ")
+                && reason.ends_with("Файл изменился после проверки"))
+    }
+
+    pub(super) fn restore_checks(&mut self) {
+        for entry in self.queue.entries() {
+            let key = &entry.torrent().key;
+            if entry.needs_verification() {
+                crate::recheck::event(key, "startup", "pending_check", None, 0, None);
+            } else if matches!(entry.status(), Status::Failed(_)) {
+                let reason = if Self::legacy_error(entry) { "legacy_unconfirmed" } else { "unknown" };
+                crate::recheck::event(key, "saved_error", reason, None, 0, None);
+            } else if entry.torrent().original.is_none() && entry.complete()
+                && entry.status() == Status::Queued {
+                self.integrity.protected.insert(key.clone());
+                crate::recheck::event(key, "startup", "active_seed", None, 0, None);
+            }
+        }
+    }
+
+    pub fn suspect_count(&self) -> usize {
+        self.queue.entries().iter().filter(|e| Self::legacy_error(e) && !self.checking(&e.torrent().key)).count()
+    }
+
+    /// The previous intent is unknown. A successful batch audit stays paused.
+    pub async fn verify_suspect(&mut self) -> Result<usize> {
+        self.drain().await?;
+        let keys: Vec<_> = self.queue.entries().iter()
+            .filter(|e| Self::legacy_error(e) && !self.checking(&e.torrent().key))
+            .map(|e| e.torrent().key.clone()).collect();
+        let count = keys.len();
+        self.integrity.pending.extend(keys);
+        self.start_suspects()?;
+        Ok(count)
+    }
+
+    fn start_suspects(&mut self) -> Result<()> {
+        while self.integrity.checks.len() < 2 {
+            let Some(key) = self.integrity.pending.pop_front() else { break };
+            if self.queue.entries().iter().any(|e| e.torrent().key == key && Self::legacy_error(e)) {
+                crate::recheck::event(&key, "check", "legacy_batch", None, 0, None);
+                // These jobs own no live storage. Leave their saved error
+                // intact until an actual audit result commits, including if
+                // shutdown cancels a batch halfway through.
+                let t = self.transfer(&key)?;
+                let cache = self.cache.clone();
+                self.checkpoints.take(&key);
+                let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
+                self.integrity.checks.insert(key, Check { seed: false, scan });
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -153,6 +220,7 @@ impl Engine {
         }
         self.discard_paused(Some(key)).await?;
         self.checkpoints.take(key);
+        crate::recheck::event(key, "restore", "selection_changed", None, 0, None);
         let last = match released {
             Some(run) => self.release(run, false).await?.failure,
             None => None,
@@ -197,6 +265,7 @@ impl Engine {
     }
 
     pub async fn verify(&mut self, key: String) -> Result<()> {
+        crate::recheck::event(&key, "check", "manual", None, 0, None);
         let seed = self
             .queue
             .entries()
@@ -212,6 +281,7 @@ impl Engine {
             "Оригиналы полностью проверяются при каждом запуске раздачи"
         );
         self.stop_for_edit(&key).await?;
+        self.integrity.protected.remove(&key);
         let t = self.transfer(&key)?;
         let cache = self.cache.clone();
         let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
@@ -268,9 +338,16 @@ impl Engine {
         self.drain().await
     }
 
-    async fn publish_check(&mut self, key: String, audit: Audit, seed: bool) -> Result<()> {
+    async fn publish_check(&mut self, key: String, mut audit: Audit, seed: bool) -> Result<()> {
         let problem = audit.problem();
+        if problem.is_none() {
+            let t = self.transfer(&key)?;
+            self.checkpoints.audited(&t, &mut audit);
+        }
         let name = self.meta.get(&key).map_or("Раздача", |m| m.name.as_str());
+        if seed && problem.is_none() {
+            self.integrity.protected.insert(key.clone());
+        }
         self.record(format!(
             "{} · {name}",
             problem.as_deref().unwrap_or("Проверено, расхождений нет")
@@ -315,6 +392,7 @@ impl Engine {
                 }
             }
         }
+        self.start_suspects()?;
         if self
             .integrity
             .probe

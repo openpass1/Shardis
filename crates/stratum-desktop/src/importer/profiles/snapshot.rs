@@ -1,0 +1,161 @@
+use std::{
+    fs::{self, File, Metadata},
+    io::{ErrorKind, Read},
+    path::{Component, Path, PathBuf, Prefix},
+    sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use shardis_engine::create::check_name;
+
+use super::{LIMIT, UNSAFE};
+
+const CHANGED: &str = "Профиль изменился. Закройте исходный клиент и повторите поиск";
+const READ: &str = "Служебный файл недоступен. Закройте исходный клиент и проверьте папку";
+
+pub(super) fn local(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path.as_os_str().len() <= 32_767 * 4
+            && path.components().take(257).count() <= 256,
+        UNSAFE
+    );
+    for part in path.components() {
+        match part {
+            Component::Prefix(prefix) => ensure!(
+                matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+                UNSAFE
+            ),
+            Component::Normal(name) => {
+                check_name(name.to_str().context(UNSAFE)?).map_err(|_| anyhow!(UNSAFE))?;
+            }
+            Component::RootDir => (),
+            _ => bail!(UNSAFE),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Eq, PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+fn stamp(meta: &Metadata, directory: bool) -> Result<Stamp> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        ensure!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0, UNSAFE);
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    ensure!(if directory { meta.is_dir() } else { meta.is_file() }, UNSAFE);
+    Ok(Stamp {
+        len: meta.len(),
+        modified: meta.modified().context(READ)?,
+        created: meta.created().ok(),
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino()),
+    })
+}
+
+fn inspect(path: &Path, directory: bool) -> Result<Option<Stamp>> {
+    local(path)?;
+    let mut at = PathBuf::new();
+    for part in path.components() {
+        at.push(part);
+        if matches!(part, Component::Prefix(_)) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&at) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => bail!(READ),
+        };
+        let last = at == path;
+        let version = stamp(&meta, !last || directory)?;
+        if last {
+            return Ok(Some(version));
+        }
+    }
+    bail!(UNSAFE)
+}
+
+// Read bounded copies into memory. Revalidate the whole set (including
+// absence of SQLite journals) before publishing any results to the UI.
+pub(super) struct Snapshot<'a> {
+    cancel: &'a AtomicBool,
+    remaining: u64,
+    watched: Vec<(PathBuf, bool, Option<Stamp>)>,
+}
+
+impl<'a> Snapshot<'a> {
+    pub(super) fn new(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            remaining: 256 * 1024 * 1024,
+            watched: Vec::new(),
+        }
+    }
+
+    pub(super) fn running(&self) -> Result<()> {
+        ensure!(!self.cancel.load(Ordering::Acquire), "Поиск отменён");
+        Ok(())
+    }
+
+    pub(super) fn directory(&mut self, path: &Path) -> Result<()> {
+        let version = inspect(path, true)?.context("Папка профиля не найдена")?;
+        self.watched.push((path.to_owned(), true, Some(version)));
+        Ok(())
+    }
+
+    pub(super) fn probe(&mut self, path: &Path) -> Result<Option<u64>> {
+        let version = inspect(path, false)?;
+        let len = version.as_ref().map(|v| v.len);
+        self.watched.push((path.to_owned(), false, version));
+        Ok(len)
+    }
+
+    pub(super) fn read(&mut self, path: &Path, limit: usize) -> Result<Vec<u8>> {
+        self.running()?;
+        let expected = inspect(path, false)?.context(READ)?;
+        let len = expected.len;
+        ensure!(len <= limit as u64 && len <= self.remaining, LIMIT);
+        self.remaining -= len;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            };
+            options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut input = options.open(path).context(READ)?;
+        ensure!(stamp(&input.metadata().context(READ)?, false)? == expected, CHANGED);
+        let mut copy = vec![0; len as usize];
+        for chunk in copy.chunks_mut(128 * 1024) {
+            self.running()?;
+            input.read_exact(chunk).context(CHANGED)?;
+        }
+        ensure!(stamp(&input.metadata().context(READ)?, false)? == expected, CHANGED);
+        self.watched.push((path.to_owned(), false, Some(expected)));
+        Ok(copy)
+    }
+
+    pub(super) fn check(self) -> Result<()> {
+        self.running()?;
+        for (path, directory, version) in &self.watched {
+            self.running()?;
+            ensure!(inspect(path, *directory)? == *version, CHANGED);
+        }
+        Ok(())
+    }
+}
