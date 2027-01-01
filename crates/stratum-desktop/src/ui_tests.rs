@@ -421,12 +421,6 @@ fn desktop_views() -> Result<()> {
     assert!(rx.try_recv().is_err());
     app.set_pending_action(false);
     app.invoke_cancel();
-    app.set_library_open(true);
-    assert!(!delete_shortcut(&app, ModifiersState::empty()));
-    assert!(!delete_shortcut(&app, ModifiersState::SHIFT));
-    assert_eq!(app.get_modal(), 0);
-    assert!(rx.try_recv().is_err());
-    app.set_library_open(false);
     assert!(delete_shortcut(&app, ModifiersState::empty()));
     assert!(!app.get_with_files());
     press(UiKey::Tab);
@@ -435,6 +429,27 @@ fn desktop_views() -> Result<()> {
     assert!(matches!(rx.try_recv(), Ok(Command::Remove(k, false)) if k == "0"));
     app.set_pending_action(false);
     app.invoke_cancel();
+    // Neither the native shortcut nor a key propagated into Slint may
+    // operate on a torrent selected before opening the library.
+    app.set_library_open(true);
+    assert!(!delete_shortcut(&app, ModifiersState::empty()));
+    assert!(!delete_shortcut(&app, ModifiersState::SHIFT));
+    press(UiKey::Delete);
+    app.window().dispatch_event(UiEvent::KeyPressed {
+        text: UiKey::Control.into(),
+    });
+    for key in ["a", "s", "r", "e"] {
+        app.window()
+            .dispatch_event(UiEvent::KeyPressed { text: key.into() });
+        app.window()
+            .dispatch_event(UiEvent::KeyReleased { text: key.into() });
+    }
+    app.window().dispatch_event(UiEvent::KeyReleased {
+        text: UiKey::Control.into(),
+    });
+    assert_eq!(app.get_modal(), 0);
+    assert!(rx.try_recv().is_err());
+    app.set_library_open(false);
     right(&app, 318., 115.);
     assert_eq!(app.get_menu(), 3);
     capture(&app, "columns")?;
