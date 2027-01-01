@@ -98,10 +98,14 @@ async fn exercise_churn(engine: &mut Engine, folder: &Path) -> Result<()> {
             let stats = state.snapshot()?;
             let sources = stats.sources.context("missing restored sources")?;
             ensure!(sources.groups > group);
-            assert_eq!(
-                (sources.retry_in, sources.connecting, sources.quarantined),
-                (None, 0, 0)
-            );
+            assert_eq!((sources.retry_in, sources.quarantined), (None, 0));
+            // The queue may already have granted seeding during receive_tail.
+            // A new outbound dial to the first, now offline, peer is legal
+            // only after that grant. The replacement is still connected.
+            if sources.connecting > 0 {
+                assert!(sources.seed_ready && sources.seed_dials > 0);
+                assert_eq!(sources.connecting, 1);
+            }
             assert_eq!(stats.discovered, 2);
             let counts = if tracker {
                 (Some(1), None)

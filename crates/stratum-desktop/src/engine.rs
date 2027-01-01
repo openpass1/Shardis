@@ -90,6 +90,11 @@ fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
 /// Queue worker spans in one tick, plus separate background file timings.
 #[derive(Default, serde::Serialize)]
 pub struct TickMicros {
+    // Recorder reports counts outside tick_us, including sub-microsecond jobs.
+    #[serde(skip)]
+    pub final_passes: u32,
+    #[serde(skip)]
+    pub finish_failures: u32,
     finish_files: u128,
     // Sum across workers. Can overlap queue time and other file operations.
     finish_worker: u128,

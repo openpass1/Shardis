@@ -43,6 +43,17 @@ pub enum Phase {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sources {
     pub private: bool,
+    /// Run preferences only. File identifiers and source URLs stay in State.
+    pub video: bool,
+    pub high_priority_files: usize,
+    pub super_seed: bool,
+    pub remember_peers: bool,
+    pub rare: bool,
+    pub rare_priority: bool,
+    pub web_seeds: usize,
+    pub web_attempts: u64,
+    pub web_failures: u64,
+    pub web_bytes: u64,
     /// Connections in the current group, including closed positions.
     pub group_slots: u32,
     pub incoming: u32,

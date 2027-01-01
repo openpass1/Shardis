@@ -492,6 +492,10 @@ impl Task {
     pub fn pieces(&self) -> Vec<bool> {
         self.state.pieces()
     }
+    pub(super) fn allows_hint(&self, address: SocketAddr) -> bool {
+        use shardis_engine::network::Monitor;
+        self.state.allows_candidate(address)
+    }
     pub(super) fn useful(&self) -> Vec<SocketAddr> {
         self.state.useful()
     }

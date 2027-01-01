@@ -223,6 +223,14 @@ pub struct RequestActivity {
     pub reply_time_ms: u64,
 }
 
+/// Address-free BEP 19 observations. A returned block still needs verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebSeedEvent {
+    Attempt,
+    Failed,
+    Block(u32),
+}
+
 /// Called by the coordinator. Private admission checks also run on network
 /// and upload workers. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
@@ -333,6 +341,8 @@ pub trait Monitor: Send + Sync {
     fn web_seeds(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Called by the coordinator and HTTP workers. Never report URLs or errors.
+    fn web_seed_event(&self, _event: WebSeedEvent) {}
     /// Additional candidates since the last call, subject to the same scope and capacity checks.
     fn candidates(&self) -> Vec<SocketAddr> {
         Vec::new()

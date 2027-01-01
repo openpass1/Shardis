@@ -107,6 +107,7 @@ impl Active {
                     t.finish_dispatch += (done.started - done.submitted).as_micros();
                     t.finish_worker += (done.ended - done.started).as_micros();
                     if done.snapshot.finished {
+                        t.final_passes += 1;
                         t.finish_recheck += (done.ended - done.released).as_micros();
                         if let Running::Shardis(task) = &self.handle
                             && let Some((verified, ready)) = task.finish_times()
@@ -119,6 +120,9 @@ impl Active {
                 Ok(Some(done.snapshot))
             }
             Err(error) => {
+                if let Some(t) = measuring {
+                    t.finish_failures += 1;
+                }
                 self.invalidated = Some(format!("{error:#}"));
                 Err(error)
             }

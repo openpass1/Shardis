@@ -362,6 +362,9 @@ pub(super) struct State {
     seed_dials: AtomicU64,
     upload_grants: AtomicU64,
     upload_busy: AtomicU64,
+    web_attempts: AtomicU64,
+    web_failures: AtomicU64,
+    web_bytes: AtomicU64,
     pub left: AtomicU64,
     activity: Mutex<Activity>,
     scope: Scope,
@@ -429,6 +432,9 @@ impl State {
             seed_dials: 0.into(),
             upload_grants: 0.into(),
             upload_busy: 0.into(),
+            web_attempts: 0.into(),
+            web_failures: 0.into(),
+            web_bytes: 0.into(),
             left: length.into(),
             activity: Mutex::default(),
             scope,
@@ -555,8 +561,19 @@ impl State {
         stats.discovered = pool.addresses.len() as u32;
         let requests = *self.requests.lock().unwrap();
         let seed_ready = self.seed_ready.load(Ordering::Acquire);
+        let rare = self.rules.rare;
         stats.sources = Some(Sources {
             private: self.private,
+            video: self.rules.video,
+            high_priority_files: self.rules.high.len(),
+            super_seed: self.super_seed(),
+            remember_peers: self.rules.remember && !self.private,
+            rare,
+            rare_priority: rare && seed_ready && self.rare_swarm.load(Ordering::Relaxed),
+            web_seeds: self.web_seeds.len(),
+            web_attempts: self.web_attempts.load(Ordering::Relaxed),
+            web_failures: self.web_failures.load(Ordering::Relaxed),
+            web_bytes: self.web_bytes.load(Ordering::Relaxed),
             group_slots: last.outgoing.len() as u32,
             incoming: last.uploads.len() as u32,
             incoming_handshakes: last.incoming_handshakes,
@@ -793,6 +810,16 @@ impl Monitor for State {
 
     fn web_seeds(&self) -> Vec<String> {
         self.web_seeds.clone()
+    }
+
+    fn web_seed_event(&self, event: network::WebSeedEvent) {
+        use network::WebSeedEvent;
+        let (counter, value) = match event {
+            WebSeedEvent::Attempt => (&self.web_attempts, 1),
+            WebSeedEvent::Failed => (&self.web_failures, 1),
+            WebSeedEvent::Block(bytes) => (&self.web_bytes, u64::from(bytes)),
+        };
+        counter.fetch_add(value, Ordering::Relaxed);
     }
 
     fn download_priorities(&self) -> (Vec<u32>, bool) {
@@ -1361,6 +1388,32 @@ fn source_reports_preserve_the_last_success_and_deduplicate_the_pool() {
     assert_eq!(sources().pex, 5);
     state.pex_added(usize::MAX);
     assert_eq!(sources().pex, u32::MAX);
+}
+
+#[test]
+fn web_counters_and_run_modes_survive_group_rotation() {
+    use network::WebSeedEvent;
+    let mut state = State::new(Scope::Loopback, Arc::default(), 64);
+    state.web_seeds.push("https://example.test/SECRET".into());
+    state.rules.high.push(42);
+    state.rules.rare = true;
+    state.totals(Totals {
+        seeds: Some(1),
+        peers: Some(3),
+    });
+    state.web_seed_event(WebSeedEvent::Attempt);
+    state.web_seed_event(WebSeedEvent::Block(32));
+    state.web_seed_event(WebSeedEvent::Failed);
+    state.group_started();
+    let sources = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!(sources.web_seeds, 1);
+    assert_eq!((sources.web_attempts, sources.web_failures), (1, 1));
+    assert_eq!(sources.web_bytes, 32);
+    assert_eq!(sources.accepted_bytes, 0);
+    assert_eq!(sources.high_priority_files, 1);
+    assert!(sources.rare && !sources.rare_priority);
+    state.seed_ready.store(true, Ordering::Release);
+    assert!(state.snapshot().unwrap().sources.unwrap().rare_priority);
 }
 
 #[test]

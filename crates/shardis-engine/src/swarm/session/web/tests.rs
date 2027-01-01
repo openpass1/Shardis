@@ -15,7 +15,7 @@ use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
 use crate::{
     metainfo::TorrentFile,
-    network::{Monitor, Network, Scope, validate_web_seed},
+    network::{Monitor, Network, Scope, WebSeedEvent, validate_web_seed},
     pieces::BLOCK_SIZE,
     storage::{FileIo, Layout},
     wire::{MemoryBudget, SwarmOptions, SwarmStats},
@@ -29,6 +29,9 @@ struct Host {
     budget: MemoryBudget,
     files: Mutex<Vec<Vec<u8>>>,
     charged: AtomicUsize,
+    web_bytes: AtomicUsize,
+    web_failures: AtomicUsize,
+    web_attempts: AtomicUsize,
     failures: AtomicUsize,
     connected: AtomicUsize,
 }
@@ -40,6 +43,9 @@ impl Host {
             budget: MemoryBudget::for_test(BLOCK, 1),
             files: Mutex::new(files),
             charged: AtomicUsize::new(0),
+            web_bytes: AtomicUsize::new(0),
+            web_failures: AtomicUsize::new(0),
+            web_attempts: AtomicUsize::new(0),
             failures: AtomicUsize::new(0),
             connected: AtomicUsize::new(0),
         })
@@ -87,6 +93,15 @@ impl Host {
 impl Monitor for Host {
     fn web_seeds(&self) -> Vec<String> {
         vec![self.url.clone(), self.url.clone()]
+    }
+
+    fn web_seed_event(&self, event: WebSeedEvent) {
+        let (counter, value) = match event {
+            WebSeedEvent::Attempt => (&self.web_attempts, 1),
+            WebSeedEvent::Failed => (&self.web_failures, 1),
+            WebSeedEvent::Block(bytes) => (&self.web_bytes, bytes as usize),
+        };
+        counter.fetch_add(value, Ordering::Relaxed);
     }
 
     fn memory_budget(&self) -> Option<&MemoryBudget> {
@@ -219,6 +234,9 @@ fn web_only_resume_charges_missing_ranges_and_verifies_before_publication() -> i
         assert_eq!(stats.network_bytes, (BLOCK + 37) as u64);
         assert_eq!(stats.reused_bytes, BLOCK as u64);
         assert_eq!(host.charged.load(Ordering::Relaxed), BLOCK + 37);
+        assert_eq!(host.web_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(host.web_bytes.load(Ordering::Relaxed), BLOCK + 37);
+        assert_eq!(host.web_failures.load(Ordering::Relaxed), 0);
         assert_eq!(host.connected.load(Ordering::Relaxed), 0);
         assert_eq!(host.files.lock().unwrap()[0], data);
         Ok(())
@@ -290,6 +308,7 @@ fn rejects_bad_ranges_encodings_redirects_and_wrong_payload_hashes() -> io::Resu
             let error = worker.join().unwrap().unwrap_err();
             assert!(!format!("{error:?}").contains("secret"));
             assert_eq!(host.failures.load(Ordering::Relaxed), usize::from(n == 3));
+            assert_eq!(host.web_failures.load(Ordering::Relaxed), usize::from(n != 3));
             if n != 3 {
                 assert_eq!(host.files.lock().unwrap()[0], [0; 3]);
             }

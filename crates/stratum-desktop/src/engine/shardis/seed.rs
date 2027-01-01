@@ -98,10 +98,12 @@ pub(super) fn serve(
             // UDP may be unavailable on the TCP port. Keep TCP serving
             // on the exact port already announced to the trackers.
             let local = listener.local_addr()?;
+            // The µTP dispatcher has its own eight-socket ceiling. The
+            // standby handler is shared with TCP, not a ninth UDP socket.
             let mut utp = if state.private {
-                UtpListener::bind_private(local, scope, MAX_HANDLERS, state.clone())
+                UtpListener::bind_private(local, scope, MAX_UPLOADS, state.clone())
             } else {
-                UtpListener::bind(local, scope, MAX_HANDLERS)
+                UtpListener::bind(local, scope, MAX_UPLOADS)
             }
             .ok();
             if state.private {

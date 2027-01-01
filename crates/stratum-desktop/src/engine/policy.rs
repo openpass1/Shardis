@@ -136,7 +136,7 @@ impl SeedClock {
         } else if reached(rules.seed_minutes, self.start) {
             Some("истекло время раздачи")
         } else if reached(rules.idle_minutes, self.last) {
-            Some("нет запросов на отдачу")
+            Some("нет отдачи за указанный период")
         } else {
             None
         }
@@ -264,6 +264,9 @@ impl Engine {
         let previous = policy.recent.clone();
         let now = now();
         let expired = policy.expire(now);
+        // A peer can fail validation after its first successful exchange.
+        // Remove a cached port too, including a previous port on that IP.
+        policy.recent.retain(|&(addr, _)| task.allows_hint(addr));
         for address in task.useful() {
             if Scope::Public.allows(address) {
                 policy

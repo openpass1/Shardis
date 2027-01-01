@@ -204,6 +204,12 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         discovered: 4,
         sources: Some(Sources {
             private: true,
+            video: true,
+            high_priority_files: 2,
+            web_seeds: 3,
+            web_attempts: 4,
+            web_failures: 1,
+            web_bytes: 8192,
             tracker: Some(0),
             dht: Some(8),
             pex: 3,
@@ -253,6 +259,8 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         elapsed_ms: 5000,
         operation_ms: 50,
         tick_us: None,
+        final_passes: 0,
+        finish_failures: 0,
         error: false,
         missed: 1,
         process: process::read(),
@@ -290,6 +298,15 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     assert!(!raw.contains("SECRET") && !raw.contains("111111111") && !raw.contains("private"));
     let v = serde_json::to_value(&sample)?;
     let health = &v["tasks"][0]["stats"]["shardis"];
+    assert_eq!(health["web"]["sources"], 3);
+    assert_eq!(health["web"]["attempts"], 4);
+    assert_eq!(health["web"]["failures"], 1);
+    assert_eq!(health["web"]["block_bytes"], 8192);
+    assert_eq!(health["modes"]["video"], true);
+    assert_eq!(health["modes"]["high_priority_files"], 2);
+    let ordinary = serde_json::to_value(Health::from(Sources::default()))?;
+    assert!(ordinary.get("web").is_none());
+    assert!(ordinary.get("modes").is_none());
     assert_eq!(health["tracker"], 0);
     assert_eq!(health["dht"], 8);
     assert_eq!(health["pex"], 3);
@@ -436,4 +453,27 @@ fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
     counts.seeding = 1;
     counts.downloading = 1;
     assert!(Idle::observe(&counts, &jobs).is_none());
+}
+
+#[tokio::test]
+async fn fast_file_results_survive_both_sampling_intervals() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let queue = Queue::open(tmp.path().join("test.sqlite"))?;
+    let engine = Engine::open(queue, tmp.path()).await?;
+    let folder = tmp.path().join("diagnostics");
+    let (mut recorder, path) = Recorder::start(folder, engine.running_engine()).await?;
+    recorder.record(&engine, "initial", Duration::ZERO, false, None);
+    for (passes, failed) in [(0, 0), (2, 0), (0, 1), (0, 0)] {
+        let mut tick = TickMicros::default();
+        tick.final_passes = passes;
+        tick.finish_failures = failed;
+        recorder.record(&engine, "tick", Duration::ZERO, false, Some(tick));
+    }
+    assert_eq!(recorder.finish().await?, End::Saved);
+    let rows = read(&path);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[2]["final_passes"], 2);
+    assert!(rows[2]["tick_us"].get("final_passes").is_none());
+    assert_eq!(rows[3]["finish_failures"], 1);
+    Ok(())
 }

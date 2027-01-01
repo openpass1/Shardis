@@ -47,6 +47,8 @@ struct Sample {
     operation_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
     tick_us: Option<TickMicros>,
+    final_passes: u32,
+    finish_failures: u32,
     error: bool,
     missed: u64,
     process: process::Process,
@@ -101,7 +103,29 @@ struct Stats {
 }
 
 #[derive(Serialize)]
+struct Web {
+    sources: usize,
+    attempts: u64,
+    failures: u64,
+    block_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Modes {
+    video: bool,
+    high_priority_files: usize,
+    super_seed: bool,
+    remember_peers: bool,
+    rare: bool,
+    rare_priority: bool,
+}
+
+#[derive(Serialize)]
 struct Health {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web: Option<Web>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modes: Option<Modes>,
     incoming_handshakes: u64,
     seed_ready: bool,
     upload_grants: u64,
@@ -147,7 +171,23 @@ struct Health {
 
 impl From<Sources> for Health {
     fn from(s: Sources) -> Self {
+        let custom =
+            s.video || s.high_priority_files > 0 || s.super_seed || s.remember_peers || s.rare;
         Self {
+            web: (s.web_seeds > 0).then_some(Web {
+                sources: s.web_seeds,
+                attempts: s.web_attempts,
+                failures: s.web_failures,
+                block_bytes: s.web_bytes,
+            }),
+            modes: custom.then_some(Modes {
+                video: s.video,
+                high_priority_files: s.high_priority_files,
+                super_seed: s.super_seed,
+                remember_peers: s.remember_peers,
+                rare: s.rare,
+                rare_priority: s.rare_priority,
+            }),
             incoming: s.incoming,
             incoming_handshakes: s.incoming_handshakes,
             seed_ready: s.seed_ready,
@@ -541,7 +581,16 @@ impl Recorder {
         error: bool,
         tick_us: Option<TickMicros>,
     ) {
-        let periodic = event == "tick" && !error && duration < Duration::from_secs(1);
+        // Final-pass timings belong to a single tick. A fast notification
+        // can arrive inside either sampling interval and cannot be replayed.
+        let (final_passes, finish_failures) = tick_us
+            .as_ref()
+            .map_or((0, 0), |t| (t.final_passes, t.finish_failures));
+        let periodic = event == "tick"
+            && final_passes == 0
+            && finish_failures == 0
+            && !error
+            && duration < Duration::from_secs(1);
         if periodic && self.last_probe.is_some_and(|t| t.elapsed() < PERIOD) {
             return;
         }
@@ -584,6 +633,8 @@ impl Recorder {
             elapsed_ms: self.started.elapsed().as_millis(),
             operation_ms: duration.as_millis(),
             tick_us,
+            final_passes,
+            finish_failures,
             error,
             missed: std::mem::take(&mut self.missed),
             process: process::read(),
