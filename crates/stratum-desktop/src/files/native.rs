@@ -310,7 +310,7 @@ impl Files {
             if !slot.selected || ownership.reused.contains(&id) {
                 continue;
             }
-            let Some(mut stamp) = slot.expected.clone() else {
+            let Some(stamp) = slot.expected.clone() else {
                 continue;
             };
             if stamp.size <= slot.size {
@@ -321,19 +321,30 @@ impl Files {
                 continue;
             }
             slot.validate_with(|_| {})?;
-            let mut tracking = slot.before_release()?;
+            // The writer still excludes edits here. In particular, never
+            // take a digest of a tail first seen after releasing the handle.
+            if cfg!(windows) && !slot.tracking.enabled() {
+                slot.tracking = Tracking::new(true);
+            }
+            let tracking = slot.before_release()?;
+            let Access::Writing { file, .. } = &slot.access else {
+                continue;
+            };
+            let mut trim = super::PendingTrim::capture(file, stamp, slot.size, tracking.marker())
+                .context(crate::i18n::text("Файл изменился после проверки"))?;
             slot.tracking = Tracking::Off;
             slot.access = Access::Idle;
             // Windows publishes our last write time on handle close.
-            let size = stamp.size;
-            let reader = stamp.update_after_write(&slot.path, Some(size))?;
-            tracking.check_released(&reader)?;
-            ownership.verify(id, &stamp, &slot.path)?;
-            slot.expected = Some(stamp.clone());
+            let size = trim.stamp.size;
+            let reader = trim.stamp.update_after_write(&slot.path, Some(size))?;
+            ensure!(
+                trim.matches(&reader, &trim.stamp),
+                crate::i18n::text("Файл изменился после проверки")
+            );
+            ownership.verify(id, &trim.stamp, &slot.path)?;
+            slot.expected = Some(trim.stamp.clone());
             slot.tracking = tracking;
-            let proof = super::PendingTrim::capture(&reader, stamp, slot.size)
-                .context(crate::i18n::text("Файл изменился после проверки"))?;
-            ownership.pending_trims.insert(id, proof);
+            ownership.pending_trims.insert(id, trim);
             changed = true;
         }
         if changed {

@@ -247,6 +247,7 @@ impl RqbitHandles {
         metadata: &TorrentMetadata,
         paths: Vec<Option<(PathBuf, Stamp)>>,
         selected: impl Fn(usize) -> bool,
+        can_overwrite: impl Fn(usize, &File, &Stamp) -> bool,
     ) -> Result<Box<dyn TorrentStorage>> {
         ensure!(
             paths.len() == metadata.file_infos.len(),
@@ -270,7 +271,8 @@ impl RqbitHandles {
                 );
             }
             ensure!(
-                read_stamp(&path, &writer.metadata()?, Some(&writer))? == expected,
+                read_stamp(&path, &writer.metadata()?, Some(&writer))? == expected
+                    && can_overwrite(id, &writer, &expected),
                 crate::i18n::text("Файл заменён до начала загрузки")
             );
             slots.push(Some(Slot {

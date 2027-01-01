@@ -273,6 +273,13 @@ impl Tracking {
         }
     }
 
+    pub(super) fn marker(self) -> Option<(u64, i128)> {
+        match self {
+            Self::Known(marker) => Some((marker.journal, marker.revision)),
+            _ => None,
+        }
+    }
+
     pub(super) fn enabled(self) -> bool {
         !matches!(self, Self::Off)
     }

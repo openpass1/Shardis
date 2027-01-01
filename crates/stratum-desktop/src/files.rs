@@ -663,8 +663,13 @@ impl PendingTrim {
         Some(metadata_digest(&tail))
     }
 
-    fn capture(file: &fs::File, stamp: Stamp, offset: u64) -> Option<Self> {
-        let proof = match native::verified_marker(file) {
+    fn capture(
+        file: &fs::File,
+        stamp: Stamp,
+        offset: u64,
+        marker: Option<(u64, i128)>,
+    ) -> Option<Self> {
+        let proof = match marker {
             Some((journal, revision)) => TailProof::Revision(journal, revision),
             None => TailProof::Digest(Self::digest(file, offset, stamp.size)?),
         };
@@ -1107,13 +1112,7 @@ impl StorageFactory for SelectiveStorage {
                 let current = inspect_file(path)?
                     .context(crate::i18n::text("Файл исчез до начала загрузки"))?;
                 ensure!(
-                    stamp.same_file(&current)
-                        && current.size <= stamp.size
-                        && self
-                            .plan
-                            .pending_trims
-                            .get(&i)
-                            .is_none_or(|trim| trim.confirms(path)),
+                    stamp.same_file(&current) && current.size <= stamp.size,
                     crate::i18n::text("Файл заменён до начала загрузки")
                 );
                 paths.push(Some((path.clone(), current)));
@@ -1128,9 +1127,17 @@ impl StorageFactory for SelectiveStorage {
                 paths.push(Some((path, stamp)));
             }
         }
-        let storage = self
-            .handles
-            .open(metadata, paths, |id| self.plan.paths.contains_key(&id))?;
+        let storage = self.handles.open(
+            metadata,
+            paths,
+            |id| self.plan.paths.contains_key(&id),
+            |id, file, stamp| {
+                self.plan
+                    .pending_trims
+                    .get(&id)
+                    .is_none_or(|trim| trim.matches(file, stamp))
+            },
+        )?;
         if let Some(log) = self.plan.guard.clone() {
             return Ok(Box::new(CheckedStorage {
                 inner: storage,
@@ -1476,6 +1483,7 @@ mod tests {
             let _ = storage.seal();
             assert_eq!(fs::read(&path)?, b"ok-old");
             if external_edit {
+                let (late, handles) = before_native_start(&t, &preview.meta)?;
                 let modified = path.metadata()?.modified()?;
                 #[cfg(unix)]
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1484,6 +1492,8 @@ mod tests {
                     .write(true)
                     .open(&path)?
                     .set_modified(modified)?;
+                assert!(late.write(0, 0, b"!").is_err());
+                handles.close();
                 assert!(before_native_start(&t, &preview.meta).is_err());
                 assert_eq!(fs::read(&path)?, b"ok-new");
             } else {
