@@ -185,7 +185,8 @@ impl Transfer {
             .map_err(|_| invalid("negative metadata piece"))?;
         if kind == 0 {
             // We cannot serve unverified metadata in this fetch-only session.
-            peer.send(id, format!("d8:msg_typei2e5:piecei{index}ee")).await?;
+            peer.send(id, format!("d8:msg_typei2e5:piecei{index}ee"))
+                .await?;
             return Ok(false);
         }
         if index != self.info.len() / BLOCK {
@@ -207,7 +208,8 @@ impl Transfer {
             return Ok(true);
         }
         let next = index + 1;
-        peer.send(id, format!("d8:msg_typei0e5:piecei{next}ee")).await?;
+        peer.send(id, format!("d8:msg_typei0e5:piecei{next}ee"))
+            .await?;
         Ok(false)
     }
 }
@@ -274,7 +276,9 @@ pub(crate) async fn fetch_until(
         .await?;
         match socket {
             MetadataSocket::Tcp(stream) => receive(Peer(stream), &hello, first, status).await,
-            MetadataSocket::Utp(stream, _guard) => receive(Peer(stream), &hello, first, status).await,
+            MetadataSocket::Utp(stream, _guard) => {
+                receive(Peer(stream), &hello, first, status).await
+            }
         }
     };
     tokio::time::timeout(left, exchange).await?
@@ -295,12 +299,16 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     // At most 128 DATA blocks. Allow unrelated messages, but also cap work
     // when an endpoint sends a stream of keepalives or unknown extensions.
     for _ in 0..MAX_MESSAGES {
-        let frame = peer.frame(&mut buffer).await?.ok_or(ErrorKind::UnexpectedEof)?;
+        let frame = peer
+            .frame(&mut buffer)
+            .await?
+            .ok_or(ErrorKind::UnexpectedEof)?;
         match frame {
             [EXTENDED, 0, body @ ..] => transfer.negotiate(&mut peer, body).await?,
             [EXTENDED, LOCAL_ID, body @ ..] => {
                 if transfer.message(&mut peer, body).await? {
-                    if digest(&SHA1_FOR_LEGACY_USE_ONLY, &transfer.info).as_ref() != &hello[28..48] {
+                    if digest(&SHA1_FOR_LEGACY_USE_ONLY, &transfer.info).as_ref() != &hello[28..48]
+                    {
                         return Err(invalid("metadata info hash mismatch"));
                     }
                     if let Some(status) = status {
@@ -349,7 +357,12 @@ mod tests {
         let info_hash = link.info_hash();
         let worker = tokio::task::spawn_blocking(move || {
             let mut last = DiscoveryProgress::default();
-            let result = link.resolve_with_progress(6881, Duration::from_secs(8), &AtomicBool::new(false), |p| last = p);
+            let result = link.resolve_with_progress(
+                6881,
+                Duration::from_secs(8),
+                &AtomicBool::new(false),
+                |p| last = p,
+            );
             result.map(|value| (value, last))
         });
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -360,6 +373,7 @@ mod tests {
             assert_eq!(stats.utp_attempts, 1);
             assert_eq!(stats.peers_connected, 1);
             Ok(())
-        }).await?
+        })
+        .await?
     }
 }

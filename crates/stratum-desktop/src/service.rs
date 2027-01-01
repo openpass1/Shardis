@@ -423,7 +423,9 @@ impl Worker {
                         self.offer_lookup(request, uri, lookup, false);
                     }
                     (source, Ok(None)) => {
-                        let preview = self.engine.preview_with_progress(source, self.progress(request));
+                        let preview = self
+                            .engine
+                            .preview_with_progress(source, self.progress(request));
                         self.previews.spawn(async move { (request, preview.await) });
                     }
                     (_, Err(e)) => self.preview(request, Err(e)),

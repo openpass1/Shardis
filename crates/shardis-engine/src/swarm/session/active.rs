@@ -67,7 +67,9 @@ impl Receiver {
             || self.peer.task.is_finished()
             || self.missing == 0
             || !monitor.allows_candidate(self.address)
-            || network.check_peer(meta.private_scope, self.address).is_err()
+            || network
+                .check_peer(meta.private_scope, self.address)
+                .is_err()
         {
             return false;
         }

@@ -122,3 +122,37 @@ fn ready_seed_announces_the_listener_after_reenabling_dht_and_refreshes_until_st
         ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn partial_seed_looks_for_receivers_without_publishing_a_full_copy() {
+    let node = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let bootstrap = [node.local_addr().unwrap()];
+    let torrent = TorrentFile::parse(
+        b"d4:infod4:name1:x6:lengthi8e12:piece lengthi16384e6:pieces20:12345678901234567890ee",
+    )
+    .unwrap();
+    let announce = Announce::new(torrent.hash, 48888, 8).unwrap();
+    let limits = Arc::new(super::super::Limits::default());
+    limits.set_dht(true);
+    let state = State::new(Scope::Loopback, limits, 8);
+    state.left.store(4, Ordering::Release);
+    state.seed_ready.store(true, Ordering::Release);
+    thread::scope(|threads| {
+        let mut stop = super::super::Cancel::new(&state.stop);
+        let worker = threads.spawn(|| {
+            discover_with(
+                Scope::Loopback,
+                &torrent,
+                announce,
+                &state,
+                &bootstrap,
+                REFRESH,
+            );
+        });
+        stop.discovery = Some(worker.thread().clone());
+        grant(&node, request(&node, &torrent.hash, LOOKUP), "p");
+        expect_idle(&node, "partial seed must not announce");
+        drop(stop);
+        worker.join().unwrap();
+    });
+}

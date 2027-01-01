@@ -557,8 +557,7 @@ fn run() -> Result<()> {
             restart(guard, std::process::Command::new(exe))?;
         }
         service::Exit::Install(package) => {
-            drop(guard);
-            update::install(package)?;
+            update::install(package, guard)?;
         }
     }
     Ok(())

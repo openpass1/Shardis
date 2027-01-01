@@ -1,6 +1,9 @@
 //! UPnP IGD over IPv4. SSDP and XML are untrusted even on a home LAN.
 //! No DNS, proxy, redirects, external entities or permanent lease fallback.
-use std::{net::{IpAddr, Ipv4Addr}, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect};
 use roxmltree::{Document, Node, ParsingOptions};
@@ -29,7 +32,8 @@ fn endpoint(router: Ipv4Addr, base: Option<&Url>, path: &str) -> Result<Url> {
     let url = match base {
         Some(base) => base.join(path),
         None => Url::parse(path),
-    }.map_err(|_| Failure::Invalid)?;
+    }
+    .map_err(|_| Failure::Invalid)?;
     if url.scheme() != "http"
         || url.host_str() != Some(router.to_string().as_str())
         || !url.username().is_empty()
@@ -51,10 +55,12 @@ pub(super) fn location(route: Route, sender: IpAddr, packet: &[u8]) -> Option<Ur
     if status.next()? != "HTTP/1.1" || status.next()? != "200" {
         return None;
     }
-    let mut locations = lines.take_while(|line| !line.is_empty()).filter_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case("location").then_some(value.trim())
-    });
+    let mut locations = lines
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("location").then_some(value.trim())
+        });
     let url = endpoint(route.router, None, locations.next()?).ok()?;
     locations.next().is_none().then_some(url)
 }
@@ -66,7 +72,10 @@ async fn search(route: Route) -> Option<Url> {
     let socket = UdpSocket::bind((route.client, 0)).await.ok()?;
     socket.set_multicast_ttl_v4(1).ok()?;
     socket.set_multicast_loop_v4(false).ok()?;
-    socket.send_to(SEARCH, (Ipv4Addr::new(239, 255, 255, 250), 1900)).await.ok()?;
+    socket
+        .send_to(SEARCH, (Ipv4Addr::new(239, 255, 255, 250), 1900))
+        .await
+        .ok()?;
     let mut packet = [0; 4096];
     for _ in 0..32 {
         let (n, sender) = socket.recv_from(&mut packet).await.ok()?;
@@ -104,11 +113,15 @@ async fn request(builder: RequestBuilder) -> Result<(StatusCode, String)> {
 }
 
 fn parse(xml: &str) -> Result<Document<'_>> {
-    Document::parse_with_options(xml, ParsingOptions {
-        allow_dtd: false,
-        nodes_limit: 4096,
-        ..Default::default()
-    }).map_err(|_| Failure::Invalid)
+    Document::parse_with_options(
+        xml,
+        ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 4096,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| Failure::Invalid)
 }
 
 fn child<'a, 'b>(node: Node<'a, 'b>, name: &str) -> Result<Node<'a, 'b>> {
@@ -137,7 +150,8 @@ impl Service {
             .redirect(redirect::Policy::none())
             .local_address(IpAddr::V4(route.client))
             .timeout(Duration::from_secs(2))
-            .build().map_err(|_| Failure::NoWorker)?;
+            .build()
+            .map_err(|_| Failure::NoWorker)?;
         let (status, xml) = request(http.get(url.clone())).await?;
         if status != StatusCode::OK {
             return Err(Failure::Refused);
@@ -152,15 +166,25 @@ impl Service {
         for kind in TYPES {
             for service in root.descendants().filter(|n| n.has_tag_name("service")) {
                 if field(service, "serviceType") == Ok(kind) {
-                    let control = endpoint(route.router, Some(&base), field(service, "controlURL")?)?;
-                    return Ok(Self { http, control, kind });
+                    let control =
+                        endpoint(route.router, Some(&base), field(service, "controlURL")?)?;
+                    return Ok(Self {
+                        http,
+                        control,
+                        kind,
+                    });
                 }
             }
         }
         Err(Failure::Invalid)
     }
 
-    async fn action(&self, binding: &Binding, protocol: Protocol, action: &str) -> Result<(StatusCode, String)> {
+    async fn action(
+        &self,
+        binding: &Binding,
+        protocol: Protocol,
+        action: &str,
+    ) -> Result<(StatusCode, String)> {
         let port = binding.port;
         let transport = match protocol {
             Protocol::Tcp => "TCP",
@@ -186,15 +210,24 @@ impl Service {
              <NewExternalPort>{port}</NewExternalPort><NewProtocol>{transport}</NewProtocol>\
              {extra}</u:{action}></s:Body></s:Envelope>"
         );
-        request(self.http.post(self.control.clone())
-            .header("Content-Type", "text/xml; charset=\"utf-8\"")
-            .header("SOAPAction", format!("\"{kind}#{action}\""))
-            .body(body)).await
+        request(
+            self.http
+                .post(self.control.clone())
+                .header("Content-Type", "text/xml; charset=\"utf-8\"")
+                .header("SOAPAction", format!("\"{kind}#{action}\""))
+                .body(body),
+        )
+        .await
     }
 
     // Only a well-formed 714 fault means "free". A timeout, denied query
     // or malformed response never authorizes an AddPortMapping.
-    fn reply<'a, 'b>(&self, doc: &'a Document<'b>, status: StatusCode, action: &str) -> Result<Option<Node<'a, 'b>>> {
+    fn reply<'a, 'b>(
+        &self,
+        doc: &'a Document<'b>,
+        status: StatusCode,
+        action: &str,
+    ) -> Result<Option<Node<'a, 'b>>> {
         let envelope = doc.root_element();
         let body = child(envelope, "Body")?;
         if !envelope.has_tag_name((SOAP, "Envelope")) || !body.has_tag_name((SOAP, "Body")) {
@@ -234,17 +267,28 @@ impl Service {
         {
             return Err(Failure::Busy);
         }
-        field(row, "NewLeaseDuration")?.parse().map(Some).map_err(|_| Failure::Invalid)
+        field(row, "NewLeaseDuration")?
+            .parse()
+            .map(Some)
+            .map_err(|_| Failure::Invalid)
     }
 
-    pub(super) async fn renew(&self, binding: &Binding, protocol: Protocol, tx: &watch::Sender<Report>) -> Result<u32> {
+    pub(super) async fn renew(
+        &self,
+        binding: &Binding,
+        protocol: Protocol,
+        tx: &watch::Sender<Report>,
+    ) -> Result<u32> {
         self.lookup(binding, protocol).await?;
         if tx.is_closed() {
             return Err(Failure::NoWorker);
         }
         let (status, xml) = self.action(binding, protocol, ADD).await?;
         self.reply(&parse(&xml)?, status, ADD)?;
-        let seconds = self.lookup(binding, protocol).await?.ok_or(Failure::Invalid)?;
+        let seconds = self
+            .lookup(binding, protocol)
+            .await?
+            .ok_or(Failure::Invalid)?;
         if !(30..=SECONDS).contains(&seconds) {
             // Some devices silently create permanent entries. Undo only
             // after re-reading our own marker at this exact endpoint.

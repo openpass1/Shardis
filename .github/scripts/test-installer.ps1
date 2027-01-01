@@ -4,6 +4,10 @@ $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:SHARDIS_RUNNER -ne 'github-hosted') {
     throw 'Installer smoke test requires a GitHub-hosted Windows runner'
 }
+$packages = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages
+$version = ($packages | Where-Object name -eq 'shardis').version
+if (!$version) { throw 'Missing Shardis workspace version' }
+$mainTitle = "Shardis $version"
 $local = [Environment]::GetFolderPath('LocalApplicationData')
 $homeDir = Join-Path $local 'Shardis'
 $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Shardis.lnk'
@@ -171,12 +175,12 @@ $null = $app.Handle # Keep a process handle for the exit status after closing.
 Wait-ShardisTitle $app 'Добавить торрент — Shardis'
 if ($app.Path -ne $exe) { throw 'Shell opened the wrong binary' }
 [ShardisShell]::Escape($app.MainWindowHandle)
-Wait-ShardisTitle $app 'Shardis'
+Wait-ShardisTitle $app $mainTitle
 $forwarder = [ShardisShell]::Open($second, $progId, $true)
 if ($forwarder -eq $app.Id) { throw 'Expected a separate forwarding process' }
 Wait-ShardisTitle $app 'Добавить торрент — Shardis'
 [ShardisShell]::Escape($app.MainWindowHandle)
-Wait-ShardisTitle $app 'Shardis'
+Wait-ShardisTitle $app $mainTitle
 Write-Output 'Shell previews passed for cold launch and forwarding to the same window'
 
 # Track the specific document window. Process.MainWindowHandle can select

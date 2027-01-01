@@ -395,12 +395,14 @@ mod tests {
         assert_eq!(link.trackers.len(), 2);
         assert!(Magnet::parse_in(Scope::Public, &format!("{LINK}&tr.3={url}")).is_err());
         assert!(!Magnet::parse(&format!("{LINK}&tr.foo={url}"))?.has_sources());
-        let err = link.resolve_public(
-            &[],
-            TIMEOUT,
-            &AtomicBool::new(false),
-            &AtomicBool::new(true),
-        ).unwrap_err();
+        let err = link
+            .resolve_public(
+                &[],
+                TIMEOUT,
+                &AtomicBool::new(false),
+                &AtomicBool::new(true),
+            )
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(!can_retry_public(&err));
         Ok(())

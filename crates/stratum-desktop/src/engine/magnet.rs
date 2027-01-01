@@ -3,7 +3,7 @@
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -38,6 +38,7 @@ impl PublicLookup {
 
 pub(super) struct Lookups {
     pub scope: Scope,
+    pending: Mutex<Vec<Weak<AtomicBool>>>,
     permission: Arc<AtomicBool>,
     #[cfg(test)]
     pub nodes: Vec<SocketAddr>,
@@ -47,10 +48,30 @@ impl Lookups {
     pub(super) fn local() -> Self {
         Self {
             scope: Scope::Loopback,
+            pending: Mutex::default(),
             permission: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             nodes: Vec::new(),
         }
+    }
+
+    // Explicit sources must remain usable with DHT disabled. Each preview
+    // has a separate stop flag so cancelling one never cancels another.
+    fn register(&self) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|p| p.strong_count() > 0);
+        pending.push(Arc::downgrade(&stop));
+        stop
+    }
+
+    pub(super) fn revoke(&mut self) {
+        for stop in self.pending.get_mut().unwrap().drain(..) {
+            if let Some(stop) = stop.upgrade() {
+                stop.store(true, Ordering::Release);
+            }
+        }
+        self.set_enabled(false);
     }
 
     pub(super) fn set_enabled(&mut self, enabled: bool) {
@@ -64,7 +85,7 @@ impl Lookups {
 
 impl Drop for Lookups {
     fn drop(&mut self) {
-        self.set_enabled(false);
+        self.revoke();
     }
 }
 
@@ -161,6 +182,7 @@ impl Engine {
         // The user may have added this hash or switched DHT off while the
         // confirmation was visible. Consume the original URI and check again.
         let question = self.lookup_question(&source, approval.is_some());
+        let stop = self.lookups.register();
         let scope = self.lookups.scope;
         let engine = self.running_engine();
         #[cfg(test)]
@@ -182,7 +204,7 @@ impl Engine {
             // their individual admission checks.
             let preview = match source {
                 Source::File(path) if engine != EngineKind::Shardis => inspect_file(&path)?,
-                source => shardis::preview(scope, source, search, progress).await?,
+                source => shardis::preview(scope, source, search, stop, progress).await?,
             };
             if engine == EngineKind::Libtorrent {
                 shardis_libtorrent::validate(

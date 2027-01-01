@@ -34,7 +34,8 @@ pub(super) async fn exchange(
         .await
         .map_err(|_| Failure::NoGateway)?;
     // A connected UDP socket only receives replies from this gateway:5351.
-    socket.connect((binding.route.router, service))
+    socket
+        .connect((binding.route.router, service))
         .await
         .map_err(|_| Failure::NoGateway)?;
     let mut packet = [0; 17];
@@ -61,7 +62,8 @@ pub(super) async fn exchange(
             return Err(Failure::OtherPort);
         }
         let seconds = u32::from_be_bytes(packet[12..16].try_into().unwrap());
-        return (30..=SECONDS).contains(&seconds)
+        return (30..=SECONDS)
+            .contains(&seconds)
             .then_some(seconds)
             .ok_or(Failure::Lifetime);
     }

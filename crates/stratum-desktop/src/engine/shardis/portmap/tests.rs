@@ -10,11 +10,18 @@ use tokio::{
 };
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
-const ROUTE: Route = Route { router: LOCAL, client: LOCAL };
+const ROUTE: Route = Route {
+    router: LOCAL,
+    client: LOCAL,
+};
 const PORT: u16 = 51413;
 
 fn binding() -> Binding {
-    Binding { route: ROUTE, port: PORT, tag: "Shardis-test".into() }
+    Binding {
+        route: ROUTE,
+        port: PORT,
+        tag: "Shardis-test".into(),
+    }
 }
 
 #[test]
@@ -22,7 +29,10 @@ fn status_covers_both_protocols_and_drop_wakes_the_worker() {
     let (tx, rx) = watch::channel(Report::both(State::Pending, true));
     let lease = Lease(rx);
     assert_eq!(lease.status_code(), "pending");
-    let partial = Report { tcp: State::Failed(Failure::Busy), udp: Some(State::NatPmp(60)) };
+    let partial = Report {
+        tcp: State::Failed(Failure::Busy),
+        udp: Some(State::NatPmp(60)),
+    };
     assert_eq!(partial.refresh(), Duration::from_secs(30));
     tx.send_replace(partial);
     assert_eq!(lease.status_code(), "partial");
@@ -40,8 +50,13 @@ eth0 00000000 0101A8C0 0003 0 0 100 00000000
 eth0 0001A8C0 00000000 0001 0 0 0 00FFFFFF
 eth1 00000000 0100000A 0003 0 0 10 00000000
 eth1 0000000A 00000000 0001 0 0 0 00FFFFFF";
-    assert_eq!(route::linux_gateway(routes), Some(Ipv4Addr::from(0x0100000au32.to_ne_bytes())));
-    assert!(route::linux_gateway(routes.replace("eth1 0000000A", "eth2 0000000A").as_str()).is_none());
+    assert_eq!(
+        route::linux_gateway(routes),
+        Some(Ipv4Addr::from(0x0100000au32.to_ne_bytes()))
+    );
+    assert!(
+        route::linux_gateway(routes.replace("eth1 0000000A", "eth2 0000000A").as_str()).is_none()
+    );
     assert!(route::linux_gateway("malformed").is_none());
 }
 
@@ -49,8 +64,20 @@ eth1 0000000A 00000000 0001 0 0 0 00FFFFFF";
 fn only_the_selected_gateway_can_advertise_its_own_http_endpoint() {
     let packet = |url: &str| format!("HTTP/1.1 200 OK\r\nLoCaTioN: {url}\r\n\r\n");
     let local = "http://127.0.0.1:5000/root.xml";
-    assert_eq!(upnp::location(ROUTE, LOCAL.into(), packet(local).as_bytes()).unwrap().as_str(), local);
-    assert!(upnp::location(ROUTE, IpAddr::V4(Ipv4Addr::UNSPECIFIED), packet(local).as_bytes()).is_none());
+    assert_eq!(
+        upnp::location(ROUTE, LOCAL.into(), packet(local).as_bytes())
+            .unwrap()
+            .as_str(),
+        local
+    );
+    assert!(
+        upnp::location(
+            ROUTE,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            packet(local).as_bytes()
+        )
+        .is_none()
+    );
     for url in [
         "http://127.0.0.2/other",
         "http://localhost/",
@@ -78,7 +105,11 @@ async fn nat_pmp_reply(protocol: Protocol, opcode: u8, reply: &[u8]) -> Result<u
         assert_eq!(buf[8..12], SECONDS.to_be_bytes());
         socket.send_to(reply, src).await.unwrap();
     };
-    timeout(Duration::from_secs(4), async { tokio::join!(client, server).0 }).await.unwrap()
+    timeout(Duration::from_secs(4), async {
+        tokio::join!(client, server).0
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -91,9 +122,20 @@ async fn nat_pmp_accepts_only_matching_finite_grants() {
     assert_eq!(nat_pmp_reply(Protocol::Tcp, 2, &reply).await, Ok(90));
     reply[1] = 129;
     assert_eq!(nat_pmp_reply(Protocol::Udp, 1, &reply).await, Ok(90));
-    assert_eq!(nat_pmp_reply(Protocol::Tcp, 2, &reply).await, Err(Failure::Invalid));
-    assert_eq!(nat_pmp_reply(Protocol::Udp, 1, &reply[..15]).await, Err(Failure::Invalid));
-    for (index, failure) in [(8, Failure::Invalid), (10, Failure::OtherPort), (3, Failure::Refused), (15, Failure::Lifetime)] {
+    assert_eq!(
+        nat_pmp_reply(Protocol::Tcp, 2, &reply).await,
+        Err(Failure::Invalid)
+    );
+    assert_eq!(
+        nat_pmp_reply(Protocol::Udp, 1, &reply[..15]).await,
+        Err(Failure::Invalid)
+    );
+    for (index, failure) in [
+        (8, Failure::Invalid),
+        (10, Failure::OtherPort),
+        (3, Failure::Refused),
+        (15, Failure::Lifetime),
+    ] {
         let mut bad = reply;
         bad[index] = 0;
         if index == 3 {
@@ -111,44 +153,69 @@ const DELETE: &str = "DeletePortMapping";
 type Step = (&'static str, u16, String);
 
 fn description(control: &str) -> Step {
-    ("GET", 200, format!(
-        "<root><device><serviceList><service><serviceType>{TYPE}</serviceType>\
+    (
+        "GET",
+        200,
+        format!(
+            "<root><device><serviceList><service><serviceType>{TYPE}</serviceType>\
          <controlURL>{control}</controlURL></service></serviceList></device></root>"
-    ))
+        ),
+    )
 }
 
 fn envelope(body: &str) -> String {
-    format!("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
-             <s:Body>{body}</s:Body></s:Envelope>")
+    format!(
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+             <s:Body>{body}</s:Body></s:Envelope>"
+    )
 }
 
 fn fault(action: &'static str, code: u16) -> Step {
-    (action, 500, envelope(&format!(
-        "<s:Fault><detail><UPnPError><errorCode>{code}</errorCode></UPnPError></detail></s:Fault>"
-    )))
+    (
+        action,
+        500,
+        envelope(&format!(
+            "<s:Fault><detail><UPnPError><errorCode>{code}</errorCode></UPnPError></detail></s:Fault>"
+        )),
+    )
 }
 
 fn accepted(action: &'static str) -> Step {
-    (action, 200, envelope(&format!("<u:{action}Response xmlns:u=\"{TYPE}\"/>")))
+    (
+        action,
+        200,
+        envelope(&format!("<u:{action}Response xmlns:u=\"{TYPE}\"/>")),
+    )
 }
 
 fn entry(tag: &str, seconds: u32) -> Step {
-    (LOOKUP, 200, envelope(&format!(
-        "<u:{LOOKUP}Response xmlns:u=\"{TYPE}\">\
+    (
+        LOOKUP,
+        200,
+        envelope(&format!(
+            "<u:{LOOKUP}Response xmlns:u=\"{TYPE}\">\
          <NewInternalClient>127.0.0.1</NewInternalClient><NewInternalPort>{PORT}</NewInternalPort>\
          <NewPortMappingDescription>{tag}</NewPortMappingDescription><NewEnabled>1</NewEnabled>\
          <NewLeaseDuration>{seconds}</NewLeaseDuration></u:{LOOKUP}Response>"
-    )))
+        )),
+    )
 }
 
 // Scripted HTTP/1.1 server. A write when only reads are expected fails
 // the request sequence, even if the caller ignores the cleanup result.
 async fn serve(steps: Vec<Step>) -> (Url, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind((LOCAL, 0)).await.unwrap();
-    let url = Url::parse(&format!("http://{}/dir/root.xml", listener.local_addr().unwrap())).unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/dir/root.xml",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
     let task = tokio::spawn(async move {
         for (action, status, body) in steps {
-            let (socket, _) = timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+            let (socket, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
             socket.read_line(&mut line).await.unwrap();
@@ -180,14 +247,23 @@ async fn serve(steps: Vec<Step>) -> (Url, tokio::task::JoinHandle<()>) {
                 assert!(xml.contains("<NewProtocol>TCP</NewProtocol>"));
                 if action == ADD {
                     assert!(xml.contains("<NewInternalClient>127.0.0.1</NewInternalClient>"));
-                    assert!(xml.contains("<NewPortMappingDescription>Shardis-test</NewPortMappingDescription>"));
-                    assert!(xml.contains(&format!("<NewLeaseDuration>{SECONDS}</NewLeaseDuration>")));
+                    assert!(xml.contains(
+                        "<NewPortMappingDescription>Shardis-test</NewPortMappingDescription>"
+                    ));
+                    assert!(
+                        xml.contains(&format!("<NewLeaseDuration>{SECONDS}</NewLeaseDuration>"))
+                    );
                 }
             }
             let response = format!(
-                "HTTP/1.1 {status} Reply\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+                "HTTP/1.1 {status} Reply\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
             );
-            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+            socket
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
         }
     });
     (url, task)
@@ -197,14 +273,23 @@ async fn serve(steps: Vec<Step>) -> (Url, tokio::task::JoinHandle<()>) {
 async fn igd_allocates_renews_and_rechecks_before_deleting() {
     let (url, server) = serve(vec![
         description("control"),
-        fault(LOOKUP, 714), accepted(ADD), entry("Shardis-test", 119),
-        entry("Shardis-test", 58), accepted(ADD), entry("Shardis-test", 120),
-        entry("Shardis-test", 110), accepted(DELETE),
-    ]).await;
+        fault(LOOKUP, 714),
+        accepted(ADD),
+        entry("Shardis-test", 119),
+        entry("Shardis-test", 58),
+        accepted(ADD),
+        entry("Shardis-test", 120),
+        entry("Shardis-test", 110),
+        accepted(DELETE),
+    ])
+    .await;
     let service = upnp::Service::fetch(ROUTE, url).await.unwrap();
     let (tx, _rx) = watch::channel(Report::both(State::Pending, false));
     for seconds in [119, 120] {
-        assert_eq!(service.renew(&binding(), Protocol::Tcp, &tx).await, Ok(seconds));
+        assert_eq!(
+            service.renew(&binding(), Protocol::Tcp, &tx).await,
+            Ok(seconds)
+        );
     }
     service.release(&binding(), Protocol::Tcp).await;
     server.await.unwrap();
@@ -217,20 +302,34 @@ async fn igd_never_replaces_or_deletes_a_foreign_rule_or_retries_permanent() {
         entry("Shardis-old", 120),
         entry("Shardis-old", 120),
         fault(LOOKUP, 401),
-        fault(LOOKUP, 714), fault(ADD, 725),
-        fault(LOOKUP, 714), accepted(ADD), entry("Shardis-test", 0),
-        entry("Shardis-test", 0), accepted(DELETE),
         fault(LOOKUP, 714),
-    ]).await;
+        fault(ADD, 725),
+        fault(LOOKUP, 714),
+        accepted(ADD),
+        entry("Shardis-test", 0),
+        entry("Shardis-test", 0),
+        accepted(DELETE),
+        fault(LOOKUP, 714),
+    ])
+    .await;
     let service = upnp::Service::fetch(ROUTE, url).await.unwrap();
     let (tx, rx) = watch::channel(Report::both(State::Pending, false));
-    assert_eq!(service.renew(&binding(), Protocol::Tcp, &tx).await, Err(Failure::Busy));
+    assert_eq!(
+        service.renew(&binding(), Protocol::Tcp, &tx).await,
+        Err(Failure::Busy)
+    );
     service.release(&binding(), Protocol::Tcp).await;
     for failure in [Failure::Refused, Failure::Lifetime, Failure::Lifetime] {
-        assert_eq!(service.renew(&binding(), Protocol::Tcp, &tx).await, Err(failure));
+        assert_eq!(
+            service.renew(&binding(), Protocol::Tcp, &tx).await,
+            Err(failure)
+        );
     }
     drop(rx);
-    assert_eq!(service.renew(&binding(), Protocol::Tcp, &tx).await, Err(Failure::NoWorker));
+    assert_eq!(
+        service.renew(&binding(), Protocol::Tcp, &tx).await,
+        Err(Failure::NoWorker)
+    );
     server.await.unwrap();
 }
 
@@ -238,9 +337,17 @@ async fn igd_never_replaces_or_deletes_a_foreign_rule_or_retries_permanent() {
 async fn igd_rejects_foreign_control_urls_and_oversized_descriptions() {
     for step in [
         description("//127.0.0.2/control"),
-        ("GET", 200, "<root><URLBase>http://127.0.0.2</URLBase></root>".into()),
+        (
+            "GET",
+            200,
+            "<root><URLBase>http://127.0.0.2</URLBase></root>".into(),
+        ),
         ("GET", 200, "x".repeat(65537)),
-        ("GET", 200, "<!DOCTYPE root [<!ENTITY x 'test'>]><root>&x;</root>".into()),
+        (
+            "GET",
+            200,
+            "<!DOCTYPE root [<!ENTITY x 'test'>]><root>&x;</root>".into(),
+        ),
     ] {
         let (url, server) = serve(vec![step]).await;
         assert!(upnp::Service::fetch(ROUTE, url).await.is_err());

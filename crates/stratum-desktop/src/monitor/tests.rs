@@ -114,6 +114,12 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
             private: true,
             hash_failures: 2,
             incoming: 1,
+            seed_uploaded_bytes: 4096,
+            seed_dials: 11,
+            seed_outgoing: 2,
+            listen_port: 49152,
+            utp_listening: true,
+            port_mapping: Some("mapped"),
             group_slots: 32,
             request_window: 128,
             requests_in_flight: 109,
@@ -170,6 +176,13 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     assert!(!raw.contains("SECRET") && !raw.contains("111111111") && !raw.contains("private"));
     let v = serde_json::to_value(&sample)?;
     let health = &v["tasks"][0]["stats"]["shardis"];
+    assert_eq!(health["seed_uploaded_bytes"], 4096);
+    assert_eq!(health["seed_dials"], 11);
+    assert_eq!(health["seed_outgoing"], 2);
+    assert_eq!(health["port_mapping"], "mapped");
+    assert_eq!(health["listening"], true);
+    assert_eq!(health["utp_listening"], true);
+    assert!(health.get("listen_port").is_none());
     assert_eq!(health["hash_failures"], 2);
     assert_eq!(health["request_window"], 128);
     assert_eq!(health["requests_in_flight"], 109);
@@ -245,4 +258,41 @@ fn active_transfer_keeps_its_id_when_the_queue_exceeds_the_detail_limit() -> Res
     assert_eq!(second[0].id, first[0].id);
     assert_eq!(ids.active.len(), MAX_TASKS);
     Ok(())
+}
+
+#[test]
+fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
+    let mut counts = Counts {
+        seeding: 1,
+        ..Default::default()
+    };
+    let mut jobs = [Transfer {
+        id: 1,
+        state: "seeding",
+        forced: false,
+        progress_bytes: 150,
+        repair: false,
+        complete: true,
+        stats: Some(Stats {
+            download_bytes_per_s: 0,
+            upload_bytes_per_s: 0,
+            uploaded_bytes: 70,
+            seeds: 0,
+            peers: 0,
+            discovered: 4,
+            shardis: None,
+        }),
+    }];
+    let initial = Idle::observe(&counts, &jobs);
+    assert!(initial.is_some() && initial == Idle::observe(&counts, &jobs));
+    jobs[0].stats.as_mut().unwrap().uploaded_bytes += 1;
+    assert!(initial != Idle::observe(&counts, &jobs));
+    jobs[0].stats.as_mut().unwrap().upload_bytes_per_s = 1;
+    assert!(Idle::observe(&counts, &jobs).is_none());
+    jobs[0].stats.as_mut().unwrap().upload_bytes_per_s = 0;
+    counts.seeding = 2;
+    assert!(Idle::observe(&counts, &jobs).is_none());
+    counts.seeding = 1;
+    counts.downloading = 1;
+    assert!(Idle::observe(&counts, &jobs).is_none());
 }

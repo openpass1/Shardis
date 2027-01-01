@@ -12,11 +12,11 @@ pub(super) use fast_resume::Checkpoints;
 mod inbound;
 #[cfg(test)]
 mod live_upload;
+mod portmap;
 #[cfg(test)]
 mod private;
 #[cfg(test)]
 mod reconnect;
-mod portmap;
 mod seed;
 mod state;
 #[cfg(test)]
@@ -104,7 +104,10 @@ fn configured_listener_uses_the_preferred_port_then_skips_busy_ports() -> io::Re
     assert_eq!(first.local_addr()?.port(), free);
     assert_ne!(second.local_addr()?.port(), free);
     drop(first);
-    assert_eq!(listen_from(Scope::Loopback, free)?.local_addr()?.port(), free);
+    assert_eq!(
+        listen_from(Scope::Loopback, free)?.local_addr()?.port(),
+        free
+    );
     Ok(())
 }
 
@@ -137,16 +140,17 @@ pub(super) async fn preview(
     scope: Scope,
     source: Source,
     search: Option<super::magnet::Search>,
+    stop: Arc<AtomicBool>,
     progress: Box<dyn FnMut(shardis_engine::magnet::DiscoveryProgress) + Send>,
 ) -> Result<Preview> {
     // Dropping a Tokio blocking task only detaches the thread. Signal the
     // resolver explicitly when the add dialog or the application closes.
-    let stop = Arc::new(AtomicBool::new(false));
     let _guard = Cancel::new(&stop);
     tokio::task::spawn_blocking(move || {
         let preview = match source {
             Source::File(path) => metainfo::inspect_shardis_file(&path)?,
             Source::Magnet(uri) => {
+                ensure!(!stop.load(Ordering::Acquire), "Поиск отменён");
                 let magnet = Magnet::parse_in(scope, &uri)
                     .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
@@ -168,7 +172,9 @@ pub(super) async fn preview(
                     match magnet.resolve_with_progress(port, timeout, &stop, progress) {
                         Ok(data) => data,
                         Err(e) if shardis_engine::magnet::can_retry_public(&e) => {
-                            return Err(anyhow::Error::new(e).context(super::magnet::Exhausted(uri)));
+                            return Err(
+                                anyhow::Error::new(e).context(super::magnet::Exhausted(uri))
+                            );
                         }
                         Err(e) => return Err(e.into()),
                     }

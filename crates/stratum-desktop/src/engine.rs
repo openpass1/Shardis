@@ -191,7 +191,7 @@ impl Engine {
     fn invalidate_lookups(&mut self) {
         // An old future may not have started yet. Never let it use a
         // decision made before the queue learned a new identity.
-        self.lookups.set_enabled(false);
+        self.lookups.revoke();
         self.lookups.set_enabled(self.queue.settings().shardis_dht);
     }
 
@@ -228,7 +228,7 @@ impl Engine {
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        self.lookups.set_enabled(false);
+        self.lookups.revoke();
         // Notify every worker before waiting for any joins. Distinguish
         // pre-existing failures from interruption caused by shutdown.
         let mut runs = Vec::with_capacity(self.active.len());

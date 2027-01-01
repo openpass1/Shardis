@@ -67,32 +67,37 @@ struct Candidates {
 
 impl Candidates {
     fn add(&mut self, addresses: Vec<SocketAddr>) {
-        let fresh: Vec<_> = addresses.into_iter().filter(|a| self.seen.insert(*a)).collect();
+        let fresh: Vec<_> = addresses
+            .into_iter()
+            .filter(|a| self.seen.insert(*a))
+            .collect();
         if !fresh.is_empty() {
             self.groups.push((fresh, 0));
         }
     }
 
     fn next(&mut self, reserve: bool) -> Option<SocketAddr> {
-        let (group, cursor) = self.groups.iter_mut()
+        let (group, cursor) = self
+            .groups
+            .iter_mut()
             .filter(|(list, index)| *index < list.len() && (!reserve || *index == 0))
             .min_by_key(|(_, index)| *index)?;
         *cursor += 1;
         Some(group[*cursor - 1])
     }
 
-    fn handoff(&self, winner: SocketAddr) -> Vec<SocketAddr> {
+    fn handoff(&self, scope: Scope, winner: SocketAddr) -> Vec<SocketAddr> {
         // Preserve the bounded handoff to the downloader, distribute it
         // across sources too, and never lose the authenticated peer.
-        let mut selected = Vec::new();
+        let mut selected = vec![winner];
         for index in 0..MAX_PEERS {
             for (list, _) in &self.groups {
                 if let Some(&peer) = list.get(index) {
+                    if scope.same_peer(peer, winner) {
+                        continue;
+                    }
                     selected.push(peer);
                     if selected.len() == MAX_PEERS {
-                        if !selected.contains(&winner) {
-                            selected[MAX_PEERS - 1] = winner;
-                        }
                         return selected;
                     }
                 }
@@ -150,8 +155,10 @@ struct Sources {
 
 impl Sources {
     fn pending(&self) -> bool {
-        !self.names.is_empty() || !self.dns.is_empty()
-            || !self.trackers.is_empty() || !self.announces.is_empty()
+        !self.names.is_empty()
+            || !self.dns.is_empty()
+            || !self.trackers.is_empty()
+            || !self.announces.is_empty()
     }
 
     fn launch(
@@ -163,20 +170,26 @@ impl Sources {
         allow_trackers: bool,
     ) {
         while self.dns.len() < LOOKUPS {
-            let Some((name, port)) = self.names.pop_front() else { break };
+            let Some((name, port)) = self.names.pop_front() else {
+                break;
+            };
             let stop = stop.0.clone();
             let budget = left.min(Duration::from_secs(2));
-            self.dns.spawn_blocking(move || scope.resolve_with_stop(&name, port, budget, &stop));
+            self.dns
+                .spawn_blocking(move || scope.resolve_with_stop(&name, port, budget, &stop));
         }
         while allow_trackers && self.announces.len() < TRACKERS {
-            let Some(url) = self.trackers.pop_front() else { break };
+            let Some(url) = self.trackers.pop_front() else {
+                break;
+            };
             let request = request.clone();
             let stop = stop.0.clone();
             // Always leave a share for later batches and for metadata.
             let batches = (self.trackers.len() + self.announces.len() + 1).div_ceil(TRACKERS);
             let budget = (left / (batches as u32 + 1)).min(Duration::from_secs(4));
             let until = Instant::now() + budget;
-            self.announces.spawn_blocking(move || announce(scope, &url, request, until, &stop));
+            self.announces
+                .spawn_blocking(move || announce(scope, &url, request, until, &stop));
         }
     }
 }
@@ -190,18 +203,13 @@ struct Downloads {
 }
 
 impl Downloads {
-    fn start(
-        &mut self,
-        magnet: &Magnet,
-        addr: SocketAddr,
-        peer_id: [u8; 20],
-        deadline: Instant,
-    ) {
+    fn start(&mut self, magnet: &Magnet, addr: SocketAddr, peer_id: [u8; 20], deadline: Instant) {
         let (scope, hash) = (magnet.scope, magnet.hash);
         let status = Arc::new(metadata::Status::default());
         self.active.insert(addr, status.clone());
         self.tasks.spawn(async move {
-            let result = metadata::fetch_until(scope, addr, hash, peer_id, deadline, Some(&status)).await;
+            let result =
+                metadata::fetch_until(scope, addr, hash, peer_id, deadline, Some(&status)).await;
             (addr, result)
         });
     }
@@ -244,13 +252,15 @@ impl<'a> Search<'a> {
             ..Default::default()
         };
         let mut peers = Candidates::default();
+        let mut direct = Vec::new();
         for (host, port) in &magnet.direct {
             if let Ok(ip) = host.parse() {
-                peers.add(vec![SocketAddr::new(ip, *port)]);
+                direct.push(SocketAddr::new(ip, *port));
             } else {
                 sources.names.push_back((host.clone(), *port));
             }
         }
+        peers.add(direct);
         Self {
             magnet,
             deadline,
@@ -261,7 +271,12 @@ impl<'a> Search<'a> {
         }
     }
 
-    pub(super) fn public(magnet: &'a Magnet, deadline: Instant, peer_id: [u8; 20], found: Vec<SocketAddr>) -> Self {
+    pub(super) fn public(
+        magnet: &'a Magnet,
+        deadline: Instant,
+        peer_id: [u8; 20],
+        found: Vec<SocketAddr>,
+    ) -> Self {
         let mut peers = Candidates::default();
         peers.add(found);
         Self {
@@ -326,7 +341,8 @@ impl<'a> Search<'a> {
         let mut cause = ErrorKind::NotFound;
         // A working direct peer should not disclose the hash to a tracker
         // unnecessarily. Stalled hints get only a short head start.
-        let grace = (self.deadline.saturating_duration_since(started) / 4).min(Duration::from_millis(750));
+        let grace =
+            (self.deadline.saturating_duration_since(started) / 4).min(Duration::from_millis(750));
         let trackers_after = started + grace;
         loop {
             guard.check()?;
@@ -336,21 +352,30 @@ impl<'a> Search<'a> {
                 *stats = downloads.snapshot(*stats);
                 // A finished but not yet polled peer could already have
                 // authenticated a private dictionary at the deadline.
-                if downloads.active.values().any(|s| s.matched.load(Ordering::Acquire)) {
+                if downloads
+                    .active
+                    .values()
+                    .any(|s| s.matched.load(Ordering::Acquire))
+                {
                     return Err(ErrorKind::TimedOut.into());
                 }
                 return Err(self.exhausted(true, cause));
             }
             if let Some(request) = &self.request {
-                let allow = now >= trackers_after || (downloads.tasks.is_empty()
-                    && self.peers.seen.len() == stats.peers_tried
-                    && self.sources.names.is_empty() && self.sources.dns.is_empty());
-                self.sources.launch(self.magnet.scope, request, &stop, left, allow);
+                let allow = now >= trackers_after
+                    || (downloads.tasks.is_empty()
+                        && self.peers.seen.len() == stats.peers_tried
+                        && self.sources.names.is_empty()
+                        && self.sources.dns.is_empty());
+                self.sources
+                    .launch(self.magnet.scope, request, &stop, left, allow);
             }
             while downloads.tasks.len() < FETCHES {
                 // Leave two slots available for newly discovered sources.
                 let reserve = self.sources.pending() && downloads.tasks.len() >= FETCHES - 2;
-                let Some(addr) = self.peers.next(reserve) else { break };
+                let Some(addr) = self.peers.next(reserve) else {
+                    break;
+                };
                 let more = self.peers.seen.len() > stats.peers_tried + 1 || self.sources.pending();
                 let budget = super::allowance(left, 8, more);
                 downloads.start(self.magnet, addr, self.peer_id, now + budget);
@@ -375,7 +400,7 @@ impl<'a> Search<'a> {
                             // is terminal and must never offer a public retry.
                             guard.check()?;
                             *stats = downloads.snapshot(*stats);
-                            return self.magnet.verified(self.peers.handoff(peer), raw, guard);
+                            return self.magnet.verified(self.peers.handoff(self.magnet.scope, peer), raw, guard);
                         }
                         Err(error) => cause = error.kind(),
                     }
@@ -397,4 +422,15 @@ impl<'a> Search<'a> {
             stats.peers_found = self.peers.seen.len();
         }
     }
+}
+
+#[test]
+fn handoff_preserves_the_working_port_of_a_public_peer() {
+    let a = SocketAddr::from(([8, 8, 8, 8], 4001));
+    let b = SocketAddr::from(([8, 8, 8, 8], 4002));
+    let c = SocketAddr::from(([1, 1, 1, 1], 4003));
+    let mut peers = Candidates::default();
+    peers.add(vec![a, b, c]);
+    assert_eq!(peers.handoff(Scope::Public, b), [b, c]);
+    assert_eq!(peers.handoff(Scope::Loopback, a), [a, b, c]);
 }

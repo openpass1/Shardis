@@ -673,7 +673,7 @@ export component App inherits Window {
                         Label { text: root.engine-name(root.running-engine) + "   ·   " + (root.recording ? "Идёт запись" : "Запись выключена"); font-weight: 600; horizontal-stretch: 1; }
                         Hint { text: "JSONL   ·   до 64 МиБ"; }
                     }
-                    Label { text: "Каждые 5 секунд и при действиях с очередью сохраняются скорости, прогресс, число пиров, ошибки, нагрузка на процессор, память и ввод-вывод."; wrap: word-wrap; }
+                    Label { text: "При передаче данных запись идёт раз в 5 секунд, в простое — раз в минуту. Действия с очередью и ошибки записываются отдельно."; wrap: word-wrap; }
                     Hint { text: "Имена, пути, ссылки, адреса и тексты ошибок в журнал не попадают. Файл остаётся на компьютере. Поделиться им можно вручную."; wrap: word-wrap; }
                     Rule {}
                     Label { text: root.monitor-busy ? "Подождите…" : root.monitor-note; wrap: word-wrap; vertical-stretch: 1; color: root.recording ? Colors.green : Colors.text; }

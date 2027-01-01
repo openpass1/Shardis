@@ -204,7 +204,7 @@ fn discover_with(
         dht_at = Some(start);
     }
     let mut enabled = state.dht_permission();
-    let mut publishing = false;
+    let mut was_seed = false;
     let mut had_left = false;
     let mut completed = false;
     let mut previous = None;
@@ -228,13 +228,15 @@ fn discover_with(
                 enabled = state.dht_permission();
                 dht_at = Some(now);
             }
-            if publish && !publishing {
+            if seed && !was_seed {
                 // Don't inherit a download lookup's 15-minute deadline.
                 dht_at = Some(now);
             }
-            publishing = publish;
+            was_seed = seed;
         }
-        let query_dht = (publish || (!seed && request.left > 0))
+        // Selected subsets and v2 seeds can look up receivers without
+        // advertising a complete v1 copy to DHT.
+        let query_dht = (seed || request.left > 0)
             && dht_at.is_some_and(|due| now >= due)
             && enabled.load(Ordering::Acquire)
             && !matches!(next, Some((_, Event::Completed)));

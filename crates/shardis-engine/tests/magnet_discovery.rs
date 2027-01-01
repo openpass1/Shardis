@@ -276,12 +276,18 @@ fn tracker_request(listener: &TcpListener, event: &str) -> io::Result<TcpStream>
 fn tracker_reply(mut stream: TcpStream, peers: &[SocketAddr]) -> io::Result<()> {
     let mut body = format!("d8:intervali120e5:peers{}:", peers.len() * 6).into_bytes();
     for peer in peers {
-        let SocketAddr::V4(peer) = peer else { unreachable!() };
+        let SocketAddr::V4(peer) = peer else {
+            unreachable!()
+        };
         body.extend_from_slice(&peer.ip().octets());
         body.extend_from_slice(&peer.port().to_be_bytes());
     }
     body.push(b'e');
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len())?;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
     stream.write_all(&body)
 }
 
@@ -291,13 +297,21 @@ fn first_tracker_cannot_fill_all_slots_or_hide_a_later_seed() -> io::Result<()> 
     let first = TcpListener::bind(local)?;
     let second = TcpListener::bind(local)?;
     let silent = TcpListener::bind(local)?;
-    let stalled: Vec<_> = (0..32).map(|_| TcpListener::bind(local)).collect::<io::Result<_>>()?;
-    let addresses: Vec<_> = stalled.iter().map(TcpListener::local_addr).collect::<io::Result<_>>()?;
+    let stalled: Vec<_> = (0..32)
+        .map(|_| TcpListener::bind(local))
+        .collect::<io::Result<_>>()?;
+    let addresses: Vec<_> = stalled
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<io::Result<_>>()?;
     let seed = TcpListener::bind(local)?;
     let winner = seed.local_addr()?;
     let link = Magnet::parse(&format!(
         "{}&tr=http://{}/a&tr.1=http://{}/b&tr=http://{}/c",
-        uri(INFO), first.local_addr()?, second.local_addr()?, silent.local_addr()?
+        uri(INFO),
+        first.local_addr()?,
+        second.local_addr()?,
+        silent.local_addr()?
     ))?;
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
@@ -339,7 +353,11 @@ fn explicit_failure_needs_fresh_consent_and_dht_peers_race() -> io::Result<()> {
     let nodes = [socket.local_addr()?];
     let local = (Ipv4Addr::LOCALHOST, 0);
     let tracker = TcpListener::bind(local)?;
-    let link = Magnet::parse(&format!("{}&tr.1=http://{}/a", uri(INFO), tracker.local_addr()?))?;
+    let link = Magnet::parse(&format!(
+        "{}&tr.1=http://{}/a",
+        uri(INFO),
+        tracker.local_addr()?
+    ))?;
     let failure = thread::scope(|scope| -> io::Result<_> {
         let worker = scope.spawn(|| link.resolve(6881, TIMEOUT));
         tracker_reply(tracker_request(&tracker, "started")?, &[])?;
@@ -349,7 +367,9 @@ fn explicit_failure_needs_fresh_consent_and_dht_peers_race() -> io::Result<()> {
     assert!(can_retry_public(&failure));
     let stop = AtomicBool::new(false);
     let enabled = AtomicBool::new(false);
-    let revoked = link.resolve_after_consent(&nodes, TIMEOUT, &stop, &enabled, |_| {}).unwrap_err();
+    let revoked = link
+        .resolve_after_consent(&nodes, TIMEOUT, &stop, &enabled, |_| {})
+        .unwrap_err();
     assert_eq!(revoked.kind(), ErrorKind::Interrupted);
     assert!(!can_retry_public(&revoked));
     quiet(&socket)?;
@@ -364,7 +384,12 @@ fn explicit_failure_needs_fresh_consent_and_dht_peers_race() -> io::Result<()> {
                 assert_eq!(p.trackers_total, 0);
             })
         });
-        reply(&socket, link.info_hash(), &[silent.local_addr()?, seed.local_addr()?], || {})?;
+        reply(
+            &socket,
+            link.info_hash(),
+            &[silent.local_addr()?, seed.local_addr()?],
+            || {},
+        )?;
         let mut stalled = accept(&silent)?;
         let good = accept(&seed)?;
         stalled.read_exact(&mut [0; 68])?;
@@ -392,7 +417,11 @@ fn authenticated_private_dictionary_cannot_prompt_for_dht() -> io::Result<()> {
         expect(&mut stream, b"\x14\x00d1:md11:ut_metadatai1eee")?;
         send(&mut stream, b"\x14\x00d1:md11:ut_metadatai9eee")?;
         expect(&mut stream, b"\x14\x09d8:msg_typei0e5:piecei0ee")?;
-        let mut body = format!("\x14\x01d8:msg_typei1e5:piecei0e10:total_sizei{}ee", private.len()).into_bytes();
+        let mut body = format!(
+            "\x14\x01d8:msg_typei1e5:piecei0e10:total_sizei{}ee",
+            private.len()
+        )
+        .into_bytes();
         body.extend_from_slice(&private);
         send(&mut stream, &body)?;
         let error = worker.join().unwrap().unwrap_err();

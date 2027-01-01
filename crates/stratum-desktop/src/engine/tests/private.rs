@@ -206,6 +206,12 @@ async fn adding_a_private_hash_revokes_an_unpolled_future() -> Result<()> {
         engine.lookups.nodes.push(router.local_addr()?);
         let preview = engine.preview(Source::File(input)).await?;
         let uri = format!("magnet:?xt=urn:btih:{}", preview.meta.key);
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let explicit = engine.preview(Source::Magnet(format!(
+            "{uri}&x.pe={}",
+            listener.local_addr()?
+        )));
         let token = engine.public_lookup(&Source::Magnet(uri))?.unwrap();
         let future = engine.preview_public(token);
         let plan = engine.plan(&preview, dir, vec![0], false)?;
@@ -220,6 +226,11 @@ async fn adding_a_private_hash_revokes_an_unpolled_future() -> Result<()> {
         };
         engine.apply(command).await?;
         assert!(future.await.is_err());
+        assert!(explicit.await.is_err());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         assert_eq!(
             router.recv_from(&mut [0; 512]).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

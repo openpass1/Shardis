@@ -20,10 +20,11 @@ use stratum_core::{EngineKind, Entry, Status};
 use tokio::{sync::mpsc, task};
 
 const PERIOD: Duration = Duration::from_secs(5);
+const IDLE_PERIOD: Duration = Duration::from_secs(60);
 const MAX_TASKS: usize = 128;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 struct Counts {
     downloading: usize,
     seeding: usize,
@@ -78,6 +79,12 @@ struct Stats {
 #[derive(Serialize)]
 struct Health {
     incoming: u32,
+    seed_dials: u64,
+    seed_outgoing: u32,
+    seed_uploaded_bytes: u64,
+    listening: bool,
+    utp_listening: bool,
+    port_mapping: Option<&'static str>,
     group_slots: u32,
     accepted_bytes: u64,
     request_window: u32,
@@ -107,6 +114,12 @@ impl From<Sources> for Health {
     fn from(s: Sources) -> Self {
         Self {
             incoming: s.incoming,
+            seed_dials: s.seed_dials,
+            seed_outgoing: s.seed_outgoing,
+            seed_uploaded_bytes: s.seed_uploaded_bytes,
+            listening: s.listen_port != 0,
+            utp_listening: s.utp_listening,
+            port_mapping: s.port_mapping,
             group_slots: s.group_slots,
             accepted_bytes: s.accepted_bytes,
             request_window: s.request_window,
@@ -215,9 +228,54 @@ impl Ids {
     }
 }
 
+// Observe the same anonymous, bounded set as the recorder. A short upload
+// can start and finish between two ticks, so keep its cumulative counter.
+#[derive(PartialEq, Eq)]
+struct QuietSeed {
+    id: u64,
+    uploaded: u64,
+    incoming: u32,
+    outgoing: u32,
+    mapping: Option<&'static str>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Idle {
+    counts: Counts,
+    seeds: Vec<QuietSeed>,
+}
+
+impl Idle {
+    fn observe(counts: &Counts, tasks: &[Transfer]) -> Option<Self> {
+        if counts.downloading + counts.checking + counts.stopping > 0 {
+            return None;
+        }
+        let mut seeds = Vec::new();
+        for row in tasks.iter().filter(|row| row.state == "seeding") {
+            let stats = row.stats.as_ref()?;
+            if stats.upload_bytes_per_s != 0 || stats.download_bytes_per_s != 0 {
+                return None;
+            }
+            let source = stats.shardis.as_ref();
+            seeds.push(QuietSeed {
+                id: row.id,
+                uploaded: stats.uploaded_bytes,
+                incoming: source.map_or(0, |s| s.incoming),
+                outgoing: source.map_or(0, |s| s.seed_outgoing),
+                mapping: source.and_then(|s| s.port_mapping),
+            });
+        }
+        // Never extrapolate idleness to transfers beyond MAX_TASKS.
+        (counts.seeding == seeds.len()).then(|| Self {
+            counts: counts.clone(),
+            seeds,
+        })
+    }
+}
+
 pub struct Recorder {
     started: Instant,
-    last: Option<Instant>,
+    last: Option<(Instant, Option<Idle>)>,
     ids: Ids,
     missed: u64,
     tx: mpsc::Sender<Sample>,
@@ -293,11 +351,8 @@ impl Recorder {
         error: bool,
         tick_us: Option<TickMicros>,
     ) {
-        if event == "tick"
-            && !error
-            && duration < Duration::from_secs(1)
-            && self.last.is_some_and(|last| last.elapsed() < PERIOD)
-        {
+        let periodic = event == "tick" && !error && duration < Duration::from_secs(1);
+        if periodic && self.last.as_ref().is_some_and(|(t, _)| t.elapsed() < PERIOD) {
             return;
         }
         // The worker is the sole producer. Reserve the last slot for the final
@@ -316,7 +371,17 @@ impl Recorder {
             |entry| entry.run_id().and_then(|run| engine.snapshot(run)),
             |key| engine.checking(key),
         );
-        self.last = Some(Instant::now());
+        let idle = Idle::observe(&counts, &tasks);
+        if periodic
+            && idle.is_some()
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(t, previous)| t.elapsed() < IDLE_PERIOD && previous == &idle)
+        {
+            return;
+        }
+        self.last = Some((Instant::now(), idle));
         slot.send(Sample {
             event,
             elapsed_ms: self.started.elapsed().as_millis(),
@@ -358,6 +423,7 @@ fn write_log(
         "librqbit": librqbit::version(),
         "libtorrent": shardis_libtorrent::version(),
         "period_s": PERIOD.as_secs(),
+        "idle_period_s": IDLE_PERIOD.as_secs(),
     });
     let mut line = serde_json::to_vec(&header)?;
     line.push(b'\n');

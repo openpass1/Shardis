@@ -13,7 +13,10 @@ use super::{
     BLOCK, EXTENDED, LOCAL_ID, MAX_FRAME, MAX_MESSAGES, Peer, integer, invalid, parse, prefix,
     remote_id,
 };
-use crate::{metainfo::Info, network::{Scope, cancel}};
+use crate::{
+    metainfo::Info,
+    network::{Scope, cancel},
+};
 
 /// Serve authenticated v1 metadata on one accepted loopback connection.
 /// A client may fetch a subset, request pieces out of order or retry them.
@@ -38,7 +41,11 @@ pub fn serve_one(
         .map_err(|_| io::Error::other("metadata peer ID generation failed"))?;
     cancel::run(&AtomicBool::new(false), async move {
         let stream = tokio::net::TcpStream::from_std(stream)?;
-        tokio::time::timeout(super::remaining(deadline)?, serve(Peer(stream), hash, id, raw)).await?
+        tokio::time::timeout(
+            super::remaining(deadline)?,
+            serve(Peer(stream), hash, id, raw),
+        )
+        .await?
     })
 }
 
@@ -49,7 +56,8 @@ pub(super) async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpi
     raw: &[u8],
 ) -> io::Result<()> {
     let first = peer.0.read_u8().await?;
-    peer.handshake(&super::hello(hash, id), first, Some(raw.len())).await?;
+    peer.handshake(&super::hello(hash, id), first, Some(raw.len()))
+        .await?;
     let mut remote = None;
     let mut buffer = vec![0; MAX_FRAME];
     let mut sent = vec![false; raw.len().div_ceil(BLOCK)];
@@ -77,7 +85,8 @@ pub(super) async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpi
         }
         let piece = integer(&header, b"piece")?;
         if !(0..sent.len() as i64).contains(&piece) {
-            peer.send(id, format!("d8:msg_typei2e5:piecei{piece}ee")).await?;
+            peer.send(id, format!("d8:msg_typei2e5:piecei{piece}ee"))
+                .await?;
             continue;
         }
         let start = piece as usize * BLOCK;
