@@ -68,10 +68,18 @@ jobs:
       - name: Run Clippy on the workspace
         if: success() || steps.workspace_tests.outcome == 'failure'
         run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
+      - name: Verify file boundaries and private caches on an isolated exFAT image
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./.github/scripts/test-exfat.ps1
       - name: Require verified resume after Stop and restart on journaled NTFS
         timeout-minutes: 5
         shell: pwsh
         run: ./.github/scripts/test-ntfs-resume.ps1
+      - name: Resume an active 1.0.1 queue across the Windows upgrade
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./.github/scripts/test-upgrade.ps1
       - name: Recheck concurrent TCP and µTP, Stop, failed writes and single-file recovery
         timeout-minutes: 5
         run: |
@@ -224,11 +232,11 @@ jobs:
           retention-days: 30
 
   stable_setup:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.1 (#72)')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.2 (#73)')
     uses: ./.github/workflows/installer.yml
 
   publish_stable:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.1 (#72)')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.2 (#73)')
     needs: [formatting, interoperability, windows, stable_setup]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -242,7 +250,7 @@ jobs:
         with:
           name: Shardis-Stable-Windows-x64
           path: dist
-      - name: Verify the assets and publish Shardis 1.0.1
+      - name: Verify the assets and publish Shardis 1.0.2
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/publish-stable.sh

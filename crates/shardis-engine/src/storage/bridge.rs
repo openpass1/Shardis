@@ -51,6 +51,11 @@ pub trait FileIo {
     /// Called only when an initial read succeeded but the piece hash failed.
     fn scan_mismatch(&self, _file: Option<u32>) {}
 
+    /// One completed initial piece check, including hash mismatches.
+    /// A certified piece reports the file bytes it avoided reading,
+    /// including shared unselected ranges but excluding virtual padding.
+    fn scanned_piece(&self, _restored_bytes: Option<u32>) {}
+
     /// Allow one write to cover adjacent queued blocks in the same piece.
     /// The host must support writes of up to 256 KiB. File boundaries,
     /// padding and the final read-back verification still apply.
@@ -340,6 +345,14 @@ impl Layout {
             visit(span.id as usize, bytes as u64);
         }
         Ok(selected)
+    }
+
+    pub(crate) fn file_bytes(&self, offset: u64, len: u32) -> io::Result<u32> {
+        Ok(self
+            .spans(offset, len as usize)?
+            .filter(|s| !s.padding)
+            .map(|s| s.bytes.len() as u32)
+            .sum())
     }
 
     pub(crate) fn validate_upload(

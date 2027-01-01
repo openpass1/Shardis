@@ -2,6 +2,8 @@
 //! never a worker handle or an in-flight stop. A single statement checkpoints
 //! progress; priority changes and settings changes commit as one unit.
 
+mod session;
+
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -20,7 +22,27 @@ const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
 const MAX_TOTAL: usize = 32 * 1024 * 1024;
 type Checkpoints = HashMap<String, Vec<u8>>;
 
-pub(crate) struct Store(Connection);
+pub(crate) struct Store {
+    db: Connection,
+    pub previous: session::Recovery,
+    closed: bool,
+}
+
+impl Entry {
+    fn checkpoint_key(&self) -> String {
+        if self.is_original() {
+            crate::Queue::import_checkpoint_key(&self.torrent().key)
+        } else {
+            self.torrent().key.clone()
+        }
+    }
+
+    fn accepts_seed(&self) -> bool {
+        (self.complete() || self.is_original())
+            && !self.needs_verification()
+            && self.repair_file().is_none()
+    }
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<(Self, State, Checkpoints), Error> {
@@ -145,6 +167,7 @@ impl Store {
                  data BLOB NOT NULL
              ) STRICT;",
         )?;
+        let previous = session::Recovery::begin(&tx, &state)?;
         let mut checkpoints = Checkpoints::new();
         if state.settings.engine == EngineKind::Shardis && session > 1 {
             // Look up known keys only. SQLite can check a BLOB's length
@@ -155,137 +178,142 @@ impl Store {
             )?;
             let mut remaining = MAX_TOTAL;
             for entry in &state.entries {
-                let imported;
-                let key = if entry.is_original() {
-                    imported = crate::Queue::import_checkpoint_key(&entry.torrent().key);
-                    &imported
-                } else {
-                    &entry.torrent().key
-                };
+                if !previous.eligible(&entry.torrent().key) || entry.repair_file().is_some() {
+                    continue;
+                }
+                let key = entry.checkpoint_key();
                 let mut lookup = |key: &str| {
                     let args = params![key, session - 1, remaining.min(MAX_CHECKPOINT) as i64];
                     read.query_row(args, |r| r.get::<_, Vec<u8>>(0)).optional()
                 };
-                let mut data = lookup(key)?;
+                let mut data = if previous.clean_or_legacy() {
+                    lookup(&key)?
+                } else {
+                    None
+                };
                 // Never use a seed proof for a later download/repair with
                 // the same hash. The adapter also checks the binding,
                 // selection, file identities and individual revisions.
-                if data.is_none()
-                    && (entry.complete() || entry.is_original())
-                    && !entry.needs_verification()
-                    && entry.repair_file().is_none()
-                {
+                if data.is_none() && entry.accepts_seed() {
                     data = lookup(&format!("seed/v1/{key}"))?;
                 }
                 if let Some(data) = data {
                     remaining -= data.len();
-                    checkpoints.insert(key.clone(), data);
+                    checkpoints.insert(key, data);
                 }
             }
         }
         tx.execute("DELETE FROM shardis_checkpoints", [])?;
+        // A crash before the first tick must not force unchanged seeds to
+        // reread everything. Only forward read-only proofs. A new download
+        // revokes eligibility in the same commit that authorizes its start.
+        for entry in state.entries.iter().filter(|e| e.accepts_seed()) {
+            let key = entry.checkpoint_key();
+            if let Some(data) = checkpoints.get(&key) {
+                tx.execute(
+                    "INSERT INTO shardis_checkpoints VALUES (?1, ?2, ?3)",
+                    params![format!("seed/v1/{key}"), session, data],
+                )?;
+                session::set_task(&tx, session, &entry.torrent().key, false, true)?;
+            }
+        }
         tx.commit()?;
-        Ok((Self(db), state, checkpoints))
+        Ok((
+            Self {
+                db,
+                previous,
+                closed: false,
+            },
+            state,
+            checkpoints,
+        ))
     }
 
-    pub fn save_seed_proof(&mut self, session: i64, key: &str, data: &[u8]) -> Result<bool, Error> {
+    pub fn save_seed_proof(
+        &mut self,
+        session: i64,
+        task: &str,
+        key: &str,
+        data: &[u8],
+    ) -> Result<bool, Error> {
         if data.is_empty() || data.len() > MAX_CHECKPOINT {
             return Ok(false);
         }
-        // One atomic statement, bounded by the same budget as a clean
-        // shutdown. A failed refresh never authorizes an unchecked file.
-        let written = self.0.prepare_cached(
+        // Publish the proof and clear the writer flag atomically.
+        let tx = self.db.transaction()?;
+        let written = tx.prepare_cached(
             "INSERT OR REPLACE INTO shardis_checkpoints (key, session, data)
              SELECT ?1, ?2, ?3
              WHERE (SELECT COALESCE(SUM(length(data)), 0) FROM shardis_checkpoints WHERE key <> ?1) <= ?4",
         )?.execute(params![format!("seed/v1/{key}"), session, data, (MAX_TOTAL - data.len()) as i64])?;
+        if written == 1 {
+            session::set_task(&tx, session, task, false, true)?;
+        }
+        tx.commit()?;
         Ok(written == 1)
     }
 
-    pub fn save_shardis_checkpoints(
-        &mut self,
-        state: &State,
-        checkpoints: &Checkpoints,
-    ) -> Result<(), Error> {
-        let tx = self.0.transaction()?;
-        tx.execute("DELETE FROM shardis_checkpoints", [])?;
-        if state.settings.engine == EngineKind::Shardis {
-            let mut write = tx.prepare(
-                "INSERT INTO shardis_checkpoints (key, session, data) VALUES (?1, ?2, ?3)",
-            )?;
-            let mut remaining = MAX_TOTAL;
-            for entry in &state.entries {
-                let imported;
-                let key = if entry.is_original() {
-                    imported = crate::Queue::import_checkpoint_key(&entry.torrent().key);
-                    &imported
-                } else {
-                    &entry.torrent().key
-                };
-                if let Some(data) = checkpoints.get(key)
-                    && data.len() <= remaining.min(MAX_CHECKPOINT)
-                {
-                    write.execute(params![key, state.session, data])?;
-                    remaining -= data.len();
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn save_progress(&mut self, index: usize, job: &Job) -> Result<(), Error> {
-        self.0
+        self.db
             .prepare_cached("UPDATE queue SET job = ?1 WHERE position = ?2")?
             .execute(params![serde_json::to_string(job)?, index as i64])?;
         Ok(())
     }
 
-    pub fn save(&mut self, old: &State, next: &State) -> Result<(), Error> {
-        let mut changed = next
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(index, entry)| {
-                old.entries
-                    .get(*index)
-                    .is_none_or(|old| old.job != entry.job)
-            })
-            .peekable();
-        let shrink = next.entries.len() < old.entries.len();
-        if !shrink && next.settings == old.settings && changed.peek().is_none() {
+    pub fn save(&mut self, old: &State, next: &State, writers: &[&str]) -> Result<(), Error> {
+        if writers.is_empty()
+            && old.settings == next.settings
+            && old.entries.len() == next.entries.len()
+            && old
+                .entries
+                .iter()
+                .zip(&next.entries)
+                .all(|(a, b)| a.job == b.job)
+        {
             return Ok(());
         }
-        let tx = self.0.transaction()?;
-        if next.entries.len() != old.entries.len() {
-            let originals = next.entries.iter().any(Entry::is_original);
-            if originals != old.entries.iter().any(Entry::is_original) {
-                let version = if originals { WITH_ORIGINALS } else { SCHEMA };
-                tx.pragma_update(None, "user_version", version)?;
-            }
-        }
-        if next.settings != old.settings {
-            tx.execute(
-                "UPDATE profile SET settings = ?1 WHERE id = 1",
-                [serde_json::to_string(&next.settings)?],
-            )?;
-        }
-        if shrink {
-            tx.execute(
-                "DELETE FROM queue WHERE position >= ?1",
-                [next.entries.len() as i64],
-            )?;
-        }
-        {
-            let mut write = tx.prepare_cached(
-                "INSERT INTO queue (position, job) VALUES (?1, ?2)
-                 ON CONFLICT(position) DO UPDATE SET job = excluded.job",
-            )?;
-            for (index, entry) in changed {
-                write.execute(params![index as i64, serde_json::to_string(&entry.job)?])?;
-            }
-        }
+        let tx = self.db.transaction()?;
+        write_changes(&tx, old, next)?;
+        session::start_writers(&tx, old, next, writers)?;
         tx.commit()?;
         Ok(())
     }
+}
+
+fn write_changes(tx: &rusqlite::Transaction<'_>, old: &State, next: &State) -> Result<(), Error> {
+    let changed = next.entries.iter().enumerate().filter(|(index, entry)| {
+        old.entries
+            .get(*index)
+            .is_none_or(|old| old.job != entry.job)
+    });
+    let shrink = next.entries.len() < old.entries.len();
+    if next.entries.len() != old.entries.len() {
+        let originals = next.entries.iter().any(Entry::is_original);
+        if originals != old.entries.iter().any(Entry::is_original) {
+            let version = if originals { WITH_ORIGINALS } else { SCHEMA };
+            tx.pragma_update(None, "user_version", version)?;
+        }
+    }
+    if next.settings != old.settings {
+        tx.execute(
+            "UPDATE profile SET settings = ?1 WHERE id = 1",
+            [serde_json::to_string(&next.settings)?],
+        )?;
+    }
+    if shrink {
+        tx.execute(
+            "DELETE FROM queue WHERE position >= ?1",
+            [next.entries.len() as i64],
+        )?;
+    }
+    {
+        let mut write = tx.prepare_cached(
+            "INSERT INTO queue (position, job) VALUES (?1, ?2)
+                 ON CONFLICT(position) DO UPDATE SET job = excluded.job",
+        )?;
+        for (index, entry) in changed {
+            write.execute(params![index as i64, serde_json::to_string(&entry.job)?])?;
+        }
+    }
+    Ok(())
 }

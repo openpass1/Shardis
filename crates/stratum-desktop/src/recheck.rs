@@ -25,6 +25,15 @@ pub struct Decision {
     file: Option<u32>,
     bytes_read: u64,
     mismatched_pieces: Option<u64>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    scan: Option<ScanCounts>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ScanCounts {
+    pub pieces_read: u64,
+    pub pieces_restored: u64,
+    pub bytes_restored: u64,
 }
 
 #[derive(Default)]
@@ -41,6 +50,7 @@ struct Sink {
 
 // Shardis has one queue worker per desktop process. The weak subscription
 // cannot keep a log, a file, or the user's consent alive on its own.
+#[derive(Clone)]
 pub struct Capture(Arc<Sink>);
 
 impl Capture {
@@ -92,6 +102,37 @@ pub fn event(
     bytes: u64,
     mismatched: Option<u64>,
 ) {
+    record(key, stage, reason, file, bytes, mismatched, None);
+}
+
+pub(crate) fn scan_result(
+    key: &str,
+    reason: &'static str,
+    file: Option<u32>,
+    bytes: u64,
+    mismatched: u64,
+    counts: ScanCounts,
+) {
+    record(
+        key,
+        "scan_result",
+        reason,
+        file,
+        bytes,
+        Some(mismatched),
+        Some(counts),
+    );
+}
+
+fn record(
+    key: &str,
+    stage: &'static str,
+    reason: &'static str,
+    file: Option<u32>,
+    bytes: u64,
+    mismatched: Option<u64>,
+    scan: Option<ScanCounts>,
+) {
     let Some(sink) = ACTIVE.lock().ok().and_then(|weak| weak.upgrade()) else {
         return;
     };
@@ -102,7 +143,7 @@ pub fn event(
     // thousands of individual files are on a volume without a journal.
     let ceiling = if stage.ends_with("_file") {
         LIMIT - 2048
-    } else if matches!(stage, "shutdown" | "save") {
+    } else if stage == "shutdown" {
         LIMIT
     } else {
         LIMIT - 16
@@ -122,5 +163,6 @@ pub fn event(
         file,
         bytes_read: bytes,
         mismatched_pieces: mismatched,
+        scan,
     });
 }

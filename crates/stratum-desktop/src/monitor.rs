@@ -1,7 +1,10 @@
 //! Opt-in recordings for one session or a linked restart. Build a whitelist of
 //! metrics on the queue worker. Only those values cross to the file writer.
+mod import;
 mod process;
 mod restart;
+
+pub(crate) use import::{ImportCounts, ImportLog};
 
 use shardis::recheck::{self, Capture, Decision};
 
@@ -47,6 +50,8 @@ struct Counts {
 struct Sample {
     #[serde(skip)]
     decisions: Vec<Decision>,
+    #[serde(skip)]
+    imports: Vec<import::Observation>,
     event: &'static str,
     elapsed_ms: u128,
     operation_ms: u128,
@@ -58,6 +63,7 @@ struct Sample {
     error: bool,
     missed: u64,
     missed_rechecks: u64,
+    missed_imports: u64,
     process: process::Process,
     download_limit_kib_s: Option<u32>,
     upload_limit_bytes_per_s: Option<u32>,
@@ -93,6 +99,9 @@ struct Transfer {
     uploaded_total_bytes: u64,
     forced: bool,
     progress_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_known_downloaded: Option<u64>,
+    original: bool,
     repair: bool,
     complete: bool,
     stats: Option<Stats>,
@@ -392,6 +401,8 @@ impl Ids {
                     uploaded_total_bytes: e.uploaded(),
                     forced: e.forced(),
                     progress_bytes: progress,
+                    last_known_downloaded: e.last_known_downloaded(),
+                    original: e.torrent().original.is_some(),
                     repair: e.repair_file().is_some(),
                     complete: e.complete(),
                     stats: s.map(Stats::from),
@@ -520,6 +531,7 @@ impl Lookup {
 
 pub struct Recorder {
     started: Instant,
+    imports: Option<std::sync::Arc<import::Sink>>,
     last: Option<(Instant, Option<Idle>)>,
     last_probe: Option<Instant>,
     ids: Ids,
@@ -582,7 +594,7 @@ impl Recorder {
         } else {
             restart::random()?
         };
-        self.ids.capture = Some(Capture::begin(salt, self.started));
+        self.attach(salt);
         recheck::event(
             "",
             "capture",
@@ -594,6 +606,12 @@ impl Recorder {
         Ok(())
     }
 
+    fn attach(&mut self, salt: [u8; 32]) {
+        let capture = Capture::begin(salt, self.started);
+        self.imports = Some(import::Sink::subscribe(capture.clone(), self.started));
+        self.ids.capture = Some(capture);
+    }
+
     pub fn disarm(folder: &Path) -> io::Result<()> {
         restart::disarm(folder)
     }
@@ -603,7 +621,7 @@ impl Recorder {
             return Ok(None);
         };
         let (mut recorder, path) = Self::start(folder.to_owned(), engine).await?;
-        recorder.ids.capture = Some(Capture::begin(salt, recorder.started));
+        recorder.attach(salt);
         recheck::event("", "capture", "after_restart", None, 0, None);
         Ok(Some((recorder, path)))
     }
@@ -619,6 +637,7 @@ impl Recorder {
         Ok((
             Self {
                 started: Instant::now(),
+                imports: None,
                 last: None,
                 last_probe: None,
                 ids: Ids::default(),
@@ -670,6 +689,7 @@ impl Recorder {
         let invalidated_sources = tick_us.as_ref().map_or(0, |t| t.invalidated_sources);
         let periodic = event == "tick"
             && !self.ids.capture.as_ref().is_some_and(Capture::pending)
+            && !self.imports.as_ref().is_some_and(|s| s.pending())
             && invalidated_sources == 0
             && final_passes == 0
             && finish_failures == 0
@@ -718,7 +738,10 @@ impl Recorder {
             .as_ref()
             .map(Capture::take)
             .unwrap_or_default();
+        let (imports, missed_imports) = self.imports.as_ref().map(|s| s.take()).unwrap_or_default();
         slot.send(Sample {
+            imports,
+            missed_imports,
             missed_rechecks: lost,
             decisions,
             event,
@@ -753,11 +776,31 @@ impl Recorder {
 
     pub async fn finish(self) -> Result<End> {
         drop(self.ids);
+        drop(self.imports);
         drop(self.tx);
         self.writer
             .await?
             .context(crate::i18n::text("Ошибка записи журнала"))
     }
+}
+
+fn write_record(
+    file: &mut File,
+    value: &impl Serialize,
+    line: &mut Vec<u8>,
+    size: &mut usize,
+    limit: usize,
+) -> io::Result<bool> {
+    line.clear();
+    serde_json::to_writer(&mut *line, value)?;
+    line.push(b'\n');
+    // Leave room for a complete footer, even on a large profile.
+    if *size + line.len() + 32 > limit {
+        return Ok(false);
+    }
+    file.write_all(line)?;
+    *size += line.len();
+    Ok(true)
 }
 
 fn write_log(
@@ -785,25 +828,21 @@ fn write_log(
     let mut end = End::Saved;
     'records: while let Some(sample) = rx.blocking_recv() {
         for decision in &sample.decisions {
-            line.clear();
-            serde_json::to_writer(&mut line, decision)?;
-            line.push(b'\n');
-            if size + line.len() + 32 > limit {
+            if !write_record(&mut file, decision, &mut line, &mut size, limit)? {
                 end = End::Limit;
                 break 'records;
             }
-            file.write_all(&line)?;
-            size += line.len();
         }
-        line.clear();
-        serde_json::to_writer(&mut line, &sample)?;
-        line.push(b'\n');
-        if size + line.len() + 32 > limit {
+        for observation in &sample.imports {
+            if !write_record(&mut file, observation, &mut line, &mut size, limit)? {
+                end = End::Limit;
+                break 'records;
+            }
+        }
+        if !write_record(&mut file, &sample, &mut line, &mut size, limit)? {
             end = End::Limit;
             break;
         }
-        file.write_all(&line)?;
-        size += line.len();
     }
     let footer: &[u8] = match end {
         End::Saved => b"{\"event\":\"end\"}\n",

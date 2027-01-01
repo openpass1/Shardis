@@ -2,7 +2,7 @@ import { ListView } from "std-widgets.slint";
 import { Colors, Glyph, Label, Hint, Action, Meter, Rule, VRule, Panel } from "controls.slint";
 
 export struct Row {
-    number: int, auditing: bool, original: bool, key: string, name: string, size: string, downloaded: string, progress: float, percent: string,
+    number: int, auditing: bool, stopping: bool, original: bool, key: string, name: string, size: string, selected-size: string, downloaded: string, progress: float, percent: string,
     state: int, status: string, down: string, up: string, eta: string, path: string, note: string,
     seeds: string, peers: string, magnet: string, file-count: int, can-choose: bool, resume: bool, stop: bool, raise: bool, lower: bool,
     can-force: bool, forced: bool,
@@ -11,6 +11,12 @@ export struct Row {
     live-seeds: string, live-peers: string, estimate-seeds: string, estimate-peers: string,
 }
 export struct Line { id: int, size: string, progress: string, missing: bool, problem: bool, name: string, value: string, file: bool, selected: bool, complete: bool, empty-file: bool, path: string }
+export enum TaskGesture { select, context, navigate, toggle, all }
+export struct TaskMark { key: string, marked: bool }
+export struct TaskMarks {
+    rows: [TaskMark], focus: string, anchor: string, cursor: int, count: int, awaiting: bool,
+    can-resume: bool, can-stop: bool, can-verify: bool, can-purge: bool,
+}
 export enum FileGesture { select, context, navigate, toggle, all }
 export struct FileMark { id: int, marked: bool }
 export struct FileMarks {
@@ -130,12 +136,16 @@ component Columns inherits Rectangle {
     in property <bool> scrollable;
     in property <Row> item;
     in property <bool> selected;
+    in property <bool> focused;
+    in property <int> index;
+    private property <bool> ctrl;
+    private property <bool> shift;
     in property <[bool]> columns;
     in property <int> sorted;
     in property <bool> descending;
     in property <int> marker;
     in property <bool> movable: (item.raise || item.lower) && sorted == 0;
-    callback select;
+    callback select(bool,bool);
     callback open;
     callback sort(int);
     callback context(length,length);
@@ -145,6 +155,8 @@ component Columns inherits Rectangle {
     height: header ? 36px : 44px;
     background: header ? Colors.bg : selected ? Colors.selected : area.has-hover ? Colors.hover : transparent;
     border-radius: 6px;
+    border-color: Colors.ink;
+    border-width: focused ? 1px : 0px;
     property <color> tone: item.state == 3 ? Colors.green : item.state == 5 ? Colors.red : item.state == 1 ? Colors.ink : Colors.muted;
     if root.selected: Rectangle { x: 0; width: 3px; height: 29px; border-radius: 2px; background: Colors.ink; }
     if root.marker != 0: Rectangle { x: 4px; y: root.marker < 0 ? 0px : parent.height - 2px; width: parent.width - 8px; height: 2px; background: Colors.ink; }
@@ -222,11 +234,17 @@ component Columns inherits Rectangle {
     }
     area := TouchArea {
         enabled: !root.header;
+        accessible-role: list-item;
+        accessible-label: root.item.name + "   " + root.item.status;
+        accessible-item-selectable: !root.header;
+        accessible-item-selected: root.selected;
+        accessible-item-index: root.index;
+        accessible-action-default => { if self.enabled { root.select(false,false); } }
         mouse-cursor: root.movable ? (self.pressed ? grabbing : grab) : default;
-        clicked => { root.select(); }
-        double-clicked => { root.open(); }
+        clicked => { root.select(root.ctrl, root.shift); }
+        double-clicked => { if !root.ctrl && !root.shift { root.open(); } }
         moved => {
-            if self.pressed && root.movable {
+            if self.pressed && root.movable && !root.ctrl && !root.shift {
                 root.drag(floor(self.mouse-y / root.height));
             }
         }
@@ -234,10 +252,17 @@ component Columns inherits Rectangle {
             if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
                 root.context(self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
             }
-            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down { root.hold(); }
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                // Slint maps Command to control on macOS, for keyboard and pointer events.
+                root.ctrl = e.modifiers.control;
+                root.shift = e.modifiers.shift;
+                // Freeze the displayed order until release, even for a range click.
+                root.hold();
+            }
             if e.kind == PointerEventKind.cancel { root.release(false); }
             if e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
-                root.release(self.mouse-x >= 0px && self.mouse-x <= self.width);
+                root.release(!root.ctrl && !root.shift && !e.modifiers.control && !e.modifiers.shift
+                    && self.mouse-x >= 0px && self.mouse-x <= self.width);
             }
         }
     }
@@ -247,6 +272,10 @@ export component Transfers inherits Panel {
     in property <image> mark;
     in property <[Row]> rows;
     in property <Row> current;
+    in property <TaskMarks> marks;
+    in property <bool> interactive;
+    out property <bool> focused: keys.has-focus;
+    forward-focus: keys;
     in property <bool> empty;
     in property <[bool]> columns;
     in property <int> sorted;
@@ -259,10 +288,53 @@ export component Transfers inherits Panel {
     callback sort(int);
     callback open(Row);
     callback reorder(string,string);
-    callback select(Row);
+    callback mark-task(TaskGesture, int, bool, bool);
+    callback shortcut(string);
     callback context(Row,length,length);
     callback header-menu(length,length);
     callback add;
+    function navigate(position: int, ctrl: bool, shift: bool) {
+        let target = clamp(position, 0, root.rows.length - 1);
+        root.mark-task(TaskGesture.navigate, target, ctrl, shift);
+        list.ensure-row-visible(target, ScrollBehavior.instant);
+    }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if !root.interactive || root.dragging || root.rows.length == 0
+                || event.modifiers.alt || event.modifiers.meta { return reject; }
+            let ctrl = event.modifiers.control;
+            let shift = event.modifiers.shift;
+            let cursor = max(0, root.marks.cursor);
+            if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                root.navigate(cursor + (event.text == Key.DownArrow ? 1 : -1), ctrl, shift);
+            } else if event.text == Key.Home || event.text == Key.End {
+                root.navigate(event.text == Key.Home ? 0 : root.rows.length - 1, ctrl, shift);
+            } else if event.text == Key.PageDown || event.text == Key.PageUp {
+                let page = max(1, floor(list.visible-height / 44px));
+                root.navigate(cursor + (event.text == Key.PageDown ? page : -page), ctrl, shift);
+            } else if event.text == Key.Space {
+                if !event.repeat {
+                    root.mark-task(TaskGesture.toggle, cursor, ctrl, shift);
+                    list.ensure-row-visible(cursor, ScrollBehavior.instant);
+                }
+            } else if ctrl && !shift {
+                // Keep physical shortcuts available on the Russian keyboard layout.
+                if event.text == "a" || event.text == "A" || event.text == "ф" || event.text == "Ф" {
+                    if !event.repeat { root.mark-task(TaskGesture.all, cursor, false, false); }
+                } else if event.text == "r" || event.text == "R" || event.text == "к" || event.text == "К" {
+                    if !event.repeat { root.shortcut("resume"); }
+                } else if event.text == "s" || event.text == "S" || event.text == "ы" || event.text == "Ы" {
+                    if !event.repeat { root.shortcut("stop"); }
+                } else if event.text == "e" || event.text == "E" || event.text == "у" || event.text == "У" {
+                    if !event.repeat { root.shortcut("verify"); }
+                } else { return reject; }
+            } else if !ctrl && event.text == Key.Delete {
+                if !event.repeat { root.shortcut(shift ? "purge" : "remove"); }
+            } else { return reject; }
+            return accept;
+        }
+    }
     VerticalLayout {
         padding: 6px;
         Columns { header: true; columns: root.columns; scrollable: root.scrollable;
@@ -272,12 +344,17 @@ export component Transfers inherits Panel {
         }
         list := ListView {
             vertical-stretch: 1;
+            accessible-item-count: root.rows.length;
+            accessible-delegate-focus: root.marks.cursor;
             for row[i] in root.rows: Columns {
-                item: row; selected: row.key == root.current.key; scrollable: root.scrollable;
+                item: row; index: i; scrollable: root.scrollable;
+                selected: root.marks.rows.length == 0 ? row.key == root.current.key
+                    : i < root.marks.rows.length && root.marks.rows[i].key == row.key && root.marks.rows[i].marked;
+                focused: keys.has-focus && row.key == root.current.key;
                 sorted: root.sorted;
                 marker: root.target-index == i ? (i < root.source-index ? -1 : 1) : 0;
-                open => { root.open(row); }
-                hold => { root.source-index = i; root.dragging = true; }
+                open => { if root.interactive { root.open(row); } }
+                hold => { if root.interactive { root.source-index = i; root.dragging = true; } }
                 drag(offset) => {
                     if root.source-index == i {
                         root.target-index = i + offset;
@@ -289,16 +366,28 @@ export component Transfers inherits Panel {
                 }
                 release(ok) => {
                     if root.source-index == i {
-                        if ok && root.target-index >= 0 && root.target-index < root.rows.length {
-                            root.select(row);
+                        if ok && root.interactive && root.target-index >= 0 && root.target-index < root.rows.length {
+                            keys.focus();
+                            root.mark-task(TaskGesture.select, i, false, false);
                             root.reorder(row.key, root.rows[root.target-index].key);
                         }
                         root.target-index = -1; root.source-index = -1; root.dragging = false;
                     }
                 }
                 columns: root.columns;
-                select => { root.select(row); }
-                context(x,y) => { root.context(row,x,y); }
+                select(ctrl,shift) => {
+                    if root.interactive {
+                        keys.focus();
+                        root.mark-task(TaskGesture.select, i, ctrl, shift);
+                    }
+                }
+                context(x,y) => {
+                    if root.interactive {
+                        keys.focus();
+                        root.mark-task(TaskGesture.context, i, false, false);
+                        root.context(row,x,y);
+                    }
+                }
             }
         }
     }
@@ -332,7 +421,8 @@ export component Inspector inherits Panel {
                 Label { text: root.item.percent; horizontal-alignment: right; font-weight: 600; }
             }
             Meter { progress: root.item.progress; live: root.item.state == 1; tone: root.item.state == 3 ? Colors.green : Colors.ink; }
-            Hint { text: root.item.downloaded + @tr(" of ") + root.item.size; }
+            Hint { text: @tr("Selected") + " " + root.item.selected-size + @tr(" of ") + root.item.size; }
+            Hint { text: @tr("Received") + " " + root.item.downloaded; }
             Rule {}
             for entry in [{name:@tr("Download"), value:root.item.down},{name:@tr("Upload"),value:root.item.up},{name:@tr("Remaining"),value:root.item.eta},{name:@tr("Seeds"), value:root.item.seeds},{name:@tr("Peers"), value:root.item.peers}]: HorizontalLayout {
                 Hint { text: entry.name; }
@@ -562,10 +652,13 @@ export component Details inherits Panel {
         if root.tab == 0 && root.item.key != "": VerticalLayout {
             spacing: 7px; padding-top: 5px;
             HorizontalLayout {
-                Label { text: root.item.name; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
-                Hint { text: root.item.upload-summary; color: Colors.green; }
+                Label { text: root.item.name; font-size: 14px; font-weight: 600; horizontal-stretch: 1; min-width: 0px; }
+                Hint { text: root.item.upload-summary; color: Colors.green; min-width: 0px; }
                 Rectangle { width: 15px; }
-                Hint { text: root.item.downloaded + @tr(" of ") + root.item.size + "   ·   " + root.item.percent; }
+                Hint {
+                    text: @tr("Selected") + " " + root.item.selected-size + @tr(" of ") + root.item.size
+                        + "   ·   " + @tr("Received") + " " + root.item.downloaded + "   ·   " + root.item.percent;
+                }
             }
             if root.pieces.length > 0: Rectangle {
                 height: 38px; clip: true;

@@ -179,6 +179,7 @@ fn partial_finishes_publish_only_the_monotonic_verified_subset() {
     use crate::metainfo::File;
 
     let meta = Meta {
+        v1_layout: None,
         name: "test".into(),
         key: "test".into(),
         private: false,

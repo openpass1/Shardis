@@ -1,12 +1,12 @@
 //! A one-use cache, separate from the queue's provisional byte counters.
 //! Never take a path from this record. The host has already rebuilt the
 //! storage plan from the current torrent and its overwrite authorizations.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shardis_engine::storage::{Layout, ResumeMap};
-use stratum_core::{EngineKind, Queue, Torrent};
+use stratum_core::{EngineKind, Input, Queue, SessionOutcome, Torrent};
 
 use crate::files::{FileProof, Native};
 
@@ -21,6 +21,19 @@ pub(in crate::engine) struct Checkpoints {
 
 impl Checkpoints {
     pub fn new(queue: &mut Queue, shardis: bool) -> Self {
+        let reason = match queue.previous_session() {
+            SessionOutcome::Untracked => "previous_untracked",
+            SessionOutcome::Clean => "previous_clean",
+            SessionOutcome::Failed => "previous_failed",
+            SessionOutcome::Interrupted => "previous_interrupted",
+        };
+        crate::recheck::event("", "startup", reason, None, 0, None);
+        for entry in queue.entries() {
+            let key = &entry.torrent().key;
+            if queue.interrupted_writer(key) {
+                crate::recheck::event(key, "startup", "interrupted_writer", None, 0, None);
+            }
+        }
         let mut maps = queue.take_shardis_checkpoints();
         let enabled = shardis && queue.settings().engine == EngineKind::Shardis;
         if !enabled {
@@ -60,6 +73,7 @@ impl Checkpoints {
             _ => None,
         };
         let reason = match data {
+            Some(data) if data.len() > ENTRY_LIMIT => "map_limit",
             Some(data) => match queue.save_seed_proof(run, &data) {
                 Ok(true) => "seed_proof",
                 Ok(false) => "seed_skipped",
@@ -85,35 +99,48 @@ impl Checkpoints {
             return;
         }
         let have = task.pieces();
-        if let Some(proof) = &task.import_proof {
+        let data = if let Some(proof) = &task.import_proof {
             if snapshot.finished
                 && !have.is_empty()
                 && !have.contains(&false)
                 && proof.iter().any(|entry| entry.2.is_some())
-                && let Some(data) = task.binding.seal(proof)
-                && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
             {
-                self.maps
-                    .insert(Queue::import_checkpoint_key(&task.key), data);
-                event("saved");
+                task.binding.seal(proof)
             } else {
-                event("unavailable");
+                None
             }
-            return;
-        }
-        if task.storage.is_none() {
-            return;
-        }
-        if have.contains(&true)
-            && let Some(proof) = task.storage.as_ref().and_then(|s| s.seal_available(true))
-            && let Some(data) = task.binding.encode(have, proof)
-            && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
-        {
-            self.maps.insert(task.key.clone(), data);
-            event("saved");
+        } else if have.contains(&true) {
+            task.storage
+                .as_ref()
+                .and_then(|s| s.seal_available(true))
+                .and_then(|proof| task.binding.encode(have, proof))
         } else {
-            event("unavailable");
-        }
+            None
+        };
+        self.cache(&task.key, task.import_proof.is_some(), data, "prepared");
+    }
+
+    fn cache(&mut self, key: &str, imported: bool, data: Option<Vec<u8>>, success: &'static str) {
+        let map_key = if imported {
+            Queue::import_checkpoint_key(key)
+        } else {
+            key.to_owned()
+        };
+        self.maps.remove(&map_key);
+        let reason = match data {
+            None => "unavailable",
+            Some(data) if data.len() > ENTRY_LIMIT => "map_limit",
+            Some(data)
+                if self.maps.values().map(Vec::len).sum::<usize>() + data.len() > TOTAL_LIMIT =>
+            {
+                "queue_limit"
+            }
+            Some(data) => {
+                self.maps.insert(map_key, data);
+                success
+            }
+        };
+        crate::recheck::event(key, "checkpoint", reason, None, 0, None);
     }
 
     /// A successful offline scan can supply the next start even when the
@@ -125,35 +152,41 @@ impl Checkpoints {
         if self.enabled
             && t.original.is_none()
             && let Ok(binding) = Binding::for_digest(t, digest)
-            && let Some(data) = binding.encode(have, proof)
-            && self.maps.values().map(Vec::len).sum::<usize>() + data.len() <= TOTAL_LIMIT
         {
-            self.maps.insert(t.key.clone(), data);
-            crate::recheck::event(&t.key, "checkpoint", "audit", None, 0, None);
+            self.cache(&t.key, false, binding.encode(have, proof), "audit");
         }
     }
 
-    pub fn save(&self, queue: &mut Queue) -> Result<(), stratum_core::Error> {
-        if self.enabled {
-            let saved = queue.save_shardis_checkpoints(&self.maps);
-            for key in self.maps.keys() {
-                let key = key.strip_prefix("import/v1/").unwrap_or(key);
-                crate::recheck::event(
-                    key,
-                    "save",
-                    if saved.is_ok() {
-                        "committed"
-                    } else {
-                        "write_error"
-                    },
-                    None,
-                    0,
-                    None,
-                );
-            }
-            saved?;
+    pub fn save(
+        &self,
+        queue: &mut Queue,
+        pending: &VecDeque<Input>,
+        clean: bool,
+    ) -> Result<(), stratum_core::Error> {
+        let saved = queue.finish_session(
+            crate::engine::now(),
+            pending.iter().cloned(),
+            &self.maps,
+            clean,
+        );
+        for entry in queue.entries() {
+            let key = &entry.torrent().key;
+            let map_key = if entry.torrent().original.is_some() {
+                Queue::import_checkpoint_key(key)
+            } else {
+                key.clone()
+            };
+            let reason = match &saved {
+                Err(_) => "write_error",
+                Ok(_) if !clean => "session_failed",
+                Ok(_) if !self.enabled => "unsupported_or_disabled",
+                Ok(keys) if keys.contains(&map_key) => "committed",
+                Ok(_) if self.maps.contains_key(&map_key) => "skipped",
+                Ok(_) => "unavailable",
+            };
+            crate::recheck::event(key, "save", reason, None, 0, None);
         }
-        Ok(())
+        saved.map(drop)
     }
 }
 
@@ -208,9 +241,6 @@ impl Binding {
     fn seal(&self, record: &impl Serialize) -> Option<Vec<u8>> {
         let mut bytes = vec![0; 32];
         serde_json::to_writer(&mut bytes, record).ok()?;
-        if bytes.len() > ENTRY_LIMIT {
-            return None;
-        }
         let (tag, body) = bytes.split_at_mut(32);
         tag.copy_from_slice(&self.checksum(body));
         Some(bytes)

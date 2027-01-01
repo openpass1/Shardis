@@ -73,41 +73,82 @@ async fn edit_selection_across_engines() -> Result<()> {
         EngineKind::Libtorrent,
         EngineKind::Shardis,
     ] {
-        tokio::time::timeout(Duration::from_secs(40), exercise(kind))
+        tokio::time::timeout(Duration::from_secs(40), exercise(kind, 55))
             .await
             .with_context(|| format!("selection timeout {kind:?}"))??;
     }
     Ok(())
 }
 
-async fn exercise(kind: EngineKind) -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn aligned_boundary_rqbit_expands_after_releasing_the_first_writer() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(40), exercise(EngineKind::Rqbit, 0)).await?
+}
+
+async fn selection_seed(home: &Path, shared: usize) -> Result<Arc<Session>> {
+    use librqbit::{AddTorrent, AddTorrentOptions};
+    use librqbit_sha1_wrapper::{ISha1, Sha1};
+
+    let seed = home.join("seed");
+    fs::create_dir(&seed)?;
+    // Pin file order independently of directory enumeration. The second
+    // file's extra 77 bytes avoid the generator's exact-multiple case.
+    let first_len = 32768 + shared;
+    let second_len = 65536 + 77;
+    let mut payload = vec![1; first_len];
+    payload.resize(first_len + second_len, 2);
+    fs::write(seed.join("a.bin"), &payload[..first_len])?;
+    fs::write(seed.join("b.bin"), &payload[first_len..])?;
+    let mut raw = format!(
+        "d4:infod5:filesld6:lengthi{first_len}e4:pathl5:a.bineed6:lengthi{second_len}e4:pathl5:b.bineee4:name4:seed12:piece lengthi32768e6:pieces80:"
+    ).into_bytes();
+    for piece in payload.chunks(32768) {
+        let mut hash = Sha1::new();
+        hash.update(piece);
+        raw.extend(hash.finish());
+    }
+    raw.extend_from_slice(b"ee");
+    let path = home.join("sample.torrent");
+    fs::write(&path, &raw)?;
+    let server = local(&seed).await?;
+    let handle = server
+        .add_torrent(
+            AddTorrent::from_bytes(raw),
+            Some(AddTorrentOptions {
+                output_folder: Some(seed.to_string_lossy().into_owned()),
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await?
+        .into_handle()
+        .context("missing seed")?;
+    handle.wait_until_completed().await?;
+    Ok(server)
+}
+
+// The exFAT CI job supplies isolated parent folders. Each test still uses
+// fresh directories and keeps the seed and SQLite queue on the control disk.
+fn selection_folder(home: &Path, name: &str) -> std::io::Result<tempfile::TempDir> {
+    let root = std::env::var_os(name).map(PathBuf::from);
+    tempfile::tempdir_in(root.as_deref().unwrap_or(home))
+}
+
+async fn exercise(kind: EngineKind, shared: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let db = home.join("queue.sqlite");
-    let cache = home.join("profile/torrents");
+    let profile = selection_folder(home, "SHARDIS_TEST_CACHE")?;
+    let data = selection_folder(home, "SHARDIS_TEST_TARGET")?;
+    let cache = profile.path().join("profile/torrents");
     let seed = home.join("seed");
-    let target = home.join("downloads");
-    fs::create_dir(&seed)?;
+    let target = data.path().join("downloads");
     fs::create_dir(&target)?;
-    fs::write(seed.join("a.bin"), vec![1; 32768 + 55])?;
-    fs::write(seed.join("b.bin"), vec![2; 65536 + 77])?;
-    let server = local(&seed).await?;
-    let (torrent, handle) = server
-        .create_and_serve_torrent(
-            &seed,
-            CreateTorrentOptions {
-                piece_length: Some(32768),
-                ..Default::default()
-            },
-        )
-        .await?;
-    handle.wait_until_completed().await?;
-    let path = home.join("sample.torrent");
-    fs::write(&path, torrent.as_bytes()?)?;
+    let server = selection_seed(home, shared).await?;
     let session = local(&target).await?;
     let preview = inspect(
         session.clone(),
-        Source::File(path),
+        Source::File(home.join("sample.torrent")),
         vec![server.listen_addr().unwrap()],
     )
     .await?;
@@ -131,6 +172,10 @@ async fn exercise(kind: EngineKind) -> Result<()> {
     engine.set_files(&key, vec![1, 1], true).await?;
     assert!(engine.queue.entries()[0].torrent().files.is_empty());
     assert!(!engine.queue.entries()[0].complete());
+    assert_eq!(
+        engine.queue.entries()[0].downloaded(),
+        preview.meta.files[0].size
+    );
     wait_for_seed(&mut engine).await?;
     let one = fs::read(seed.join(&preview.meta.files[0].name))?;
     let two = fs::read(seed.join(&preview.meta.files[1].name))?;
@@ -150,6 +195,15 @@ async fn exercise(kind: EngineKind) -> Result<()> {
     engine.set_files(&key, vec![0], false).await?;
     assert_eq!(engine.queue.entries()[0].status(), Status::Stopped);
     assert!(engine.active.is_empty());
+    let task = engine.queue.entries()[0].torrent();
+    if shared != 0 {
+        let scratch = Path::new(&task.source).with_extension("parts").join("0");
+        assert_eq!(fs::read(&scratch)?, &one[32768..]);
+        let audit = files::verify(task, &cache, &std::sync::atomic::AtomicBool::new(false))?;
+        assert!(audit.problem().is_none());
+        assert_eq!(audit.verified, two.len() as u64);
+        assert_eq!(audit.bytes_read, (two.len() + shared) as u64);
+    }
     engine.shutdown().await?;
     drop(engine);
 
@@ -168,6 +222,54 @@ async fn exercise(kind: EngineKind) -> Result<()> {
     assert!(!second.exists());
     assert_eq!(fs::read(&first)?, b"external edit");
     engine.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn packed_skipped_tail_is_downloaded_and_reopened_by_another_engine() -> Result<()> {
+    use EngineKind::{Libtorrent, Rqbit, Shardis};
+    for (writer, reader) in [(Rqbit, Shardis), (Shardis, Libtorrent), (Libtorrent, Rqbit)] {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let dir = tempfile::tempdir()?;
+            let home = dir.path();
+            let db = home.join("queue.sqlite");
+            let profile = selection_folder(home, "SHARDIS_TEST_CACHE")?;
+            let data = selection_folder(home, "SHARDIS_TEST_TARGET")?;
+            let cache = profile.path().join("profile/torrents");
+            let target = data.path().join("downloads");
+            let skipped = target.join("seed/a.bin");
+            fs::create_dir_all(skipped.parent().unwrap())?;
+            fs::write(&skipped, b"unrelated")?;
+            let server = selection_seed(home, 55).await?;
+            let session = local(&target).await?;
+            let preview = inspect(
+                session.clone(),
+                Source::File(home.join("sample.torrent")),
+                vec![server.listen_addr().unwrap()],
+            )
+            .await?;
+            let key = preview.meta.key.clone();
+            let mut engine = client(&db, &session, cache.clone(), writer)?;
+            engine.add(&preview, &target, vec![1]).await?;
+            wait_for_seed(&mut engine).await?;
+            engine.apply(Input::Stop(key.clone())).await?;
+            server.stop().await;
+            let task = engine.queue.entries()[0].torrent();
+            let scratch = Path::new(&task.source).with_extension("parts").join("0");
+            assert_eq!(fs::read(&scratch)?, [1; 55]);
+            engine.shutdown().await?;
+            drop(engine);
+            let mut engine = client(&db, &local(&target).await?, cache, reader)?;
+            engine.apply(Input::Resume(key)).await?;
+            wait_for_seed(&mut engine).await?;
+            assert_eq!(fs::read(&scratch)?, [1; 55]);
+            assert_eq!(fs::read(&skipped)?, b"unrelated");
+            assert_eq!(fs::read(target.join("seed/b.bin"))?, vec![2; 65536 + 77]);
+            engine.shutdown().await
+        })
+        .await
+        .with_context(|| format!("packed tail handoff {writer:?} -> {reader:?}"))??;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

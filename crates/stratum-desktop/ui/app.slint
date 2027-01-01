@@ -5,9 +5,9 @@ import { Context } from "menus.slint";
 import { Wordmark } from "identity.slint";
 import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, Palette } from "std-widgets.slint";
 import { Colors, Label, Hint, Glyph, Action, ModeTab, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
-import { Row, Line, Sample, FileGesture, FileMark, FileMarks, Sidebar, Transfers, Inspector, Details } from "table.slint";
+import { Row, Line, Sample, TaskGesture, TaskMark, TaskMarks, FileGesture, FileMark, FileMarks, Sidebar, Transfers, Inspector, Details } from "table.slint";
 import { FileSelection, Choice, ChoiceAction } from "selection.slint";
-export { Row, Line, Sample, FileGesture, FileMark, FileMarks, Colors, Choice, ChoiceAction, ImportRow }
+export { Row, Line, Sample, TaskGesture, TaskMark, TaskMarks, FileGesture, FileMark, FileMarks, Colors, Choice, ChoiceAction, ImportRow }
 
 export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
@@ -65,6 +65,12 @@ export component App inherits Window {
     background: Colors.bg;
     in property <[Row]> rows;
     in-out property <Row> current;
+    in property <TaskMarks> task-marks;
+    out property <bool> table-focused: transfers.focused;
+    callback mark-task(TaskGesture, int, bool, bool);
+    callback request-remove(bool);
+    private property <bool> queue-buttons: task-marks.rows.length == 0
+        || (task-marks.count == 1 && task-marks.cursor >= 0 && task-marks.rows[task-marks.cursor].marked);
     in property <[bool]> columns;
     in-out property <int> menu;
     in-out property <Row> menu-row;
@@ -72,6 +78,10 @@ export component App inherits Window {
     private property <length> anchor-x;
     private property <length> anchor-y;
     in-out property <Row> remove-row;
+    in-out property <bool> batch-remove;
+    in-out property <int> batch-token;
+    in property <string> batch-summary;
+    in property <string> batch-detail;
     in-out property <bool> with-files;
     in-out property <bool> pending-action;
     in property <string> conflict-root;
@@ -96,7 +106,7 @@ export component App inherits Window {
     function show-menu(kind:int, at-x:length, at-y:length) {
         anchor-x = at-x; anchor-y = at-y; menu = kind;
     }
-    function mark-row(row: Row) {
+    public function mark-row(row: Row) {
         if current.key != row.key {
             // The next model refresh may wait until dragging has finished.
             // Never offer peer or file data under a different selection.
@@ -106,14 +116,6 @@ export component App inherits Window {
             current = row;
         }
         select(row.key);
-    }
-    public function request-remove(row: Row, purge: bool) {
-        if row.key != "" && modal == 0 && !pending-action {
-            menu = 0;
-            remove-row = row;
-            with-files = purge && !row.original;
-            modal = 6;
-        }
     }
     in property <[int]> counts;
     in-out property <[float]> pieces;
@@ -141,7 +143,9 @@ export component App inherits Window {
     in property <int> import-client;
     in property <string> import-profile;
     in property <string> import-torrents;
+    in property <string> import-storage;
     in property <[ImportRow]> import-rows;
+    in property <int> import-available;
     in property <int> import-count;
     in property <int> import-ready;
     in property <string> import-status;
@@ -254,6 +258,8 @@ export component App inherits Window {
             if modal == 1 || modal == 2 || modal == 3 { magnet = ""; }
             if modal == 3 { choices = []; }
             if modal == 2 || modal == 3 { action("cancel"); }
+            if modal == 6 && batch-remove { batch-remove = false; action("cancel"); }
+            if modal == 6 { transfers.focus(); }
             modal = (modal == 5 || modal == 7) && return-to-settings ? 4 : 0;
             return-to-settings = false;
             error-message = "";
@@ -271,13 +277,21 @@ export component App inherits Window {
                 HorizontalLayout {
                     padding: 7px; spacing: 3px;
                     Tool { primary: true; width: 88px; label: @tr("Add"); glyph: @image-url("icons/plus.svg"); clicked => { root.modal = 1; } }
-                    Tool { width: 94px; label: @tr("Resume"); glyph: @image-url("icons/play.svg"); enabled: root.current.resume; clicked => { root.action("resume"); } }
-                    Tool { width: 58px; label: @tr("Stop"); danger: true; glyph: @image-url("icons/stop.svg"); enabled: root.current.stop; clicked => { root.action("stop"); } }
+                    Tool { width: 94px; label: @tr("Resume"); glyph: @image-url("icons/play.svg"); enabled: !root.pending-action && root.task-marks.can-resume; clicked => { root.action("resume"); } }
+                    Tool { width: 58px; label: @tr("Stop"); danger: true; glyph: @image-url("icons/stop.svg"); enabled: !root.pending-action && root.task-marks.can-stop; clicked => { root.action("stop"); } }
                     VRule { cross-axis-self-alignment: center; height: 35px; }
-                    Tool { width: 59px; label: @tr("Up"); glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
-                    Tool { width: 59px; label: @tr("Down"); glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
-                    verify-button := Tool { width: 78px; label: @tr("Check"); accessible-description: root.check-hint; glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing && !root.current.original; clicked => { root.action("verify"); } }
-                    Tool { width: 69px; label: @tr("Remove"); glyph: @image-url("icons/bin.svg"); enabled: root.current.key != ""; clicked => { root.request-remove(root.current,false); } }
+                    if root.queue-buttons: Tool { width: 59px; label: @tr("Up"); glyph: @image-url("icons/up.svg"); enabled: !root.pending-action && root.current.raise; clicked => { root.action("up"); } }
+                    if root.queue-buttons: Tool { width: 59px; label: @tr("Down"); glyph: @image-url("icons/down.svg"); enabled: !root.pending-action && root.current.lower; clicked => { root.action("down"); } }
+                    if !root.queue-buttons: Rectangle {
+                        width: 121px; height: 56px; border-radius: 8px; background: Colors.selected;
+                        VerticalLayout {
+                            alignment: center; spacing: 2px;
+                            Hint { text: @tr("Selected"); horizontal-alignment: center; }
+                            Label { text: root.task-marks.count; font-size: 16px; color: Colors.ink; font-weight: 600; horizontal-alignment: center; }
+                        }
+                    }
+                    verify-button := Tool { width: 78px; label: @tr("Check"); accessible-description: root.check-hint; glyph: @image-url("icons/verify.svg"); enabled: !root.pending-action && root.task-marks.can-verify; clicked => { root.action("verify"); } }
+                    Tool { width: 69px; label: @tr("Remove"); glyph: @image-url("icons/bin.svg"); enabled: !root.pending-action && root.task-marks.count > 0; clicked => { root.request-remove(false); } }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
                         width: 95px; spacing: 3px; alignment: center;
@@ -318,14 +332,18 @@ export component App inherits Window {
                 horizontal-stretch: 1;
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    Transfers { mark: logo.mark; vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; columns: root.columns;
+                    transfers := Transfers { mark: logo.mark; vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; columns: root.columns;
+                        marks: root.task-marks; interactive: root.menu == 0 && root.modal == 0 && !root.pending-action;
                         sorted: root.sort-column; descending: root.descending; dragging <=> root.dragging;
                         sort(i) => { root.sort(i); }
                         open(row) => { root.row-action("folder",row,root.menu-file); }
                         reorder(key,target) => { root.reorder(key,target); }
-                        select(row) => { root.mark-row(row); }
+                        mark-task(gesture,i,ctrl,shift) => { root.mark-task(gesture,i,ctrl,shift); }
+                        shortcut(name) => {
+                            if name == "remove" || name == "purge" { root.request-remove(name == "purge"); }
+                            else { root.action(name); }
+                        }
                         context(row,x,y) => {
-                            root.mark-row(row);
                             root.menu-row = row;
                             root.show-menu(1,x,y);
                         }
@@ -386,11 +404,16 @@ export component App inherits Window {
             x: clamp(root.anchor-x, 6px, root.width - self.width - 6px);
             y: clamp(root.anchor-y, 6px, root.height - self.height - 6px);
             kind: root.menu; item: root.menu-row; file: root.menu-file; columns: root.columns;
+            marks: root.task-marks;
             can-download-files: !root.pending-action && root.menu-row.key == root.file-marks.key && root.file-marks.can-download;
             can-skip-files: !root.pending-action && root.menu-row.key == root.file-marks.key && root.file-marks.can-skip;
             column(i) => { root.column(i); if i == -1 { root.menu = 0; } }
             choose(name) => {
-                if name == "remove" || name == "purge" { root.request-remove(root.menu-row,name == "purge"); }
+                if name == "remove" || name == "purge" { root.request-remove(name == "purge"); }
+                else if name == "resume" || name == "stop" || name == "verify" {
+                    root.menu = 0;
+                    root.action(name);
+                }
                 else if name == "download-files" || name == "skip-files" {
                     root.menu = 0;
                     root.set-files(root.menu-row.key, name == "download-files");
@@ -432,7 +455,8 @@ export component App inherits Window {
                     }
                     if !root.add-dialog: Label {
                         text: root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
-                            : root.modal == 13 ? @tr("Create torrent") : root.modal == 11 ? @tr("Monitoring") : root.modal == 3 ? root.choice-title : root.modal == 10 ? @tr("Component licenses") : root.modal == 9 ? @tr("Who’s using this file?") : root.modal == 7 ? @tr("About") : root.modal == 4 ? @tr("Settings") : root.modal == 5 ? @tr("Updates") : root.modal == 6 ? (root.with-files ? @tr("Remove torrent and delete its files?") : @tr("Remove torrent from the list?")) : root.modal == 8 ? @tr("Files already exist") : @tr("Add torrent");
+                            : root.modal == 13 ? @tr("Create torrent") : root.modal == 11 ? @tr("Monitoring") : root.modal == 3 ? root.choice-title : root.modal == 10 ? @tr("Component licenses") : root.modal == 9 ? @tr("Who’s using this file?") : root.modal == 7 ? @tr("About") : root.modal == 4 ? @tr("Settings") : root.modal == 5 ? @tr("Updates") : root.modal == 6 && root.batch-remove ? (root.with-files ? @tr("Remove torrents and delete their files?") : @tr("Remove torrents from the list?"))
+                            : root.modal == 6 ? (root.with-files ? @tr("Remove torrent and delete its files?") : @tr("Remove torrent from the list?")) : root.modal == 8 ? @tr("Files already exist") : @tr("Add torrent");
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
                     Action {
@@ -536,7 +560,9 @@ export component App inherits Window {
                     client: root.import-client;
                     profile: root.import-profile;
                     torrents: root.import-torrents;
+                    storage: root.import-storage;
                     rows: root.import-rows;
+                    available-count: root.import-available;
                     selected-count: root.import-count;
                     ready-count: root.import-ready;
                     status: root.import-status;
@@ -917,10 +943,13 @@ export component App inherits Window {
                 }
                 if root.modal == 6: VerticalLayout {
                     spacing: 10px;
-                    Label { text: root.remove-row.name; font-size: 15px; font-weight: 600; wrap: word-wrap; max-height: 42px; }
-                    Hint { text: root.remove-row.path; wrap: char-wrap; max-height: 42px; }
+                    Label { text: root.batch-remove ? root.batch-summary : root.remove-row.name; font-size: 15px; font-weight: 600; wrap: word-wrap; max-height: 42px; }
+                    Hint { text: root.batch-remove ? root.batch-detail : root.remove-row.path; wrap: char-wrap; max-height: 42px; }
                     Label {
-                        text: root.with-files ? @tr("Shardis will permanently delete files it created or overwrote, including partial downloads. Skipped files and unchanged originals will stay on disk. Files selected — ") + root.remove-row.file-count + "." : @tr("Shardis will stop the torrent and remove it from the list. All files will stay on disk.");
+                        text: root.batch-remove
+                            ? (root.with-files ? @tr("Shardis will permanently delete the files it created or overwrote, including partial downloads. Originals and shared files are protected.")
+                                : @tr("Shardis will stop these torrents and remove them from the list. All files will stay on disk."))
+                            : root.with-files ? @tr("Shardis will permanently delete files it created or overwrote, including partial downloads. Skipped files and unchanged originals will stay on disk. Files selected — ") + root.remove-row.file-count + "." : @tr("Shardis will stop the torrent and remove it from the list. All files will stay on disk.");
                         wrap: word-wrap; color: root.with-files ? Colors.red : Colors.text; vertical-stretch: 1;
                     }
                     HorizontalLayout {

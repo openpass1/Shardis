@@ -131,6 +131,7 @@ fn download_and_repair_commands_cannot_change_the_original() {
                 key: key.clone(),
                 files: vec![1],
                 released,
+                retained_bytes: 0,
                 resume: true,
             },
             Input::SetForced {

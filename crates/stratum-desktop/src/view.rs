@@ -1,6 +1,9 @@
 mod peers;
 #[cfg(test)]
 mod repair;
+#[cfg(test)]
+mod sizes;
+mod space;
 
 use std::{borrow::Cow, collections::VecDeque, num::NonZeroU32, path::Path};
 
@@ -238,14 +241,19 @@ fn time(n: u64) -> String {
 
 // The queue keeps the last whole-selection result during a file repair.
 // Only the remaining bytes of the active selection contribute to the ETA.
-fn remaining_time(entry: &Entry, total: u64, repair_size: Option<u64>, rate: u64) -> Option<u64> {
+fn remaining_time(
+    entry: &Entry,
+    selected: u64,
+    repair_size: Option<u64>,
+    rate: u64,
+) -> Option<u64> {
     if rate == 0 || entry.status() != Status::Downloading {
         return None;
     }
     let size = if entry.repair_file().is_some() {
         repair_size?
     } else {
-        total
+        selected
     };
     Some(
         size.saturating_sub(entry.transfer_downloaded())
@@ -264,6 +272,7 @@ fn awaiting_files(entry: &Entry, phase: Option<Phase>) -> bool {
 
 #[derive(Default)]
 pub struct View {
+    capacity: space::Capacity,
     pub key: String,
     pub filter: i32,
     pub tab: i32,
@@ -353,7 +362,7 @@ impl View {
             let t = entry.torrent();
             let status = entry.status();
             let meta = engine.meta.get(&t.key);
-            let total = meta.map_or(0, |m| m.selected_size(&t.files));
+            let (total, selected) = meta.map_or((0, 0), |m| m.payload_sizes(&t.files));
             let stats = entry.run_id().and_then(|id| engine.snapshot(id));
             let auditing = engine.checking(&t.key);
             let suspect = engine.entry_needs_recheck(entry);
@@ -403,12 +412,17 @@ impl View {
             }
             // A paused original has no live verification until it starts again.
             let previous = t.original.is_some() && status == Status::Stopped && !checking;
+            // A completed selection certifies exactly its payload, even in
+            // profiles with older piece-based counters. Never include bytes
+            // from a skipped neighbour, a repair or a previous failed check.
             let stored = if previous {
                 entry.last_known_downloaded().unwrap_or(entry.downloaded())
+            } else if entry.complete() && !checking && !suspect {
+                selected
             } else {
                 entry.downloaded()
             }
-            .min(total);
+            .min(selected);
             // Padding entries are absent from the file list. Look up the
             // original torrent ID, not the visible row number.
             let repair_size = entry.repair_file().and_then(|id| {
@@ -416,7 +430,7 @@ impl View {
                 let index = files.binary_search_by_key(&id, |f| f.id).ok()?;
                 Some(files[index].size)
             });
-            let eta = remaining_time(entry, total, repair_size, d);
+            let eta = remaining_time(entry, selected, repair_size, d);
             let path = t.directory.as_deref().unwrap_or_default();
             let label = if checking {
                 crate::i18n::text("Проверка")
@@ -482,20 +496,40 @@ impl View {
             if entry.forced() {
                 note.insert_str(0, crate::i18n::text("Принудительная загрузка · "));
             }
-            let progress = if total > 0 {
-                stored as f64 / total as f64
+            // Most rows have every file selected. Share their formatted
+            // strings across the list and both detail panes.
+            let size: SharedString = meta.map_or_else(|| "—".into(), |_| bytes(total).into());
+            let selected_size = if selected == total {
+                size.clone()
             } else {
-                0.0
+                bytes(selected).into()
             };
+            let downloaded = if stored == selected {
+                selected_size.clone()
+            } else {
+                bytes(stored).into()
+            };
+            let known = selected > 0 && !(suspect && stored == 0);
+            let done = known
+                && !checking
+                && !suspect
+                && (entry.complete() || (previous && stored == selected));
+            let progress = stored as f64 / selected.max(1) as f64;
             let movable = eligible(&entry);
             let name =
                 meta.map_or_else(|| shardis::metainfo::fallback_name(t), |m| m.name.as_str());
             let rank = match self.column {
                 1 => Some(SortValue::Text(name.to_lowercase())),
-                2 => Some(SortValue::Number(total.into())),
-                3 => Some(SortValue::Number(
-                    ((stored as u128) << 64) / u128::from(total.max(1)),
-                )),
+                2 => meta.map(|_| SortValue::Number(total.into())),
+                3 => known.then(|| {
+                    // A provisional full count sorts below confirmed completion.
+                    let fraction = ((stored as u128) << 64) / u128::from(selected);
+                    SortValue::Number(if done {
+                        fraction
+                    } else {
+                        fraction.min(u64::MAX.into())
+                    })
+                }),
                 4 => Some(SortValue::Text(label.to_lowercase())),
                 5 => (live.is_some() || totals.seeds.is_some())
                     .then_some(SortValue::Members(live.map(|_| seeds), totals.seeds)),
@@ -504,7 +538,7 @@ impl View {
                 7 => Some(SortValue::Number(d.into())),
                 8 => Some(SortValue::Number(u.into())),
                 9 => eta.map(|seconds| SortValue::Number(seconds.into())),
-                10 => Some(SortValue::Number(stored.into())),
+                10 => meta.map(|_| SortValue::Number(stored.into())),
                 _ => Some(SortValue::Number(index as u128)),
             };
             rows.push((
@@ -512,31 +546,22 @@ impl View {
                 Row {
                     number: (index + 1) as i32,
                     auditing,
+                    stopping: status == Status::Stopping,
                     key: t.key.as_str().into(),
                     name: name.into(),
-                    size: bytes(total).into(),
-                    downloaded: bytes(stored).into(),
+                    size,
+                    selected_size,
+                    downloaded,
                     upload_summary: upload_summary(entry.uploaded(), stored),
-                    progress: if entry.repair_file().is_some() || verifying {
-                        progress.min(0.99) as f32
+                    progress: if done { 1.0 } else { progress.min(0.99) as f32 },
+                    percent: if !known {
+                        "—".into()
+                    } else if done {
+                        "100%".into()
                     } else {
-                        progress as f32
+                        let percent = u128::from(stored) * 100 / u128::from(selected);
+                        format!("{}%", percent.min(99)).into()
                     },
-                    percent: if suspect && stored == 0 {
-                        "—".to_owned()
-                    } else {
-                        format!(
-                            "{}%",
-                            if (entry.complete() || (previous && stored == total && total > 0))
-                                && !verifying
-                            {
-                                100
-                            } else {
-                                (progress * 100.).floor().min(99.) as u32
-                            }
-                        )
-                    }
-                    .into(),
                     state: state as i32,
                     status: label.into(),
                     down: speed(d),
@@ -607,6 +632,25 @@ impl View {
             let stats = run.and_then(|id| engine.snapshot(id));
             let t = entry.torrent();
             let meta = engine.meta.get(&self.key);
+            if self.tab == 0
+                && t.original.is_none()
+                && !entry.complete()
+                && !entry.needs_verification()
+                && !current.auditing
+                && current.state != 5
+                && entry.repair_file().is_none()
+                && let Some(meta) = meta
+                && let Some(summary) = self.capacity.summary(t, meta)
+            {
+                current.note = if current
+                    .note
+                    .starts_with(crate::i18n::text("Папка загрузки"))
+                {
+                    summary.into()
+                } else {
+                    format!("{}\n{summary}", current.note).into()
+                };
+            }
             match self.tab {
                 0 if s.piece_map => {
                     if let Some(id) = run
@@ -829,7 +873,7 @@ impl View {
             if !app.get_columns().iter().eq(columns) {
                 app.set_columns(model(columns.to_vec()));
             }
-            if app.get_dragging() {
+            if app.get_dragging() || !crate::table_rows::sync(&app, &snap.rows, &snap.current) {
                 return;
             }
             app.set_sort_column(column);

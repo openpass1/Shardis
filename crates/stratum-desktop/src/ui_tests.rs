@@ -25,7 +25,7 @@ pub(super) fn click(app: &App, x: f32, y: f32) {
     pointer(app, x, y, slint::platform::PointerEventButton::Left);
 }
 
-fn right(app: &App, x: f32, y: f32) {
+pub(super) fn right(app: &App, x: f32, y: f32) {
     pointer(app, x, y, slint::platform::PointerEventButton::Right);
 }
 
@@ -42,7 +42,7 @@ fn pointer(app: &App, x: f32, y: f32, button: slint::platform::PointerEventButto
     slint::platform::update_timers_and_animations();
 }
 
-fn drag(app: &App, from: f32, to: f32) {
+pub(super) fn drag(app: &App, from: f32, to: f32) {
     use slint::platform::{PointerEventButton, WindowEvent};
     let button = PointerEventButton::Left;
     let at = |y| slint::LogicalPosition::new(280., y);
@@ -239,6 +239,7 @@ fn desktop_views() -> Result<()> {
             key: i.to_string().into(),
             name: name.into(),
             size: size.into(),
+            selected_size: size.into(),
             progress: pct as f32 / 100.,
             state,
             status: ["", "Загрузка", "В очереди", "Раздача", "Остановлено"][state as usize].into(),
@@ -265,6 +266,7 @@ fn desktop_views() -> Result<()> {
         })
         .collect();
     app.set_current(rows[0].clone());
+    assert!(table_rows::sync(&app, &rows, &rows[0]));
     app.set_rows(view::model(rows));
     app.set_history(view::model(
         (0..60)
@@ -413,6 +415,10 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_modal(), 6);
     capture(&app, "remove")?;
     app.set_current(first.clone());
+    // Replace the selection as well as the details while confirmation is open.
+    app.set_task_marks(TaskMarks::default());
+    let rows: Vec<_> = app.get_rows().iter().collect();
+    assert!(table_rows::sync(&app, &rows, &first));
     press(UiKey::Return);
     assert!(app.get_pending_action());
     assert!(matches!(rx.try_recv(), Ok(Command::Remove(k, true)) if k == "1"));
@@ -652,6 +658,7 @@ fn desktop_views() -> Result<()> {
     assert!(matches!(actions.try_recv(),Ok((name,key)) if name=="copy-error" && key=="failed"));
     peer_examples(&app, first)?;
     app.hide()?;
+    table_rows::tests::exercise()?;
     Ok(())
 }
 

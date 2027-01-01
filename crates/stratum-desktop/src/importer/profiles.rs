@@ -1,6 +1,7 @@
 //! Snapshot closed clients' local state for review. The paths in resume
 //! records are suggestions only. Never open payloads during discovery.
 mod classic;
+mod problem;
 mod qbittorrent;
 mod snapshot;
 
@@ -20,20 +21,12 @@ use shardis_engine::{
     tracker,
 };
 
+use problem::*;
+pub(super) use problem::{diagnostic, source_on_error};
+pub(super) use snapshot::{ProfileStamp, RowGuard, check_source, present};
 use snapshot::{Snapshot, local};
-pub(super) use snapshot::{check_source, present};
 
 const MAX_JOBS: usize = 10_000;
-const LIMIT: &str = "Профиль слишком большой для импорта за один раз";
-const INVALID: &str = "Повреждённая или неподдерживаемая запись профиля";
-const TRACKERS: &str = "Не удалось восстановить список трекеров из профиля";
-const PRIVATE_TRACKERS: &str = "Приватная раздача. Проверьте трекеры в исходном клиенте";
-const HASH: &str = "Хеш метаданных не совпадает с записью профиля";
-const SELECTED: &str = "Выбраны не все файлы. Нужна полная раздача";
-const PARTIAL: &str = "Загрузка не завершена. Закончите её в исходном клиенте";
-const RENAMED: &str = "Изменены пути отдельных файлов. Восстановите структуру раздачи";
-const UNSAFE: &str = "Нужен локальный путь без ссылок и переходов к родительской папке";
-const MAGNET: &str = "Нет метаданных. Сначала получите .torrent в исходном клиенте";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Client {
@@ -49,6 +42,8 @@ pub(super) struct Candidate {
     pub(super) metadata: Vec<u8>,
     pub(super) paused: bool,
     pub(super) issue: Option<String>,
+    pub(super) stage: &'static str,
+    pub(super) code: &'static str,
 }
 
 impl Candidate {
@@ -61,8 +56,11 @@ impl Candidate {
             metadata: Vec::new(),
             paused: true,
             issue: None,
+            stage: "profile",
+            code: "ok",
         };
         if let Err(reason) = load(&mut item) {
+            (item.stage, item.code) = diagnostic(&reason);
             item.issue = Some(reason.to_string());
             item.metadata = Vec::new();
         }
@@ -72,26 +70,19 @@ impl Candidate {
     fn validate(&mut self, hash: &[u8]) -> Result<Info> {
         let file = TorrentFile::parse_for_session(&self.metadata, Scope::Public)
             .or_else(|_| TorrentFile::parse_for_session(&self.metadata, Scope::Loopback))
-            .map_err(|_| {
-                anyhow!(crate::i18n::text(
-                    "Проверьте .torrent, кодировку имён и список трекеров"
-                ))
-            })?;
+            .map_err(|_| anyhow!(TORRENT_INVALID))?;
         let info = file.info;
-        ensure!(
-            !info.is_v2(),
-            crate::i18n::text("Поддерживаются только раздачи v1")
-        );
-        ensure!(info.full_hash() == hash, crate::i18n::text(HASH));
+        ensure!(!info.is_v2() && !info.is_hybrid(), UNSUPPORTED);
+        ensure!(info.full_hash() == hash, HASH);
         self.name = info.name().to_owned();
         Ok(info)
     }
 
     fn set_source(&mut self, path: PathBuf) -> Result<()> {
         local(&path)?;
-        ensure!(path.file_name().is_some(), crate::i18n::text(UNSAFE));
+        ensure!(path.file_name().is_some(), UNSAFE);
         self.source = path;
-        ensure!(!unfinished(&self.source), crate::i18n::text(PARTIAL));
+        ensure!(!unfinished(&self.source), PARTIAL);
         Ok(())
     }
 }
@@ -126,7 +117,7 @@ fn tracker_url(bytes: &[u8]) -> Option<reqwest::Url> {
 // bounds nesting depth. Only public Classic profiles admit mixed nesting.
 fn tracker_group(
     group: &[Value<'_>],
-    strict: Option<&'static str>,
+    strict: Option<Problem>,
     add: &mut impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     if let Some(message) = strict {
@@ -153,11 +144,7 @@ fn tracker_group(
 // qBittorrent. In either format only public URLs are optional hints.
 fn tracker_tiers(source: &Value<'_>, classic: bool, private: bool) -> Result<Vec<u8>> {
     let flexible = classic && !private;
-    let message = if private {
-        crate::i18n::text(PRIVATE_TRACKERS)
-    } else {
-        crate::i18n::text(TRACKERS)
-    };
+    let message = if private { PRIVATE_TRACKERS } else { TRACKERS };
     let entries = if classic && source.list().is_none() {
         std::slice::from_ref(source)
     } else {
@@ -231,25 +218,25 @@ fn tracker_tiers(source: &Value<'_>, classic: bool, private: bool) -> Result<Vec
 // The old .torrent may contain removed trackers or obsolete personal URLs.
 // Copy only the original encoded info dictionary into the new envelope.
 fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -> Result<()> {
-    let Some(source) = resume.get(b"trackers") else {
-        return Ok(());
-    };
     // Privacy comes from the original info dictionary. Candidate::validate
     // still checks the exact info hash and the complete session policy.
-    let fields = parse_resume(metadata).context(crate::i18n::text(INVALID))?;
+    let fields = parse_resume(metadata).context(TORRENT_ENCODING)?;
+    let info = fields.get(b"info").context(TORRENT_INFO)?;
+    ensure!(matches!(info, Value::Dict(_)), TORRENT_INFO);
     ensure!(
-        fields.get(b"piece layers").is_none(),
-        crate::i18n::text(INVALID)
+        fields.get(b"piece layers").is_none() && info.get(b"meta version").is_none(),
+        UNSUPPORTED
     );
-    let info = fields.get(b"info").context(crate::i18n::text(INVALID))?;
     let private = match info.get(b"private") {
         None | Some(Value::Int(0)) => false,
         Some(Value::Int(1)) => true,
-        _ => anyhow::bail!(crate::i18n::text(INVALID)),
+        _ => anyhow::bail!(TORRENT_PRIVATE),
+    };
+    let Some(source) = resume.get(b"trackers") else {
+        return Ok(());
     };
     let tiers = tracker_tiers(source, classic, private)?;
-    let torrent =
-        librqbit::torrent_from_bytes(metadata).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
+    let torrent = librqbit::torrent_from_bytes(metadata).map_err(|_| anyhow!(TORRENT_DECODE))?;
     let mut result = vec![b'd'];
     if !tiers.is_empty() {
         result.extend_from_slice(b"13:announce-listl");
@@ -259,10 +246,7 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     result.extend_from_slice(b"4:info");
     result.extend_from_slice(torrent.info.raw_bytes.as_ref());
     result.push(b'e');
-    ensure!(
-        result.len() <= TorrentFile::MAX_BYTES,
-        crate::i18n::text(LIMIT)
-    );
+    ensure!(result.len() <= TorrentFile::MAX_BYTES, LIMIT);
     *metadata = result;
     Ok(())
 }
@@ -280,20 +264,20 @@ fn unfinished(path: &Path) -> bool {
 // UTF-8 is used by libtorrent. Older Classic profiles can store local
 // Windows-1251 paths. Never transcode the actual info dictionary.
 fn string(bytes: &[u8], classic: bool) -> Result<String> {
-    ensure!(bytes.len() <= 32_767 * 4, crate::i18n::text(INVALID));
+    ensure!(bytes.len() <= 32_767 * 4, INVALID);
     if let Ok(value) = std::str::from_utf8(bytes) {
         return Ok(value.to_owned());
     }
-    ensure!(classic, crate::i18n::text(INVALID));
+    ensure!(classic, INVALID);
     encoding_rs::WINDOWS_1251
         .decode_without_bom_handling_and_without_replacement(bytes)
         .map(|s| s.into_owned())
-        .context(crate::i18n::text(INVALID))
+        .context(INVALID)
 }
 
 fn list<'a, 'b>(dict: &'b Value<'a>, key: &[u8]) -> Result<&'b [Value<'a>]> {
     match dict.get(key) {
-        Some(value) => value.list().context(crate::i18n::text(INVALID)),
+        Some(value) => value.list().context(INVALID),
         None => Ok(&[]),
     }
 }
@@ -307,24 +291,49 @@ pub(super) fn default_dir(client: Client) -> Option<PathBuf> {
     Some(dir)
 }
 
-pub(super) fn scan_with_torrents(
+pub(super) struct Scan {
+    pub(super) rows: Vec<Candidate>,
+    pub(super) source: &'static str,
+    pub(super) stamp: ProfileStamp,
+}
+
+pub(super) fn scan_profile(
     client: Client,
     profile: &Path,
     torrents: Option<&Path>,
     cancel: &AtomicBool,
-) -> Result<Vec<Candidate>> {
+) -> Result<Scan> {
     let mut snapshot = Snapshot::new(cancel);
     snapshot.running()?;
     snapshot.directory(profile)?;
-    let result = match client {
+    let (source, rows) = match client {
         Client::Utorrent | Client::Bittorrent => {
             if let Some(dir) = torrents {
                 snapshot.directory(dir)?;
             }
-            classic::scan(&mut snapshot, profile, torrents)?
+            (
+                "resume.dat",
+                classic::scan(&mut snapshot, profile, torrents),
+            )
         }
-        Client::Qbittorrent => qbittorrent::scan(&mut snapshot, profile)?,
+        Client::Qbittorrent
+            if snapshot
+                .probe(&profile.join("torrents.db"))
+                .map_err(|error| in_store(error, "torrents.db"))?
+                .is_some() =>
+        {
+            (
+                "torrents.db",
+                qbittorrent::database::scan(&mut snapshot, profile),
+            )
+        }
+        Client::Qbittorrent => ("BT_backup", qbittorrent::scan(&mut snapshot, profile)),
     };
-    snapshot.check()?;
-    Ok(result)
+    let rows = rows.map_err(|e| in_store(e, source))?;
+    let stamp = snapshot.check().map_err(|e| in_store(e, source))?;
+    Ok(Scan {
+        rows,
+        source,
+        stamp,
+    })
 }

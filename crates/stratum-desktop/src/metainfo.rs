@@ -110,7 +110,15 @@ pub struct File {
     pub size: u64,
 }
 
+/// Offsets in the original v1 byte stream, including padding entries.
+/// A selection changes which pieces are needed, never these boundaries.
+pub struct V1Layout {
+    pub(crate) piece_length: u64,
+    pub(crate) offsets: Vec<u64>,
+}
+
 pub struct Meta {
+    pub v1_layout: Option<V1Layout>,
     pub key: String,
     pub name: String,
     pub files: Vec<File>,
@@ -704,6 +712,7 @@ impl Meta {
             }
         }
         Ok(Self {
+            v1_layout: None,
             key: data_encoding::HEXLOWER.encode(info.full_hash()),
             name: info.name().to_owned(),
             files,
@@ -793,7 +802,10 @@ impl Meta {
         );
         let mut files = vec![];
         let mut paths = HashSet::new();
-        for (i, file) in info.iter_file_details().enumerate() {
+        let mut offsets = Vec::new();
+        for (i, item) in info.iter_file_details_ext().enumerate() {
+            offsets.push(item.offset);
+            let file = item.details;
             if file.attrs().padding {
                 continue;
             }
@@ -818,6 +830,10 @@ impl Meta {
         }
         ensure!(!files.is_empty(), crate::i18n::text("Пустая раздача"));
         Ok(Self {
+            v1_layout: Some(V1Layout {
+                piece_length: piece,
+                offsets,
+            }),
             key,
             name,
             files,
@@ -894,12 +910,21 @@ impl Meta {
         Ok((meta, bytes, info))
     }
 
+    /// Full payload and selected payload. Padding has already been removed
+    /// from both v1 and v2 file lists, leaving gaps in the original IDs.
+    pub fn payload_sizes(&self, files: &[u32]) -> (u64, u64) {
+        let (mut total, mut selected) = (0, 0);
+        for file in &self.files {
+            total += file.size;
+            if files.is_empty() || files.binary_search(&file.id).is_ok() {
+                selected += file.size;
+            }
+        }
+        (total, selected)
+    }
+
     pub fn selected_size(&self, files: &[u32]) -> u64 {
-        self.files
-            .iter()
-            .filter(|f| files.is_empty() || files.binary_search(&f.id).is_ok())
-            .map(|f| f.size)
-            .sum()
+        self.payload_sizes(files).1
     }
 
     pub fn magnet(&self) -> String {
@@ -1042,6 +1067,9 @@ fn shardis_magnet_selection_uses_original_ids_including_padding_gaps() -> Result
         let ids = shardis_magnet_files(&format!("{base}{suffix}"))?;
         Ok(preview(bytes.as_bytes().to_vec(), vec![], ids)?.selected)
     };
+    let meta = preview(bytes.as_bytes().to_vec(), vec![], None)?.meta;
+    assert_eq!(meta.payload_sizes(&[]), (2, 2));
+    assert_eq!(meta.payload_sizes(&[2]), (2, 1));
     assert_eq!(selected("")?, [0, 2]);
     assert_eq!(selected("&%73o=1%2D2&SO=2,4")?, [2]);
     assert_eq!(selected("&so=0,0&so=2")?, [0, 2]);

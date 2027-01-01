@@ -62,7 +62,8 @@ pub(in crate::wire::swarm) fn scan(
             let check = piece.recheck().expect("new piece has no pending work");
             // A certified piece takes the same path through the picker,
             // progress counters and HAVE journal as a freshly checked one.
-            let result = if resume.is_some_and(|map| map[i]) {
+            let restored = resume.is_some_and(|map| map[i]);
+            let result = if restored {
                 Ok(true)
             } else if let Some(done) = ahead.take() {
                 done
@@ -86,6 +87,12 @@ pub(in crate::wire::swarm) fn scan(
             };
             let valid = match result {
                 Ok(valid) => {
+                    if let Target::Host { io, layout, .. } = storage {
+                        let bytes = restored
+                            .then(|| layout.file_bytes(meta.piece_offset(index), len))
+                            .transpose()?;
+                        io.scanned_piece(bytes);
+                    }
                     if !valid && let Target::Host { io, layout, .. } = storage {
                         let mut first = None;
                         layout.selected(meta.piece_offset(index), len, |file, _| {

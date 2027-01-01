@@ -37,6 +37,7 @@ async fn hold(engine: &mut Engine, dir: &Path, key: &str) -> Result<mpsc::Sender
         Check {
             after: AfterCheck::Resume,
             scan,
+            resume_on_exit: false,
         },
     );
     Ok(release)
@@ -115,6 +116,8 @@ async fn shutdown_signals_all_readers_before_joining_and_can_be_retried() -> Res
     }));
     interrupt(engine.shutdown()).await;
     assert_eq!(engine.integrity.checks.len(), 2);
+    assert!(engine.apply(Input::Resume("a".into())).await.is_err());
+    assert!(engine.active.is_empty());
     assert!(
         engine
             .integrity
@@ -173,5 +176,63 @@ async fn stop_commits_a_pending_check_without_starting_a_seed() -> Result<()> {
     assert_eq!(entry.status(), Status::Stopped);
     assert_eq!(entry.downloaded(), 100);
     assert!(entry.complete());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_commit_failure_preserves_pending_reports_and_blocks_restart() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("queue.db");
+    drop(Queue::open(&path)?);
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER no_space BEFORE UPDATE OF outcome ON queue_session
+         WHEN NEW.outcome = 'clean' BEGIN SELECT RAISE(ABORT, 'out of disk space'); END;",
+    )?;
+    let mut engine = open(home.path()).await?;
+    engine.pending.push_back(Input::Checked {
+        key: "a".into(),
+        downloaded: 200,
+        problem: None,
+        seed: true,
+    });
+    let error = engine.shutdown().await.unwrap_err();
+    assert!(error.to_string().contains("out of disk space"));
+    assert_eq!(engine.pending.len(), 1);
+    assert!(engine.active.is_empty());
+    assert!(engine.apply(Input::Tick).await.is_err());
+    drop(engine);
+    let queue = Queue::open(&path)?;
+    assert_eq!(
+        queue.previous_session(),
+        stratum_core::SessionOutcome::Interrupted
+    );
+    assert_eq!(queue.entries()[0].downloaded(), 0);
+    assert_eq!(queue.entries()[0].status(), Status::Stopped);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_checks_restore_active_intent_but_never_override_a_user_stop() -> Result<()> {
+    for stop in [false, true] {
+        let home = tempfile::tempdir()?;
+        let mut engine = open(home.path()).await?;
+        let release = hold(&mut engine, home.path(), "a").await?;
+        engine.integrity.checks.get_mut("a").unwrap().resume_on_exit = true;
+        if stop {
+            interrupt(engine.apply(Input::Stop("a".into()))).await;
+        }
+        interrupt(engine.shutdown()).await;
+        release.send(Ok(Audit::default())).unwrap();
+        engine.shutdown().await?;
+        assert!(engine.active.is_empty());
+        drop(engine);
+        let queue = Queue::open(home.path().join("queue.db"))?;
+        let expected = if stop {
+            Status::Stopped
+        } else {
+            Status::Queued
+        };
+        assert_eq!(queue.entries()[0].status(), expected);
+    }
     Ok(())
 }

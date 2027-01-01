@@ -9,7 +9,10 @@ pub use magnet::PublicLookup;
 mod original;
 pub use original::{CheckedOriginal, OriginalContext};
 mod policy;
+mod reconnect;
 pub use policy::Rules;
+mod removal;
+pub use removal::{PurgePlan, PurgeScope};
 mod resume;
 mod shardis;
 use std::{
@@ -49,6 +52,7 @@ struct Limits {
 
 struct Active {
     handle: Running,
+    volume: files::volumes::Volume,
     // Retain an invalidation across an interrupted stop/join.
     invalidated: Option<String>,
     latest: Option<Snapshot>,
@@ -76,6 +80,24 @@ struct FinalState {
     lost_seed_proof: bool,
     verified: Option<u64>,
     failure: Option<Failure>,
+}
+
+#[derive(Default)]
+struct Shutdown {
+    started: bool,
+    abnormal: bool,
+    committed: bool,
+    flush_error: Option<String>,
+    terminating: HashSet<RunId>,
+}
+
+impl Shutdown {
+    fn result(&self) -> Result<()> {
+        if let Some(message) = &self.flush_error {
+            anyhow::bail!("{message}");
+        }
+        Ok(())
+    }
 }
 
 fn terminal(verified: Option<u64>, failure: Option<String>) -> Report {
@@ -133,6 +155,7 @@ pub struct Engine {
     seeding_since: HashMap<RunId, policy::SeedClock>,
     cache: PathBuf,
     pending: VecDeque<Input>,
+    shutdown: Shutdown,
     measuring: Option<TickMicros>,
     last_upload_save: Instant,
 }
@@ -184,10 +207,17 @@ impl Engine {
             policies: HashMap::new(),
             seeding_since: HashMap::new(),
             pending: VecDeque::new(),
+            shutdown: Shutdown::default(),
             measuring: None,
             last_upload_save: Instant::now(),
             log: VecDeque::new(),
         };
+        let resume_capability = match engine.running_engine() {
+            EngineKind::Shardis => "verified_file_proofs",
+            EngineKind::Rqbit => "rqbit_full_scan",
+            EngineKind::Libtorrent => "libtorrent_full_scan",
+        };
+        crate::recheck::event("", "resume_support", resume_capability, None, 0, None);
         engine.restore_checks();
         engine.load_policies();
         engine.sync_dht();
@@ -250,28 +280,45 @@ impl Engine {
     /// An abnormal service exit still has to drain the workers and queue.
     /// Only a clean exit can publish a new set of resume maps.
     pub async fn shutdown_after_error(&mut self) -> Result<()> {
+        self.shutdown.abnormal = true;
         self.checkpoints.disable();
         self.shutdown().await
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
-        self.lookups.revoke();
-        // Notify every worker before waiting for any joins. Distinguish
-        // pre-existing failures from interruption caused by shutdown.
-        let mut runs = Vec::with_capacity(self.active.len());
-        for (&run, active) in &self.active {
-            let terminating = if let Running::Shardis(task) = &active.handle {
-                let failed = task.failure().is_some();
-                task.cancel() || failed
-            } else {
-                false
-            };
-            runs.push((run, terminating));
+        if self.shutdown.committed {
+            return self.shutdown.result();
+        }
+        if !self.shutdown.started {
+            self.shutdown.started = true;
+            self.lookups.revoke();
+            if !self.shutdown.abnormal {
+                self.pending.extend(self.integrity.interrupted_checks());
+            }
+            // Notify every worker before waiting for any joins. Preserve
+            // this distinction if the shutdown future is interrupted.
+            for (&run, active) in &self.active {
+                if let Running::Shardis(task) = &active.handle {
+                    let failed = task.failure().is_some();
+                    if task.cancel() || failed {
+                        self.shutdown.terminating.insert(run);
+                    }
+                }
+            }
         }
         self.integrity.shutdown().await;
-        for (run, terminating) in runs {
+        let mut stop_error = None;
+        for run in self.active.keys().copied().collect::<Vec<_>>() {
             self.release_event(run, "exit");
-            let last = self.release(run, !terminating).await?;
+            let terminating = self.shutdown.terminating.contains(&run);
+            let last = match self.release(run, !terminating).await {
+                Ok(last) => last,
+                Err(error) => {
+                    self.release_event(run, "stop_failed");
+                    stop_error.get_or_insert(error);
+                    continue;
+                }
+            };
             if let Some(Failure::Invalidated(reason)) = last.failure {
                 let report = self.released_error(run, reason, last.lost_seed_proof);
                 self.pending.push_back(Input::Report(run, report));
@@ -298,25 +345,55 @@ impl Engine {
                 self.pending.push_back(Input::Report(run, report));
             }
         }
-        self.discard_paused(None).await?;
+        if let Err(error) = self.discard_paused(None).await {
+            stop_error.get_or_insert(error);
+        }
         if let Backend::Rqbit(s) = &self.backend {
             s.stop().await;
         }
-        // All files are closed. Retry uncommitted reports in order, but
-        // never execute new start effects on exit. Run IDs are transient.
-        while let Some(input) = self.pending.front() {
-            self.queue.apply(now(), input.clone())?;
-            self.pending.pop_front();
+        if let Some(error) = stop_error {
+            crate::recheck::event("", "shutdown", "stop_failed", None, 0, None);
+            return Err(error);
         }
-        self.queue.flush_uploads()?;
-        // Optional cache only. Failure leaves the next session with a full scan.
-        if let Err(error) = self.checkpoints.save(&mut self.queue) {
-            self.record(crate::tr_format!(
-                "Не удалось сохранить карту проверенных частей · {error}",
-                "Could not save the verified piece map · {error}"
+        let flushed = self.shutdown.flush_error.is_none();
+        crate::recheck::event(
+            "",
+            "shutdown",
+            if flushed {
+                "files_flushed"
+            } else {
+                "flush_failed"
+            },
+            None,
+            0,
+            None,
+        );
+        // Keep pending reports until the transaction commits. Shutdown
+        // never executes the scheduler's newly admitted work.
+        let clean = flushed && !self.shutdown.abnormal;
+        if let Err(error) = self.checkpoints.save(&mut self.queue, &self.pending, clean) {
+            crate::recheck::event("", "shutdown", "save_failed", None, 0, None);
+            anyhow::bail!(crate::tr_format!(
+                "Не удалось сохранить очередь и состояние сеанса в SQLite · {error}",
+                "Could not save the queue and session state in SQLite · {error}"
             ));
         }
-        Ok(())
+        self.pending.clear();
+        self.shutdown.committed = true;
+        crate::recheck::event("", "shutdown", "queue_saved", None, 0, None);
+        crate::recheck::event(
+            "",
+            "shutdown",
+            if clean {
+                "session_clean"
+            } else {
+                "session_failed"
+            },
+            None,
+            0,
+            None,
+        );
+        self.shutdown.result()
     }
 
     pub fn record(&mut self, message: String) {
@@ -437,35 +514,6 @@ impl Engine {
         self.commit(preview, plan).await
     }
 
-    pub async fn remove(&mut self, key: String, with_files: bool) -> Result<()> {
-        if with_files
-            && let Some(entry) = self.queue.entries().iter().find(|e| e.torrent().key == key)
-        {
-            files::writable(entry.torrent())?;
-        }
-        // Acknowledge the stop and drop all open handles before touching data.
-        self.stop_for_edit(&key).await?;
-        let entry = self
-            .queue
-            .entries()
-            .iter()
-            .find(|e| e.torrent().key == key)
-            .context(crate::i18n::text("Торрент уже удалён"))?;
-        ensure!(
-            entry.run_id().is_none(),
-            crate::i18n::text("Сначала дождитесь остановки")
-        );
-        if with_files {
-            let t = entry.torrent();
-            files::check_source(t, &self.cache)?;
-            let (meta, _) = Meta::load(t).context(crate::i18n::text(
-                "Не удалось проверить список файлов. Данные сохранены",
-            ))?;
-            files::remove_selected(t, &meta, &self.occupied(&key)?)?;
-        }
-        self.apply(Input::Forget(key)).await
-    }
-
     pub fn handle(&self, run: RunId) -> Option<&Arc<ManagedTorrent>> {
         match &self.active.get(&run)?.handle {
             Running::Rqbit(_, h) => Some(h),
@@ -506,6 +554,7 @@ impl Engine {
         }
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
+        let volume = files::volumes::bound(t)?;
         self.check_identity(
             &t.key,
             cache_binding(t).and_then(|binding| binding.btih),
@@ -514,6 +563,14 @@ impl Engine {
         self.backend.check_format(&meta)?;
         if t.original.is_none() {
             self.protect_originals(t, &meta)?;
+            if !seed {
+                let files = if repair.is_some() {
+                    repair.as_slice()
+                } else {
+                    &t.files
+                };
+                files::volumes::check_space(t, &meta, files, 0)?;
+            }
         }
         if let Some(active) = self.resume_paused(t, &meta, repair).await? {
             self.meta.insert(t.key.clone(), Arc::new(meta));
@@ -567,6 +624,7 @@ impl Engine {
         self.meta.insert(t.key.clone(), Arc::new(meta));
         Ok(Active {
             handle,
+            volume,
             invalidated: None,
             handles,
             latest: None,
@@ -627,6 +685,25 @@ impl Engine {
             .entries()
             .iter()
             .find(|e| e.run_id() == Some(run));
+        let flush = active.handles.flush_writers();
+        let reason = match &flush {
+            Ok(true) => "files_flushed",
+            Ok(false) => "no_open_writers",
+            Err(_) => "flush_failed",
+        };
+        if let Some(entry) = entry {
+            crate::recheck::event(&entry.torrent().key, "release", reason, None, 0, None);
+        }
+        let flush_error = flush.err().map(|error| {
+            let message = crate::tr_format!(
+                "Не удалось записать изменения файлов на диск · {error}",
+                "Could not flush file changes to disk · {error}"
+            );
+            if self.shutdown.started {
+                self.shutdown.flush_error.get_or_insert(message.clone());
+            }
+            message
+        });
         // A former seed can finish its local scan just before Stop or exit,
         // before a scheduler tick publishes VerifiedIncomplete.
         let incomplete = match &active.handle {
@@ -653,6 +730,7 @@ impl Engine {
             && changed.is_some()
             && !incomplete;
         if checkpoint
+            && flush_error.is_none()
             && active.invalidated.is_none()
             && (changed.is_none() || salvage)
             && let Running::Shardis(task) = &active.handle
@@ -683,7 +761,11 @@ impl Engine {
             // preempted the scheduler before it observed the failure.
             last.failure = Some(Failure::Invalidated(reason.clone()));
         }
-        let invalidated = self.active.remove(&run).and_then(|a| a.invalidated);
+        let invalidated = self
+            .active
+            .remove(&run)
+            .and_then(|a| a.invalidated)
+            .or(flush_error);
         // The upload worker can report a source failure before the final
         // check notices the same edit. Preserve the original diagnostic.
         if !matches!(last.failure, Some(Failure::Invalidated(_)))
@@ -721,6 +803,10 @@ impl Engine {
             .find(|e| e.run_id() == Some(run))
         {
             let key = &entry.torrent().key;
+            if let Some(error) = files::volumes::disconnected(entry.torrent()) {
+                error.record(key);
+                return Report::Failed(error.to_string());
+            }
             if lost_seed_proof {
                 crate::recheck::event(key, "release", "recheck_required", None, 0, None);
                 return Report::NeedsRecheck;
@@ -735,13 +821,15 @@ impl Engine {
         let checking_seed = self.queue.entries().iter().any(|entry| {
             entry.run_id() == Some(run) && self.integrity.protected.contains(&entry.torrent().key)
         });
+        let disconnected = failure.as_ref().and_then(|_| self.disconnected_run(run));
         let last = self.release(run, failure.is_none()).await?;
-        let report = match (last.failure, failure) {
-            (Some(Failure::Invalidated(reason)), _) => {
+        let report = match (disconnected, last.failure, failure) {
+            (Some(error), _, _) => Report::Failed(error.to_string()),
+            (_, Some(Failure::Invalidated(reason)), _) => {
                 self.released_error(run, reason, last.lost_seed_proof)
             }
-            (_, Some(reason)) if checking_seed => Report::Invalidated(reason),
-            (_, failure) => terminal(last.verified, failure),
+            (_, _, Some(reason)) if checking_seed => Report::Invalidated(reason),
+            (_, _, failure) => terminal(last.verified, failure),
         };
         self.pending.push_back(Input::Report(run, report));
         Ok(())
@@ -830,6 +918,7 @@ impl Engine {
         let previous = self.queue.settings().engine;
         match &input {
             Input::Repair { key, .. }
+            | Input::Reconnect { key, .. }
             | Input::ResumeChecked(key)
             | Input::ChangeFiles { key, .. }
             | Input::Checked { key, .. }
@@ -892,6 +981,10 @@ impl Engine {
     }
 
     async fn drain(&mut self) -> Result<()> {
+        ensure!(
+            !self.shutdown.started,
+            crate::i18n::text("Передача остановлена")
+        );
         while let Some(input) = self.pending.front() {
             let effects = self.queue_effects(now(), input.clone())?;
             self.pending.pop_front();
@@ -958,7 +1051,12 @@ impl Engine {
                                 None,
                             );
                             self.record(format!("{name} · {e:#}"));
-                            let failure = if transfer == Transfer::Seed {
+                            let failure = if let Some(error) =
+                                e.downcast_ref::<files::volumes::Disconnected>()
+                            {
+                                error.record(&torrent.key);
+                                Report::Failed(error.to_string())
+                            } else if transfer == Transfer::Seed {
                                 // A saved seed that no longer opens cannot
                                 // certify completion of its current files.
                                 Report::Invalidated(format!("{e:#}"))

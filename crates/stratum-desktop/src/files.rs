@@ -5,7 +5,9 @@ pub mod creator;
 mod native;
 pub(crate) mod original;
 mod original_plan;
+pub(crate) mod scratch;
 mod selection;
+pub(crate) mod volumes;
 pub use audit::Audit;
 pub(crate) use audit::verify;
 pub(crate) use native::{
@@ -14,6 +16,7 @@ pub(crate) use native::{
 };
 pub use original_plan::OriginalPlan;
 pub(crate) use selection::Selection;
+pub use volumes::{Space, estimate};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -55,7 +58,7 @@ fn display_path(path: &Path) -> std::path::Display<'_> {
 pub(crate) struct Stamp {
     identity: [u64; 2],
     created: Option<SystemTime>,
-    size: u64,
+    pub(crate) size: u64,
     modified: SystemTime,
 }
 
@@ -367,6 +370,7 @@ pub struct Plan {
     pub(crate) subfolder: bool,
     existing: BTreeMap<u32, Stamp>,
     owns_root: bool,
+    volume: volumes::Volume,
 }
 
 impl Plan {
@@ -401,6 +405,7 @@ impl Plan {
             parent.to_owned()
         };
         check_directory(&root)?;
+        let volume = volumes::Volume::read(parent)?;
         let owns_root = subfolder && !root.try_exists()?;
         let mut existing = BTreeMap::new();
         let forbidden = cache
@@ -444,6 +449,7 @@ impl Plan {
             subfolder,
             existing,
             owns_root,
+            volume,
         })
     }
 
@@ -458,15 +464,25 @@ impl Plan {
             crate::i18n::text("Метаданные или папка кэша изменились. Повторите добавление")
         );
         check_directory(cache)?;
+        self.volume.check(root)?;
+        volumes::check_space(
+            &self.torrent,
+            &preview.meta,
+            &self.torrent.files,
+            preview.bytes.len() as u64,
+        )?;
+        self.volume.check(root)?;
         fs::create_dir_all(cache)?;
         let mut guard = Reservations::default();
         let mut ownership = Ownership {
             owns_root: self.owns_root,
+            volume_guid: self.volume.guid.clone(),
             ..Default::default()
         };
         if self.owns_root {
+            self.volume.check(root)?;
             fs::create_dir(root)?;
-            guard.folders.insert(root.to_owned());
+            guard.folders.insert(root.to_owned(), self.volume.clone());
         }
         for f in preview
             .meta
@@ -484,7 +500,7 @@ impl Plan {
                 ownership.reused.insert(f.id);
                 current
             } else {
-                guard.create(root, &path)?
+                guard.create(root, &path, &self.volume)?
             };
             ownership.files.insert(f.id, stamp);
         }
@@ -492,8 +508,9 @@ impl Plan {
             // Reserve the scratch directory exclusively too. A directory
             // created after the preflight cannot supply someone else's data.
             let scratch = source.with_extension("parts");
+            let profile = volumes::Volume::read(cache)?;
             fs::create_dir(&scratch)?;
-            guard.folders.insert(scratch);
+            guard.folders.insert(scratch, profile);
             guard.write_new(source, &preview.bytes)?;
             guard.write_new(
                 &Ownership::path(&self.torrent),
@@ -553,8 +570,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[derive(Default)]
 pub struct Reservations {
-    created: Vec<(PathBuf, Stamp)>,
-    folders: BTreeSet<PathBuf>,
+    created: Vec<(PathBuf, Stamp, volumes::Volume)>,
+    folders: BTreeMap<PathBuf, volumes::Volume>,
     pub committed: bool,
 }
 
@@ -563,11 +580,11 @@ impl Reservations {
     // second write or a queue rollback must not leave the passkey behind.
     fn write_new(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
         let target = publication_path(path)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(
-            target
-                .parent()
-                .context(crate::i18n::text("Нет папки метаданных"))?,
-        )?;
+        let parent = target
+            .parent()
+            .context(crate::i18n::text("Нет папки метаданных"))?;
+        let volume = volumes::Volume::read(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
         // Keep a reader on the original object through the rename. Closing
@@ -582,9 +599,10 @@ impl Reservations {
             written.same_file(&before) && before.size == bytes.len() as u64,
             crate::i18n::text("Временный файл метаданных изменился")
         );
+        volume.check(parent)?;
         tmp.persist_noclobber(target).map_err(|e| e.error)?;
         // Keep a rollback entry even if querying the published handle fails.
-        self.created.push((path.to_owned(), before.clone()));
+        self.created.push((path.to_owned(), before.clone(), volume));
         let stamp = read_stamp(path, &reader.metadata()?, Some(&reader))?;
         ensure!(
             stamp.size == before.size && stamp.modified == before.modified,
@@ -598,7 +616,7 @@ impl Reservations {
         Ok(())
     }
 
-    fn create(&mut self, root: &Path, path: &Path) -> Result<Stamp> {
+    fn create(&mut self, root: &Path, path: &Path, volume: &volumes::Volume) -> Result<Stamp> {
         let parent = path
             .parent()
             .context(crate::i18n::text("Не указан каталог файла"))?;
@@ -606,12 +624,18 @@ impl Reservations {
             if dir.try_exists()? {
                 break;
             }
-            self.folders.insert(dir.to_owned());
+            self.folders.insert(dir.to_owned(), volume.clone());
         }
-        fs::create_dir_all(parent)?;
+        // A multi-file reservation may span a sleep or media change.
+        if !parent.try_exists()? {
+            volume.check(parent)?;
+            fs::create_dir_all(parent)?;
+        }
         check_directory(parent)?;
+        volume.check(parent)?;
         let stamp = create_new(path)?;
-        self.created.push((path.to_owned(), stamp.clone()));
+        self.created
+            .push((path.to_owned(), stamp.clone(), volume.clone()));
         Ok(stamp)
     }
 
@@ -623,13 +647,17 @@ impl Reservations {
 impl Drop for Reservations {
     fn drop(&mut self) {
         if !self.committed {
-            for (file, stamp) in &self.created {
-                if inspect_file(file).ok().flatten().as_ref() == Some(stamp) {
+            for (file, stamp, volume) in &self.created {
+                if file.parent().is_some_and(|dir| volume.check(dir).is_ok())
+                    && inspect_file(file).ok().flatten().as_ref() == Some(stamp)
+                {
                     let _ = fs::remove_file(file);
                 }
             }
-            for dir in self.folders.iter().rev() {
-                let _ = fs::remove_dir(dir);
+            for (dir, volume) in self.folders.iter().rev() {
+                if volume.check(dir).is_ok() {
+                    let _ = fs::remove_dir(dir);
+                }
             }
         }
     }
@@ -705,6 +733,8 @@ impl PendingTrim {
 struct Ownership {
     files: BTreeMap<u32, Stamp>,
     reused: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_guid: Option<String>,
     // A user-approved oversized target may still have its old tail on
     // Stop. It is no longer an untouched original after the first write.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -734,6 +764,7 @@ impl Ownership {
                     !index.files.is_empty(),
                     crate::i18n::text("Пустой список файлов. Данные сохранены")
                 );
+                index.volume(t)?;
                 Ok(index)
             }
             // Alpha 1 created all files exclusively, before this index existed.
@@ -840,14 +871,16 @@ fn reserve_download(
             missing.push((f.id, path));
         }
     }
+    ensure!(
+        !legacy || !ownership.files.is_empty(),
+        crate::i18n::text("Сначала возобновите раздачу для проверки файлов старой версии")
+    );
+    let scope = file.as_slice();
+    volumes::check_space(t, meta, if scope.is_empty() { &t.files } else { scope }, 0)?;
+    let volume = ownership.volume(t)?;
+    ownership.volume_guid.clone_from(&volume.guid);
     for (id, path) in missing {
-        let parent = path
-            .parent()
-            .context(crate::i18n::text("Нет папки файла"))?;
-        fs::create_dir_all(parent)?;
-        check_directory(parent)?;
-        let stamp = create_new(&path)?;
-        guard.created.push((path, stamp.clone()));
+        let stamp = guard.create(root, &path, &volume)?;
         ownership.reused.remove(&id);
         ownership.pending_trims.remove(&id);
         ownership.files.insert(id, stamp);
@@ -885,6 +918,7 @@ struct StoragePlan {
     pending_trims: BTreeMap<usize, PendingTrim>,
     paths: BTreeMap<usize, (PathBuf, Stamp)>,
     scratch: PathBuf,
+    packed: BTreeMap<usize, scratch::Packed>,
     guard: Option<Arc<WriteLog>>,
 }
 
@@ -974,24 +1008,34 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
         crate::i18n::text("Неверный список выбранных файлов")
     );
     if legacy {
+        ownership.volume_guid = ownership.volume(t)?.guid;
         ownership.save(t)?;
     }
     let guard = if originals.is_empty() {
         None
     } else {
+        let mut options = fs::OpenOptions::new();
+        // FlushFileBuffers needs a writable handle. On Windows use
+        // GENERIC_WRITE and seek under the same lock as the append.
+        #[cfg(windows)]
+        options.write(true);
+        #[cfg(not(windows))]
+        options.append(true);
         Some(Arc::new(WriteLog {
             originals,
-            log: Mutex::new(
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(Ownership::path(t))?,
-            ),
+            log: Mutex::new(options.open(Ownership::path(t))?),
         }))
     };
     Ok(StoragePlan {
         pending_trims,
         paths,
         scratch,
+        packed: meta
+            .files
+            .iter()
+            .filter(|f| !selected(&t.files, f.id))
+            .filter_map(|f| Some((f.id as usize, scratch::Packed::new(meta, f)?)))
+            .collect(),
         guard,
     })
 }
@@ -1014,6 +1058,22 @@ pub(crate) fn before_start(t: &Torrent, meta: &Meta) -> Result<(BoxStorageFactor
 }
 
 pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Result<()> {
+    plan_removal(t, meta, busy, false)?.delete()
+}
+
+pub(crate) struct Removal {
+    volume: volumes::Volume,
+    victims: Vec<(PathBuf, Stamp)>,
+    dirs: BTreeSet<PathBuf>,
+    pub(crate) bytes: u64,
+}
+
+pub(crate) fn plan_removal(
+    t: &Torrent,
+    meta: &Meta,
+    busy: &HashSet<String>,
+    writing: bool,
+) -> Result<Removal> {
     writable(t)?;
     let root = output(t)?;
     check_directory(root)?;
@@ -1024,6 +1084,7 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
     );
     let mut victims = vec![];
     let mut dirs = BTreeSet::new();
+    let mut bytes = 0u64;
     // Validate the entire selection before removing even the first file.
     for f in meta.files.iter().filter(|f| selected(&t.files, f.id)) {
         let path = root.join(&f.name);
@@ -1050,25 +1111,64 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
                     .map(Path::to_owned),
             );
         }
+        // A live download can grow while the confirmation is visible.
+        // Include only owned files, up to their possible final size.
+        let size = if writing {
+            current.size.max(f.size)
+        } else {
+            current.size
+        };
+        bytes = bytes.saturating_add(size);
         victims.push((path, current));
     }
-    for (path, expected) in victims {
-        ensure!(
-            inspect_file(&path)?.as_ref() == Some(&expected),
-            crate::i18n::text("Файлы изменились, удаление остановлено")
-        );
-        fs::remove_file(&path).with_context(|| {
-            crate::tr_format!(
-                "Не удалось удалить {}",
-                "Could not delete {}",
-                path.display()
-            )
-        })?;
+    Ok(Removal {
+        volume: ownership.volume(t)?,
+        victims,
+        dirs,
+        bytes,
+    })
+}
+
+impl Removal {
+    pub(crate) fn matches(&self, confirmed: &Self, writing: bool) -> bool {
+        self.bytes <= confirmed.bytes
+            && self.volume == confirmed.volume
+            && self.dirs == confirmed.dirs
+            && self.victims.len() == confirmed.victims.len()
+            && self
+                .victims
+                .iter()
+                .zip(&confirmed.victims)
+                .all(|((path, now), (name, old))| {
+                    path == name && (now == old || (writing && now.same_file(old)))
+                })
     }
-    for dir in dirs.into_iter().rev() {
-        let _ = fs::remove_dir(dir);
+
+    pub(crate) fn delete(self) -> Result<()> {
+        for (path, expected) in self.victims {
+            self.volume.check(
+                path.parent()
+                    .context(crate::i18n::text("Нет папки файла"))?,
+            )?;
+            ensure!(
+                inspect_file(&path)?.as_ref() == Some(&expected),
+                crate::i18n::text("Файлы изменились, удаление остановлено")
+            );
+            fs::remove_file(&path).with_context(|| {
+                crate::tr_format!(
+                    "Не удалось удалить {}",
+                    "Could not delete {}",
+                    path.display()
+                )
+            })?;
+        }
+        for dir in self.dirs.into_iter().rev() {
+            if self.volume.check(&dir).is_ok() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// librqbit opens *all* files, because a selected piece can span multiple
@@ -1131,6 +1231,7 @@ impl StorageFactory for SelectiveStorage {
             metadata,
             paths,
             |id| self.plan.paths.contains_key(&id),
+            &self.plan.packed,
             |id, file, stamp| {
                 self.plan
                     .pending_trims
@@ -1178,7 +1279,15 @@ impl WriteLog {
             .map_err(|_| anyhow::anyhow!(crate::i18n::text("Ошибка журнала файлов")))?;
         if !file.changed.load(Ordering::Relaxed) {
             // A one-element JSON array makes torn records fail closed.
+            #[cfg(windows)]
+            {
+                use std::io::{Seek, SeekFrom};
+                log.seek(SeekFrom::End(0))?;
+            }
             log.write_all(format!("\n[{id}]").as_bytes())?;
+            // Once per reused file, before any completion or checkpoint
+            // can rely on the recorded modification.
+            log.sync_all()?;
             file.changed.store(true, Ordering::Release);
         }
         Ok(())
@@ -1198,6 +1307,11 @@ impl TorrentStorage for CheckedStorage {
         self.inner.pread_exact(id, offset, buf)
     }
     fn pwrite_all(&self, id: usize, offset: u64, data: &[u8]) -> Result<()> {
+        // An empty slice at EOF must not reopen an already released
+        // original, compare its contents or append a write authorization.
+        if data.is_empty() {
+            return self.inner.pwrite_all(id, offset, data);
+        }
         let Some(file) = self.log.original(id) else {
             return self.inner.pwrite_all(id, offset, data);
         };
@@ -1272,6 +1386,7 @@ mod tests {
             peers: vec![],
             selected: vec![0, 1],
             meta: Meta {
+                v1_layout: None,
                 name: "collection".into(),
                 private: false,
                 key: "a".repeat(40),

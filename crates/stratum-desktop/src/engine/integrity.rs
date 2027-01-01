@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use stratum_core::{Input, Status, Torrent};
+use stratum_core::{Entry, Input, Status, Torrent};
 use tokio::task::JoinHandle;
 
 use super::Engine;
@@ -45,25 +45,46 @@ enum AfterCheck {
 struct Check {
     after: AfterCheck,
     scan: Scan<Result<Audit>>,
+    // A manual check temporarily stops the previous worker. An interrupted
+    // check must not turn a previously active job into a user pause.
+    resume_on_exit: bool,
 }
 
-type Probe = Vec<(Arc<Meta>, BTreeSet<u32>)>;
+const MAX_BATCH_CHECKS: usize = 2;
+
+enum Change {
+    Disconnected,
+    Missing(BTreeSet<u32>),
+}
+
+type Probe = Vec<(Arc<Meta>, Change)>;
 
 #[derive(Default)]
 pub(super) struct Integrity {
     reports: HashMap<String, Audit>,
     pub(super) protected: HashSet<String>,
     pending: BTreeSet<String>,
+    // Keep an Arc to the exact torrent/selection the user chose. A key
+    // alone could target a later import of the same torrent.
+    batch: BTreeMap<String, Entry>,
     checks: HashMap<String, Check>,
     probe: Option<Scan<Probe>>,
     next_probe: Option<Instant>,
 }
 
 impl Integrity {
+    pub(super) fn interrupted_checks(&self) -> impl Iterator<Item = Input> + '_ {
+        self.checks
+            .iter()
+            .filter(|(_, job)| job.resume_on_exit && !job.scan.cancel.load(Ordering::Relaxed))
+            .map(|(key, _)| Input::Resume(key.clone()))
+    }
+
     // Keep ownership across await, even if a Stop or shutdown future is
     // dropped. Removing a live spawn_blocking handle detaches the reader.
     async fn stop_check(&mut self, key: &str) {
         self.pending.remove(key);
+        self.batch.remove(key);
         if let Some(check) = self.checks.get_mut(key) {
             check.scan.cancel.store(true, Ordering::Relaxed);
             let _ = (&mut check.scan.task).await;
@@ -72,6 +93,8 @@ impl Integrity {
     }
 
     pub(super) async fn shutdown(&mut self) {
+        self.pending.clear();
+        self.batch.clear();
         for check in self.checks.values() {
             check.scan.cancel.store(true, Ordering::Relaxed);
         }
@@ -92,7 +115,7 @@ impl Integrity {
             Input::Stop(key) | Input::Forget(key) => self.stop_check(key).await,
             Input::Resume(key) | Input::SetForced { key, enabled: true } => {
                 ensure!(
-                    !self.checks.contains_key(key) && !self.pending.contains(key),
+                    !self.checking(key),
                     crate::i18n::text("Дождитесь окончания проверки")
                 );
                 ensure!(
@@ -109,7 +132,12 @@ impl Integrity {
         self.reports.remove(key);
         self.protected.remove(key);
         self.pending.remove(key);
+        self.batch.remove(key);
         self.next_probe = None;
+    }
+
+    fn checking(&self, key: &str) -> bool {
+        self.checks.contains_key(key) || self.pending.contains(key) || self.batch.contains_key(key)
     }
 }
 
@@ -124,7 +152,7 @@ impl Engine {
     }
 
     pub fn checking(&self, key: &str) -> bool {
-        self.integrity.checks.contains_key(key) || self.integrity.pending.contains(key)
+        self.integrity.checking(key)
     }
 
     pub fn entry_needs_recheck(&self, entry: &stratum_core::Entry) -> bool {
@@ -201,7 +229,7 @@ impl Engine {
     }
 
     fn start_suspects(&mut self) -> Result<()> {
-        while self.integrity.checks.len() < 2 {
+        while self.integrity.checks.len() < MAX_BATCH_CHECKS {
             let Some(key) = self.integrity.pending.pop_first() else {
                 break;
             };
@@ -224,6 +252,7 @@ impl Engine {
                     Check {
                         after: AfterCheck::Resume,
                         scan,
+                        resume_on_exit: false,
                     },
                 );
             }
@@ -273,7 +302,7 @@ impl Engine {
         let t = entry.torrent().clone();
         let released = entry.run_id();
         files::check_source(&t, &self.cache)?;
-        let (meta, bytes) = Meta::load(&t)?;
+        let (meta, _) = Meta::load(&t)?;
         self.backend.check_format(&meta)?;
         // Apply only the marked rows to the latest selection. File IDs can
         // have gaps (v2 padding), and an empty stored selection means all.
@@ -314,6 +343,18 @@ impl Engine {
             .map(|f| f.id)
             .collect();
         let selection = files::Selection::plan(&t, &meta, next, &self.cache, &self.occupied(key)?)?;
+        // A legacy counter can include whole pieces shared with skipped
+        // files. Recompute the completed subset from its payload lengths.
+        let retained_bytes = if download
+            && entry.complete()
+            && released.is_none_or(|run| {
+                self.snapshot(run)
+                    .is_some_and(|s| s.finished && s.phase != super::Phase::Checking)
+            }) {
+            meta.selected_size(&t.files)
+        } else {
+            0
+        };
         self.discard_paused(Some(key)).await?;
         self.checkpoints.take(key);
         crate::recheck::event(key, "restore", "selection_changed", None, 0, None);
@@ -321,13 +362,14 @@ impl Engine {
             Some(run) => self.release(run, false).await?.failure,
             None => None,
         };
-        let edit = selection.reserve(&t, &meta, &bytes).and_then(|mut guard| {
+        let edit = selection.reserve(&t, &meta).and_then(|mut guard| {
             let effects = self.queue.apply(
                 super::now(),
                 Input::ChangeFiles {
                     key: key.to_owned(),
                     files: selection.files,
                     released,
+                    retained_bytes: if last.is_none() { retained_bytes } else { 0 },
                     resume: download,
                 },
             )?;
@@ -393,25 +435,91 @@ impl Engine {
         }
     }
 
+    /// Do not start a blocking hash reader per selected row, or issue a
+    /// durable Stop for work that may still be waiting at shutdown.
+    pub async fn verify_in_batch(&mut self, key: String) -> Result<()> {
+        if self.integrity.checks.len() < MAX_BATCH_CHECKS {
+            return self.verify_and_resume(key).await;
+        }
+        let entry = self.validate_check(&key)?.clone();
+        self.integrity.batch.insert(key, entry);
+        Ok(())
+    }
+
+    fn validate_check(&self, key: &str) -> Result<&Entry> {
+        ensure!(
+            !self.checking(key),
+            crate::i18n::text("Проверка уже запущена")
+        );
+        let entry = self
+            .queue
+            .entries()
+            .iter()
+            .find(|e| e.torrent().key == key)
+            .context(crate::i18n::text("Торрент уже удалён"))?;
+        ensure!(
+            entry.torrent().original.is_none(),
+            crate::i18n::text("Оригиналы полностью проверяются при каждом запуске раздачи")
+        );
+        let current = entry.torrent();
+        files::check_source(current, &self.cache)?;
+        if let Some(error) = files::volumes::disconnected(current) {
+            error.record(key);
+            return Err(error.into());
+        }
+        Ok(entry)
+    }
+
+    async fn start_batch_checks(&mut self) -> Result<()> {
+        while self.integrity.checks.len() < MAX_BATCH_CHECKS {
+            let Some((key, selected)) = self.integrity.batch.pop_first() else {
+                break;
+            };
+            if self.queue.entries().iter().any(|e| {
+                std::ptr::eq(e.torrent(), selected.torrent()) && e.status() != Status::Stopping
+            }) {
+                self.verify_and_resume(key).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn begin_check(&mut self, key: String, seed: bool) -> Result<()> {
         self.start_check(key, AfterCheck::Inspect { seed }).await
     }
 
     async fn start_check(&mut self, key: String, after: AfterCheck) -> Result<()> {
-        ensure!(
-            !self.checking(&key),
-            crate::i18n::text("Проверка уже запущена")
-        );
-        ensure!(
-            self.transfer(&key)?.original.is_none(),
-            crate::i18n::text("Оригиналы полностью проверяются при каждом запуске раздачи")
-        );
+        let entry = self.validate_check(&key)?;
+        let was_complete = entry.complete();
+        let resume_on_exit = entry.repair_file().is_none()
+            && match entry.status() {
+                Status::Seeding => was_complete,
+                Status::Downloading => matches!(after, AfterCheck::Resume),
+                _ => false,
+            };
         self.stop_for_edit(&key).await?;
+        // A release can revoke a previous proof. Never reinterpret that
+        // transition as permission to repair a former seed.
+        let resume_on_exit = resume_on_exit
+            && self.queue.entries().iter().any(|entry| {
+                entry.torrent().key == key
+                    && entry.status() == Status::Stopped
+                    && entry.complete() == was_complete
+                    && entry.last_known_downloaded().is_none()
+                    && !entry.needs_verification()
+            });
         self.integrity.protected.remove(&key);
         let t = self.transfer(&key)?;
         let cache = self.cache.clone();
         let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
-        self.integrity.checks.insert(key, Check { after, scan });
+        self.integrity.checks.insert(
+            key,
+            Check {
+                after,
+                scan,
+                resume_on_exit,
+            },
+        );
         Ok(())
     }
 
@@ -587,6 +695,15 @@ impl Engine {
             if check.scan.cancel.load(Ordering::Relaxed) {
                 continue;
             }
+            if let Some(error) = files::volumes::disconnected(&self.transfer(&key)?) {
+                error.record(&key);
+                self.pending.push_back(Input::CheckFailed {
+                    key,
+                    reason: error.to_string(),
+                });
+                self.drain().await?;
+                continue;
+            }
             match outcome
                 .context(crate::i18n::text("Сбой задачи проверки"))
                 .and_then(|r| r)
@@ -604,6 +721,7 @@ impl Engine {
             }
         }
         self.start_suspects()?;
+        self.start_batch_checks().await?;
         if self
             .integrity
             .probe
@@ -618,10 +736,9 @@ impl Engine {
             } else {
                 outcome?
             };
-            for (meta, missing) in results {
+            for (meta, change) in results {
                 let key = &meta.key;
-                if self.checking(key) || !self.meta.get(key).is_some_and(|m| Arc::ptr_eq(&meta, m))
-                {
+                if !self.meta.get(key).is_some_and(|m| Arc::ptr_eq(&meta, m)) {
                     continue;
                 }
                 let Some(entry) = self
@@ -632,13 +749,25 @@ impl Engine {
                 else {
                     continue;
                 };
-                if entry.repair_file().is_some() {
+                let Change::Missing(missing) = change else {
+                    if let Some(run) = entry.run_id()
+                        && let Some(error) = self.disconnected_run(run)
+                    {
+                        self.integrity.batch.remove(key);
+                        self.end_run(run, Some(error.to_string())).await?;
+                        self.drain().await?;
+                    }
+                    continue;
+                };
+                if self.checking(key) || entry.repair_file().is_some() {
                     continue;
                 }
                 let t = entry.torrent();
                 // Confirm disappearance before stopping a live job. A disk
                 // access error is not proof that a file has been deleted.
-                if files::missing(t, &meta, || false).as_ref() != Some(&missing) {
+                if files::missing(t, &meta, || false).as_ref() != Some(&missing)
+                    || files::volumes::disconnected(t).is_some()
+                {
                     continue;
                 }
                 let remaining = meta
@@ -680,31 +809,54 @@ impl Engine {
                 .iter()
                 .filter_map(|entry| {
                     let t = entry.torrent();
-                    if t.original.is_some()
-                        || self.checking(&t.key)
-                        || entry.repair_file().is_some()
-                    {
+                    let volume = entry
+                        .run_id()
+                        .and_then(|run| self.active.get(&run))
+                        .map(|active| active.volume.clone());
+                    let watch_files = t.original.is_none()
+                        && entry.repair_file().is_none()
+                        && !self.checking(&t.key);
+                    if !watch_files && volume.is_none() {
                         return None;
                     }
                     let prior = self
                         .audit(&t.key)
                         .map(|a| a.missing.clone())
                         .unwrap_or_default();
-                    Some((t.clone(), self.meta.get(&t.key)?.clone(), prior))
+                    Some((
+                        t.clone(),
+                        self.meta.get(&t.key)?.clone(),
+                        prior,
+                        volume,
+                        watch_files,
+                    ))
                 })
                 .collect();
             self.integrity.next_probe = Some(Instant::now() + Duration::from_secs(3));
             if !tasks.is_empty() {
                 self.integrity.probe = Some(Scan::spawn(move |cancel| {
                     let mut changes = Vec::new();
-                    for (t, meta, prior) in tasks {
+                    for (t, meta, prior, volume, watch_files) in tasks {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Some(volume) = volume
+                            && let Ok(root) = files::output(&t)
+                            && volume.check(root).is_err()
+                        {
+                            changes.push((meta, Change::Disconnected));
+                            continue;
+                        }
+                        if !watch_files {
+                            continue;
+                        }
                         let Some(missing) =
                             files::missing(&t, &meta, || cancel.load(Ordering::Relaxed))
                         else {
                             break;
                         };
-                        if missing != prior {
-                            changes.push((meta, missing));
+                        if missing != prior && files::volumes::disconnected(&t).is_none() {
+                            changes.push((meta, Change::Missing(missing)));
                         }
                     }
                     changes

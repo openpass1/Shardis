@@ -1,5 +1,5 @@
 import { Label, Hint, Glyph, Panel, Rule, Colors } from "controls.slint";
-import { Row, Line } from "table.slint";
+import { Row, Line, TaskMarks } from "table.slint";
 import { CheckBox } from "std-widgets.slint";
 
 component Item inherits Rectangle {
@@ -29,6 +29,9 @@ component Item inherits Rectangle {
 export component Context inherits Panel {
     in property <int> kind;
     in property <Row> item;
+    in property <TaskMarks> marks;
+    private property <bool> group: kind == 1 && marks.count > 1;
+    private property <bool> can-reconnect: kind == 1 && !group && item.state >= 4 && !item.auditing;
     in property <Line> file;
     in property <[bool]> columns;
     in property <bool> can-download-files;
@@ -37,37 +40,38 @@ export component Context inherits Panel {
     callback choose(string);
     callback column(int);
     width: kind == 1 ? 318px : kind == 2 ? 262px : 216px;
-    height: kind == 1 ? 510px : kind == 2 ? (file-actions ? 301px : 231px) : 367px;
+    height: group ? 230px : kind == 1 ? (can-reconnect ? 545px : 510px) : kind == 2 ? (file-actions ? 301px : 231px) : 367px;
     drop-shadow-color: #13254628;
     drop-shadow-blur: 16px;
     drop-shadow-offset-y: 5px;
     TouchArea {}
     VerticalLayout {
         padding: 8px; spacing: 4px; alignment: start;
-        Hint { height: 24px; text: "  " + (root.kind == 1 ? root.item.name : root.kind == 2 ? root.file.name : @tr("Table columns")); font-weight: 600; }
+        Hint { height: 24px; text: "  " + (root.group ? @tr("Selected") + "   " + root.marks.count : root.kind == 1 ? root.item.name : root.kind == 2 ? root.file.name : @tr("Table columns")); font-weight: 600; }
         Rule {}
         if root.kind == 1: VerticalLayout {
             spacing: 2px; alignment: start;
-            Item { label: @tr("Resume"); glyph: @image-url("icons/play.svg"); enabled: root.item.resume; clicked => { root.choose("resume"); } }
-            Item {
+            Item { label: @tr("Resume"); glyph: @image-url("icons/play.svg"); hint: "Ctrl+R"; enabled: root.marks.can-resume; clicked => { root.choose("resume"); } }
+            if !root.group: Item {
                 label: root.item.forced ? @tr("Return to queue") : @tr("Force download");
                 glyph: root.item.forced ? @image-url("icons/queue.svg") : @image-url("icons/download.svg");
                 enabled: root.item.can-force;
                 clicked => { root.choose(root.item.forced ? "unforce" : "force"); }
             }
-            Item { label: @tr("Stop"); glyph: @image-url("icons/stop.svg"); enabled: root.item.stop; clicked => { root.choose("stop"); } }
-            Item { label: @tr("Move up in queue"); glyph: @image-url("icons/up.svg"); enabled: root.item.raise; clicked => { root.choose("up"); } }
-            Item { label: @tr("Move down in queue"); glyph: @image-url("icons/down.svg"); enabled: root.item.lower; clicked => { root.choose("down"); } }
-            Rule {}
-            Item { label: @tr("Open folder"); hint: @tr("Double-click"); glyph: @image-url("icons/folder.svg"); clicked => { root.choose("folder"); } }
-            Item { label: @tr("Files tab"); glyph: @image-url("icons/file.svg"); clicked => { root.choose("files"); } }
-            Item { label: @tr("Verify and resume"); glyph: @image-url("icons/verify.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("verify"); } }
-            Item { label: @tr("Repair"); glyph: @image-url("icons/download.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("repair"); } }
-            Item { label: @tr("Transfer rules…"); glyph: @image-url("icons/queue.svg"); clicked => { root.choose("rules"); } }
-            Item { label: @tr("Copy magnet link"); glyph: @image-url("icons/link.svg"); enabled: root.item.magnet != ""; clicked => { root.choose("magnet"); } }
+            Item { label: @tr("Stop"); glyph: @image-url("icons/stop.svg"); hint: "Ctrl+S"; enabled: root.marks.can-stop; clicked => { root.choose("stop"); } }
+            if !root.group: Item { label: @tr("Move up in queue"); glyph: @image-url("icons/up.svg"); enabled: root.item.raise; clicked => { root.choose("up"); } }
+            if !root.group: Item { label: @tr("Move down in queue"); glyph: @image-url("icons/down.svg"); enabled: root.item.lower; clicked => { root.choose("down"); } }
+            if !root.group: Rule {}
+            if !root.group: Item { label: @tr("Open folder"); hint: @tr("Double-click"); glyph: @image-url("icons/folder.svg"); clicked => { root.choose("folder"); } }
+            if !root.group: Item { label: @tr("Files tab"); glyph: @image-url("icons/file.svg"); clicked => { root.choose("files"); } }
+            Item { label: @tr("Verify and resume"); glyph: @image-url("icons/verify.svg"); hint: "Ctrl+E"; enabled: root.marks.can-verify; clicked => { root.choose("verify"); } }
+            if !root.group: Item { label: @tr("Repair"); glyph: @image-url("icons/download.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("repair"); } }
+            if !root.group: Item { label: @tr("Transfer rules…"); glyph: @image-url("icons/queue.svg"); clicked => { root.choose("rules"); } }
+            if !root.group: Item { label: @tr("Copy magnet link"); glyph: @image-url("icons/link.svg"); enabled: root.item.magnet != ""; clicked => { root.choose("magnet"); } }
             Rule {}
             Item { label: @tr("Remove from list…"); glyph: @image-url("icons/close.svg"); hint: "Del"; clicked => { root.choose("remove"); } }
-            Item { label: @tr("Remove and delete files…"); enabled: !root.item.original; glyph: @image-url("icons/bin.svg"); danger: true; hint: "Shift+Del"; clicked => { root.choose("purge"); } }
+            Item { label: @tr("Remove and delete files…"); enabled: root.marks.can-purge; glyph: @image-url("icons/bin.svg"); danger: true; hint: "Shift+Del"; clicked => { root.choose("purge"); } }
+            if root.can-reconnect: Item { label: @tr("Locate drive folder…"); glyph: @image-url("icons/folder.svg"); clicked => { root.choose("reconnect"); } }
         }
         if root.kind == 2: VerticalLayout {
             spacing: 2px;

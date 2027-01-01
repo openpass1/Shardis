@@ -12,7 +12,9 @@ use librqbit::{
     storage::{TorrentStorage, filesystem::OurFileExt},
 };
 
-use crate::files::{Stamp, active_options, inspect_file, mark_sparse, open_released, read_stamp};
+use crate::files::{
+    Stamp, active_options, inspect_file, mark_sparse, open_released, read_stamp, scratch::Packed,
+};
 
 pub(crate) trait HandleControl: Send + Sync {
     /// Called before a backend sees the storage. Even explicit Resume may
@@ -26,6 +28,11 @@ pub(crate) trait HandleControl: Send + Sync {
     fn reopen(&self) -> bool {
         false
     }
+    /// Once the backend has stopped, flush every remaining writer even if
+    /// another volume has failed. Read-only stores have nothing to flush.
+    fn flush_writers(&self) -> Result<bool> {
+        Ok(false)
+    }
     /// Revalidate earlier releases without finalizing incomplete files.
     fn validate_released(&self) -> Result<()>;
     /// Called once on the transition to complete, not on every seeding tick.
@@ -35,11 +42,27 @@ pub(crate) trait HandleControl: Send + Sync {
 
 pub(crate) type Handles = Arc<dyn HandleControl>;
 
+pub(crate) fn flush_files<'a>(files: impl Iterator<Item = &'a File>) -> Result<bool> {
+    let mut any = false;
+    let mut failure = None;
+    for file in files {
+        any = true;
+        if let Err(error) = file.sync_all() {
+            failure.get_or_insert(error);
+        }
+    }
+    match failure {
+        Some(error) => Err(error.into()),
+        None => Ok(any),
+    }
+}
+
 struct Slot {
     path: PathBuf,
     expected: Stamp,
     size: u64,
     selected: bool,
+    packed: Option<Packed>,
     read_only: bool,
     writer: Option<File>,
     sparse: OnceLock<bool>,
@@ -50,6 +73,36 @@ struct Slot {
 }
 
 impl Slot {
+    fn write_at(
+        &self,
+        offset: u64,
+        len: usize,
+        op: impl FnOnce(&File, u64) -> Result<usize>,
+    ) -> Result<usize> {
+        ensure!(
+            offset <= self.size && len as u64 <= self.size - offset,
+            crate::i18n::text("Запрос за границей файла")
+        );
+        // librqbit starts a boundary-aligned chunk with an empty write
+        // to the preceding file. Keep its verified writer closed. Storage::with
+        // has already validated the transfer, file ID and slot.
+        if len == 0
+            && offset == self.size
+            && (self.finished || self.writer.is_some())
+            && !self.read_only
+        {
+            return Ok(0);
+        }
+        let position = if let Some(layout) = self.packed {
+            layout
+                .physical(offset, len as u64)
+                .context(crate::i18n::text("Запрос за границей файла"))?
+        } else {
+            offset
+        };
+        self.write(|file| op(file, position))
+    }
+
     fn write<T>(&self, op: impl FnOnce(&File) -> Result<T>) -> Result<T> {
         ensure!(
             !self.read_only,
@@ -80,7 +133,16 @@ impl Slot {
         op(file)
     }
 
+    fn dirty_writer(&self) -> Option<&File> {
+        self.writer
+            .as_ref()
+            .filter(|_| !self.read_only && self.sparse.get().is_some())
+    }
+
     fn release_writer(&mut self, finished: bool) -> Result<()> {
+        if let Some(file) = self.dirty_writer() {
+            file.sync_all()?;
+        }
         // Windows only finalizes LastWriteTime on close. Until then the
         // writer denies concurrent writes and renames.
         #[cfg(unix)]
@@ -137,18 +199,32 @@ impl Slot {
     }
 
     fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        if let Some(writer) = &self.writer {
-            return writer.pread_exact(offset, buf);
-        }
-        // Never recreate a deleted file or seed a different file which was
-        // moved to the same name. Check the actual handle used for this read.
-        let reader = File::open(&self.path)?;
-        let current = read_stamp(&self.path, &reader.metadata()?, Some(&reader))?;
         ensure!(
-            self.expected == current,
-            crate::i18n::text("Файл раздачи изменён после проверки")
+            offset <= self.size && buf.len() as u64 <= self.size - offset,
+            crate::i18n::text("Запрос за границей файла")
         );
-        reader.pread_exact(offset, buf)
+        // Even a virtual hole belongs to a specific checked file.
+        let reader;
+        let file = if let Some(writer) = &self.writer {
+            writer
+        } else {
+            reader = File::open(&self.path)?;
+            let current = read_stamp(&self.path, &reader.metadata()?, Some(&reader))?;
+            ensure!(
+                self.expected == current,
+                crate::i18n::text("Файл раздачи изменён после проверки")
+            );
+            &reader
+        };
+        let offset = if let Some(packed) = self.packed {
+            let Some(position) = packed.read(offset, buf, self.expected.size)? else {
+                return Ok(());
+            };
+            position
+        } else {
+            offset
+        };
+        file.pread_exact(offset, buf)
     }
 }
 
@@ -156,6 +232,14 @@ impl Slot {
 pub(crate) struct RqbitHandles(RwLock<Vec<Option<Slot>>>, OnceLock<bool>);
 
 impl HandleControl for RqbitHandles {
+    fn flush_writers(&self) -> Result<bool> {
+        let slots = self
+            .0
+            .write()
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("Сбой записи")))?;
+        flush_files(slots.iter().flatten().filter_map(Slot::dirty_writer))
+    }
+
     fn guard_seed(&self, read_only: bool) -> Result<()> {
         ensure!(
             self.1.set(read_only).is_ok(),
@@ -247,6 +331,7 @@ impl RqbitHandles {
         metadata: &TorrentMetadata,
         paths: Vec<Option<(PathBuf, Stamp)>>,
         selected: impl Fn(usize) -> bool,
+        packed: &std::collections::BTreeMap<usize, Packed>,
         can_overwrite: impl Fn(usize, &File, &Stamp) -> bool,
     ) -> Result<Box<dyn TorrentStorage>> {
         ensure!(
@@ -277,6 +362,10 @@ impl RqbitHandles {
             );
             slots.push(Some(Slot {
                 path,
+                packed: packed
+                    .get(&id)
+                    .copied()
+                    .filter(|layout| layout.compatible(info.len, expected.size)),
                 expected,
                 size: info.len,
                 #[cfg(unix)]
@@ -322,16 +411,24 @@ impl TorrentStorage for Storage {
         self.with(id, |slot| slot.read(offset, buf))
     }
     fn pwrite_all(&self, id: usize, offset: u64, buf: &[u8]) -> Result<()> {
-        self.with(id, |slot| slot.write(|f| f.pwrite_all(offset, buf)))
+        self.with(id, |slot| {
+            slot.write_at(offset, buf.len(), |file, position| {
+                file.pwrite_all(position, buf)?;
+                Ok(buf.len())
+            })
+            .map(drop)
+        })
     }
     fn pwrite_all_vectored(&self, id: usize, offset: u64, bufs: [IoSlice<'_>; 2]) -> Result<usize> {
         self.with(id, |slot| {
-            slot.write(|f| f.pwrite_all_vectored(offset, bufs))
+            slot.write_at(offset, bufs[0].len() + bufs[1].len(), |file, position| {
+                file.pwrite_all_vectored(position, bufs)
+            })
         })
     }
     fn ensure_file_length(&self, id: usize, len: u64) -> Result<()> {
         self.with(id, |slot| {
-            if slot.read_only {
+            if slot.read_only || !slot.selected {
                 ensure!(
                     !slot.selected || slot.size == len,
                     crate::i18n::text("Изменился размер файла")
@@ -474,6 +571,53 @@ pub(crate) fn close_revision(file: &File) -> Option<i128> {
 }
 
 #[test]
+fn rqbit_empty_boundary_writes_do_not_reopen_or_modify_released_files() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("first");
+    std::fs::write(&path, [7; 32768])?;
+    let slot = Slot {
+        expected: inspect_file(&path)?.unwrap(),
+        size: 32768,
+        selected: true,
+        packed: None,
+        read_only: false,
+        path: path.clone(),
+        writer: None,
+        sparse: OnceLock::new(),
+        finished: true,
+        revision: revision(&File::open(&path)?),
+        #[cfg(unix)]
+        last_write: std::sync::Mutex::new(None),
+    };
+    let handles = Arc::new(RqbitHandles(
+        RwLock::new(vec![Some(slot), None]),
+        OnceLock::new(),
+    ));
+    let storage = Storage(RwLock::new(Some(handles.clone())));
+    let empty = [IoSlice::new(&[]), IoSlice::new(&[])];
+    assert_eq!(storage.pwrite_all_vectored(0, 32768, empty)?, 0);
+    storage.pwrite_all(0, 32768, &[])?;
+    assert!(storage.pwrite_all(0, 32769, &[]).is_err());
+    assert!(storage.pwrite_all(0, 32767, &[2]).is_err());
+    assert!(
+        storage
+            .pwrite_all_vectored(0, 32767, [IoSlice::new(&[2]), empty[1]])
+            .is_err()
+    );
+    assert!(storage.pwrite_all_vectored(1, 32768, empty).is_err());
+    assert!(storage.pwrite_all(2, 32768, &[]).is_err());
+    storage.with(0, |slot| {
+        assert!(slot.writer.is_none());
+        assert_eq!(Some(slot.expected.clone()), inspect_file(&path)?);
+        Ok(())
+    })?;
+    handles.close();
+    assert!(storage.pwrite_all(0, 32768, &[]).is_err());
+    assert_eq!(std::fs::read(&path)?, [7; 32768]);
+    Ok(())
+}
+
+#[test]
 fn rqbit_rechecks_earlier_releases_at_completion() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("released.bin");
@@ -482,6 +626,7 @@ fn rqbit_rechecks_earlier_releases_at_completion() -> Result<()> {
         expected: read_stamp(&path, &path.metadata()?, None)?,
         size: 8,
         selected: true,
+        packed: None,
         read_only: false,
         path: path.clone(),
         writer: None,
@@ -531,6 +676,7 @@ fn rqbit_does_not_certify_an_external_edit_between_own_writes() -> Result<()> {
         expected: read_stamp(&path, &writer.metadata()?, Some(&writer))?,
         size: 4,
         selected: true,
+        packed: None,
         read_only: false,
         path: path.clone(),
         last_write: std::sync::Mutex::new(revision(&writer)),

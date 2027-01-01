@@ -73,6 +73,8 @@ pub mod pipe;
 
 #[cfg(any(windows, test))]
 mod upgrade;
+#[cfg(windows)]
+pub(crate) use upgrade::{confirm_setup_exit, setup_requested};
 
 #[cfg(test)]
 mod tests {

@@ -19,6 +19,10 @@ struct Gate {
 }
 
 impl HandleControl for Gate {
+    fn flush_writers(&self) -> Result<bool> {
+        self.inner.flush_writers()
+    }
+
     fn validate_released(&self) -> Result<()> {
         self.inner.validate_released()
     }
@@ -50,6 +54,26 @@ struct Blocked {
     run: RunId,
     release: mpsc::Sender<Outcome>,
     closed: mpsc::Receiver<()>,
+}
+
+struct FullVolume(Handles);
+
+impl HandleControl for FullVolume {
+    fn flush_writers(&self) -> Result<bool> {
+        anyhow::bail!("injected disk full")
+    }
+
+    fn validate_released(&self) -> Result<()> {
+        self.0.validate_released()
+    }
+
+    fn finish_verified(&self, finished: bool, progress: &[u64]) -> Result<()> {
+        self.0.finish_verified(finished, progress)
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
 }
 
 async fn poll_until(engine: &mut Engine, mut ready: impl FnMut(&Engine) -> bool) -> Result<()> {
@@ -165,6 +189,30 @@ async fn delayed_finish_hides_completion_but_a_neighbour_can_download_and_seed()
     assert_available(&root.join("out/one"))?;
     engine.shutdown().await?;
     seed.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_failure_closes_files_but_prevents_a_clean_exit_and_update() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut job = blocked(home.path()).await?;
+    let active = job.engine.active.get_mut(&job.run).unwrap();
+    active.handles = Arc::new(FullVolume(active.handles.clone()));
+    job.release.send(Outcome::Success).unwrap();
+    let error = job.engine.shutdown().await.unwrap_err();
+    assert!(error.to_string().contains("injected disk full"));
+    job.closed.try_recv()?;
+    assert!(job.engine.active.is_empty());
+    assert!(job.engine.shutdown().await.is_err());
+    assert_available(&home.path().join("out/one"))?;
+    drop(job);
+    let mut queue = Queue::open(home.path().join("queue.db"))?;
+    assert_eq!(
+        queue.previous_session(),
+        stratum_core::SessionOutcome::Failed
+    );
+    assert!(queue.take_shardis_checkpoints().is_empty());
+    assert!(!queue.entries()[0].complete());
     Ok(())
 }
 

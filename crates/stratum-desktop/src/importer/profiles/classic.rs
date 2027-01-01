@@ -8,11 +8,32 @@ use shardis_engine::{
 };
 
 use super::{
-    Candidate, INVALID, LIMIT, MAGNET, MAX_JOBS, PARTIAL, RENAMED, SELECTED, Snapshot, UNSAFE,
-    list, snapshot, string, unfinished,
+    Candidate, LIMIT, MAGNET, MAX_JOBS, PARTIAL, PRIORITIES, RENAMED, SELECTED, Snapshot, UNSAFE,
+    list,
+    problem::{self, Problem},
+    snapshot, string, unfinished,
 };
 
-const EXTERNAL: &str = "Выберите дополнительную папку с файлами .torrent";
+const EXTERNAL: Problem = problem::metadata(
+    "torrent_folder_required",
+    "Выберите дополнительную папку с файлами .torrent",
+);
+const NO_HASH: Problem = problem::profile(
+    "missing_info_hash",
+    "В resume.dat нет хеша раздачи. Проверьте запись в исходном клиенте",
+);
+const BAD_HASH: Problem = problem::profile(
+    "invalid_info_hash",
+    "В resume.dat неверный формат хеша. Для импорта нужен .torrent v1",
+);
+const NO_PATH: Problem = problem::profile(
+    "missing_path",
+    "В resume.dat нет пути к данным. Укажите его в исходном клиенте",
+);
+const TARGETS: Problem = problem::path(
+    "invalid_targets",
+    "Не удалось сопоставить пути файлов. Проверьте их в исходном клиенте",
+);
 
 pub(super) fn scan(
     snapshot: &mut Snapshot<'_>,
@@ -20,8 +41,10 @@ pub(super) fn scan(
     torrents: Option<&Path>,
 ) -> Result<Vec<Candidate>> {
     let bytes = snapshot.read(&profile.join("resume.dat"), 32 * 1024 * 1024)?;
-    let Value::Dict(records) =
-        parse_resume(&bytes).context(crate::i18n::text("Не удалось прочитать resume.dat"))?
+    let Value::Dict(records) = parse_resume(&bytes).context(problem::profile(
+        "invalid_resume",
+        "Не удалось прочитать resume.dat",
+    ))?
     else {
         unreachable!();
     };
@@ -31,30 +54,28 @@ pub(super) fn scan(
         if matches!(key, b".fileguard" | b"rec") {
             continue;
         }
-        ensure!(result.len() < MAX_JOBS, crate::i18n::text(LIMIT));
-        result.push(Candidate::read(result.len(), |item| {
+        ensure!(result.len() < MAX_JOBS, LIMIT);
+        result.push(snapshot.row(|snapshot, item| {
             item.paused = !matches!(resume.get(b"started").and_then(Value::int), Some(1 | 2));
             let key = string(key, true)?;
-            ensure!(
-                !key.to_ascii_lowercase().starts_with("magnet:"),
-                crate::i18n::text(MAGNET)
-            );
+            ensure!(!key.to_ascii_lowercase().starts_with("magnet:"), MAGNET);
             let path = resume
                 .get(b"path")
                 .and_then(Value::bytes)
-                .context(crate::i18n::text(INVALID))?;
+                .context(NO_PATH)?;
             let path = PathBuf::from(string(path, true)?);
             snapshot::path_syntax(&path)?;
-            ensure!(path.file_name().is_some(), crate::i18n::text(UNSAFE));
+            ensure!(path.file_name().is_some(), UNSAFE);
             // Keep the saved hint visible if the .torrent is missing.
             // Only the resolved, validated source can be selected.
             item.source = path.clone();
-            ensure!(!unfinished(&path), crate::i18n::text(PARTIAL));
+            ensure!(!unfinished(&path), PARTIAL);
             let hash = resume
                 .get(b"info")
-                .and_then(Value::bytes)
-                .context(crate::i18n::text(INVALID))?;
-            ensure!(hash.len() == 20, crate::i18n::text(INVALID));
+                .context(NO_HASH)?
+                .bytes()
+                .context(BAD_HASH)?;
+            ensure!(hash.len() == 20, BAD_HASH);
             let metadata = find_torrent(
                 snapshot,
                 profile,
@@ -62,22 +83,19 @@ pub(super) fn scan(
                 Path::new(&key),
                 resume.get(b"trackers").is_some(),
             )?;
-            item.metadata = snapshot.read(&metadata, TorrentFile::MAX_BYTES)?;
+            item.metadata = snapshot.torrent(&metadata, TorrentFile::MAX_BYTES)?;
             super::restore_trackers(&mut item.metadata, &resume, true)?;
             let info = item.validate(hash)?;
             // Resolve single-file overrides before checking drive availability.
             item.set_source(targets(path, &info, &resume)?)?;
             if let Some(priority) = resume.get(b"prio") {
-                let bytes = priority.bytes().context(crate::i18n::text(INVALID))?;
+                let bytes = priority.bytes().context(PRIORITIES)?;
                 ensure!(
                     bytes.is_empty() || bytes.len() == info.files().len(),
-                    crate::i18n::text(INVALID)
+                    PRIORITIES
                 );
                 for (file, priority) in info.files().iter().zip(bytes) {
-                    ensure!(
-                        file.padding || (1..=15).contains(priority),
-                        crate::i18n::text(SELECTED)
-                    );
+                    ensure!(file.padding || (1..=15).contains(priority), SELECTED);
                 }
             }
             Ok(())
@@ -96,15 +114,9 @@ fn find_torrent(
     key: &Path,
     has_trackers: bool,
 ) -> Result<PathBuf> {
-    let name = key
-        .file_name()
-        .and_then(|v| v.to_str())
-        .context(crate::i18n::text(UNSAFE))?;
-    check_name(name).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
-    ensure!(
-        name.to_ascii_lowercase().ends_with(".torrent"),
-        crate::i18n::text(MAGNET)
-    );
+    let name = key.file_name().and_then(|v| v.to_str()).context(UNSAFE)?;
+    check_name(name).map_err(|_| anyhow!(UNSAFE))?;
+    ensure!(name.to_ascii_lowercase().ends_with(".torrent"), MAGNET);
     if key.is_absolute() {
         snapshot::path_syntax(key)?;
         if key.parent() != Some(profile) {
@@ -113,38 +125,28 @@ fn find_torrent(
             }
             // A copied profile may still name the former location. Only
             // use a local copy if resume.dat replaces its tracker list.
-            ensure!(has_trackers, crate::i18n::text(EXTERNAL));
+            ensure!(has_trackers, EXTERNAL);
         }
     } else {
-        ensure!(key.components().count() == 1, crate::i18n::text(UNSAFE));
+        ensure!(key.components().count() == 1, UNSAFE);
     }
     let file = profile.join(name);
     if snapshot.probe(&file)?.is_some() {
         return Ok(file);
     }
-    Ok(torrents.context(crate::i18n::text(EXTERNAL))?.join(name))
+    Ok(torrents.context(EXTERNAL)?.join(name))
 }
 
 fn targets(mut source: PathBuf, info: &Info, resume: &Value<'_>) -> Result<PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    for target in list(resume, b"targets")? {
-        let [id, name] = target.list().context(crate::i18n::text(INVALID))? else {
-            anyhow::bail!(crate::i18n::text(INVALID));
+    for target in list(resume, b"targets").context(TARGETS)? {
+        let [id, name] = target.list().context(TARGETS)? else {
+            anyhow::bail!(TARGETS);
         };
-        let index = usize::try_from(id.int().context(crate::i18n::text(INVALID))?)
-            .map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
-        let file = info
-            .files()
-            .get(index)
-            .context(crate::i18n::text(INVALID))?;
-        ensure!(
-            !file.padding && seen.insert(index),
-            crate::i18n::text(INVALID)
-        );
-        let target = PathBuf::from(string(
-            name.bytes().context(crate::i18n::text(INVALID))?,
-            true,
-        )?);
+        let index = usize::try_from(id.int().context(TARGETS)?).map_err(|_| anyhow!(TARGETS))?;
+        let file = info.files().get(index).context(TARGETS)?;
+        ensure!(!file.padding && seen.insert(index), TARGETS);
+        let target = PathBuf::from(string(name.bytes().context(TARGETS)?, true)?);
         if target.is_absolute() {
             snapshot::path_syntax(&target)?;
         } else {
@@ -155,23 +157,20 @@ fn targets(mut source: PathBuf, info: &Info, resume: &Value<'_>) -> Result<PathB
                     && target
                         .components()
                         .all(|part| matches!(part, Component::Normal(_))),
-                crate::i18n::text(UNSAFE)
+                UNSAFE
             );
         }
         if info.is_multi() {
             let path = source.join(target);
-            ensure!(!unfinished(&path), crate::i18n::text(PARTIAL));
-            ensure!(
-                path == source.join(file.path.join("/")),
-                crate::i18n::text(RENAMED)
-            );
+            ensure!(!unfinished(&path), PARTIAL);
+            ensure!(path == source.join(file.path.join("/")), RENAMED);
         } else if target.is_absolute() {
             // A retargeted single file may be on a different local drive.
             source = target;
         } else if target != Path::new(&file.path.join("/")) {
             // Classic can repeat the original single-file name in targets
             // even when path is the actual renamed file.
-            let root = source.parent().context(crate::i18n::text(UNSAFE))?;
+            let root = source.parent().context(UNSAFE)?;
             source = root.join(target);
         }
     }

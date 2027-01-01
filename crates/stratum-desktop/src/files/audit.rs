@@ -100,6 +100,10 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
     };
     check_cancel()?;
     super::check_source(t, cache)?;
+    if let Some(error) = super::volumes::disconnected(t) {
+        error.record(&t.key);
+        return Err(error.into());
+    }
     let (meta, bytes, v2) = Meta::load_checked(t)?;
     if let Some(info) = v2 {
         return verify_v2(t, &meta, &info, &bytes, result, check_cancel);
@@ -128,6 +132,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
         result.current_file = Some(id);
         let padding = f.details.attrs().padding;
         let chosen = !padding && selected(&t.files, id);
+        let mut packed = None;
         let path = if padding {
             None
         } else {
@@ -137,6 +142,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
             Some(if chosen {
                 root.join(&item.name)
             } else {
+                packed = super::scratch::Packed::new(&meta, item);
                 scratch.join(i.to_string())
             })
         };
@@ -162,6 +168,7 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
                 if chosen && stamp.size != f.details.len {
                     result.mismatched.insert(id);
                 }
+                packed = packed.filter(|layout| layout.compatible(f.details.len, stamp.size));
                 reader = Some((file, stamp));
             } else if chosen {
                 result.missing.insert(id);
@@ -184,11 +191,20 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
                 if padding {
                     buf.fill(0);
                 } else if let Some((file, stamp)) = reader.as_mut() {
-                    if stamp.size < next - f.offset {
+                    let len = next - pos;
+                    let offset = pos - f.offset;
+                    let position = if let Some(layout) = packed {
+                        layout
+                            .physical(offset, len)
+                            .context(crate::i18n::text("Неверные границы сегментов"))?
+                    } else {
+                        offset
+                    };
+                    if stamp.size < position + len {
                         piece.readable = false;
                     }
                     if piece.readable {
-                        file.seek(SeekFrom::Start(pos - f.offset))?;
+                        file.seek(SeekFrom::Start(position))?;
                     }
                 } else {
                     piece.readable = false;
