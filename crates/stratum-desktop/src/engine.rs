@@ -95,6 +95,8 @@ pub struct TickMicros {
     pub final_passes: u32,
     #[serde(skip)]
     pub finish_failures: u32,
+    #[serde(skip)]
+    pub invalidated_sources: u32,
     finish_files: u128,
     // Sum across workers. Can overlap queue time and other file operations.
     finish_worker: u128,
@@ -650,6 +652,13 @@ impl Engine {
             && let Some(reason) = invalidated.or_else(|| changed.map(|error| format!("{error:#}")))
         {
             last.failure = Some(Failure::Invalidated(reason));
+        }
+        // Failed sources no longer have a live snapshot. Count each released
+        // run once, without recording a path or the diagnostic from the OS.
+        if matches!(last.failure, Some(Failure::Invalidated(_)))
+            && let Some(t) = &mut self.measuring
+        {
+            t.invalidated_sources += 1;
         }
         Ok(last)
     }
@@ -1695,7 +1704,12 @@ mod tests {
             home.path().join("third-profile/metadata"),
         );
         let mut downstream_preview = magnet;
-        downstream_preview.peers = vec![listen_addr(&engine)];
+        let seed_addr = listen_addr(&engine);
+        ensure!(
+            seed_addr.port() != 0,
+            "{choice:?} has no loopback listener for the third peer (listen_port == 0)"
+        );
+        downstream_preview.peers = vec![seed_addr];
         let run = engine.queue.entries()[0].run_id().unwrap();
         assert_eq!(
             engine.snapshot(run).unwrap().file_progress[id as usize],

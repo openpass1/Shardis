@@ -116,6 +116,11 @@ async fn exercise(ready: bool) -> Result<()> {
         assert_eq!(sources.seed_dials, u64::from(ready));
         if sources.seed_outgoing == 1 && stats.uploaded_bytes == (2 * BLOCK) as u64 {
             assert_eq!(sources.seed_uploaded_bytes, stats.uploaded_bytes);
+            assert_eq!(sources.upload_interested, 1);
+            assert_eq!(sources.upload_requests, 2);
+            assert_eq!(sources.seed_requests, 2);
+            assert_eq!(sources.upload_refused, 0);
+            assert_eq!(sources.upload_cancels, 0);
             break;
         }
         sleep(Duration::from_millis(10)).await;

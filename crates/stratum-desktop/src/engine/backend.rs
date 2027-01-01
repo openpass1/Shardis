@@ -62,6 +62,11 @@ pub struct Sources {
     /// Upload slot leases, including brief interest between samples.
     pub upload_grants: u64,
     pub upload_busy: u64,
+    pub upload_interested: u64,
+    pub upload_requests: u64,
+    pub seed_requests: u64,
+    pub upload_cancels: u64,
+    pub upload_refused: u64,
     pub upload_slots_used: u32,
     pub session_uploads_full: bool,
     pub seed_uploaded_bytes: u64,
@@ -69,6 +74,7 @@ pub struct Sources {
     pub seed_outgoing: u32,
     pub listen_port: u16,
     pub utp_listening: bool,
+    pub utp_error: Option<&'static str>,
     pub port_mapping: Option<&'static str>,
     /// Accepted payload handed to the disk queue, before hash verification.
     pub accepted_bytes: u64,

@@ -345,6 +345,10 @@ impl<'a> Incoming<'a> {
         }
     }
 
+    pub(in crate::wire) fn observer(&self) -> crate::wire::UploadObserver<'a> {
+        crate::wire::UploadObserver(self.network.monitor.as_deref())
+    }
+
     pub(in crate::wire) fn managed(&self) -> bool {
         self.network
             .monitor

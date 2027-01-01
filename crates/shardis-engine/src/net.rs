@@ -498,6 +498,9 @@ async fn receive(
         if let Some(receiver) = &policy.selective {
             receiver.lock().unwrap().observe(&frame);
         }
+        if policy.duplex.is_some() {
+            super::UploadObserver(policy.network.monitor.as_deref()).received(&frame);
+        }
         if policy.duplex.is_some() && inbox.accept(&frame)? {
             if let Some(status) = &policy.upload_idle
                 && status.drained()

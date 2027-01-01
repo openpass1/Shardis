@@ -217,6 +217,11 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
             dht_announce_failed: true,
             upload_grants: 9,
             upload_busy: 2,
+            upload_interested: 7,
+            upload_requests: 40,
+            seed_requests: 26,
+            upload_refused: 3,
+            upload_cancels: 4,
             upload_slots_used: 1,
             incoming_handshakes: 5,
             seed_ready: true,
@@ -316,6 +321,12 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     assert_eq!(health["incoming_handshakes"], 5);
     assert_eq!(health["upload_grants"], 9);
     assert_eq!(health["upload_busy"], 2);
+    assert_eq!(health["upload_interested"], 7);
+    assert_eq!(health["upload_requests"], 40);
+    assert_eq!(health["seed_requests"], 26);
+    assert_eq!(health["upload_refused"], 3);
+    assert_eq!(health["upload_cancels"], 4);
+    assert!(health.get("utp_error").is_none());
     assert_eq!(health["upload_slots_used"], 1);
     assert_eq!(health["seed_ready"], true);
     assert_eq!(health["seed_uploaded_bytes"], 4096);
@@ -442,6 +453,14 @@ fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
         ..Default::default()
     }));
     assert!(initial != Idle::observe(&counts, &jobs));
+    let quiet = Idle::observe(&counts, &jobs);
+    let status = &mut jobs[0].stats.as_mut().unwrap().shardis;
+    status.as_mut().unwrap().upload_requests += 1;
+    assert!(quiet != Idle::observe(&counts, &jobs));
+    let quiet = Idle::observe(&counts, &jobs);
+    let status = &mut jobs[0].stats.as_mut().unwrap().shardis;
+    status.as_mut().unwrap().utp_error = Some("denied");
+    assert!(quiet != Idle::observe(&counts, &jobs));
     jobs[0].stats.as_mut().unwrap().shardis = None;
     jobs[0].stats.as_mut().unwrap().uploaded_bytes += 1;
     assert!(initial != Idle::observe(&counts, &jobs));
@@ -463,17 +482,19 @@ async fn fast_file_results_survive_both_sampling_intervals() -> Result<()> {
     let folder = tmp.path().join("diagnostics");
     let (mut recorder, path) = Recorder::start(folder, engine.running_engine()).await?;
     recorder.record(&engine, "initial", Duration::ZERO, false, None);
-    for (passes, failed) in [(0, 0), (2, 0), (0, 1), (0, 0)] {
+    for (passes, failed, invalid) in [(0, 0, 0), (2, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, 0)] {
         let mut tick = TickMicros::default();
         tick.final_passes = passes;
         tick.finish_failures = failed;
+        tick.invalidated_sources = invalid;
         recorder.record(&engine, "tick", Duration::ZERO, false, Some(tick));
     }
     assert_eq!(recorder.finish().await?, End::Saved);
     let rows = read(&path);
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     assert_eq!(rows[2]["final_passes"], 2);
     assert!(rows[2]["tick_us"].get("final_passes").is_none());
     assert_eq!(rows[3]["finish_failures"], 1);
+    assert_eq!(rows[4]["invalidated_sources"], 1);
     Ok(())
 }

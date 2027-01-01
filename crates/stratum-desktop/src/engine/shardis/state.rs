@@ -362,6 +362,11 @@ pub(super) struct State {
     seed_dials: AtomicU64,
     upload_grants: AtomicU64,
     upload_busy: AtomicU64,
+    upload_interested: AtomicU64,
+    upload_requests: AtomicU64,
+    seed_requests: AtomicU64,
+    upload_cancels: AtomicU64,
+    upload_refused: AtomicU64,
     web_attempts: AtomicU64,
     web_failures: AtomicU64,
     web_bytes: AtomicU64,
@@ -432,6 +437,11 @@ impl State {
             seed_dials: 0.into(),
             upload_grants: 0.into(),
             upload_busy: 0.into(),
+            upload_interested: 0.into(),
+            upload_requests: 0.into(),
+            seed_requests: 0.into(),
+            upload_cancels: 0.into(),
+            upload_refused: 0.into(),
             web_attempts: 0.into(),
             web_failures: 0.into(),
             web_bytes: 0.into(),
@@ -493,10 +503,17 @@ impl State {
         self.scope == Scope::Public && self.limits.map_ports.load(Ordering::Acquire)
     }
 
-    pub(super) fn listening(&self, port: u16, utp: bool, mapping: Option<&'static str>) {
+    pub(super) fn listening(
+        &self,
+        port: u16,
+        utp: bool,
+        utp_error: Option<&'static str>,
+        mapping: Option<&'static str>,
+    ) {
         let mut pool = self.pool.lock().unwrap();
         pool.sources.listen_port = port;
         pool.sources.utp_listening = utp;
+        pool.sources.utp_error = utp_error;
         pool.sources.port_mapping = mapping;
     }
 
@@ -580,6 +597,11 @@ impl State {
             seed_ready,
             upload_grants: self.upload_grants.load(Ordering::Relaxed),
             upload_busy: self.upload_busy.load(Ordering::Relaxed),
+            upload_interested: self.upload_interested.load(Ordering::Relaxed),
+            upload_requests: self.upload_requests.load(Ordering::Relaxed),
+            seed_requests: self.seed_requests.load(Ordering::Relaxed),
+            upload_cancels: self.upload_cancels.load(Ordering::Relaxed),
+            upload_refused: self.upload_refused.load(Ordering::Relaxed),
             upload_slots_used: self.workers.used(),
             session_uploads_full: self.limits.workers.is_full(),
             seed_uploaded_bytes: last.seed_uploaded_bytes,
@@ -944,6 +966,22 @@ impl Monitor for State {
 
     fn reserve_upload(&self, bytes: u32, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
         self.reserve_send(bytes, cancelled)
+    }
+
+    fn upload_activity(&self, activity: network::UploadActivity) {
+        use network::UploadActivity;
+        let counter = match activity {
+            UploadActivity::Interested => &self.upload_interested,
+            UploadActivity::Request => {
+                if self.seed_ready.load(Ordering::Acquire) {
+                    self.seed_requests.fetch_add(1, Ordering::Relaxed);
+                }
+                &self.upload_requests
+            }
+            UploadActivity::Cancel => &self.upload_cancels,
+            UploadActivity::Refused => &self.upload_refused,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     fn uploaded(&self, address: SocketAddr, bytes: u32) {

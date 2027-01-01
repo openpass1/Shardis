@@ -231,6 +231,16 @@ pub enum WebSeedEvent {
     Block(u32),
 }
 
+/// File-block demand, independent of socket direction and upload grants.
+/// No payloads, piece numbers or peer identifiers cross this interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UploadActivity {
+    Interested,
+    Request,
+    Cancel,
+    Refused,
+}
+
 /// Called by the coordinator. Private admission checks also run on network
 /// and upload workers. Keep callbacks short and never perform disk I/O.
 pub trait Monitor: Send + Sync {
@@ -303,6 +313,7 @@ pub trait Monitor: Send + Sync {
     }
     /// Called only after a successful frame write. Does not include padding.
     fn uploaded(&self, _address: SocketAddr, _bytes: u32) {}
+    fn upload_activity(&self, _activity: UploadActivity) {}
     /// Failure of a local read or piece check, independent of peer I/O.
     fn upload_source_failed(&self, _error: io::Error) {}
 

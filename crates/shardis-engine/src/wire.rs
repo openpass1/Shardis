@@ -35,7 +35,7 @@ use std::{
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
 use crate::metainfo::V2Pieces;
-use crate::network::{Network, Scope};
+use crate::network::{Monitor, Network, Scope, UploadActivity};
 use crate::pieces::{BLOCK_SIZE, Block, Piece, Request};
 use codec::{Connection, Event, FRAME_CAPACITY};
 
@@ -471,6 +471,30 @@ impl Verified<'_> {
     }
 }
 
+// Count decoded peer messages before the slot, availability and super-seed
+// filters. Hash proofs and metadata never contribute to file-block demand.
+#[derive(Clone, Copy, Default)]
+struct UploadObserver<'a>(Option<&'a dyn Monitor>);
+
+impl UploadObserver<'_> {
+    fn received(self, event: &Event<'_>) {
+        if let Some(host) = self.0 {
+            host.upload_activity(match event {
+                Event::Interested => UploadActivity::Interested,
+                Event::Request(_) => UploadActivity::Request,
+                Event::Cancel(_) => UploadActivity::Cancel,
+                _ => return,
+            });
+        }
+    }
+
+    fn refused(self) {
+        if let Some(host) = self.0 {
+            host.upload_activity(UploadActivity::Refused);
+        }
+    }
+}
+
 enum Upload<'a> {
     Piece(Block),
     Metadata(Vec<u8>),
@@ -489,6 +513,10 @@ impl WireTorrent<'_> {
         mut send: impl FnMut(&mut Connection, Upload<'_>) -> io::Result<()>,
     ) -> io::Result<u64> {
         observe(UploadEvent::Connected);
+        let activity = incoming
+            .as_ref()
+            .map(net::Incoming::observer)
+            .unwrap_or_default();
         if let Availability::Live(log) = availability {
             peer.watch_pieces(log);
         }
@@ -563,11 +591,13 @@ impl WireTorrent<'_> {
                 }
                 Ok(more || selective.is_some())
             })?;
+            activity.received(&event);
             if let Some(receiver) = &mut selective {
                 receiver.observe(&event);
                 if let Event::Request(b) = &event
                     && !receiver.allows(b.index)
                 {
+                    activity.refused();
                     if peer.geometry.requires_replies() {
                         peer.write_all(&codec::reject(*b))?;
                     }
@@ -629,18 +659,21 @@ impl WireTorrent<'_> {
                             && !peer.geometry.allowed_fast(b.index))
                             || !advertised.available(b.index)) =>
                 {
+                    activity.refused();
                     peer.write_all(&codec::reject(b))?;
                 }
                 Event::Request(b)
                     if (interested && unchoked) || peer.geometry.allowed_fast(b.index) =>
                 {
                     if !advertised.available(b.index) {
+                        activity.refused();
                         return Err(invalid("request for an unavailable piece"));
                     }
                     if incoming
                         .as_mut()
                         .is_some_and(|link| !link.permit_response())
                     {
+                        activity.refused();
                         peer.write_all(&codec::reject(b))?;
                         continue;
                     }
@@ -663,7 +696,9 @@ impl WireTorrent<'_> {
                     }
                 }
                 // A v1 window can already be in flight when we rotate.
-                Event::Request(_) if incoming.as_ref().is_some_and(net::Incoming::managed) => {}
+                Event::Request(_) if incoming.as_ref().is_some_and(net::Incoming::managed) => {
+                    activity.refused();
+                }
                 Event::Request(_) => return Err(invalid("request before unchoke")),
                 // A downloader waiting for a useful HAVE can change its
                 // mind. Disinterest does not revoke the existing unchoke.

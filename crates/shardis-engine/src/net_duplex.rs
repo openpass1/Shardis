@@ -2,6 +2,7 @@
 //! must stay runnable even when the host throttles a disk read or an upload.
 use super::{Block, Policy, codec, invalid};
 use crate::metadata::MetadataRequest;
+use crate::network::UploadActivity;
 use crate::wire::{PieceLog, hashes, memory::PieceCache};
 use std::{
     collections::VecDeque,
@@ -422,6 +423,7 @@ pub(super) async fn serve(
                         .as_ref()
                         .is_some_and(|receiver| !receiver.lock().unwrap().allows(b.index))
                 {
+                    monitor.upload_activity(UploadActivity::Refused);
                     if strict {
                         send(&ready, Packet::control(codec::reject(b))).await?;
                     }
@@ -434,6 +436,9 @@ pub(super) async fn serve(
                             || !source.pieces.contains(b.index)
                             || cancelled.load(Ordering::Acquire) =>
                     {
+                        if !cancelled.load(Ordering::Acquire) {
+                            monitor.upload_activity(UploadActivity::Refused);
+                        }
                         if strict {
                             send(&ready, Packet::control(codec::reject(b))).await?;
                         }
@@ -443,6 +448,7 @@ pub(super) async fn serve(
                     // never bypasses host slot, memory or pacing limits.
                     Query::Piece(b) if slot.is_none() => {
                         let Some(lease) = monitor.try_upload() else {
+                            monitor.upload_activity(UploadActivity::Refused);
                             send(&ready, Packet::control(codec::reject(b))).await?;
                             continue;
                         };

@@ -49,6 +49,7 @@ struct Sample {
     tick_us: Option<TickMicros>,
     final_passes: u32,
     finish_failures: u32,
+    invalidated_sources: u32,
     error: bool,
     missed: u64,
     process: process::Process,
@@ -130,6 +131,11 @@ struct Health {
     seed_ready: bool,
     upload_grants: u64,
     upload_busy: u64,
+    upload_interested: u64,
+    upload_requests: u64,
+    seed_requests: u64,
+    upload_cancels: u64,
+    upload_refused: u64,
     upload_slots_used: u32,
     session_uploads_full: bool,
     tracker: Option<u32>,
@@ -143,6 +149,8 @@ struct Health {
     seed_uploaded_bytes: u64,
     listening: bool,
     utp_listening: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    utp_error: Option<&'static str>,
     port_mapping: Option<&'static str>,
     group_slots: u32,
     accepted_bytes: u64,
@@ -193,6 +201,11 @@ impl From<Sources> for Health {
             seed_ready: s.seed_ready,
             upload_grants: s.upload_grants,
             upload_busy: s.upload_busy,
+            upload_interested: s.upload_interested,
+            upload_requests: s.upload_requests,
+            seed_requests: s.seed_requests,
+            upload_cancels: s.upload_cancels,
+            upload_refused: s.upload_refused,
             upload_slots_used: s.upload_slots_used,
             session_uploads_full: s.session_uploads_full,
             tracker: s.tracker,
@@ -205,6 +218,7 @@ impl From<Sources> for Health {
             seed_uploaded_bytes: s.seed_uploaded_bytes,
             listening: s.listen_port != 0,
             utp_listening: s.utp_listening,
+            utp_error: s.utp_error,
             port_mapping: s.port_mapping,
             group_slots: s.group_slots,
             accepted_bytes: s.accepted_bytes,
@@ -380,6 +394,8 @@ struct QuietSeed {
     uploaded: u64,
     handshakes: u64,
     grants: u64,
+    demand: [u64; 5],
+    utp: (bool, Option<&'static str>),
     busy: bool,
     publish_attempts: u32,
     discovery_failed: bool,
@@ -413,6 +429,16 @@ impl Idle {
                 uploaded: stats.uploaded_bytes,
                 handshakes: source.map_or(0, |s| s.incoming_handshakes),
                 grants: source.map_or(0, |s| s.upload_grants),
+                demand: source.map_or([0; 5], |s| {
+                    [
+                        s.upload_interested,
+                        s.upload_requests,
+                        s.upload_cancels,
+                        s.upload_refused,
+                        s.upload_busy,
+                    ]
+                }),
+                utp: source.map_or((false, None), |s| (s.utp_listening, s.utp_error)),
                 busy: source.is_some_and(|s| s.session_uploads_full),
                 publish_attempts: source.map_or(0, |s| s.dht_announce_attempts),
                 discovery_failed: source.is_some_and(|s| s.tracker_failed || s.dht_failed),
@@ -586,7 +612,9 @@ impl Recorder {
         let (final_passes, finish_failures) = tick_us
             .as_ref()
             .map_or((0, 0), |t| (t.final_passes, t.finish_failures));
+        let invalidated_sources = tick_us.as_ref().map_or(0, |t| t.invalidated_sources);
         let periodic = event == "tick"
+            && invalidated_sources == 0
             && final_passes == 0
             && finish_failures == 0
             && !error
@@ -635,6 +663,7 @@ impl Recorder {
             tick_us,
             final_passes,
             finish_failures,
+            invalidated_sources,
             error,
             missed: std::mem::take(&mut self.missed),
             process: process::read(),
