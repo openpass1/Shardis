@@ -740,11 +740,9 @@ impl Connection {
                 bitfield[index / 8] |= 0x80 >> (index % 8);
             }
         }
-        let initial = self.geometry.initial_map(
-            Some(frame(5, &[], &bitfield)),
-            self.remote,
-            super_seed,
-        );
+        let initial =
+            self.geometry
+                .initial_map(Some(frame(5, &[], &bitfield)), self.remote, super_seed);
         self.write_all(&initial)?;
         if self.extensions.is_some() {
             let hello = match &self.metadata {

@@ -132,6 +132,7 @@ impl Peer {
         socket.read_exact(&mut hello)?;
         assert_eq!(&hello[..20], b"\x13BitTorrent protocol");
         assert_eq!(hello[28..48], HASH);
+        assert_eq!(hello[27] & 4, 4);
         hello[20..28].fill(0); // BEP 3 only
         hello[48..].fill(id);
         Ok(Self { socket, hello })
@@ -248,6 +249,71 @@ fn run<T>(
         }
         result
     })
+}
+
+#[test]
+fn fast_source_supplies_a_choked_piece_and_retries_rejected_work() -> io::Result<()> {
+    let output = NamedTempFile::new()?;
+    let data = vec![55; SIZE + 3];
+    let stats = run(
+        vec![Box::new(|mut peer| {
+            peer.hello[27] = 4;
+            peer.socket.write_all(&peer.hello)?;
+            let mut initial = [0; 10];
+            peer.socket.read_exact(&mut initial)?;
+            assert_eq!(initial, [0, 0, 0, 1, 15, 0, 0, 0, 1, 2]);
+            // HAVE_ALL plus a suggestion for zero. Only one is allowed
+            // while choked, and its three-byte answer must be verified.
+            peer.socket.write_all(&[0, 0, 0, 1, 14])?;
+            peer.socket.write_all(&[0, 0, 0, 5, 13, 0, 0, 0, 0])?;
+            peer.socket.write_all(&[0, 0, 0, 5, 17, 0, 0, 0, 1])?;
+            peer.expect_range(6, 1, 0, 3)?;
+            peer.block(1, &data[SIZE..])?;
+            peer.request(0, SIZE)?;
+            peer.socket.write_all(&[0, 0, 0, 13, 16])?;
+            for field in [0u32, 0, SIZE as u32] {
+                peer.socket.write_all(&field.to_be_bytes())?;
+            }
+            peer.expect_range(6, 0, 0, SIZE)?;
+            peer.block(0, &data[..SIZE])?;
+            peer.wait_closed_excluding(&[0, 1])
+        })],
+        |peers| download(peers, &data, &output, &options()),
+    )?;
+    assert_eq!(stats.network_bytes, data.len() as u64);
+    Ok(())
+}
+
+#[test]
+fn fast_source_cannot_answer_a_request_twice() -> io::Result<()> {
+    for reject in [false, true] {
+        let output = NamedTempFile::new()?;
+        let data = vec![55; SIZE + 3];
+        let error = run(
+            vec![Box::new(|mut peer| {
+                peer.hello[27] = 4;
+                peer.socket.write_all(&peer.hello)?;
+                peer.socket.read_exact(&mut [0; 10])?;
+                peer.socket.write_all(&[0, 0, 0, 1, 14])?;
+                peer.socket.write_all(&[0, 0, 0, 5, 17, 0, 0, 0, 1])?;
+                peer.expect_range(6, 1, 0, 3)?;
+                peer.block(1, &data[SIZE..])?;
+                if reject {
+                    peer.socket.write_all(&[0, 0, 0, 13, 16])?;
+                    for field in [1u32, 0, 3] {
+                        peer.socket.write_all(&field.to_be_bytes())?;
+                    }
+                } else {
+                    peer.block(1, &data[SIZE..])?;
+                }
+                peer.wait_closed_excluding(&[0, 1])
+            })],
+            |peers| download(peers, &data, &output, &options()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+    Ok(())
 }
 
 // Model propagation delay, not a slow serial sender. Every request starts

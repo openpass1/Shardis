@@ -555,7 +555,8 @@ impl WireTorrent<'_> {
                 }
                 Event::Request(b)
                     if peer.geometry.requires_replies()
-                        && (((!interested || !unchoked) && !peer.geometry.allowed_fast(b.index))
+                        && (((!interested || !unchoked)
+                            && !peer.geometry.allowed_fast(b.index))
                             || !advertised.available(b.index)) =>
                 {
                     peer.write_all(&codec::reject(b))?;

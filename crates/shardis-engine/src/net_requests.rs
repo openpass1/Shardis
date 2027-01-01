@@ -59,7 +59,9 @@ impl RequestBatch {
         commands: &mut mpsc::Receiver<Command>,
         policy: &Policy,
     ) -> io::Result<Option<Command>> {
-        let mut pending = geometry.requires_replies().then(|| policy.pending.lock().unwrap());
+        let mut pending = geometry
+            .requires_replies()
+            .then(|| policy.pending.lock().unwrap());
         let mut block = first;
         loop {
             self.push(block, geometry, pending.as_deref_mut())?;

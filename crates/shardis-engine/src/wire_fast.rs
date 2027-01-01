@@ -55,8 +55,8 @@ fn allowed_set(remote: IpAddr, hash: &[u8; 20], count: usize) -> Vec<u32> {
     let mut seed = digest(&SHA1_FOR_LEGACY_USE_ONLY, &prefix);
     let mut result = Vec::with_capacity(GRANTS.min(count));
     for _ in 0..64 {
-        for word in seed.as_ref().chunks_exact(4) {
-            let index = u32::from_be_bytes(word.try_into().unwrap()) % count as u32;
+        for &word in seed.as_ref().as_chunks::<4>().0 {
+            let index = u32::from_be_bytes(word) % count as u32;
             if !result.contains(&index) {
                 result.push(index);
                 if result.len() == GRANTS.min(count) {

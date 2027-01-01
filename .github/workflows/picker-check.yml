@@ -12,7 +12,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: git grep -n -E '\[48\.\.|\[20\.\.|\.write_all\(&hello' -- crates/stratum-desktop/src/engine | head -n 120
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: >-
+          python -m pip install --only-binary=:all: --require-hashes
+          -r crates/shardis-engine/tests/requirements-linux.txt
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
@@ -20,4 +25,4 @@ jobs:
         continue-on-error: true
       - run: cargo +stable clippy --locked -p shardis-engine --all-targets -- -D warnings
         continue-on-error: true
-      - run: cargo +stable test --locked -p shardis-engine --all-targets --no-fail-fast
+      - run: cargo +stable test --locked -p shardis-engine --all-targets --no-fail-fast -- --include-ignored
