@@ -1,0 +1,29 @@
+name: Correct the published Shardis 1.0.0 description
+on:
+  push:
+    branches: ['codex/shardis-recovery-import']
+permissions:
+  contents: write
+jobs:
+  notes:
+    if: github.event.created && github.repository == 'openpass1/Shardis'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Edit only the existing release body if the published text is unchanged
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=repos/openpass1/Shardis
+          url="$repo/releases/506365880"
+          gh api "$url" > before.json
+          jq -e '.tag_name == "v1.0.0" and .draft == false and .updated_at == "2027-01-01T10:37:58Z"' before.json
+          gh api "$repo/contents/docs/releases/1.0.0.md?ref=v1.0.0" --jq .content | base64 -d > old.md
+          jq -e --rawfile old old.md '.body == $old' before.json
+          gh api "$repo/contents/docs/releases/1.0.0.md?ref=$GITHUB_SHA" --jq .content | base64 -d > notes.md
+          test "$(grep -c '^## ' notes.md)" = 2
+          grep -qx '## English' notes.md
+          grep -qx '## Русский' notes.md
+          jq -n --rawfile body notes.md '{body: $body}' | gh api --method PATCH "$url" --input - > after.json
+          jq -e --rawfile body notes.md '.tag_name == "v1.0.0" and .body == $body' after.json
