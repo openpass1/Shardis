@@ -332,6 +332,7 @@ pub(super) struct State {
     #[cfg(all(test, feature = "engine-lab"))]
     pub(super) seed_wait_observed: AtomicBool,
     pub downloaded: AtomicU64,
+    recent_rate: AtomicU64,
     requests: Mutex<Requests>,
     pub uploaded: AtomicU64,
     seed_dials: AtomicU64,
@@ -387,6 +388,7 @@ impl State {
             #[cfg(all(test, feature = "engine-lab"))]
             seed_wait_observed: false.into(),
             downloaded: 0.into(),
+            recent_rate: 0.into(),
             requests: Mutex::default(),
             uploaded: 0.into(),
             seed_dials: 0.into(),
@@ -541,6 +543,11 @@ impl State {
     }
     pub fn pieces(&self) -> Vec<bool> {
         self.latest.lock().unwrap().have.clone()
+    }
+    pub(super) fn needs_sources(&self, bytes: u64, elapsed: Duration) -> bool {
+        let rate = bytes / elapsed.as_secs().max(1);
+        let previous = self.recent_rate.swap(rate, Ordering::Relaxed);
+        rate == 0 || (!self.limits.download_limited() && rate < (previous / 2).max(64 * 1024))
     }
     pub fn connected(&self) -> Vec<Peer> {
         self.latest.lock().unwrap().connected()

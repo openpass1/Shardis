@@ -455,3 +455,20 @@ async fn igd_rejects_foreign_control_urls_and_oversized_descriptions() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn waiting_listener_acquires_freed_slot_and_stop_cancels_wait() {
+    let semaphore = super::Semaphore::new(32);
+    let all = semaphore.acquire_many(32).await.unwrap();
+    let (tx, rx) = super::watch::channel(super::Report::both(super::State::Pending, true));
+    let wait = super::admission(&semaphore, &tx);
+    tokio::pin!(wait);
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(5), &mut wait).await.is_err());
+    drop(all);
+    let slot = wait.await.unwrap();
+    assert_eq!(semaphore.available_permits(), 31);
+    drop(rx);
+    assert!(super::admission(&semaphore, &tx).await.is_none());
+    drop(slot);
+    assert_eq!(semaphore.available_permits(), 32);
+}

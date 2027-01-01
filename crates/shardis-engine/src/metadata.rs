@@ -23,6 +23,7 @@ use crate::{
 };
 
 const BLOCK: usize = 16 * 1024;
+const WINDOW: usize = 2;
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_MESSAGES: usize = 2048;
 const EXTENDED: u8 = 20;
@@ -138,6 +139,9 @@ fn integer(value: &Value<'_>, key: &[u8]) -> io::Result<i64> {
 struct Transfer {
     remote_id: Option<u8>,
     size: Option<usize>,
+    requested: usize,
+    pending: Vec<usize>,
+    received: usize,
     info: Vec<u8>,
 }
 
@@ -148,7 +152,25 @@ impl Transfer {
             return Err(invalid("invalid or inconsistent metadata size"));
         }
         self.size = Some(size);
+        self.info.resize(size, 0);
         Ok(size)
+    }
+
+    async fn request_more<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        peer: &mut Peer<S>,
+        id: u8,
+    ) -> io::Result<()> {
+        // Until the first size declaration, only block zero is in range.
+        let count = self.size.map_or(1, |size| size.div_ceil(BLOCK));
+        while self.pending.len() < WINDOW && self.requested < count {
+            let index = self.requested;
+            peer.send(id, format!("d8:msg_typei0e5:piecei{index}ee"))
+                .await?;
+            self.pending.push(index);
+            self.requested += 1;
+        }
+        Ok(())
     }
 
     async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
@@ -161,11 +183,8 @@ impl Transfer {
         if hello.get(b"metadata_size").is_some() {
             self.set_size(integer(&hello, b"metadata_size")?)?;
         }
-        if self.remote_id.replace(id).is_none() {
-            // Some peers declare the size only in their first DATA header.
-            peer.send(id, "d8:msg_typei0e5:piecei0ee".into()).await?;
-        }
-        Ok(())
+        self.remote_id = Some(id);
+        self.request_more(peer, id).await
     }
 
     async fn message<S: AsyncRead + AsyncWrite + Unpin>(
@@ -183,15 +202,21 @@ impl Transfer {
         }
         let index = usize::try_from(integer(&header, b"piece")?)
             .map_err(|_| invalid("negative metadata piece"))?;
+        if kind != 1 && used != body.len() {
+            return Err(invalid("unexpected metadata payload"));
+        }
         if kind == 0 {
             // We cannot serve unverified metadata in this fetch-only session.
             peer.send(id, format!("d8:msg_typei2e5:piecei{index}ee"))
                 .await?;
             return Ok(false);
         }
-        if index != self.info.len() / BLOCK {
-            return Err(invalid("unrequested metadata piece"));
-        }
+        // A pending index is in range and can be consumed only once.
+        let slot = self
+            .pending
+            .iter()
+            .position(|&i| i == index)
+            .ok_or_else(|| invalid("unrequested metadata piece"))?;
         if kind == 2 {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
@@ -200,23 +225,24 @@ impl Transfer {
         }
         let size = self.set_size(integer(&header, b"total_size")?)?;
         let block = &body[used..];
-        if block.len() != BLOCK.min(size - self.info.len()) {
+        let start = index * BLOCK;
+        if block.len() != BLOCK.min(size - start) {
             return Err(invalid("incorrect metadata block length"));
         }
-        self.info.extend_from_slice(block);
-        if self.info.len() == size {
+        self.info[start..start + block.len()].copy_from_slice(block);
+        self.pending.swap_remove(slot);
+        self.received += block.len();
+        if self.received == size {
             return Ok(true);
         }
-        let next = index + 1;
-        peer.send(id, format!("d8:msg_typei0e5:piecei{next}ee"))
-            .await?;
+        self.request_more(peer, id).await?;
         Ok(false)
     }
 }
 
 /// Retrieve the original v1 info bytes from one loopback peer. The timeout
 /// covers the connection and every message. The dictionary may be at most
-/// 2 MiB. Only one 16 KiB block is requested at a time.
+/// 2 MiB. Keep up to two 16 KiB requests in flight after learning its size.
 pub fn fetch(
     peer: SocketAddr,
     hash: [u8; 20],
@@ -321,7 +347,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
         }
         if let (Some(status), Some(size)) = (status, transfer.size) {
             status.size.store(size, Ordering::Relaxed);
-            status.bytes.store(transfer.info.len(), Ordering::Relaxed);
+            status.bytes.store(transfer.received, Ordering::Relaxed);
         }
     }
     Err(invalid("too many messages during metadata exchange"))

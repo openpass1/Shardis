@@ -41,3 +41,13 @@ pub(crate) fn identify(hello: &mut String) {
     const NAME: &str = concat!("Shardis ", env!("CARGO_PKG_VERSION"));
     hello.push_str(&format!("1:v{}:{NAME}", NAME.len()));
 }
+
+#[test]
+fn handshake_identifies_this_build() {
+    let mut hello = String::new();
+    identify(&mut hello);
+    let version = format!("Shardis {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(hello, format!("1:v{}:{version}", version.len()));
+    assert_eq!(&PEER_PREFIX[..3], b"-SH");
+    assert!(PEER_PREFIX[3..7].iter().all(u8::is_ascii_digit));
+}

@@ -700,7 +700,7 @@ mod tests {
             peer.write_all(&hello[7..]).await?;
             if extended {
                 // This socket does not upload and PEX is off.
-                let expected = codec::extension(0, b"d1:mdee");
+                let expected = codec::extension(0, crate::pex::handshake(false, false).as_bytes());
                 let mut reply = vec![0; expected.len()];
                 peer.read_exact(&mut reply).await?;
                 assert_eq!(reply, expected);

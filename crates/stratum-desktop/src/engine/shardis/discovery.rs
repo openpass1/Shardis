@@ -133,6 +133,16 @@ fn next_tracker(
     Some((active, event))
 }
 
+// An empty public response is valid. Respect its interval but let a
+// different, eligible tracker supply peers if there is no useful traffic.
+fn try_alternative(sources: &mut [Source], now: Instant) {
+    if let Some(index) = sources.iter().enumerate().skip(1)
+        .find_map(|(i, s)| (s.due <= now).then_some(i))
+    {
+        sources.rotate_left(index);
+    }
+}
+
 fn totals(sources: &[Source], now: Instant) -> Totals {
     // The same peer can be listed by multiple trackers. Match the desktop's
     // swarm estimates and expire each report independently, even on errors.
@@ -208,6 +218,8 @@ fn discover_with(
     let mut had_left = false;
     let mut completed = false;
     let mut previous = None;
+    let mut sample = (start, 0u64);
+    let mut last_extra = start;
     while !state.stop.load(Ordering::Acquire) {
         let now = Instant::now();
         counters(&mut request, state);
@@ -217,6 +229,23 @@ fn discover_with(
         if previous != Some(current) {
             state.totals(current);
             previous = Some(current);
+        }
+        // A successful announce can return stale addresses. Probe another
+        // source when a public download stalls or runs well below its recent
+        // rate. Avoid extra discovery while the user is throttling reception.
+        if !private && request.left > 0 && now.duration_since(sample.0) >= Duration::from_secs(30) {
+            let bytes = state.downloaded.load(Ordering::Relaxed);
+            let low = state.needs_sources(bytes.saturating_sub(sample.1), now.duration_since(sample.0));
+            if low && !completion_pending {
+                try_alternative(&mut sources, now);
+                if last_extra.elapsed() >= Duration::from_secs(300)
+                    && let Some(due) = dht_at.as_mut()
+                {
+                    *due = now;
+                    last_extra = now;
+                }
+            }
+            sample = (now, bytes);
         }
         let allow_fallback = private && sources.len() > 1;
         let next = next_tracker(&mut sources, now, completion_pending);
@@ -244,7 +273,7 @@ fn discover_with(
             && let Some(_slot) = Permit::take(false)
         {
             if query_dht {
-                let peers = dht::discover(
+                let peers = dht::discover_with_status(
                     scope,
                     torrent,
                     bootstrap,
@@ -256,12 +285,12 @@ fn discover_with(
                 // The lookup preceding a public announcement can also
                 // return potential downloaders for outgoing seed sockets.
                 if enabled.load(Ordering::Acquire) && !state.stopped() {
-                    state.discovery(Discovery::Dht, peers.as_deref().ok());
+                    state.discovery(Discovery::Dht, peers.as_ref().ok().map(|result| result.peers.as_slice()));
                 }
                 // A successful lookup on a new seed can return zero peers.
                 let interval = match peers {
-                    Ok(_) if publish => refresh,
-                    Ok(peers) if !peers.is_empty() => DHT_INTERVAL,
+                    Ok(result) if publish && result.announced => refresh,
+                    Ok(result) if !publish && !result.peers.is_empty() => DHT_INTERVAL,
                     _ => Duration::from_secs(300),
                 };
                 dht_at = Some(Instant::now() + interval);
@@ -285,6 +314,9 @@ fn discover_with(
                         }
                         completed |= event == Event::Completed;
                         state.discovery(Discovery::Tracker, Some(&reply.peers));
+                        if !private && reply.peers.is_empty() && state.connected().is_empty() {
+                            try_alternative(&mut sources, Instant::now());
+                        }
                     }
                     Err(error) if private && tracker::is_rejection(&error) => {
                         // A tracker explicitly denied this client. Revoke
@@ -466,6 +498,22 @@ mod tests {
             source.event(now + Duration::from_secs(900), false),
             Some(Event::None)
         );
+    }
+
+    #[test]
+    fn public_alternative_respects_empty_tracker_interval() {
+        let now = Instant::now();
+        let mut sources = [Source::new(0, now), Source::new(1, now)];
+        sources[0].success(now, Scope::Public, &report(300, None, None));
+        try_alternative(&mut sources, now);
+        let (second, event) = next_tracker(&mut sources, now, false).unwrap();
+        assert_eq!((second.index, event), (1, Event::Started));
+        second.success(now, Scope::Public, &report(600, None, None));
+        try_alternative(&mut sources, now);
+        assert!(next_tracker(&mut sources, now, false).is_none());
+        let later = now + Duration::from_secs(300);
+        try_alternative(&mut sources, later);
+        assert_eq!(next_tracker(&mut sources, later, false).unwrap().0.index, 0);
     }
 
     #[test]

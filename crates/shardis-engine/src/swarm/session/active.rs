@@ -22,6 +22,9 @@ use crate::network::{self, Monitor, Network};
 const SOCKETS: usize = 8;
 const IDLE: Duration = Duration::from_secs(45);
 const RETRY: Duration = Duration::from_secs(300);
+// Give a restarted peer a chance on a fresh port without letting a swarm
+// with many advertised ports consume the per-client connection budget.
+const IP_RETRY: Duration = Duration::from_secs(10);
 const DIAL_INTERVAL: Duration = Duration::from_secs(2);
 const LATE_BLOCKS: u8 = 8;
 
@@ -210,6 +213,7 @@ impl Active {
     fn excluded(&self) -> Vec<SocketAddr> {
         self.recent
             .iter()
+            .filter(|(_, when)| when.elapsed() < IP_RETRY)
             .map(|&(a, _)| a)
             .chain(self.receivers.iter().map(|r| r.address))
             .collect()
@@ -256,17 +260,24 @@ impl Active {
             exchange(meta, network)
                 && network.check_peer(meta.private_scope, addr).is_ok()
                 && monitor.allows_candidate(addr)
+                && !self.recent.iter().any(|&(a, _)| a == addr)
                 && !excluded.iter().any(|&a| network.scope.same_peer(a, addr))
         });
         // Alternate discovery sources, with a fallback if either is empty.
         let mut candidates = Vec::new();
         if !self.prefer_pex || self.hints.is_empty() {
-            let offers = monitor.additional_candidates(&excluded, 1);
+            let mut offers = monitor.additional_candidates(&excluded, 8);
+            offers.retain(|addr| !self.recent.iter().any(|(a, _)| a == addr));
             super::super::extend_candidates(meta, network, &mut candidates, offers, 1, &excluded);
         }
         let via_pex = candidates.is_empty();
         let Some(address) = candidates.pop().or_else(|| self.hints.first().copied()) else {
-            return DIAL_INTERVAL;
+            // Discovery may still be starting when permission is granted.
+            return if self.receivers.is_empty() && self.recent.is_empty() {
+                Duration::from_millis(250)
+            } else {
+                DIAL_INTERVAL
+            };
         };
         let Some(token) = self.token.checked_add(1) else {
             return DIAL_INTERVAL;
@@ -328,7 +339,11 @@ impl Active {
         let verified = have.iter().filter(|&&b| b).count();
         let mut poll = time::interval(Duration::from_millis(100));
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let dial = time::sleep(DIAL_INTERVAL);
+        let dial = time::sleep(if self.receivers.is_empty() {
+            Duration::ZERO
+        } else {
+            DIAL_INTERVAL
+        });
         tokio::pin!(dial);
         let mut refresh = Instant::now();
         let mut dirty = true;

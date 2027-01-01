@@ -633,7 +633,7 @@ async fn accepted_socket_preserves_early_reqq_and_forwards_changes_without_pex()
     assert_eq!(hello[25], 0x10);
     let expected = [
         codec::bitfield(&[0]),
-        codec::extension(0, b"d1:mde4:reqqi2048ee"),
+        codec::extension(0, crate::pex::handshake(false, true).as_bytes()),
     ]
     .concat();
     let mut response = vec![0; expected.len()];

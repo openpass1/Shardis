@@ -8,7 +8,10 @@ pub fn argument(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Op
     let Some(arg) = args.next() else {
         return Ok(None);
     };
-    ensure!(args.next().is_none(), "Откройте один торрент или magnet-ссылку за раз");
+    ensure!(
+        args.next().is_none(),
+        "Откройте один торрент или magnet-ссылку за раз"
+    );
     if let Some(text) = arg.to_str()
         && crate::pasted_magnet(text).is_some()
     {

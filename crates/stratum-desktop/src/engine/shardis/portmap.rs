@@ -98,16 +98,23 @@ impl Lease {
     }
 }
 
+async fn admission<'a>(
+    semaphore: &'a Semaphore,
+    tx: &watch::Sender<Report>,
+) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    tokio::select! {
+        biased;
+        _ = tx.closed() => None,
+        permit = semaphore.acquire() => permit.ok(),
+    }
+}
+
 pub(super) fn start(port: u16, udp: bool) -> Lease {
     // All torrents share one I/O thread. The listener's own runtime is torn
     // down on Stop and cannot be used to release the rule afterwards.
     static LEASES: Semaphore = Semaphore::const_new(32);
     static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
     let (tx, rx) = watch::channel(Report::both(State::Pending, udp));
-    let Ok(permit) = LEASES.try_acquire() else {
-        let _ = tx.send(Report::both(State::Failed(Failure::NoWorker), udp));
-        return Lease(rx);
-    };
     if port < 1024 {
         let _ = tx.send(Report::both(State::Failed(Failure::Refused), udp));
     } else if let Some(runtime) = RUNTIME.get_or_init(|| {
@@ -119,8 +126,12 @@ pub(super) fn start(port: u16, udp: bool) -> Lease {
             .ok()
     }) {
         runtime.spawn(async move {
-            let _permit = permit;
-            manage(port, udp, tx).await;
+            // Waiting listeners do not contact the gateway. Dropping the
+            // receiver removes the request from the semaphore's FIFO.
+            let Some(_permit) = admission(&LEASES, &tx).await else { return };
+            if !tx.is_closed() {
+                manage(port, udp, tx).await;
+            }
         });
     } else {
         let _ = tx.send(Report::both(State::Failed(Failure::NoWorker), udp));
