@@ -21,7 +21,10 @@ pub fn argument(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Op
     let path = PathBuf::from(arg);
     let absolute = std::path::absolute(path)?;
     validate(&absolute)?;
-    ensure!(absolute.is_file(), crate::i18n::text("Файл .torrent недоступен"));
+    ensure!(
+        absolute.is_file(),
+        crate::i18n::text("Файл .torrent недоступен")
+    );
     Ok(Some(absolute))
 }
 
@@ -46,7 +49,9 @@ fn validate(path: &Path) -> Result<()> {
                 .is_some_and(|s| s.eq_ignore_ascii_case("torrent")),
         crate::i18n::text("Для открытия нужен файл .torrent")
     );
-    let text = path.to_str().context(crate::i18n::text("Не удалось прочитать имя файла"))?;
+    let text = path
+        .to_str()
+        .context(crate::i18n::text("Не удалось прочитать имя файла"))?;
     ensure!(!text.contains('\0'), crate::i18n::text("Недопустимый путь"));
     #[cfg(windows)]
     {

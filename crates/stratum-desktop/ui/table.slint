@@ -83,21 +83,29 @@ component Heading inherits Rectangle {
     in property <int> column;
     in property <int> sorted;
     in property <bool> descending;
-    in property <TextHorizontalAlignment> align: left;
     callback sort(int);
     callback context(length,length);
     accessible-role: button;
     accessible-label: title;
     accessible-action-default => { sort(column); }
     property <bool> active: sorted == column;
-    background: mouse.has-hover ? Colors.selected : transparent;
-    border-radius: 5px;
+    if mouse.has-hover: Rectangle {
+        y: 2px; height: parent.height - 4px;
+        border-radius: 5px; background: Colors.selected;
+    }
     Hint {
-        x: 0px; width: root.width;
-        text: root.title + (root.active ? root.descending ? " ↓" : " ↑" : "");
-        horizontal-alignment: root.align;
+        x: 4px; width: max(0px, root.width - 8px);
+        text: root.title;
+        horizontal-alignment: center;
         font-weight: root.active ? 600 : 500;
         color: root.active || mouse.has-hover ? Colors.ink : Colors.muted;
+    }
+    // Keep the title centered even in the narrow queue position column.
+    if root.active: Glyph {
+        x: (parent.width - self.width) / 2; y: 1px;
+        width: 12px; height: self.width;
+        source: root.descending ? @image-url("icons/down.svg") : @image-url("icons/up.svg");
+        colorize: Colors.ink; accessible-role: none;
     }
     mouse := TouchArea {
         mouse-cursor: pointer;
@@ -113,6 +121,7 @@ component Heading inherits Rectangle {
 component Columns inherits Rectangle {
     min-width: 0px; preferred-width: 1px;
     in property <bool> header;
+    in property <bool> scrollable;
     in property <Row> item;
     in property <bool> selected;
     in property <[bool]> columns;
@@ -134,10 +143,11 @@ component Columns inherits Rectangle {
     if root.selected: Rectangle { x: 0; width: 3px; height: 29px; border-radius: 2px; background: Colors.ink; }
     if root.marker != 0: Rectangle { x: 4px; y: root.marker < 0 ? 0px : parent.height - 2px; width: parent.width - 8px; height: 2px; background: Colors.ink; }
     HorizontalLayout { x: 0; y: 0; width: root.width; height: root.height;
-        padding-left: 8px; padding-right: 17px; spacing: root.width < 900px ? 6px : 9px;
+        padding-left: 8px; padding-right: root.scrollable ? 17px : 8px;
+        spacing: root.width < 760px ? 4px : root.width < 900px ? 6px : 9px;
         Rectangle {
             width: 30px;
-            if root.header: Heading { title: @tr("#"); column: 0; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if root.header: Heading { title: @tr("#"); column: 0; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
             if !root.header: Hint { text: root.item.number; horizontal-alignment: center; }
         }
         Rectangle {
@@ -146,18 +156,18 @@ component Columns inherits Rectangle {
             if !root.header: HorizontalLayout {
                 spacing: 6px;
                 if root.width >= 760px: Glyph { cross-axis-self-alignment: center; source: @image-url("icons/torrent.svg"); colorize: root.tone; width: 16px; height: 16px; }
-                Label { horizontal-stretch: 1; text: root.item.name; font-weight: root.selected ? 600 : 400; }
+                Label { horizontal-stretch: 1; min-width: 0px; text: root.item.name; font-weight: root.selected ? 600 : 400; }
             }
         }
         if root.columns[0] && root.width >= 702px: Rectangle {
             width: 65px;
-            if root.header: Heading { title: @tr("Size"); column: 2; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
-            if !root.header: Hint { text: root.item.size; color: Colors.text; horizontal-alignment: right; }
+            if root.header: Heading { title: @tr("Size"); column: 2; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.size; color: Colors.text; horizontal-alignment: center; }
         }
         if root.columns[8]: Rectangle {
             width: 69px;
-            if root.header: Heading { title: @tr("Received"); column: 10; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
-            if !root.header: Hint { text: root.item.downloaded; horizontal-alignment: right; }
+            if root.header: Heading { title: @tr("Received"); column: 10; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.downloaded; horizontal-alignment: center; }
         }
         if root.columns[1]: Rectangle {
             width: clamp(root.width * 0.125, 86px, 206px);
@@ -165,42 +175,43 @@ component Columns inherits Rectangle {
             if !root.header: HorizontalLayout {
                 spacing: 4px;
                 Meter { cross-axis-self-alignment: center; horizontal-stretch: 1; progress: root.item.progress; live: root.item.state == 1; tone: root.item.state == 2 ? Colors.ink.transparentize(0.15) : root.tone; }
-                Hint { width: 37px; text: root.item.percent; horizontal-alignment: right; color: Colors.text; }
+                Hint { width: 37px; text: root.item.percent; horizontal-alignment: center; color: Colors.text; }
             }
         }
         if root.columns[2]: Rectangle {
             width: 103px;
             if root.header: Heading { title: @tr("Status"); column: 4; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
             if !root.header: Rectangle {
-                height: 25px; width: min(parent.width, status-label.preferred-width + 16px); x: 0px;
+                height: 25px; width: min(parent.width, status-label.preferred-width + 16px);
+                x: (parent.width - self.width) / 2;
                 border-radius: 7px; background: root.tone.transparentize(0.91);
                 status-label := Hint { text: root.item.status; font-weight: 500; color: root.tone; horizontal-alignment: center; }
             }
         }
         if root.columns[6]: Rectangle {
             width: 69px;
-            if root.header: Heading { title: @tr("Seeds"); column: 5; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if root.header: Heading { title: @tr("Seeds"); column: 5; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
             if !root.header: Hint { text: root.item.seeds; color: Colors.text; horizontal-alignment: center; }
         }
         if root.columns[7]: Rectangle {
             width: 69px;
-            if root.header: Heading { title: @tr("Peers"); column: 6; align: center; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if root.header: Heading { title: @tr("Peers"); column: 6; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
             if !root.header: Hint { text: root.item.peers; color: Colors.text; horizontal-alignment: center; }
         }
         if root.columns[3]: Rectangle {
             width: 77px;
-            if root.header: Heading { title: @tr("Download"); column: 7; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
-            if !root.header: Hint { text: root.item.down; color: root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: right; }
+            if root.header: Heading { title: @tr("Download"); column: 7; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.down; color: root.item.down == "—" ? Colors.muted : Colors.ink; horizontal-alignment: center; }
         }
         if root.columns[4] && root.width >= (root.columns[8] ? 865px : 800px): Rectangle {
             width: 77px;
-            if root.header: Heading { title: @tr("Upload"); column: 8; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
-            if !root.header: Hint { text: root.item.up; color: root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: right; }
+            if root.header: Heading { title: @tr("Upload"); column: 8; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.up; color: root.item.up == "—" ? Colors.muted : Colors.green; horizontal-alignment: center; }
         }
         if root.columns[5] && root.width >= (root.columns[8] ? 974px : 890px): Rectangle {
             width: 77px;
-            if root.header: Heading { title: @tr("Remaining"); column: 9; align: right; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
-            if !root.header: Hint { text: root.item.eta; color: Colors.muted; horizontal-alignment: right; }
+            if root.header: Heading { title: @tr("Remaining"); column: 9; sorted: root.sorted; descending: root.descending; sort(i) => { root.sort(i); } context(x,y) => { root.context(x,y); } }
+            if !root.header: Hint { text: root.item.eta; color: Colors.muted; horizontal-alignment: center; }
         }
     }
     area := TouchArea {
@@ -237,6 +248,8 @@ export component Transfers inherits Panel {
     in-out property <bool> dragging;
     private property <int> source-index: -1;
     private property <int> target-index: -1;
+    // The Fluent scrollbar overlays the rows when the list overflows.
+    private property <bool> scrollable: list.content-height > list.visible-height;
     callback sort(int);
     callback open(Row);
     callback reorder(string,string);
@@ -246,15 +259,15 @@ export component Transfers inherits Panel {
     callback add;
     VerticalLayout {
         padding: 6px;
-        Columns { header: true; columns: root.columns;
+        Columns { header: true; columns: root.columns; scrollable: root.scrollable;
             sorted: root.sorted; descending: root.descending;
             sort(i) => { root.sort(i); }
             context(x,y) => { root.header-menu(x,y); }
         }
-        ListView {
+        list := ListView {
             vertical-stretch: 1;
             for row[i] in root.rows: Columns {
-                item: row; selected: row.key == root.current.key;
+                item: row; selected: row.key == root.current.key; scrollable: root.scrollable;
                 sorted: root.sorted;
                 marker: root.target-index == i ? (i < root.source-index ? -1 : 1) : 0;
                 open => { root.open(row); }
@@ -399,6 +412,8 @@ export component Details inherits Panel {
     in property <int> tab;
     in property <string> summary;
     callback change-tab(int);
+    in property <bool> copied;
+    callback copy-error();
     callback edit-files();
     callback file-menu(Line,length,length);
     VerticalLayout {
@@ -417,6 +432,11 @@ export component Details inherits Panel {
                 area := TouchArea { mouse-cursor: pointer; clicked => { root.change-tab(i); } }
             }
             Hint { min-width: 0px; horizontal-stretch: 1; text: root.summary; horizontal-alignment: right; }
+            if root.tab == 0 && root.item.state == 5 && root.item.note != "": Action {
+                height: 30px; width: 178px; cross-axis-self-alignment: center;
+                label: root.copied ? @tr("Copied") : @tr("Copy error"); glyph: @image-url("icons/copy.svg");
+                selected: true; clicked => { root.copy-error(); }
+            }
             if root.tab == 1 && root.item.can-choose: Action {
                 height: 30px; width: 157px; cross-axis-self-alignment: center;
                 label: @tr("Select files"); glyph: @image-url("icons/file.svg"); selected: true;

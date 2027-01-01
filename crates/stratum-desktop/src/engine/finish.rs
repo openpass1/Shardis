@@ -95,9 +95,9 @@ impl Active {
         let result = match job.0.try_recv() {
             Ok(result) => result,
             Err(oneshot::error::TryRecvError::Empty) => return None,
-            Err(oneshot::error::TryRecvError::Closed) => {
-                Err(anyhow::anyhow!(crate::i18n::text("Потерян результат записи файлов")))
-            }
+            Err(oneshot::error::TryRecvError::Closed) => Err(anyhow::anyhow!(crate::i18n::text(
+                "Потерян результат записи файлов"
+            ))),
         };
         self.finishing = None;
         Some(match result {

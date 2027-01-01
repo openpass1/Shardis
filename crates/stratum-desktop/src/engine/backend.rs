@@ -148,10 +148,14 @@ impl Backend {
             return Ok(());
         }
         if meta.is_v2() {
-            bail!(crate::i18n::text("Для v2 и гибридных раздач выберите движок Shardis"));
+            bail!(crate::i18n::text(
+                "Для v2 и гибридных раздач выберите движок Shardis"
+            ));
         }
         if meta.private {
-            bail!(crate::i18n::text("Для приватной раздачи выберите движок Shardis"));
+            bail!(crate::i18n::text(
+                "Для приватной раздачи выберите движок Shardis"
+            ));
         }
         Ok(())
     }
@@ -177,7 +181,8 @@ impl Backend {
             EngineKind::Shardis => Ok(Self::Shardis(shardis::Session::new(local))),
             EngineKind::Rqbit => Ok(Self::Rqbit(rqbit_session(profile).await?)),
             EngineKind::Libtorrent => Ok(Self::Libtorrent(
-                lt::Session::new(local).context(crate::i18n::text("Не удалось запустить libtorrent"))?,
+                lt::Session::new(local)
+                    .context(crate::i18n::text("Не удалось запустить libtorrent"))?,
             )),
         }
     }
@@ -208,9 +213,14 @@ impl Backend {
     ) -> Result<(Running, Handles)> {
         self.check_format(meta)?;
         if t.original.is_some() && !matches!(self, Self::Shardis(_)) {
-            bail!(crate::i18n::text("Исходные файлы можно раздавать только через Shardis"));
+            bail!(crate::i18n::text(
+                "Исходные файлы можно раздавать только через Shardis"
+            ));
         }
-        let folder = t.directory.as_deref().context(crate::i18n::text("Не указана папка"))?;
+        let folder = t
+            .directory
+            .as_deref()
+            .context(crate::i18n::text("Не указана папка"))?;
         match self {
             Self::Shardis(session) => {
                 let peers = if meta.private { &[][..] } else { peers };
@@ -297,7 +307,11 @@ impl Running {
                     TorrentStatsState::Paused => Phase::Ready,
                     TorrentStatsState::Live => Phase::Live,
                     TorrentStatsState::Error => {
-                        bail!("{}", s.error.unwrap_or_else(|| crate::i18n::text("Ошибка librqbit").into()))
+                        bail!(
+                            "{}",
+                            s.error
+                                .unwrap_or_else(|| crate::i18n::text("Ошибка librqbit").into())
+                        )
                     }
                 };
                 let (seeds, peers, discovered) = rqbit_peers(&s);

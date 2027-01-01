@@ -224,9 +224,12 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
 pub(crate) fn check_metadata_size(bytes: &[u8], limit: u64) -> Result<()> {
     ensure!(
         bytes.len() as u64 <= limit,
-        crate::tr_format!("Размер файла .torrent превышает лимит выбранного движка ({} МиБ)", "The .torrent file exceeds the selected engine’s limit ({} MiB)",
-        limit / (1024 * 1024)
-    ));
+        crate::tr_format!(
+            "Размер файла .torrent превышает лимит выбранного движка ({} МиБ)",
+            "The .torrent file exceeds the selected engine’s limit ({} MiB)",
+            limit / (1024 * 1024)
+        )
+    );
     Ok(())
 }
 
@@ -237,8 +240,8 @@ fn check_magnet_query(
 ) -> Result<()> {
     // librqbit expands each BEP 53 range into a Vec before looking up
     // metadata. Bound the aggregate allocation, including duplicate ranges.
-    let parsed =
-        reqwest::Url::parse(url).map_err(|_| anyhow::anyhow!(crate::i18n::text("Некорректная magnet-ссылка")))?;
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("Некорректная magnet-ссылка")))?;
     let mut remaining = 65_536usize;
     for (key, value) in parsed.query_pairs() {
         // librqbit can ignore differently cased v2 topics and resolve only the BTIH.
@@ -255,8 +258,12 @@ fn check_magnet_query(
         }
         for selection in value.split(',').filter(|v| !v.is_empty()) {
             let (first, last) = selection.split_once('-').unwrap_or((selection, selection));
-            let first = first.parse::<usize>().context(crate::i18n::text("Неверный номер файла"))?;
-            let last = last.parse::<usize>().context(crate::i18n::text("Неверный номер файла"))?;
+            let first = first
+                .parse::<usize>()
+                .context(crate::i18n::text("Неверный номер файла"))?;
+            let last = last
+                .parse::<usize>()
+                .context(crate::i18n::text("Неверный номер файла"))?;
             let count = last
                 .checked_sub(first)
                 .and_then(|n| n.checked_add(1))
@@ -286,8 +293,8 @@ fn parse_magnet(url: &str) -> Result<Magnet> {
     );
     check_magnet_query(url, false, |_| {})?;
     // librqbit includes the supplied base32 text in some parsing errors.
-    let magnet =
-        Magnet::parse(url).map_err(|_| anyhow::anyhow!(crate::i18n::text("Некорректная magnet-ссылка или BTIH")))?;
+    let magnet = Magnet::parse(url)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("Некорректная magnet-ссылка или BTIH")))?;
     // A hybrid magnet also contains a usable BTIH. Reject it before the
     // metadata-only resolver could publish that hash for a v1 lookup.
     ensure!(
@@ -387,7 +394,10 @@ impl Admission<'_> {
                 let expected = data_encoding::HEXLOWER
                     .decode(key.as_bytes())
                     .map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, crate::i18n::text("Неверный хеш раздачи"))
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            crate::i18n::text("Неверный хеш раздачи"),
+                        )
                     })?;
                 TorrentFile::parse_queued(bytes, scope, &expected)
             }
@@ -405,7 +415,9 @@ fn parse_offline(bytes: &[u8], admission: Admission<'_>) -> Result<TorrentFile> 
         .map_err(|error| {
             shardis_parse_error(
                 error,
-                crate::i18n::text("Для Shardis нужен корректный файл .torrent с разметкой v1, v2 или гибридной"),
+                crate::i18n::text(
+                    "Для Shardis нужен корректный файл .torrent с разметкой v1, v2 или гибридной",
+                ),
             )
         })
 }
@@ -420,12 +432,18 @@ pub(crate) fn shardis_parse_error(error: std::io::Error, context: &'static str) 
         .get_ref()
         .and_then(|e| e.downcast_ref::<V1GeometryError>())
     {
-        Some(V1GeometryError::Empty) => anyhow!(crate::i18n::text("Нет данных для загрузки в раздаче v1")),
-        Some(V1GeometryError::PieceSize(bytes)) => anyhow!(
-            crate::tr_format!("Размер части v1 — {bytes} байт. Shardis поддерживает части от 16 КиБ до 16 МиБ", "The v1 piece size is {bytes} bytes. Shardis supports pieces from 16 KiB to 16 MiB"
+        Some(V1GeometryError::Empty) => {
+            anyhow!(crate::i18n::text("Нет данных для загрузки в раздаче v1"))
+        }
+        Some(V1GeometryError::PieceSize(bytes)) => anyhow!(crate::tr_format!(
+            "Размер части v1 — {bytes} байт. Shardis поддерживает части от 16 КиБ до 16 МиБ",
+            "The v1 piece size is {bytes} bytes. Shardis supports pieces from 16 KiB to 16 MiB"
         )),
         Some(V1GeometryError::TooMany { count, limit }) => {
-            anyhow!(crate::tr_format!("Число частей v1 — {count}. Shardis поддерживает до {limit} частей", "The v1 piece count is {count}. Shardis supports up to {limit} pieces"))
+            anyhow!(crate::tr_format!(
+                "Число частей v1 — {count}. Shardis поддерживает до {limit} частей",
+                "The v1 piece count is {count}. Shardis supports up to {limit} pieces"
+            ))
         }
         Some(V1GeometryError::HashCount { expected, supplied }) => {
             hash_count_error(*expected, *supplied as u64)
@@ -435,14 +453,16 @@ pub(crate) fn shardis_parse_error(error: std::io::Error, context: &'static str) 
 }
 
 fn path_depth_error() -> anyhow::Error {
-    anyhow!(
-        crate::tr_format!("Слишком глубокий путь в торренте v1. Допускается до {MAX_V1_PATH_COMPONENTS} элементов, включая имя файла", "The v1 torrent path is too deep. The limit is {MAX_V1_PATH_COMPONENTS} components, including the file name"
+    anyhow!(crate::tr_format!(
+        "Слишком глубокий путь в торренте v1. Допускается до {MAX_V1_PATH_COMPONENTS} элементов, включая имя файла",
+        "The v1 torrent path is too deep. The limit is {MAX_V1_PATH_COMPONENTS} components, including the file name"
     ))
 }
 
 fn hash_count_error(expected: u64, supplied: u64) -> anyhow::Error {
-    anyhow!(
-        crate::tr_format!("Количество хешей v1 не совпадает с размером раздачи. Ожидалось {expected}, получено {supplied}", "The v1 hash count does not match the torrent size. Expected {expected}, got {supplied}"
+    anyhow!(crate::tr_format!(
+        "Количество хешей v1 не совпадает с размером раздачи. Ожидалось {expected}, получено {supplied}",
+        "The v1 hash count does not match the torrent size. Expected {expected}, got {supplied}"
     ))
 }
 
@@ -527,9 +547,14 @@ fn check_v1_envelope(mut input: &[u8], admission: Admission<'_>) -> Result<()> {
     }
 
     fn string<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
-        ensure!(input.first().is_some_and(u8::is_ascii_digit), crate::i18n::text(INVALID));
+        ensure!(
+            input.first().is_some_and(u8::is_ascii_digit),
+            crate::i18n::text(INVALID)
+        );
         let size = usize::try_from(number(input, b':')?).context(crate::i18n::text(INVALID))?;
-        let (bytes, rest) = input.split_at_checked(size).context(crate::i18n::text(INVALID))?;
+        let (bytes, rest) = input
+            .split_at_checked(size)
+            .context(crate::i18n::text(INVALID))?;
         *input = rest;
         Ok(bytes)
     }
@@ -581,10 +606,14 @@ fn check_v1_envelope(mut input: &[u8], admission: Admission<'_>) -> Result<()> {
                         !(depth == 0 && key == b"piece layers"
                             || info
                                 && matches!(key, b"meta version" | b"file tree" | b"piece layers")),
-                        crate::i18n::text("Для v2 и гибридных раздач откройте файл .torrent в Shardis")
+                        crate::i18n::text(
+                            "Для v2 и гибридных раздач откройте файл .torrent в Shardis"
+                        )
                     );
                     if info && matches!(key, b"piece length" | b"private") {
-                        *input = input.strip_prefix(b"i").context(crate::i18n::text(INVALID))?;
+                        *input = input
+                            .strip_prefix(b"i")
+                            .context(crate::i18n::text(INVALID))?;
                         let n = number(input, b'e')?;
                         ensure!(
                             if key == b"private" {
@@ -645,7 +674,10 @@ impl Meta {
     fn from_v2(torrent: &TorrentFile) -> Result<Self> {
         let info = &torrent.info;
         ensure!(info.is_v2(), crate::i18n::text("Ожидались метаданные v2"));
-        ensure!(valid_part(info.name()), crate::i18n::text("Недопустимое имя для Windows"));
+        ensure!(
+            valid_part(info.name()),
+            crate::i18n::text("Недопустимое имя для Windows")
+        );
         let mut files = Vec::new();
         for (index, file) in info.files().iter().enumerate() {
             if file.padding {
@@ -680,9 +712,13 @@ impl Meta {
     }
 
     fn parse_v1(bytes: &[u8], allow_private: bool, admission: Admission<'_>) -> Result<Self> {
-        ensure!(bytes.len() as u64 <= MAX_META, crate::i18n::text("Слишком большие метаданные"));
+        ensure!(
+            bytes.len() as u64 <= MAX_META,
+            crate::i18n::text("Слишком большие метаданные")
+        );
         check_v1_envelope(bytes, admission)?;
-        let raw = torrent_from_bytes(bytes).context(crate::i18n::text("Нужен файл .torrent с метаданными v1"))?;
+        let raw = torrent_from_bytes(bytes)
+            .context(crate::i18n::text("Нужен файл .torrent с метаданными v1"))?;
         let key = raw.info_hash.as_string();
         if let Admission::Queued(expected) = admission {
             ensure!(key == expected, crate::i18n::text("Изменился хеш раздачи"));
@@ -700,7 +736,10 @@ impl Meta {
         };
         let hashes: &[u8] = data.pieces.as_ref();
         let piece = u64::from(data.piece_length);
-        ensure!(piece > 0 && length > 0, crate::i18n::text("Неверный размер раздачи v1"));
+        ensure!(
+            piece > 0 && length > 0,
+            crate::i18n::text("Неверный размер раздачи v1")
+        );
         let count = length.div_ceil(piece);
         ensure!(
             hashes.len().is_multiple_of(20),
@@ -720,7 +759,10 @@ impl Meta {
         const BLOCK: u64 = 16 * 1024;
         let last = length - (count - 1) * piece;
         let blocks = (count - 1) * piece.div_ceil(BLOCK) + last.div_ceil(BLOCK);
-        ensure!(u32::try_from(blocks).is_ok(), crate::i18n::text("Слишком много блоков v1"));
+        ensure!(
+            u32::try_from(blocks).is_ok(),
+            crate::i18n::text("Слишком много блоков v1")
+        );
         let mut trackers = Vec::new();
         for endpoint in raw.iter_announce() {
             if let Ok(text) = std::str::from_utf8(endpoint.as_ref())
@@ -739,8 +781,14 @@ impl Meta {
             !private || allow_private,
             crate::i18n::text("Для приватной раздачи откройте файл .torrent в движке Shardis")
         );
-        let name = info.name().context(crate::i18n::text("Нет имени раздачи"))?.into_owned();
-        ensure!(valid_part(&name), crate::i18n::text("Недопустимое имя для Windows"));
+        let name = info
+            .name()
+            .context(crate::i18n::text("Нет имени раздачи"))?
+            .into_owned();
+        ensure!(
+            valid_part(&name),
+            crate::i18n::text("Недопустимое имя для Windows")
+        );
         let mut files = vec![];
         let mut paths = HashSet::new();
         for (i, file) in info.iter_file_details().enumerate() {
@@ -756,7 +804,10 @@ impl Meta {
                 crate::i18n::text("Недопустимый путь для Windows")
             );
             let name = file.filename.to_vec().join("/");
-            ensure!(paths.insert(name.to_uppercase()), crate::i18n::text("Совпадают имена файлов"));
+            ensure!(
+                paths.insert(name.to_uppercase()),
+                crate::i18n::text("Совпадают имена файлов")
+            );
             files.push(File {
                 id: i.try_into()?,
                 name,
@@ -824,7 +875,10 @@ impl Meta {
             t.original.is_some() || meta.private == digest.is_some(),
             crate::i18n::text("Изменился тип раздачи")
         );
-        ensure!(meta.key == t.key, crate::i18n::text("Изменился хеш раздачи"));
+        ensure!(
+            meta.key == t.key,
+            crate::i18n::text("Изменился хеш раздачи")
+        );
         if meta.is_v2() {
             ensure!(
                 t.files.windows(2).all(|pair| pair[0] < pair[1])

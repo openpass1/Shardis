@@ -159,6 +159,12 @@ export component App inherits Window {
     private property <string> magnet-hint: @tr("If no sources respond, the search will continue via DHT.");
     in-out property <int> modal;
     in-out property <string> error-message;
+    in-out property <string> copied-error;
+    Timer {
+        interval: 2s;
+        running: root.copied-error != "";
+        triggered => { root.copied-error = ""; }
+    }
     in-out property <string> magnet;
     in-out property <string> folder;
     callback open-document(string) -> bool;
@@ -337,6 +343,8 @@ export component App inherits Window {
                         moved => { if self.pressed { root.details-height = clamp(root.details-height + self.pressed-y - self.mouse-y, 155px, root.height - 300px); } }
                     }
                     Details { height: min(root.details-height,root.height - 300px); item: root.current; pieces: root.pieces; lines: root.lines; tab: root.tab; summary: root.summary; change-tab(i) => { root.set-tab(i); }
+                        copied: root.current.key == root.copied-error;
+                        copy-error => { root.row-action("copy-error",root.current,root.menu-file); }
                         edit-files => { root.request-files(root.current); }
                         file-menu(file,x,y) => {
                             root.menu-file = file; root.menu-row = root.current; root.show-menu(2,x,y);

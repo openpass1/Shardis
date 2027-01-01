@@ -92,13 +92,17 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
         }
         "folder" => return show_in_explorer(&row.path, false),
         "reveal" => return show_in_explorer(&file.path, true),
-        "magnet" | "file-path" | "file-name" => {
+        "magnet" | "file-path" | "file-name" | "copy-error" => {
             let value = match name {
                 "magnet" => row.magnet,
+                "copy-error" => row.note,
                 "file-path" => file.path,
                 _ => file.name.rsplit('/').next().unwrap_or_default().into(),
             };
-            ensure!(!value.is_empty(), crate::i18n::text("Нет данных для копирования"));
+            ensure!(
+                !value.is_empty(),
+                crate::i18n::text("Нет данных для копирования")
+            );
             arboard::Clipboard::new()?.set_text(value.to_string())?;
             return Ok(());
         }
@@ -263,7 +267,9 @@ fn action(app: &App, tx: &Sender, name: &str) {
                 && !app.get_checking() =>
         {
             if app.get_waiting_documents() {
-                app.set_error_message(crate::i18n::text("Сначала просмотрите торренты из Проводника.").into());
+                app.set_error_message(
+                    crate::i18n::text("Сначала просмотрите торренты из Проводника.").into(),
+                );
                 return;
             }
             // Lock the button synchronously, including a possible second click.
@@ -307,8 +313,11 @@ fn bind(app: &App, tx: Sender) {
     app.on_row_action(move |name, row, file| {
         if let Some(app) = weak.upgrade() {
             app.set_error_message("".into());
+            let key = row.key.clone();
             if let Err(e) = menu_action(&send, &name, row, file) {
                 app.set_error_message(format!("{e:#}").into());
+            } else if name == "copy-error" {
+                app.set_copied_error(key);
             }
         }
     });
@@ -338,9 +347,14 @@ fn bind(app: &App, tx: Sender) {
         if app.get_modal() != 4 || app.get_pending_action() || app.get_updating() {
             return;
         }
-        if p.engine != app.get_running_engine() && app.get_waiting_documents() {
+        if (p.engine != app.get_running_engine() || p.language != app.get_prefs().language)
+            && app.get_waiting_documents()
+        {
             app.set_error_message(
-                crate::i18n::text("Сначала закройте настройки и просмотрите торренты из Проводника.").into(),
+                crate::i18n::text(
+                    "Сначала закройте настройки и просмотрите торренты из Проводника.",
+                )
+                .into(),
             );
             return;
         }
@@ -540,16 +554,19 @@ fn restart(
     mut command: std::process::Command,
 ) -> Result<std::process::Child> {
     // On Windows a lock released implicitly by closing a handle can linger.
-    fs2::FileExt::unlock(&guard).context(crate::i18n::text("Не удалось освободить профиль для перезапуска"))?;
+    fs2::FileExt::unlock(&guard).context(crate::i18n::text(
+        "Не удалось освободить профиль для перезапуска",
+    ))?;
     drop(guard);
-    command
-        .spawn()
-        .context(crate::i18n::text("Настройки сохранены. Не удалось перезапустить Shardis. Запустите клиент вручную"))
+    command.spawn().context(crate::i18n::text(
+        "Настройки сохранены. Не удалось перезапустить Shardis. Запустите клиент вручную",
+    ))
 }
 
 fn run() -> Result<()> {
     let document = launch::argument(std::env::args_os().skip(1))?;
-    let profile = profile_dir(&dirs::data_local_dir().context(crate::i18n::text("Нет папки профиля"))?);
+    let profile =
+        profile_dir(&dirs::data_local_dir().context(crate::i18n::text("Нет папки профиля"))?);
     std::fs::create_dir_all(&profile)?;
     let guard = std::fs::File::options()
         .read(true)
@@ -562,7 +579,9 @@ fn run() -> Result<()> {
         if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             return launch::pipe::forward(&profile, document.as_deref());
         }
-        return Err(e).context(crate::i18n::text("Не удалось заблокировать профиль. Проверьте значок Shardis в трее"));
+        return Err(e).context(crate::i18n::text(
+            "Не удалось заблокировать профиль. Проверьте значок Shardis в трее",
+        ));
     }
     let queue = stratum_core::Queue::open(profile.join("queue.sqlite"))?;
     i18n::init(queue.settings().language);
@@ -572,6 +591,8 @@ fn run() -> Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx.clone());
     bind_documents(&app, tx.clone());
+    app.set_prefs(view::prefs(queue.settings()));
+    app.set_running_engine(queue.settings().engine.into());
     #[cfg(windows)]
     let _tray = tray::setup(&app)?;
     app.show()?;
@@ -602,7 +623,8 @@ fn run() -> Result<()> {
         service::Exit::Quit => (),
         service::Exit::Restart => {
             // The engine, SQLite session and pipe are gone. Never replay a .torrent argument.
-            let exe = std::env::current_exe().context(crate::i18n::text("Не найден путь к Shardis"))?;
+            let exe =
+                std::env::current_exe().context(crate::i18n::text("Не найден путь к Shardis"))?;
             restart(guard, std::process::Command::new(exe))?;
         }
         service::Exit::Install(package) => {

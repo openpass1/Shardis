@@ -639,6 +639,17 @@ fn desktop_views() -> Result<()> {
     click(&app, 280., 198.);
     click(&app, 280., 198.);
     assert!(matches!(actions.try_recv(),Ok((name,key)) if name=="folder" && key=="1"));
+    let failed = Row {
+        key: "failed".into(),
+        state: 5,
+        note: "Ошибка проверки на диске".into(),
+        ..first.clone()
+    };
+    app.set_tab(0);
+    app.set_current(failed);
+    capture(&app, "copy-error")?;
+    click(&app, 860., 463.);
+    assert!(matches!(actions.try_recv(),Ok((name,key)) if name=="copy-error" && key=="failed"));
     peer_examples(&app, first)?;
     app.hide()?;
     Ok(())
@@ -863,6 +874,15 @@ fn network_controls(
     click(app, 690., 210.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Auto);
     assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
+    let mut language_only = app.get_draft();
+    language_only.language = 2;
+    app.set_waiting_documents(true);
+    app.invoke_save(language_only);
+    assert!(!app.get_pending_action());
+    assert!(app.get_error_message().contains("Проводника"));
+    assert!(rx.try_recv().is_err());
+    app.set_waiting_documents(false);
+    app.set_error_message("".into());
     capture(app, "network-auto")?;
     click(app, 835., 274.);
     assert_eq!(app.get_draft().engine, EngineChoice::Shardis);
@@ -1111,7 +1131,13 @@ async fn restart_only_after_saving_a_different_engine_or_language() -> Result<()
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(Command::Save(draft)).unwrap();
         tx.send(Command::Quit).unwrap();
-        let exit = service::start(profile.path().into(), slint::Weak::default(), rx, Queue::open(&database)?).await?;
+        let exit = service::start(
+            profile.path().into(),
+            slint::Weak::default(),
+            rx,
+            Queue::open(&database)?,
+        )
+        .await?;
         if !invalid && (choice != settings.engine || language != 0) {
             assert!(matches!(exit, service::Exit::Restart));
         } else {

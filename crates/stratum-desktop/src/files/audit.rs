@@ -29,14 +29,11 @@ pub struct Audit {
 
 impl Audit {
     pub fn problem(&self) -> Option<String> {
+        use crate::i18n::AuditProblem;
         if !self.missing.is_empty() {
-            Some(crate::tr_format!("Отсутствует файлов · {}. Откройте вкладку «Файлы» или выберите «Восстановить».", "Missing files · {}. Open the “Files” tab or select “Repair”.",
-                self.missing.len()
-            ))
+            Some(AuditProblem::Missing(self.missing.len()).message())
         } else if !self.mismatched.is_empty() {
-            Some(crate::tr_format!("Не прошли проверку · {}. Выберите «Восстановить» для докачки.", "Files that failed verification · {}. Select “Repair” to download the affected pieces again.",
-                self.mismatched.len()
-            ))
+            Some(AuditProblem::Mismatch(self.mismatched.len()).message())
         } else {
             None
         }
@@ -95,7 +92,10 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
 
 fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audit) -> Result<()> {
     let check_cancel = || -> Result<()> {
-        ensure!(!cancel.load(Ordering::Relaxed), crate::i18n::text("Проверка отменена"));
+        ensure!(
+            !cancel.load(Ordering::Relaxed),
+            crate::i18n::text("Проверка отменена")
+        );
         Ok(())
     };
     check_cancel()?;
@@ -131,7 +131,9 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
         let path = if padding {
             None
         } else {
-            let item = files.next().context(crate::i18n::text("Нет метаданных файла"))?;
+            let item = files
+                .next()
+                .context(crate::i18n::text("Нет метаданных файла"))?;
             Some(if chosen {
                 root.join(&item.name)
             } else {
@@ -171,7 +173,10 @@ fn read_pieces(t: &Torrent, cache: &Path, cancel: &AtomicBool, result: &mut Audi
             let n = (pos / size) as usize;
             let boundary = (n as u64 + 1) * size;
             let next = boundary.min(end);
-            if *wanted.get(n).context(crate::i18n::text("Не хватает хешей сегментов"))? {
+            if *wanted
+                .get(n)
+                .context(crate::i18n::text("Не хватает хешей сегментов"))?
+            {
                 if chosen {
                     piece.selected.push(id);
                     piece.bytes += next - pos;
@@ -268,7 +273,10 @@ fn verify_v2(
             continue;
         };
         let (mut reader, stamp) = super::open_released(&path)?;
-        ensure!(stamp == expected, crate::i18n::text("Файл изменился во время проверки"));
+        ensure!(
+            stamp == expected,
+            crate::i18n::text("Файл изменился во время проверки")
+        );
         if stamp.size != file.size {
             result.mismatched.insert(file.id);
         }

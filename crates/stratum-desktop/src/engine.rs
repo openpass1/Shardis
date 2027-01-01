@@ -311,7 +311,9 @@ impl Engine {
         self.queue.flush_uploads()?;
         // Optional cache only. Failure leaves the next session with a full scan.
         if let Err(error) = self.checkpoints.save(&mut self.queue) {
-            self.record(crate::tr_format!("Не удалось сохранить карту проверенных частей · {error}", "Could not save the verified piece map · {error}"
+            self.record(crate::tr_format!(
+                "Не удалось сохранить карту проверенных частей · {error}",
+                "Could not save the verified piece map · {error}"
             ));
         }
         Ok(())
@@ -449,12 +451,16 @@ impl Engine {
             .iter()
             .find(|e| e.torrent().key == key)
             .context(crate::i18n::text("Торрент уже удалён"))?;
-        ensure!(entry.run_id().is_none(), crate::i18n::text("Сначала дождитесь остановки"));
+        ensure!(
+            entry.run_id().is_none(),
+            crate::i18n::text("Сначала дождитесь остановки")
+        );
         if with_files {
             let t = entry.torrent();
             files::check_source(t, &self.cache)?;
-            let (meta, _) =
-                Meta::load(t).context(crate::i18n::text("Не удалось проверить список файлов. Данные сохранены"))?;
+            let (meta, _) = Meta::load(t).context(crate::i18n::text(
+                "Не удалось проверить список файлов. Данные сохранены",
+            ))?;
             files::remove_selected(t, &meta, &self.occupied(&key)?)?;
         }
         self.apply(Input::Forget(key)).await
@@ -493,7 +499,10 @@ impl Engine {
         let checkpoint = self.checkpoints.take(&t.key).filter(|_| repair.is_none());
         if t.original.is_some() {
             self.allow_original()?;
-            ensure!(repair.is_none(), crate::i18n::text("Восстановление оригинала запрещено"));
+            ensure!(
+                repair.is_none(),
+                crate::i18n::text("Восстановление оригинала запрещено")
+            );
         }
         files::check_source(t, &self.cache)?;
         let (meta, bytes) = Meta::load(t)?;
@@ -548,8 +557,11 @@ impl Engine {
         if let Running::Shardis(task) = &handle
             && task.restored > 0
         {
-            self.record(crate::tr_format!("Быстрое продолжение · {} · подтверждено частей {}", "Fast resume · {} · Verified pieces — {}",
-                meta.name, task.restored
+            self.record(crate::tr_format!(
+                "Быстрое продолжение · {} · подтверждено частей {}",
+                "Fast resume · {} · Verified pieces — {}",
+                meta.name,
+                task.restored
             ));
         }
         self.meta.insert(t.key.clone(), Arc::new(meta));
@@ -624,9 +636,9 @@ impl Engine {
             _ => counters.incomplete,
         };
         let changed = if incomplete && entry.is_some_and(|e| e.complete()) {
-            Some(anyhow::anyhow!(
-                crate::i18n::text("Повторная проверка обнаружила неполную раздачу")
-            ))
+            Some(anyhow::anyhow!(crate::i18n::text(
+                "Повторная проверка обнаружила неполную раздачу"
+            )))
         } else if check_released {
             active.handles.validate_released().err()
         } else {
@@ -1022,8 +1034,9 @@ impl Engine {
                         // The Shardis disk worker counts only selected spans.
                         Ok(snapshot.progress_bytes)
                     } else {
-                        checkpoint::selected_bytes(meta, entry, snapshot)
-                            .context(crate::i18n::text("Движок вернул неполные сведения о файлах"))
+                        checkpoint::selected_bytes(meta, entry, snapshot).context(
+                            crate::i18n::text("Движок вернул неполные сведения о файлах"),
+                        )
                     }
                 };
                 let downloaded = bytes(&s)?;

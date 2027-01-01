@@ -42,7 +42,10 @@ pub(super) async fn requeue_unverified(
             );
             selected.insert(i);
         }
-        ensure!(!selected.is_empty(), crate::i18n::text("Нет выбранных файлов"));
+        ensure!(
+            !selected.is_empty(),
+            crate::i18n::text("Нет выбранных файлов")
+        );
         Ok(selected)
     })??;
     session.update_only_files(handle, &HashSet::new()).await?;
@@ -55,7 +58,10 @@ impl Paused {
             anyhow::bail!(crate::i18n::text("Пауза другого движка"))
         };
         files::check_resume(t, meta)?;
-        ensure!(self.active.handles.reopen(), crate::i18n::text("Изменились файлы"));
+        ensure!(
+            self.active.handles.reopen(),
+            crate::i18n::text("Изменились файлы")
+        );
         requeue_unverified(session, handle, &t.files).await
     }
 }
@@ -139,11 +145,19 @@ impl Engine {
         if repair.is_none() && paused.torrent == *t && paused.restore(t, meta).await.is_ok() {
             // Leave it paused until tick grants the download slot, just like
             // an ordinary start that has completed its initial verification.
-            self.record(crate::tr_format!("Продолжение без повторного чтения · {}", "Resuming without rereading files · {}", meta.name));
+            self.record(crate::tr_format!(
+                "Продолжение без повторного чтения · {}",
+                "Resuming without rereading files · {}",
+                meta.name
+            ));
             return Ok(self.paused.take().map(|p| p.active));
         }
         self.discard_paused(Some(&t.key)).await?;
-        self.record(crate::tr_format!("Повторная проверка файлов · {}", "Rechecking files · {}", meta.name));
+        self.record(crate::tr_format!(
+            "Повторная проверка файлов · {}",
+            "Rechecking files · {}",
+            meta.name
+        ));
         Ok(None)
     }
 

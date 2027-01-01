@@ -29,7 +29,10 @@ pub fn forward(profile: &Path, path: Option<&Path>) -> Result<()> {
     let path = path
         .map_or(Some(""), Path::to_str)
         .context(crate::i18n::text("Недопустимый путь"))?;
-    ensure!(path.len() <= MAX_PATH_BYTES, crate::i18n::text("Слишком длинный путь"));
+    ensure!(
+        path.len() <= MAX_PATH_BYTES,
+        crate::i18n::text("Слишком длинный путь")
+    );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -66,10 +69,16 @@ async fn receive(
 ) -> Result<()> {
     let mut client = [0; 16];
     pipe.read_exact(&mut client).await?;
-    ensure!(client == session[16..32], crate::i18n::text("Нет доступа к сеансу"));
+    ensure!(
+        client == session[16..32],
+        crate::i18n::text("Нет доступа к сеансу")
+    );
     pipe.write_all(&session[32..]).await?;
     let len = pipe.read_u32().await? as usize;
-    ensure!(len <= MAX_PATH_BYTES, crate::i18n::text("Слишком длинный путь"));
+    ensure!(
+        len <= MAX_PATH_BYTES,
+        crate::i18n::text("Слишком длинный путь")
+    );
     let mut bytes = vec![0; len];
     pipe.read_exact(&mut bytes).await?;
     let path = String::from_utf8(bytes)?;
@@ -91,7 +100,8 @@ async fn receive(
 
 fn publish(profile: &Path) -> Result<(NamedPipeServer, Session)> {
     let mut session = [0; 48];
-    getrandom::fill(&mut session).map_err(|_| anyhow::anyhow!(crate::i18n::text("Не удалось создать сеанс")))?;
+    getrandom::fill(&mut session)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("Не удалось создать сеанс")))?;
     let pipe = ServerOptions::new()
         .first_pipe_instance(true)
         .reject_remote_clients(true)

@@ -8,7 +8,10 @@ pub fn users(path: &Path) -> Result<Vec<String>> {
     use anyhow::ensure;
     use restart_manager::{RebootReasons, RestartSession};
 
-    ensure!(path.is_absolute() && path.is_file(), crate::i18n::text("Файл не найден"));
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        crate::i18n::text("Файл не найден")
+    );
     let mut session = RestartSession::new()?;
     session.register_files([path])?;
     let report = session.affected_applications()?;

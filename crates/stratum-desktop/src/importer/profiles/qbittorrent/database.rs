@@ -17,7 +17,10 @@ pub(super) fn scan(snapshot: &mut Snapshot<'_>, profile: &Path) -> Result<Vec<Ca
         );
     }
     let bytes = snapshot.read(&profile.join("torrents.db"), 256 * 1024 * 1024)?;
-    ensure!(bytes.starts_with(b"SQLite format 3\0"), crate::i18n::text(DATABASE));
+    ensure!(
+        bytes.starts_with(b"SQLite format 3\0"),
+        crate::i18n::text(DATABASE)
+    );
     let temp = tempfile::tempdir().context(crate::i18n::text(DATABASE))?;
     let path = temp.path().join("copy.db");
     fs::write(&path, bytes).context(crate::i18n::text(DATABASE))?;

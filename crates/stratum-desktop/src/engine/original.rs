@@ -29,7 +29,10 @@ impl OriginalContext {
 
     /// Check queue reservations without opening any data from a foreign profile.
     pub fn preview_import(&self, preview: &Preview, path: &Path) -> Result<()> {
-        ensure!(!self.contains(&preview.meta.key), crate::i18n::text("Уже есть в Shardis"));
+        ensure!(
+            !self.contains(&preview.meta.key),
+            crate::i18n::text("Уже есть в Shardis")
+        );
         for file in &preview.meta.files {
             let target = if preview.meta.multi {
                 path.join(&file.name)

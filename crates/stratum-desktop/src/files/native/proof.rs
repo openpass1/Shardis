@@ -300,7 +300,10 @@ impl Tracking {
             if let Some(current) = Marker::read(file)
                 && current.journal == expected.journal
             {
-                ensure!(current == expected, crate::i18n::text("Файл изменился после проверки"));
+                ensure!(
+                    current == expected,
+                    crate::i18n::text("Файл изменился после проверки")
+                );
             } else {
                 *self = Self::Off;
             }
@@ -488,7 +491,10 @@ impl Native {
                             0,
                             None,
                         );
-                        ensure!(partial, crate::i18n::text("Файл изменился во время остановки"));
+                        ensure!(
+                            partial,
+                            crate::i18n::text("Файл изменился во время остановки")
+                        );
                         opened.push(None);
                     }
                 }
@@ -511,7 +517,9 @@ impl Native {
             for (&id, slot) in &files.slots {
                 if slot.selected && slot.expected.as_ref().is_some_and(|s| s.size > slot.size) {
                     crate::recheck::event(&self.hash, "restore_file", "size", Some(id), 0, None);
-                    anyhow::bail!(crate::i18n::text("Размер файла больше ожидаемого. Проверьте файлы"));
+                    anyhow::bail!(crate::i18n::text(
+                        "Размер файла больше ожидаемого. Проверьте файлы"
+                    ));
                 }
             }
             Ok(())

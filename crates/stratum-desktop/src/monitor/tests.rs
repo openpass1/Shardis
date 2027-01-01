@@ -69,7 +69,9 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     assert_eq!(lines[1]["counts"]["downloading"], 1);
     assert_eq!(lines[1]["tasks"][0]["forced"], true);
     assert_eq!(lines[1]["tasks"][0]["progress_bytes"], 1024);
+    assert!(lines[1]["tasks"][0].get("failure_reason").is_none());
     assert_eq!(lines[2]["tasks"][0]["state"], "failed");
+    assert_eq!(lines[2]["tasks"][0]["failure_reason"], "unknown");
     assert_eq!(lines[2]["tasks"][0]["previous_state"], "downloading");
     assert!(lines[2]["tasks"][0].get("inactive_ms").is_none());
     assert!(lines[3]["tasks"][0].get("previous_state").is_none());
@@ -291,6 +293,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
             id: 1,
             recheck_task: None,
             state: "seeding",
+            failure_reason: None,
             previous_state: None,
             state_ms: 5000,
             inactive_ms: Some(0),
@@ -427,6 +430,7 @@ fn idle_sampling_detects_short_uploads_and_excludes_busy_or_omitted_jobs() {
         id: 1,
         recheck_task: None,
         state: "seeding",
+        failure_reason: None,
         previous_state: None,
         state_ms: 0,
         inactive_ms: Some(0),

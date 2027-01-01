@@ -80,7 +80,8 @@ impl Row {
         };
         row.label.clone_from(&preview.meta.name);
         if !allowed(&row.path, roots) {
-            row.message = crate::i18n::text("Вне выбранных папок. Укажите папку через «Данные…»").into();
+            row.message =
+                crate::i18n::text("Вне выбранных папок. Укажите папку через «Данные…»").into();
         } else if let Err(e) = context.preview_import(&preview, &row.path) {
             row.message = e.to_string();
         } else if !seen.insert(preview.meta.key.clone()) {
@@ -116,7 +117,9 @@ impl Row {
                 } else {
                     crate::i18n::text("Ожидает проверки")
                 };
-                detail = crate::tr_format!("{verified}  ·  {state}  ·  {kind}  ·  файлов {}", "{verified}  ·  {state}  ·  {kind}  ·  {} files",
+                detail = crate::tr_format!(
+                    "{verified}  ·  {state}  ·  {kind}  ·  файлов {}",
+                    "{verified}  ·  {state}  ·  {kind}  ·  {} files",
                     p.meta.files.len()
                 );
             }
@@ -174,7 +177,10 @@ fn verify(rows: &mut [Row], tx: &Sender, p: &Progress) -> Result<()> {
         if !p.wait() {
             break;
         }
-        let preview = row.preview.as_ref().context(crate::i18n::text("Нет метаданных"))?;
+        let preview = row
+            .preview
+            .as_ref()
+            .context(crate::i18n::text("Нет метаданных"))?;
         p.index.store(i + 1, Ordering::Release);
         row.checked = None;
         row.message.clear();
@@ -230,7 +236,10 @@ fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) 
             break;
         }
         p.index.store(i + 1, Ordering::Release);
-        let checked = row.checked.take().context(crate::i18n::text("Нет результата проверки"))?;
+        let checked = row
+            .checked
+            .take()
+            .context(crate::i18n::text("Нет результата проверки"))?;
         let (reply, result) = mpsc::channel();
         let active = start && !row.paused;
         tx.send(Command::ImportOriginal(checked, active, fast, reply))
@@ -253,7 +262,9 @@ fn commit(rows: &mut [Row], tx: &Sender, start: bool, fast: bool, p: &Progress) 
             }
         }
     }
-    Ok(crate::tr_format!("Добавлено {added}. Ошибок {failed}. Исходные файлы и профиль сохранены.", "Added {added}. Failed {failed}. Original files and profile preserved."
+    Ok(crate::tr_format!(
+        "Добавлено {added}. Ошибок {failed}. Исходные файлы и профиль сохранены.",
+        "Added {added}. Failed {failed}. Original files and profile preserved."
     ))
 }
 
@@ -415,7 +426,10 @@ impl Dialog {
             }
             "scan" | "verify" | "commit" => {
                 let source = client(app.get_import_client());
-                let profile = self.profile.clone().context(crate::i18n::text("Выберите профиль"))?;
+                let profile = self
+                    .profile
+                    .clone()
+                    .context(crate::i18n::text("Выберите профиль"))?;
                 let torrents = self.torrents.clone();
                 let roots = self.roots.clone();
                 let tx = service.clone();
@@ -503,7 +517,9 @@ impl Dialog {
                 };
                 app.set_import_progress(done as f32 / total as f32);
                 app.set_import_status(
-                    crate::tr_format!("{label}  ·  № {item}  ·  {} из {}", "{label}  ·  #{item}  ·  {} of {}",
+                    crate::tr_format!(
+                        "{label}  ·  № {item}  ·  {} из {}",
+                        "{label}  ·  #{item}  ·  {} of {}",
                         view::bytes(done),
                         view::bytes(total)
                     )
@@ -514,10 +530,14 @@ impl Dialog {
         }
         let job = self.job.take().unwrap();
         let cancelled = job.progress.cancel.load(Ordering::Acquire);
-        let (mut rows, result) = job
-            .thread
-            .join()
-            .unwrap_or_else(|_| (vec![], Err(anyhow::anyhow!(crate::i18n::text("Поток импорта остановлен")))));
+        let (mut rows, result) = job.thread.join().unwrap_or_else(|_| {
+            (
+                vec![],
+                Err(anyhow::anyhow!(crate::i18n::text(
+                    "Поток импорта остановлен"
+                ))),
+            )
+        });
         let status = if cancelled {
             for row in &mut rows {
                 row.checked = None;

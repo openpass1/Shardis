@@ -19,6 +19,8 @@ macro_rules! catalog {
 }
 
 catalog! {
+    "Проверьте файлы и разрешения перед восстановлением" => "Check the files and permissions before repairing",
+    "Не удалось безопасно начать докачку" => "Could not safely resume downloading",
     "Magnet-ссылка изменилась." => "The magnet link changed.",
     "Shardis · Приватный трекер отклонил запрос" => "Shardis · The private tracker rejected the request",
     "Shardis не ответил. Закройте старую версию через «Выход» в трее и повторите попытку" => "Shardis did not respond. Choose Exit in the tray of the older version and try again",

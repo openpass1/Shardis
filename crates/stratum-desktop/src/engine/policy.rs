@@ -217,7 +217,10 @@ impl Engine {
     }
 
     pub fn rules(&self, key: &str) -> Result<Rules> {
-        ensure!(self.meta.contains_key(key), crate::i18n::text("Нет метаданных торрента"));
+        ensure!(
+            self.meta.contains_key(key),
+            crate::i18n::text("Нет метаданных торрента")
+        );
         Ok(self
             .policies
             .get(key)
@@ -226,7 +229,10 @@ impl Engine {
     }
 
     pub fn set_rules(&mut self, key: &str, rules: Rules) -> Result<()> {
-        let meta = self.meta.get(key).context(crate::i18n::text("Нет метаданных торрента"))?;
+        let meta = self
+            .meta
+            .get(key)
+            .context(crate::i18n::text("Нет метаданных торрента"))?;
         let mut policy = self.policies.get(key).cloned().unwrap_or_default();
         policy.rules = rules;
         policy.prune(now(), meta.private);
@@ -312,7 +318,10 @@ impl Engine {
         }
         for (key, reason) in stop {
             self.apply(Input::Stop(key)).await?;
-            self.record(crate::tr_format!("Раздача остановлена — {reason}", "Seeding stopped — {reason}"));
+            self.record(crate::tr_format!(
+                "Раздача остановлена — {reason}",
+                "Seeding stopped — {reason}"
+            ));
         }
         Ok(())
     }

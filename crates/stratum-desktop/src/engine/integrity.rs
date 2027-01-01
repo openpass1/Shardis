@@ -37,8 +37,13 @@ impl<T> Drop for Scan<T> {
     }
 }
 
+enum AfterCheck {
+    Inspect { seed: bool },
+    Resume,
+}
+
 struct Check {
-    seed: bool,
+    after: AfterCheck,
     scan: Scan<Result<Audit>>,
 }
 
@@ -129,10 +134,7 @@ impl Engine {
     }
 
     pub(super) fn legacy_error(entry: &stratum_core::Entry) -> bool {
-        entry.torrent().original.is_none()
-            && entry.repair_file().is_none()
-            && matches!(entry.status(),
-            Status::Failed(reason) if crate::i18n::unconfirmed_file(reason).is_some())
+        crate::recheck::failure::can_audit(entry)
     }
 
     pub(super) fn restore_checks(&mut self) {
@@ -140,12 +142,7 @@ impl Engine {
             let key = &entry.torrent().key;
             if entry.needs_verification() {
                 crate::recheck::event(key, "startup", "pending_check", None, 0, None);
-            } else if matches!(entry.status(), Status::Failed(_)) {
-                let reason = if Self::legacy_error(entry) {
-                    "legacy_unconfirmed"
-                } else {
-                    "unknown"
-                };
+            } else if let Some(reason) = crate::recheck::failure::reason(entry) {
                 crate::recheck::event(key, "saved_error", reason, None, 0, None);
             } else if entry.torrent().original.is_none()
                 && entry.complete()
@@ -166,10 +163,16 @@ impl Engine {
             self.start_suspects()?;
             return Ok(true);
         }
+        // A pre-upgrade failure may have no previous byte count at all.
+        // Do not mistake a failed offline check for permission to download.
+        let failed_check = matches!(
+            crate::recheck::failure::reason(entry),
+            Some("missing" | "repair_required" | "repair_blocked" | "audit_failed")
+        );
         ensure!(
             entry.torrent().original.is_some()
                 || entry.complete()
-                || entry.last_known_downloaded().is_none()
+                || (entry.last_known_downloaded().is_none() && !failed_check)
                 || entry.needs_verification(),
             crate::i18n::text("Сначала проверьте файлы или выберите «Восстановить»")
         );
@@ -184,7 +187,7 @@ impl Engine {
             .count()
     }
 
-    /// The previous intent is unknown. A successful batch audit stays paused.
+    /// A manual batch authorizes the same follow-up as a single manual check.
     pub async fn verify_suspect(&mut self) -> Result<usize> {
         self.drain().await?;
         let keys: Vec<_> = self
@@ -221,7 +224,7 @@ impl Engine {
                 let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
                 self.integrity
                     .checks
-                    .insert(key, Check { seed: false, scan });
+                    .insert(key, Check { after: AfterCheck::Resume, scan });
             }
         }
         Ok(())
@@ -244,14 +247,20 @@ impl Engine {
     /// waiting download doesn't start and immediately get preempted.
     pub async fn change_files(&mut self, key: &str, ids: Vec<u32>) -> Result<()> {
         self.drain().await?;
-        ensure!(!self.checking(key), crate::i18n::text("Дождитесь окончания проверки"));
+        ensure!(
+            !self.checking(key),
+            crate::i18n::text("Дождитесь окончания проверки")
+        );
         let entry = self
             .queue
             .entries()
             .iter()
             .find(|e| e.torrent().key == key)
             .context(crate::i18n::text("Торрент уже удалён"))?;
-        ensure!(entry.status() != Status::Stopping, crate::i18n::text("Дождитесь остановки"));
+        ensure!(
+            entry.status() != Status::Stopping,
+            crate::i18n::text("Дождитесь остановки")
+        );
         let t = entry.torrent().clone();
         let released = entry.run_id();
         files::check_source(&t, &self.cache)?;
@@ -290,7 +299,9 @@ impl Engine {
                         Some(super::Failure::Invalidated(reason)) => {
                             stratum_core::Report::Invalidated(reason)
                         }
-                        _ => stratum_core::Report::Failed(crate::tr_format!("Не удалось изменить выбор файлов — {e:#}", "Could not change the file selection — {e:#}"
+                        _ => stratum_core::Report::Failed(crate::tr_format!(
+                            "Не удалось изменить выбор файлов — {e:#}",
+                            "Could not change the file selection — {e:#}"
                         )),
                     };
                     self.pending.push_back(Input::Report(run, report));
@@ -300,7 +311,11 @@ impl Engine {
             }
         };
         self.integrity.clear(key);
-        self.record(crate::tr_format!("Изменён выбор файлов · {}", "File selection changed · {}", meta.name));
+        self.record(crate::tr_format!(
+            "Изменён выбор файлов · {}",
+            "File selection changed · {}",
+            meta.name
+        ));
         self.meta.insert(key.to_owned(), Arc::new(meta));
         self.effects(effects).await?;
         self.drain().await
@@ -316,8 +331,28 @@ impl Engine {
         self.begin_check(key, seed).await
     }
 
+    /// Toolbar and torrent menu. A single-file repair never authorizes
+    /// downloading the other files, even if the full check finds a mismatch.
+    pub async fn verify_and_resume(&mut self, key: String) -> Result<()> {
+        crate::recheck::event(&key, "check", "manual", None, 0, None);
+        let single = self.queue.entries().iter()
+            .any(|e| e.torrent().key == key && e.repair_file().is_some());
+        if single {
+            self.begin_check(key, self.queue.settings().seed_after_completion).await
+        } else {
+            self.start_check(key, AfterCheck::Resume).await
+        }
+    }
+
     pub(super) async fn begin_check(&mut self, key: String, seed: bool) -> Result<()> {
-        ensure!(!self.checking(&key), crate::i18n::text("Проверка уже запущена"));
+        self.start_check(key, AfterCheck::Inspect { seed }).await
+    }
+
+    async fn start_check(&mut self, key: String, after: AfterCheck) -> Result<()> {
+        ensure!(
+            !self.checking(&key),
+            crate::i18n::text("Проверка уже запущена")
+        );
         ensure!(
             self.transfer(&key)?.original.is_none(),
             crate::i18n::text("Оригиналы полностью проверяются при каждом запуске раздачи")
@@ -327,12 +362,15 @@ impl Engine {
         let t = self.transfer(&key)?;
         let cache = self.cache.clone();
         let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
-        self.integrity.checks.insert(key, Check { seed, scan });
+        self.integrity.checks.insert(key, Check { after, scan });
         Ok(())
     }
 
     pub async fn repair(&mut self, key: String, file: Option<u32>) -> Result<()> {
-        ensure!(!self.checking(&key), crate::i18n::text("Дождитесь окончания проверки"));
+        ensure!(
+            !self.checking(&key),
+            crate::i18n::text("Дождитесь окончания проверки")
+        );
         let t = self.transfer(&key)?;
         files::writable(&t)?;
         files::check_source(&t, &self.cache)?;
@@ -386,13 +424,19 @@ impl Engine {
             let t = self.transfer(&key)?;
             self.checkpoints.audited(&t, &mut audit);
         }
-        let name = self.meta.get(&key).map_or(if crate::i18n::english() { "Torrent" } else { "Раздача" }, |m| m.name.as_str());
-        if seed && problem.is_none() {
-            self.integrity.protected.insert(key.clone());
-        }
+        let name = self.meta.get(&key).map_or(
+            if crate::i18n::english() {
+                "Torrent"
+            } else {
+                "Раздача"
+            },
+            |m| m.name.as_str(),
+        );
         self.record(format!(
             "{} · {name}",
-            problem.as_deref().unwrap_or(crate::i18n::text("Проверено, расхождений нет"))
+            problem
+                .as_deref()
+                .unwrap_or(crate::i18n::text("Проверено, расхождений нет"))
         ));
         let downloaded = audit.verified;
         self.integrity.reports.insert(key.clone(), audit);
@@ -404,6 +448,58 @@ impl Engine {
             problem,
             seed,
         });
+        self.drain().await
+    }
+
+    fn prepare_checked_download(&self, key: &str) -> Result<(Meta, files::Reservations)> {
+        let t = self.transfer(key)?;
+        files::check_source(&t, &self.cache)?;
+        let (meta, bytes) = Meta::load(&t)?;
+        self.backend.validate(&meta, &bytes, crate::metainfo::Admission::Queued(key))?;
+        let audit = self.audit(key).context(crate::i18n::text("Сбой задачи проверки"))?;
+        let guard = files::reserve_checked_download(&t, &meta, audit, &self.occupied(key)?)?;
+        Ok((meta, guard))
+    }
+
+    async fn finish_check(&mut self, key: String, audit: Audit, after: AfterCheck) -> Result<()> {
+        let ok = audit.missing.is_empty() && audit.mismatched.is_empty();
+        let seed = match after {
+            AfterCheck::Inspect { seed } => seed,
+            AfterCheck::Resume => self.queue.settings().seed_after_completion,
+        };
+        let resume = matches!(after, AfterCheck::Resume);
+        // Persist the actual outcome first. A failed transaction must never
+        // leave a delayed download behind a Stop, Forget or shutdown.
+        self.publish_check(key.clone(), audit, ok && seed).await?;
+        if !resume {
+            return Ok(());
+        }
+        if ok {
+            let action = if seed { "seed" } else { "complete" };
+            crate::recheck::event(&key, "after_check", action, None, 0, None);
+            return Ok(());
+        }
+
+        // The check has already stopped the old run. Another Stop here
+        // would erase the recorded failure if reservation were refused.
+        let (meta, mut guard) = match self.prepare_checked_download(&key) {
+            Ok(plan) => plan,
+            Err(error) => {
+                crate::recheck::event(&key, "after_check", "blocked", None, 0, None);
+                let label = crate::i18n::text("Не удалось безопасно начать докачку");
+                let reason = format!("{label} · {error:#}");
+                self.record(reason.clone());
+                self.pending.push_back(Input::CheckFailed { key, reason });
+                return self.drain().await;
+            }
+        };
+        let effects = self.queue.apply(super::now(), Input::Repair { key: key.clone(), file: None })?;
+        guard.committed = true;
+        self.integrity.clear(&key);
+        self.checkpoints.take(&key);
+        crate::recheck::event(&key, "after_check", "download", None, 0, None);
+        self.meta.insert(key, Arc::new(meta));
+        self.effects(effects).await?;
         self.drain().await
     }
 
@@ -424,10 +520,16 @@ impl Engine {
             if check.scan.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            match outcome.context(crate::i18n::text("Сбой задачи проверки")).and_then(|r| r) {
-                Ok(result) => self.publish_check(key, result, check.seed).await?,
+            match outcome
+                .context(crate::i18n::text("Сбой задачи проверки"))
+                .and_then(|r| r)
+            {
+                Ok(result) => self.finish_check(key, result, check.after).await?,
                 Err(error) => {
-                    let reason = crate::tr_format!("Проверка не удалась · {error:#}", "Verification failed · {error:#}");
+                    let reason = crate::tr_format!(
+                        "Проверка не удалась · {error:#}",
+                        "Verification failed · {error:#}"
+                    );
                     self.record(reason.clone());
                     self.pending.push_back(Input::CheckFailed { key, reason });
                     self.drain().await?;

@@ -51,8 +51,14 @@ struct Slot {
 
 impl Slot {
     fn write<T>(&self, op: impl FnOnce(&File) -> Result<T>) -> Result<T> {
-        ensure!(!self.read_only, crate::i18n::text("Запись во время проверки запрещена"));
-        let file = self.writer.as_ref().context(crate::i18n::text("Файл уже завершён"))?;
+        ensure!(
+            !self.read_only,
+            crate::i18n::text("Запись во время проверки запрещена")
+        );
+        let file = self
+            .writer
+            .as_ref()
+            .context(crate::i18n::text("Файл уже завершён"))?;
         // Unix does not enforce Windows share modes. Don't certify an
         // external edit made between two writes as our own on the next Stop.
         #[cfg(unix)]
@@ -99,15 +105,20 @@ impl Slot {
         #[cfg(unix)]
         ensure!(
             self.revision.is_some(),
-            crate::tr_format!("Файл изменился во время загрузки — {}", "The file changed during download — {}",
-            self.path.display()
-        ));
+            crate::tr_format!(
+                "Файл изменился во время загрузки — {}",
+                "The file changed during download — {}",
+                self.path.display()
+            )
+        );
         self.finished = finished;
         Ok(())
     }
 
     fn reopen(&mut self) -> Result<()> {
-        let expected = self.revision.context(crate::i18n::text("Нет сведений об изменениях"))?;
+        let expected = self
+            .revision
+            .context(crate::i18n::text("Нет сведений об изменениях"))?;
         ensure!(
             inspect_file(&self.path)?.as_ref() == Some(&self.expected),
             crate::i18n::text("Файл изменился")
@@ -146,7 +157,10 @@ pub(crate) struct RqbitHandles(RwLock<Vec<Option<Slot>>>, OnceLock<bool>);
 
 impl HandleControl for RqbitHandles {
     fn guard_seed(&self, read_only: bool) -> Result<()> {
-        ensure!(self.1.set(read_only).is_ok(), crate::i18n::text("Режим уже выбран"));
+        ensure!(
+            self.1.set(read_only).is_ok(),
+            crate::i18n::text("Режим уже выбран")
+        );
         Ok(())
     }
 
@@ -164,7 +178,10 @@ impl HandleControl for RqbitHandles {
     }
 
     fn validate_released(&self) -> Result<()> {
-        let slots = self.0.read().map_err(|_| anyhow::anyhow!(crate::i18n::text("Сбой записи")))?;
+        let slots = self
+            .0
+            .read()
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("Сбой записи")))?;
         for slot in slots.iter().flatten() {
             if let Some(_writer) = &slot.writer {
                 #[cfg(unix)]
@@ -172,9 +189,12 @@ impl HandleControl for RqbitHandles {
                     let last = slot.last_write.lock().unwrap();
                     ensure!(
                         last.is_some() && *last == revision(_writer),
-                        crate::tr_format!("Файл изменился во время загрузки — {}", "The file changed during download — {}",
-                        slot.path.display()
-                    ));
+                        crate::tr_format!(
+                            "Файл изменился во время загрузки — {}",
+                            "The file changed during download — {}",
+                            slot.path.display()
+                        )
+                    );
                 }
                 continue;
             }
@@ -187,9 +207,12 @@ impl HandleControl for RqbitHandles {
             };
             ensure!(
                 slot.expected == current && unchanged,
-                crate::tr_format!("Готовый файл изменился — {}", "The completed file has changed — {}",
-                slot.path.display()
-            ));
+                crate::tr_format!(
+                    "Готовый файл изменился — {}",
+                    "The completed file has changed — {}",
+                    slot.path.display()
+                )
+            );
         }
         Ok(())
     }
@@ -307,7 +330,10 @@ impl TorrentStorage for Storage {
     fn ensure_file_length(&self, id: usize, len: u64) -> Result<()> {
         self.with(id, |slot| {
             if slot.read_only {
-                ensure!(!slot.selected || slot.size == len, crate::i18n::text("Изменился размер файла"));
+                ensure!(
+                    !slot.selected || slot.size == len,
+                    crate::i18n::text("Изменился размер файла")
+                );
                 return Ok(());
             }
             slot.write(|f| Ok(f.set_len(len)?))
@@ -323,7 +349,9 @@ impl TorrentStorage for Storage {
         Ok(Box::new(Self(RwLock::new(Some(handles)))))
     }
     fn remove_file(&self, _id: usize, _path: &Path) -> Result<()> {
-        bail!(crate::i18n::text("Удаление доступно только через проверку списка файлов"))
+        bail!(crate::i18n::text(
+            "Удаление доступно только через проверку списка файлов"
+        ))
     }
     fn remove_directory_if_empty(&self, _path: &Path) -> Result<()> {
         Ok(())

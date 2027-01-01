@@ -82,6 +82,8 @@ struct Transfer {
     id: u64,
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     previous_state: Option<&'static str>,
     state_ms: u128,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,6 +379,11 @@ impl Ids {
                     recheck_task: self.capture.as_ref().map(|c| c.task(&key)),
                     id: last.id,
                     state,
+                    failure_reason: if state == "failed" {
+                        recheck::failure::reason(e)
+                    } else {
+                        None
+                    },
                     previous_state: change,
                     state_ms: now.duration_since(last.since).as_millis(),
                     inactive_ms: matches!(state, "downloading" | "seeding")
@@ -556,7 +563,9 @@ fn create_log(folder: &Path) -> io::Result<(File, PathBuf)> {
         return Err(e);
     }
     if !ordinary_path(folder, true) {
-        return Err(io::Error::other(crate::i18n::text("Недопустимая папка журнала")));
+        return Err(io::Error::other(crate::i18n::text(
+            "Недопустимая папка журнала",
+        )));
     }
     tempfile::Builder::new()
         .prefix("Shardis-")
@@ -745,7 +754,9 @@ impl Recorder {
     pub async fn finish(self) -> Result<End> {
         drop(self.ids);
         drop(self.tx);
-        self.writer.await?.context(crate::i18n::text("Ошибка записи журнала"))
+        self.writer
+            .await?
+            .context(crate::i18n::text("Ошибка записи журнала"))
     }
 }
 

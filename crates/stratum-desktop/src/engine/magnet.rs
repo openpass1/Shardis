@@ -101,7 +101,9 @@ impl std::fmt::Debug for Exhausted {
 
 impl std::fmt::Display for Exhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(crate::i18n::text("Не удалось получить метаданные от указанных источников"))
+        f.write_str(crate::i18n::text(
+            "Не удалось получить метаданные от указанных источников",
+        ))
     }
 }
 
@@ -127,8 +129,11 @@ impl Engine {
         let Source::Magnet(uri) = source else {
             return Ok(None);
         };
-        let magnet = Magnet::parse_in(self.lookups.scope, uri)
-            .map_err(|_| anyhow::anyhow!(crate::i18n::text("Некорректная magnet-ссылка, BTIH или BTMH")))?;
+        let magnet = Magnet::parse_in(self.lookups.scope, uri).map_err(|_| {
+            anyhow::anyhow!(crate::i18n::text(
+                "Некорректная magnet-ссылка, BTIH или BTMH"
+            ))
+        })?;
         let v1 = magnet.v1_hash().map(|h| data_encoding::HEXLOWER.encode(&h));
         let hash = if let Some(v2) = magnet.v2_hash() {
             ensure!(
@@ -145,7 +150,9 @@ impl Engine {
         }
         ensure!(
             self.queue.settings().shardis_dht && self.lookups.permission.load(Ordering::Acquire),
-            crate::i18n::text("Поиск в DHT выключен. Откройте .torrent или укажите трекер (tr) либо адрес пира (x.pe)")
+            crate::i18n::text(
+                "Поиск в DHT выключен. Откройте .torrent или укажите трекер (tr) либо адрес пира (x.pe)"
+            )
         );
         Ok(Some(PublicLookup {
             uri: uri.clone(),
@@ -210,9 +217,9 @@ impl Engine {
                 (Some(q), Some(enabled)) if Arc::ptr_eq(&q.permission, &enabled) => {
                     Some(Search { enabled, nodes })
                 }
-                _ => anyhow::bail!(
-                    crate::i18n::text("Для публичного поиска нужно разрешение. Можно указать трекер (tr) или адрес пира (x.pe)")
-                ),
+                _ => anyhow::bail!(crate::i18n::text(
+                    "Для публичного поиска нужно разрешение. Можно указать трекер (tr) или адрес пира (x.pe)"
+                )),
             };
             // list_only in librqbit can start DHT even for a magnet with tr.
             // Use the bounded Shardis resolver for all engines and retain
@@ -227,7 +234,9 @@ impl Engine {
                     &preview.meta.key,
                     preview.meta.files.iter().map(|f| (f.id, f.size)).collect(),
                 )
-                .context(crate::i18n::text("Для libtorrent нужен публичный торрент v1 без гибридной разметки"))?;
+                .context(crate::i18n::text(
+                    "Для libtorrent нужен публичный торрент v1 без гибридной разметки",
+                ))?;
             }
             Ok(preview)
         }

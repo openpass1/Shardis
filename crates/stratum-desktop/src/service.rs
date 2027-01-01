@@ -130,7 +130,10 @@ pub(super) fn take_lookup(
     let Some((_, lookup)) = pending.take_if(|(id, _)| *id == request) else {
         return Ok(None);
     };
-    ensure!(lookup.matches(uri), crate::i18n::text("Magnet-ссылка изменилась."));
+    ensure!(
+        lookup.matches(uri),
+        crate::i18n::text("Magnet-ссылка изменилась.")
+    );
     Ok(Some(lookup))
 }
 
@@ -157,9 +160,9 @@ impl Worker {
             && !exiting
             && let Err(e) = Recorder::disarm(&self.log_dir)
         {
-            self.monitor_status(
-                crate::i18n::text("Не удалось отменить запись следующего запуска. Повторите остановку."),
-            );
+            self.monitor_status(crate::i18n::text(
+                "Не удалось отменить запись следующего запуска. Повторите остановку.",
+            ));
             error(&self.ui, e.into());
             return;
         }
@@ -172,7 +175,9 @@ impl Worker {
     }
 
     fn monitor_error(&self, err: anyhow::Error) {
-        self.monitor_status(crate::i18n::text("Не удалось записать журнал. Проверьте доступ и место на диске."));
+        self.monitor_status(crate::i18n::text(
+            "Не удалось записать журнал. Проверьте доступ и место на диске.",
+        ));
         error(&self.ui, err);
     }
 
@@ -197,7 +202,9 @@ impl Worker {
                 } else {
                     "Stable"
                 };
-                let message = crate::tr_format!("Доступна версия {} · {channel}\n{}\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.", "Version {} available · {channel}\n{}\nAfter verifying SHA-256, Shardis will restart and restore the queue.",
+                let message = crate::tr_format!(
+                    "Доступна версия {} · {channel}\n{}\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.",
+                    "Version {} available · {channel}\n{}\nAfter verifying SHA-256, Shardis will restart and restore the queue.",
                     update.version,
                     update.engine_summary()
                 );
@@ -205,7 +212,10 @@ impl Worker {
                 message
             }
             Ok(None) => crate::i18n::text("Новых сборок для этого канала нет.").to_owned(),
-            Err(e) => crate::tr_format!("Не удалось проверить обновления. {e}", "Could not check for updates. {e}"),
+            Err(e) => crate::tr_format!(
+                "Не удалось проверить обновления. {e}",
+                "Could not check for updates. {e}"
+            ),
         };
         let available = self.update.as_ref().map(|u| u.version.to_string());
         let _ = self.ui.upgrade_in_event_loop(move |app| {
@@ -264,15 +274,26 @@ impl Worker {
                 } else if p.trackers_total == 0 {
                     crate::i18n::text("Прямое подключение").to_owned()
                 } else {
-                    crate::tr_format!("Трекеры {}/{} · ответили {}", "Trackers {}/{} · responded {}",
-                        p.trackers_done, p.trackers_total, p.trackers_ok
+                    crate::tr_format!(
+                        "Трекеры {}/{} · ответили {}",
+                        "Trackers {}/{} · responded {}",
+                        p.trackers_done,
+                        p.trackers_total,
+                        p.trackers_ok
                     )
                 };
-                let mut status = crate::tr_format!("{source} · найдено адресов {}\nПопыток {} · подключено {} · µTP {}", "{source} · {} addresses found\nAttempts {} · connected {} · µTP {}",
-                    p.peers_found, p.peers_tried, p.peers_connected, p.utp_attempts
+                let mut status = crate::tr_format!(
+                    "{source} · найдено адресов {}\nПопыток {} · подключено {} · µTP {}",
+                    "{source} · {} addresses found\nAttempts {} · connected {} · µTP {}",
+                    p.peers_found,
+                    p.peers_tried,
+                    p.peers_connected,
+                    p.utp_attempts
                 );
                 if p.metadata_size > 0 {
-                    status.push_str(&crate::tr_format!("\nМетаданные {} из {}", "\nMetadata {} of {}",
+                    status.push_str(&crate::tr_format!(
+                        "\nМетаданные {} из {}",
+                        "\nMetadata {} of {}",
                         view::bytes(p.metadata_bytes as u64),
                         view::bytes(p.metadata_size as u64)
                     ));
@@ -336,7 +357,10 @@ impl Worker {
     }
 
     async fn finish_add(&mut self, plan: Plan) -> Result<()> {
-        let preview = self.pending.as_ref().context(crate::i18n::text("Снова откройте торрент"))?;
+        let preview = self
+            .pending
+            .as_ref()
+            .context(crate::i18n::text("Снова откройте торрент"))?;
         self.engine.commit(preview, plan).await?;
         self.view.key = preview.meta.key.clone();
         self.view.filter = 0;
@@ -434,10 +458,16 @@ impl Worker {
                 tokio::task::spawn_blocking(move || {
                     let names = match crate::locks::users(&path) {
                         Ok(owners) if owners.is_empty() => {
-                            vec![crate::i18n::text("Windows не сообщила об открытых приложениях.").to_string()]
+                            vec![
+                                crate::i18n::text("Windows не сообщила об открытых приложениях.")
+                                    .to_string(),
+                            ]
                         }
                         Ok(owners) => owners,
-                        Err(e) => vec![crate::tr_format!("Проверка не удалась. {e:#}", "Check failed. {e:#}")],
+                        Err(e) => vec![crate::tr_format!(
+                            "Проверка не удалась. {e:#}",
+                            "Check failed. {e:#}"
+                        )],
                     };
                     let _ = ui.upgrade_in_event_loop(move |app| {
                         if app.get_modal() == 9 && app.get_lock_request() == request {
@@ -451,7 +481,7 @@ impl Worker {
             }
             Command::Sort(index) => self.view.sort(index),
             Command::Verify(key) => {
-                self.engine.verify(key).await?;
+                self.engine.verify_and_resume(key).await?;
             }
             Command::Repair(key, file) => {
                 self.engine.repair(key, file).await?;
@@ -479,7 +509,10 @@ impl Worker {
                 save = true;
             }
             Command::Save(p) => {
-                ensure!(self.downloads.is_empty(), crate::i18n::text("Уже идёт установка обновления"));
+                ensure!(
+                    self.downloads.is_empty(),
+                    crate::i18n::text("Уже идёт установка обновления")
+                );
                 let mut draft = view::settings(p)?;
                 draft.update_channel = settings.update_channel;
                 draft.check_updates = settings.check_updates;
@@ -487,7 +520,9 @@ impl Worker {
                 draft.create_subfolder = settings.create_subfolder;
                 self.engine.apply(Input::Configure(draft)).await?;
                 let saved = self.engine.queue.settings();
-                if saved.engine != self.engine.running_engine() || saved.language != settings.language {
+                if saved.engine != self.engine.running_engine()
+                    || saved.language != settings.language
+                {
                     return Ok(Some(Exit::Restart));
                 }
                 saved_prefs = Some(view::prefs(saved));
@@ -523,7 +558,12 @@ impl Worker {
                         self.preview(request, Err(e));
                     }
                     (Source::File(_), Ok(Some(_))) => {
-                        self.preview(request, Err(anyhow::anyhow!(crate::i18n::text("Ожидалась magnet-ссылка"))));
+                        self.preview(
+                            request,
+                            Err(anyhow::anyhow!(crate::i18n::text(
+                                "Ожидалась magnet-ссылка"
+                            ))),
+                        );
                     }
                 }
             }
@@ -621,7 +661,10 @@ impl Worker {
                 close = true;
             }
             Command::Confirm(folder, files, subfolder) => {
-                let preview = self.pending.as_ref().context(crate::i18n::text("Снова откройте торрент"))?;
+                let preview = self
+                    .pending
+                    .as_ref()
+                    .context(crate::i18n::text("Снова откройте торрент"))?;
                 let plan = self.engine.plan(preview, &folder, files, subfolder)?;
                 let conflicts = plan.conflicts(&preview.meta);
                 if conflicts.is_empty() {
@@ -643,7 +686,10 @@ impl Worker {
                 }
             }
             Command::Overwrite => {
-                let plan = self.replacement.take().context(crate::i18n::text("Повторите выбор папки"))?;
+                let plan = self
+                    .replacement
+                    .take()
+                    .context(crate::i18n::text("Повторите выбор папки"))?;
                 if let Err(e) = self.finish_add(plan).await {
                     let _ = self.ui.upgrade_in_event_loop(|app| app.set_modal(3));
                     return Err(e);
@@ -656,7 +702,10 @@ impl Worker {
                 save = true;
             }
             Command::Channel(channel) => {
-                ensure!(self.downloads.is_empty(), crate::i18n::text("Уже идёт установка"));
+                ensure!(
+                    self.downloads.is_empty(),
+                    crate::i18n::text("Уже идёт установка")
+                );
                 settings.update_channel = channel;
                 save = true;
                 recheck = true;
@@ -671,15 +720,23 @@ impl Worker {
                     .update
                     .clone()
                     .context(crate::i18n::text("Сначала проверьте обновления"))?;
-                ensure!(self.downloads.is_empty(), crate::i18n::text("Загрузка уже запущена"));
-                ensure!(update.version.to_string() == version, crate::i18n::text("Выпуск изменился"));
+                ensure!(
+                    self.downloads.is_empty(),
+                    crate::i18n::text("Загрузка уже запущена")
+                );
+                ensure!(
+                    update.version.to_string() == version,
+                    crate::i18n::text("Выпуск изменился")
+                );
                 ensure!(
                     !update.preview || settings.update_channel == UpdateChannel::PreRelease,
                     crate::i18n::text("Канал изменён")
                 );
                 let ui = self.ui.clone();
                 let _ = ui.upgrade_in_event_loop(|app| {
-                    app.set_update_text(crate::i18n::text("Скачиваем и проверяем файл обновления…").into());
+                    app.set_update_text(
+                        crate::i18n::text("Скачиваем и проверяем файл обновления…").into(),
+                    );
                 });
                 self.downloads.spawn(async move {
                     update
@@ -718,7 +775,9 @@ impl Worker {
     async fn run(&mut self, mut rx: UnboundedReceiver<Command>) -> Result<Exit> {
         if let Some(recorder) = &mut self.recorder {
             recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
-            self.monitor_status(crate::i18n::text("Идёт запись второго запуска. После сверки запись остановится."));
+            self.monitor_status(crate::i18n::text(
+                "Идёт запись второго запуска. После сверки запись остановится.",
+            ));
         } else {
             self.monitor_status(crate::i18n::text("Запись выключена."));
         }

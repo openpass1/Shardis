@@ -24,7 +24,9 @@ fn count<T: ToString>(value: Option<T>) -> SharedString {
 fn estimate(value: Option<u64>) -> SharedString {
     match value {
         Some(n) if n >= 1_000_000_000_000 => crate::i18n::text("≥1 трлн").into(),
-        Some(n) if n >= 1_000_000_000 => crate::tr_format!("{} млрд", "{}B", n / 1_000_000_000).into(),
+        Some(n) if n >= 1_000_000_000 => {
+            crate::tr_format!("{} млрд", "{}B", n / 1_000_000_000).into()
+        }
         Some(n) if n >= 1_000_000 => crate::tr_format!("{} млн", "{}M", n / 1_000_000).into(),
         n => count(n),
     }
@@ -48,15 +50,24 @@ fn response(value: Option<u32>, failed: bool) -> SharedString {
 fn sources(s: Sources) -> String {
     let tracker = response(s.tracker, s.tracker_failed);
     let mut text = if s.private {
-        crate::tr_format!("Приватная раздача   ·   Трекер  {tracker}   ·   DHT и PEX отключены", "Private torrent   ·   Tracker  {tracker}   ·   DHT and PEX disabled")
+        crate::tr_format!(
+            "Приватная раздача   ·   Трекер  {tracker}   ·   DHT и PEX отключены",
+            "Private torrent   ·   Tracker  {tracker}   ·   DHT and PEX disabled"
+        )
     } else {
-        crate::tr_format!("Трекер  {tracker}   ·   DHT  {}   ·   PEX за сеанс  {}", "Tracker  {tracker}   ·   DHT  {}   ·   PEX this session  {}",
+        crate::tr_format!(
+            "Трекер  {tracker}   ·   DHT  {}   ·   PEX за сеанс  {}",
+            "Tracker  {tracker}   ·   DHT  {}   ·   PEX this session  {}",
             response(s.dht, s.dht_failed),
             s.pex
         )
     };
     if s.quarantined > 0 {
-        text.push_str(&crate::tr_format!("   ·   Исключено  {}", "   ·   Excluded  {}", s.quarantined));
+        text.push_str(&crate::tr_format!(
+            "   ·   Исключено  {}",
+            "   ·   Excluded  {}",
+            s.quarantined
+        ));
     }
     text
 }
@@ -77,8 +88,13 @@ fn connections(s: Sources) -> SharedString {
         Some(_) => crate::i18n::text("проброс не удался"),
         None => crate::i18n::text("автопроброс выключен"),
     };
-    crate::tr_format!("{protocols} {} · {mapping} · входящих {} · исходящих на раздаче {} · попыток {}", "{protocols} {} · {mapping} · incoming {} · outbound seed connections {} · attempts {}",
-        s.listen_port, s.incoming, s.seed_outgoing, s.seed_dials
+    crate::tr_format!(
+        "{protocols} {} · {mapping} · входящих {} · исходящих на раздаче {} · попыток {}",
+        "{protocols} {} · {mapping} · incoming {} · outbound seed connections {} · attempts {}",
+        s.listen_port,
+        s.incoming,
+        s.seed_outgoing,
+        s.seed_dials
     )
     .into()
 }
@@ -88,17 +104,28 @@ fn integrity(s: Sources) -> SharedString {
         return SharedString::default();
     }
     let recovery = if s.unrecovered_pieces > 0 {
-        crate::tr_format!("Ждут докачки  {}", "Awaiting repair  {}", s.unrecovered_pieces)
+        crate::tr_format!(
+            "Ждут докачки  {}",
+            "Awaiting repair  {}",
+            s.unrecovered_pieces
+        )
     } else {
         crate::i18n::text("Части восстановлены").to_owned()
     };
-    crate::tr_format!("Ошибок хеша  {}   ·   {recovery}", "Hash failures  {}   ·   {recovery}", s.hash_failures).into()
+    crate::tr_format!(
+        "Ошибок хеша  {}   ·   {recovery}",
+        "Hash failures  {}   ·   {recovery}",
+        s.hash_failures
+    )
+    .into()
 }
 
 pub(super) fn status(status: Status<'_>, stats: Option<&Snapshot>, now: u64) -> String {
     match status {
         Status::RetryAt(at) => {
-            return crate::tr_format!("Нет новых данных · возврат в очередь через {}", "No new data · rejoining queue in {}",
+            return crate::tr_format!(
+                "Нет новых данных · возврат в очередь через {}",
+                "No new data · rejoining queue in {}",
                 time(at.saturating_sub(now))
             );
         }
@@ -107,7 +134,9 @@ pub(super) fn status(status: Status<'_>, stats: Option<&Snapshot>, now: u64) -> 
         Status::Stopped => return crate::i18n::text("Задание остановлено").into(),
         // Raw errors may contain paths or a tracker response. Do not copy
         // them into network diagnostics.
-        Status::Failed(_) => return crate::i18n::text("Задание остановлено из-за ошибки · см. «Обзор»").into(),
+        Status::Failed(_) => {
+            return crate::i18n::text("Задание остановлено из-за ошибки · см. «Обзор»").into();
+        }
         Status::Downloading | Status::Seeding => (),
     }
     let Some(stats) = stats else {
@@ -115,7 +144,9 @@ pub(super) fn status(status: Status<'_>, stats: Option<&Snapshot>, now: u64) -> 
     };
     match stats.phase {
         Phase::Checking => return crate::i18n::text("Проверяем файлы перед подключением").into(),
-        Phase::Ready => return crate::i18n::text("Проверка завершена · ждём решения очереди").into(),
+        Phase::Ready => {
+            return crate::i18n::text("Проверка завершена · ждём решения очереди").into();
+        }
         Phase::Live => (),
     }
     // Backends can report a smoothed speed long after the last disconnect.
@@ -135,18 +166,30 @@ pub(super) fn status(status: Status<'_>, stats: Option<&Snapshot>, now: u64) -> 
                 crate::i18n::text("Все известные адреса временно исключены").into()
             }
             0 => crate::i18n::text("Ждём новую группу пиров").into(),
-            seconds => crate::tr_format!("Связь потеряна · новая попытка через {}", "Connection lost · retrying in {}", time(seconds)),
+            seconds => crate::tr_format!(
+                "Связь потеряна · новая попытка через {}",
+                "Connection lost · retrying in {}",
+                time(seconds)
+            ),
         };
     }
     if connected && stats.download_bps > 0 {
         return if s.groups > 1 {
-            crate::tr_format!("Загрузка идёт · группа пиров №{}", "Downloading · peer group #{}", s.groups)
+            crate::tr_format!(
+                "Загрузка идёт · группа пиров №{}",
+                "Downloading · peer group #{}",
+                s.groups
+            )
         } else {
             crate::i18n::text("Загрузка идёт").into()
         };
     }
     if s.connecting > 0 {
-        return crate::tr_format!("Устанавливаем соединения · в работе {}", "Connecting · {} in progress", s.connecting);
+        return crate::tr_format!(
+            "Устанавливаем соединения · в работе {}",
+            "Connecting · {} in progress",
+            s.connecting
+        );
     }
     if stats.sources.is_some() && s.groups == 0 {
         return if stats.discovered == 0 {
@@ -199,8 +242,12 @@ pub(super) fn describe(
                 row.peer_integrity = integrity(d);
                 sources(d).into()
             }
-            (EngineKind::Libtorrent, _) => crate::i18n::text("libtorrent · адреса в текущем списке пиров").into(),
-            (EngineKind::Rqbit, _) => crate::i18n::text("librqbit · адреса в текущем списке пиров").into(),
+            (EngineKind::Libtorrent, _) => {
+                crate::i18n::text("libtorrent · адреса в текущем списке пиров").into()
+            }
+            (EngineKind::Rqbit, _) => {
+                crate::i18n::text("librqbit · адреса в текущем списке пиров").into()
+            }
             _ => SharedString::default(),
         },
     };

@@ -216,7 +216,10 @@ impl Update {
         let mut percent = 0;
         while let Some(chunk) = response.chunk().await? {
             len += chunk.len() as u64;
-            ensure!(len <= self.size, crate::i18n::text("Превышен размер пакета"));
+            ensure!(
+                len <= self.size,
+                crate::i18n::text("Превышен размер пакета")
+            );
             file.write_all(&chunk)?;
             hash.update(chunk);
             let next = (len * 100 / self.size) as u8;
@@ -254,20 +257,27 @@ impl Update {
 pub fn install(package: Package, guard: std::fs::File) -> Result<()> {
     package.release.verify_file(&package.file)?;
     let exe = std::env::current_exe()?;
-    let folder = exe.parent().context(crate::i18n::text("Не найдена папка приложения"))?;
+    let folder = exe
+        .parent()
+        .context(crate::i18n::text("Не найдена папка приложения"))?;
     let backup = tempfile::Builder::new()
         .prefix("Shardis-")
         .suffix(".previous")
         .tempfile_in(folder)
-        .context(crate::i18n::text("Для обновления нужна запись в папку программы"))?
+        .context(crate::i18n::text(
+            "Для обновления нужна запись в папку программы",
+        ))?
         .into_temp_path();
     std::fs::copy(&exe, &backup)?;
     let swap = || -> Result<()> {
-        self_replace::self_replace(&package.file).context(crate::i18n::text("Не удалось заменить программу"))?;
+        self_replace::self_replace(&package.file)
+            .context(crate::i18n::text("Не удалось заменить программу"))?;
         package.release.verify_file(&exe)?;
         // Keep the profile locked through verification and replacement.
         // On Windows closing a handle may release the lock asynchronously.
-        fs2::FileExt::unlock(&guard).context(crate::i18n::text("Не удалось освободить профиль для перезапуска"))?;
+        fs2::FileExt::unlock(&guard).context(crate::i18n::text(
+            "Не удалось освободить профиль для перезапуска",
+        ))?;
         drop(guard);
         std::process::Command::new(&exe)
             .spawn()
@@ -280,7 +290,11 @@ pub fn install(package: Package, guard: std::fs::File) -> Result<()> {
                 .path
                 .keep()
                 .context(crate::i18n::text("Не удалось восстановить программу"))?;
-            anyhow::bail!(crate::tr_format!("{e:#}. Резервная копия сохранена в {}", "{e:#}. Backup saved in {}", path.display()));
+            anyhow::bail!(crate::tr_format!(
+                "{e:#}. Резервная копия сохранена в {}",
+                "{e:#}. Backup saved in {}",
+                path.display()
+            ));
         }
         return Err(e.context(crate::i18n::text("Предыдущая версия восстановлена")));
     }

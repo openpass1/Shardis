@@ -56,6 +56,10 @@ impl Preview {
         } else {
             crate::i18n::text("Это другая раздача.")
         };
-        Ok(crate::tr_format!("{identity} Различия — {}.", "{identity} Differences — {}.", fields.join(", ")))
+        Ok(crate::tr_format!(
+            "{identity} Различия — {}.",
+            "{identity} Differences — {}.",
+            fields.join(", ")
+        ))
     }
 }

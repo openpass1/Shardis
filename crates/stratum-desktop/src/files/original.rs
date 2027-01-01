@@ -60,11 +60,17 @@ impl Reader {
 
     fn check(&self) -> Result<()> {
         let current = inspect_file(&self.path).map_err(unavailable)?;
-        ensure!(current.as_ref() == Some(&self.stamp), crate::i18n::text(CHANGED));
+        ensure!(
+            current.as_ref() == Some(&self.stamp),
+            crate::i18n::text(CHANGED)
+        );
         let attr = self.file.metadata().map_err(unavailable)?;
         let held = read_stamp(&self.path, &attr, Some(&self.file)).map_err(unavailable)?;
         ensure!(held == self.stamp, crate::i18n::text(CHANGED));
-        ensure!(revision(&self.file) == self.version, crate::i18n::text(CHANGED));
+        ensure!(
+            revision(&self.file) == self.version,
+            crate::i18n::text(CHANGED)
+        );
         Ok(())
     }
 
@@ -83,7 +89,10 @@ fn manifest(t: &Torrent, count: usize) -> Result<Ownership> {
     // Reject append-only write logs, missing targets and legacy empty lists.
     let reader = Reader::open(Ownership::path(t))?;
     // Each stamp contains only two IDs, a length and two timestamps.
-    ensure!(reader.stamp.size <= 1024 + 512 * count as u64, crate::i18n::text(INVALID));
+    ensure!(
+        reader.stamp.size <= 1024 + 512 * count as u64,
+        crate::i18n::text(INVALID)
+    );
     let original = t.original.as_ref().context(crate::i18n::text(INVALID))?;
     let mut data = vec![0; reader.stamp.size as usize];
     (&reader.file).read_exact(&mut data).map_err(unavailable)?;
@@ -92,7 +101,8 @@ fn manifest(t: &Torrent, count: usize) -> Result<Ownership> {
         super::metadata_digest(&data) == original.manifest_digest,
         crate::i18n::text(INVALID)
     );
-    let map: Ownership = serde_json::from_slice(&data).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
+    let map: Ownership =
+        serde_json::from_slice(&data).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
     ensure!(!map.owns_root, crate::i18n::text(INVALID));
     ensure!(map.files.len() == count, crate::i18n::text(INVALID));
     ensure!(map.reused.len() == count, crate::i18n::text(INVALID));
@@ -140,13 +150,28 @@ impl Original {
             .map_err(unavailable)?
             .context(crate::i18n::text(INVALID))?;
         let count = meta.files.len();
-        ensure!(t.key == meta.key && t.key.len() == 40, crate::i18n::text(INVALID));
-        ensure!(t.files.is_empty() && original.files.len() == count, crate::i18n::text(INVALID));
-        ensure!(meta.files.iter().any(|f| f.size != 0), crate::i18n::text(INVALID));
-        ensure!(meta.files.windows(2).all(|p| p[0].id < p[1].id), crate::i18n::text(INVALID));
+        ensure!(
+            t.key == meta.key && t.key.len() == 40,
+            crate::i18n::text(INVALID)
+        );
+        ensure!(
+            t.files.is_empty() && original.files.len() == count,
+            crate::i18n::text(INVALID)
+        );
+        ensure!(
+            meta.files.iter().any(|f| f.size != 0),
+            crate::i18n::text(INVALID)
+        );
+        ensure!(
+            meta.files.windows(2).all(|p| p[0].id < p[1].id),
+            crate::i18n::text(INVALID)
+        );
         check_name(&meta.name).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
         if !meta.multi {
-            ensure!(count == 1 && meta.files[0].id == 0, crate::i18n::text(INVALID));
+            ensure!(
+                count == 1 && meta.files[0].id == 0,
+                crate::i18n::text(INVALID)
+            );
             ensure!(meta.files[0].name == meta.name, crate::i18n::text(INVALID));
         }
         let root = output(t)?;
@@ -171,7 +196,10 @@ impl Original {
                 check_name(part).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
                 path.push(part);
             }
-            ensure!(names.insert(name.to_uppercase()), crate::i18n::text(INVALID));
+            ensure!(
+                names.insert(name.to_uppercase()),
+                crate::i18n::text(INVALID)
+            );
             let reader = Reader::open(path)?;
             if let (Some(markers), Some(proof)) = (&map.imported, &mut import_proof) {
                 ensure!(

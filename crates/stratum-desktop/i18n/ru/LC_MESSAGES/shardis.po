@@ -883,3 +883,30 @@ msgstr "v1, v2 и гибриды"
 
 msgid "v2, hybrid and private torrents need a .torrent file. No DHT or PEX for private torrents."
 msgstr "Для v2, гибридов и приватных раздач нужен .torrent. В приватных нет DHT и PEX."
+
+msgid "Copied"
+msgstr "Скопировано"
+
+msgid "Copy error"
+msgstr "Копировать ошибку"
+
+msgid "Undo"
+msgstr "Отменить"
+
+msgid "Redo"
+msgstr "Повторить"
+
+msgid "Cut"
+msgstr "Вырезать"
+
+msgid "Copy"
+msgstr "Копировать"
+
+msgid "Paste"
+msgstr "Вставить"
+
+msgid "Select All"
+msgstr "Выделить всё"
+
+msgid "Version {}"
+msgstr "Версия {}"

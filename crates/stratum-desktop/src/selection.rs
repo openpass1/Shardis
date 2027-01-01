@@ -110,7 +110,9 @@ impl Tree {
             crate::i18n::text("К загрузке")
         };
         app.set_selection(
-            crate::tr_format!("{label}   {count} из {}   ·   {}", "{label}   {count} of {}   ·   {}",
+            crate::tr_format!(
+                "{label}   {count} из {}   ·   {}",
+                "{label}   {count} of {}   ·   {}",
                 self.files.len(),
                 view::bytes(size)
             )

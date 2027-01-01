@@ -20,7 +20,8 @@ pub(super) fn scan(
     torrents: Option<&Path>,
 ) -> Result<Vec<Candidate>> {
     let bytes = snapshot.read(&profile.join("resume.dat"), 32 * 1024 * 1024)?;
-    let Value::Dict(records) = parse_resume(&bytes).context(crate::i18n::text("Не удалось прочитать resume.dat"))?
+    let Value::Dict(records) =
+        parse_resume(&bytes).context(crate::i18n::text("Не удалось прочитать resume.dat"))?
     else {
         unreachable!();
     };
@@ -34,7 +35,10 @@ pub(super) fn scan(
         result.push(Candidate::read(result.len(), |item| {
             item.paused = !matches!(resume.get(b"started").and_then(Value::int), Some(1 | 2));
             let key = string(key, true)?;
-            ensure!(!key.to_ascii_lowercase().starts_with("magnet:"), crate::i18n::text(MAGNET));
+            ensure!(
+                !key.to_ascii_lowercase().starts_with("magnet:"),
+                crate::i18n::text(MAGNET)
+            );
             let path = resume
                 .get(b"path")
                 .and_then(Value::bytes)
@@ -56,7 +60,10 @@ pub(super) fn scan(
                     crate::i18n::text(INVALID)
                 );
                 for (file, priority) in info.files().iter().zip(bytes) {
-                    ensure!(file.padding || (1..=15).contains(priority), crate::i18n::text(SELECTED));
+                    ensure!(
+                        file.padding || (1..=15).contains(priority),
+                        crate::i18n::text(SELECTED)
+                    );
                 }
             }
             targets(item, &info, &resume)
@@ -74,9 +81,15 @@ fn find_torrent(
     torrents: Option<&Path>,
     key: &Path,
 ) -> Result<PathBuf> {
-    let name = key.file_name().and_then(|v| v.to_str()).context(crate::i18n::text(UNSAFE))?;
+    let name = key
+        .file_name()
+        .and_then(|v| v.to_str())
+        .context(crate::i18n::text(UNSAFE))?;
     check_name(name).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
-    ensure!(name.to_ascii_lowercase().ends_with(".torrent"), crate::i18n::text(MAGNET));
+    ensure!(
+        name.to_ascii_lowercase().ends_with(".torrent"),
+        crate::i18n::text(MAGNET)
+    );
     if key.is_absolute() {
         local(key)?;
         if key.parent() != Some(profile) {
@@ -98,15 +111,28 @@ fn targets(item: &mut Candidate, info: &Info, resume: &Value<'_>) -> Result<()> 
         let [id, name] = target.list().context(crate::i18n::text(INVALID))? else {
             anyhow::bail!(crate::i18n::text(INVALID));
         };
-        let index = usize::try_from(id.int().context(crate::i18n::text(INVALID))?).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
-        let file = info.files().get(index).context(crate::i18n::text(INVALID))?;
-        ensure!(!file.padding && seen.insert(index), crate::i18n::text(INVALID));
-        let relative = PathBuf::from(string(name.bytes().context(crate::i18n::text(INVALID))?, true)?);
+        let index = usize::try_from(id.int().context(crate::i18n::text(INVALID))?)
+            .map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
+        let file = info
+            .files()
+            .get(index)
+            .context(crate::i18n::text(INVALID))?;
+        ensure!(
+            !file.padding && seen.insert(index),
+            crate::i18n::text(INVALID)
+        );
+        let relative = PathBuf::from(string(
+            name.bytes().context(crate::i18n::text(INVALID))?,
+            true,
+        )?);
         if info.is_multi() {
             let path = item.source.join(relative);
             local(&path)?;
             ensure!(!unfinished(&path), crate::i18n::text(PARTIAL));
-            ensure!(path == item.source.join(file.path.join("/")), crate::i18n::text(RENAMED));
+            ensure!(
+                path == item.source.join(file.path.join("/")),
+                crate::i18n::text(RENAMED)
+            );
         } else {
             let root = item.source.parent().context(crate::i18n::text(UNSAFE))?;
             let path = root.join(relative);

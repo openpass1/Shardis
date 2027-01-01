@@ -40,24 +40,34 @@ pub struct Item {
 // File helpers also serve the download UI, where errors can contain paths.
 // Do not forward those diagnostics or their cause chains to the creator.
 fn unavailable<E>(_: E) -> anyhow::Error {
-    anyhow!(crate::i18n::text("Нет доступа к данным. Проверьте права, ссылки и занятость файлов."))
+    anyhow!(crate::i18n::text(
+        "Нет доступа к данным. Проверьте права, ссылки и занятость файлов."
+    ))
 }
 
 fn cancelled(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Acquire) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, crate::i18n::text("Просмотр отменён")).into());
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            crate::i18n::text("Просмотр отменён"),
+        )
+        .into());
     }
     Ok(())
 }
 
 fn component(name: &OsStr) -> Result<String> {
-    let name = name.to_str().context(crate::i18n::text("Имя не представимо в UTF-8"))?;
+    let name = name
+        .to_str()
+        .context(crate::i18n::text("Имя не представимо в UTF-8"))?;
     check_name(name).map_err(|_| anyhow!(crate::i18n::text("Недопустимое имя для Windows")))?;
     Ok(name.to_owned())
 }
 
 fn existing(path: &Path) -> Result<fs::Metadata> {
-    let parent = path.parent().context(crate::i18n::text("Выберите файл или папку"))?;
+    let parent = path
+        .parent()
+        .context(crate::i18n::text("Выберите файл или папку"))?;
     files::check_directory(parent).map_err(unavailable)?;
     let attr = files::attributes(path).map_err(unavailable)?;
     attr.context(crate::i18n::text(CHANGED))
@@ -117,9 +127,15 @@ impl Scan<'_> {
                 crate::i18n::text("Слишком глубокий путь. Выберите подпапку.")
             );
             let name = component(&entry.map_err(unavailable)?.file_name())?;
-            self.remaining_entries = self.remaining_entries.checked_sub(1).context(crate::i18n::text(TOO_LARGE))?;
+            self.remaining_entries = self
+                .remaining_entries
+                .checked_sub(1)
+                .context(crate::i18n::text(TOO_LARGE))?;
             let cost = prefix + size_of::<String>() + name.len();
-            self.remaining_bytes = self.remaining_bytes.checked_sub(cost).context(crate::i18n::text(TOO_LARGE))?;
+            self.remaining_bytes = self
+                .remaining_bytes
+                .checked_sub(cost)
+                .context(crate::i18n::text(TOO_LARGE))?;
             // A file and a directory also compete for the same Windows name.
             ensure!(
                 keys.insert(name.to_uppercase()),
@@ -139,7 +155,10 @@ impl Scan<'_> {
             if attr.is_dir() {
                 self.walk(&path, relative)?;
             } else {
-                ensure!(attr.is_file(), crate::i18n::text("Можно выбрать только обычные файлы"));
+                ensure!(
+                    attr.is_file(),
+                    crate::i18n::text("Можно выбрать только обычные файлы")
+                );
                 self.items.push(Item::scan(&path, relative.clone())?);
             }
             relative.pop();
@@ -151,7 +170,10 @@ impl Scan<'_> {
 impl Source {
     pub fn scan(path: &Path, stop: &AtomicBool) -> Result<Self> {
         cancelled(stop)?;
-        let name = component(path.file_name().context(crate::i18n::text("Выберите файл или папку"))?)?;
+        let name = component(
+            path.file_name()
+                .context(crate::i18n::text("Выберите файл или папку"))?,
+        )?;
         let attr = existing(path)?;
         let items = if attr.is_dir() {
             let mut scan = Scan {
@@ -161,10 +183,16 @@ impl Source {
                 items: Vec::new(),
             };
             scan.walk(path, &mut Vec::new())?;
-            ensure!(!scan.items.is_empty(), crate::i18n::text("В папке нет файлов"));
+            ensure!(
+                !scan.items.is_empty(),
+                crate::i18n::text("В папке нет файлов")
+            );
             scan.items
         } else {
-            ensure!(attr.is_file(), crate::i18n::text("Выберите обычный файл или папку"));
+            ensure!(
+                attr.is_file(),
+                crate::i18n::text("Выберите обычный файл или папку")
+            );
             vec![Item::scan(path, vec![name.clone()])?]
         };
         cancelled(stop)?;
@@ -193,7 +221,10 @@ impl Source {
     }
 
     fn locate(&self, index: usize) -> Result<(&Item, PathBuf)> {
-        let item = self.items.get(index).context(crate::i18n::text("Неверный номер файла"))?;
+        let item = self
+            .items
+            .get(index)
+            .context(crate::i18n::text("Неверный номер файла"))?;
         let mut path = self.root.clone();
         if self.multi {
             path.extend(&item.path);
@@ -216,8 +247,13 @@ impl Source {
     }
 
     pub(super) fn check_output(&self, path: &Path) -> Result<()> {
-        let name = component(path.file_name().context(crate::i18n::text("Укажите имя нового файла"))?)?;
-        let parent = path.parent().context(crate::i18n::text("Укажите папку сохранения"))?;
+        let name = component(
+            path.file_name()
+                .context(crate::i18n::text("Укажите имя нового файла"))?,
+        )?;
+        let parent = path
+            .parent()
+            .context(crate::i18n::text("Укажите папку сохранения"))?;
         files::check_directory(parent).map_err(unavailable)?;
         ensure!(
             files::attributes(path).map_err(unavailable)?.is_none(),

@@ -1,5 +1,7 @@
 //! Observations at the decision point, including before the first queue tick
 //! and after the last one. No file names or torrent identifiers leave here.
+pub mod failure;
+
 use std::{
     sync::{Arc, Mutex, Weak},
     time::Instant,

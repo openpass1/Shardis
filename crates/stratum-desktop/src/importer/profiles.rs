@@ -70,9 +70,16 @@ impl Candidate {
     fn validate(&mut self, hash: &[u8]) -> Result<Info> {
         let file = TorrentFile::parse_for_session(&self.metadata, Scope::Public)
             .or_else(|_| TorrentFile::parse_for_session(&self.metadata, Scope::Loopback))
-            .map_err(|_| anyhow!(crate::i18n::text("Проверьте .torrent, кодировку имён и список трекеров")))?;
+            .map_err(|_| {
+                anyhow!(crate::i18n::text(
+                    "Проверьте .torrent, кодировку имён и список трекеров"
+                ))
+            })?;
         let info = file.info;
-        ensure!(!info.is_v2(), crate::i18n::text("Поддерживаются только раздачи v1"));
+        ensure!(
+            !info.is_v2(),
+            crate::i18n::text("Поддерживаются только раздачи v1")
+        );
         ensure!(info.full_hash() == hash, crate::i18n::text(HASH));
         self.name = info.name().to_owned();
         Ok(info)
@@ -98,9 +105,15 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     let mut count = 0;
     let mut add = |tier: &mut Vec<u8>, bytes: &[u8]| -> Result<()> {
         count += 1;
-        ensure!(count <= 32 && bytes.len() <= 2048, crate::i18n::text(TRACKERS));
+        ensure!(
+            count <= 32 && bytes.len() <= 2048,
+            crate::i18n::text(TRACKERS)
+        );
         let text = std::str::from_utf8(bytes).context(crate::i18n::text(TRACKERS))?;
-        ensure!(!text.contains(char::is_whitespace), crate::i18n::text(TRACKERS));
+        ensure!(
+            !text.contains(char::is_whitespace),
+            crate::i18n::text(TRACKERS)
+        );
         let url = reqwest::Url::parse(text).context(crate::i18n::text(TRACKERS))?;
         tracker::validate_in(Scope::Public, &url)
             .or_else(|_| tracker::validate_in(Scope::Loopback, &url))
@@ -121,7 +134,8 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
         let start = tiers.len();
         tiers.push(b'l');
         if flat {
-            let text = std::str::from_utf8(entry.bytes().context(crate::i18n::text(TRACKERS))?).context(crate::i18n::text(TRACKERS))?;
+            let text = std::str::from_utf8(entry.bytes().context(crate::i18n::text(TRACKERS))?)
+                .context(crate::i18n::text(TRACKERS))?;
             let mut separator = false;
             for line in text.lines() {
                 if line.trim().is_empty() {
@@ -138,7 +152,10 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
             }
         } else {
             for value in entry.list().context(crate::i18n::text(TRACKERS))? {
-                add(&mut tiers, value.bytes().context(crate::i18n::text(TRACKERS))?)?;
+                add(
+                    &mut tiers,
+                    value.bytes().context(crate::i18n::text(TRACKERS))?,
+                )?;
             }
         }
         if tiers.len() == start + 1 {
@@ -150,8 +167,12 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
 
     // Reject malformed dictionaries and v2 layers before discarding fields.
     let fields = parse_resume(metadata).context(crate::i18n::text(INVALID))?;
-    ensure!(fields.get(b"piece layers").is_none(), crate::i18n::text(INVALID));
-    let torrent = librqbit::torrent_from_bytes(metadata).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
+    ensure!(
+        fields.get(b"piece layers").is_none(),
+        crate::i18n::text(INVALID)
+    );
+    let torrent =
+        librqbit::torrent_from_bytes(metadata).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
     let mut result = vec![b'd'];
     if !tiers.is_empty() {
         result.extend_from_slice(b"13:announce-listl");
@@ -161,7 +182,10 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     result.extend_from_slice(b"4:info");
     result.extend_from_slice(torrent.info.raw_bytes.as_ref());
     result.push(b'e');
-    ensure!(result.len() <= TorrentFile::MAX_BYTES, crate::i18n::text(LIMIT));
+    ensure!(
+        result.len() <= TorrentFile::MAX_BYTES,
+        crate::i18n::text(LIMIT)
+    );
     *metadata = result;
     Ok(())
 }

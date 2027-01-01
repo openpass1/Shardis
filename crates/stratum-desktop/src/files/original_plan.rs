@@ -31,7 +31,10 @@ const UNAVAILABLE: &str = "нет доступа, ссылка или файл �
 const CACHE_ERROR: &str = "Не удалось сохранить метаданные в профиле.";
 
 fn running(stop: &AtomicBool) -> Result<()> {
-    ensure!(!stop.load(Ordering::Acquire), crate::i18n::text("Проверка отменена"));
+    ensure!(
+        !stop.load(Ordering::Acquire),
+        crate::i18n::text("Проверка отменена")
+    );
     Ok(())
 }
 
@@ -73,7 +76,8 @@ fn local(path: &Path) -> Result<()> {
                 crate::i18n::text(UNSAFE)
             ),
             Component::Normal(name) => {
-                check_name(name.to_str().context(crate::i18n::text(UNSAFE))?).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
+                check_name(name.to_str().context(crate::i18n::text(UNSAFE))?)
+                    .map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
             }
             Component::RootDir => (),
             _ => bail!(crate::i18n::text(UNSAFE)),
@@ -106,8 +110,13 @@ impl<'a> Paths<'a> {
         local(cache)?;
         check_directory(root).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
         check_directory(cache).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
-        ensure!(root.is_dir(), crate::i18n::text("Выберите существующую папку с данными"));
-        let profile = cache.parent().context(crate::i18n::text("Нет папки профиля"))?;
+        ensure!(
+            root.is_dir(),
+            crate::i18n::text("Выберите существующую папку с данными")
+        );
+        let profile = cache
+            .parent()
+            .context(crate::i18n::text("Нет папки профиля"))?;
         let mut forbidden = vec![normalized(profile)];
         if profile.try_exists()? {
             forbidden.push(normalized(&profile.canonicalize()?));
@@ -145,9 +154,14 @@ impl<'a> Paths<'a> {
         let prior = inspect_file(&path)
             .map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?
             .context(crate::i18n::text("файл отсутствует"))?;
-        self.available(&path.canonicalize().map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?)?;
+        self.available(
+            &path
+                .canonicalize()
+                .map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?,
+        )?;
         ensure!(prior.size == size, crate::i18n::text("размер не совпадает"));
-        let (file, stamp) = open_released(&path).map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?;
+        let (file, stamp) =
+            open_released(&path).map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?;
         ensure!(stamp == prior, crate::i18n::text(CHANGED));
         let revision = revision(&file);
         let marker = super::native::verified_marker(&file);
@@ -180,11 +194,14 @@ impl Problems {
     fn finish(self) -> Result<()> {
         ensure!(
             self.total == 0,
-            crate::tr_format!("Обнаружено проблем — {}. Показано — {}.\n{}", "Problems found — {}. Shown — {}.\n{}",
-            self.total,
-            self.details.len(),
-            self.details.join("\n")
-        ));
+            crate::tr_format!(
+                "Обнаружено проблем — {}. Показано — {}.\n{}",
+                "Problems found — {}. Shown — {}.\n{}",
+                self.total,
+                self.details.len(),
+                self.details.join("\n")
+            )
+        );
         Ok(())
     }
 }
@@ -220,7 +237,10 @@ fn verify(
         let mut reader = name.and_then(|name| match paths.open(name, spec.len) {
             Ok((file, snapshot)) => {
                 if !seen.insert(snapshot.stamp.identity) {
-                    problems.add(crate::tr_format!("{name:.120} — файл указан дважды", "{name:.120} — file listed twice"));
+                    problems.add(crate::tr_format!(
+                        "{name:.120} — файл указан дважды",
+                        "{name:.120} — file listed twice"
+                    ));
                     return None;
                 }
                 snapshots.push(snapshot);
@@ -245,7 +265,10 @@ fn verify(
                         checked += n as u64;
                         progress(checked);
                     } else {
-                        problems.add(crate::tr_format!("{name:.120} — ошибка чтения", "{name:.120} — read error"));
+                        problems.add(crate::tr_format!(
+                            "{name:.120} — ошибка чтения",
+                            "{name:.120} — read error"
+                        ));
                         reader = None;
                     }
                 }
@@ -264,7 +287,10 @@ fn verify(
                         (Some(a), _) => format!("{a:.120}"),
                         _ => crate::i18n::text("заполнение").to_owned(),
                     };
-                    problems.add(crate::tr_format!("Не совпадает хеш части № {part} ({files})", "Hash mismatch for piece {part} ({files})"));
+                    problems.add(crate::tr_format!(
+                        "Не совпадает хеш части № {part} ({files})",
+                        "Hash mismatch for piece {part} ({files})"
+                    ));
                 }
                 index += 1;
                 first = None;
@@ -276,7 +302,10 @@ fn verify(
     }
     running(stop)?;
     problems.finish()?;
-    ensure!(position == info.length() && names.next().is_none(), crate::i18n::text(CHANGED));
+    ensure!(
+        position == info.length() && names.next().is_none(),
+        crate::i18n::text(CHANGED)
+    );
     Ok(snapshots)
 }
 
@@ -333,8 +362,14 @@ impl OriginalPlan {
         let (root, files) = if info.is_multi() {
             (path, meta.files.iter().map(|f| f.name.clone()).collect())
         } else {
-            let name = path.file_name().and_then(|s| s.to_str()).context(crate::i18n::text(UNSAFE))?;
-            (path.parent().context(crate::i18n::text(UNSAFE))?, vec![name.to_owned()])
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context(crate::i18n::text(UNSAFE))?;
+            (
+                path.parent().context(crate::i18n::text(UNSAFE))?,
+                vec![name.to_owned()],
+            )
         };
         let paths = Paths::new(root, cache, busy)?;
         let snapshots = verify(&info, &paths, &files, stop, progress)?;
@@ -349,7 +384,10 @@ impl OriginalPlan {
         let plan = Self {
             torrent: Torrent {
                 key: meta.key.clone(),
-                source: source.to_str().context(crate::i18n::text(UNSAFE))?.to_owned(),
+                source: source
+                    .to_str()
+                    .context(crate::i18n::text(UNSAFE))?
+                    .to_owned(),
                 directory: Some(root.to_str().context(crate::i18n::text(UNSAFE))?.to_owned()),
                 files: vec![],
                 original: Some(OriginalSource {
@@ -387,7 +425,11 @@ impl OriginalPlan {
     }
 
     fn recheck(&self, preview: &Preview, paths: &Paths<'_>, stop: &AtomicBool) -> Result<()> {
-        let original = self.torrent.original.as_ref().context(crate::i18n::text(CHANGED))?;
+        let original = self
+            .torrent
+            .original
+            .as_ref()
+            .context(crate::i18n::text(CHANGED))?;
         ensure!(
             original.files.len() == self.snapshots.len()
                 && original.files.len() == preview.meta.files.len(),
@@ -412,7 +454,11 @@ impl OriginalPlan {
         cache: &Path,
         busy: &HashSet<String>,
     ) -> Result<Reservations> {
-        let original = self.torrent.original.as_ref().context(crate::i18n::text(CHANGED))?;
+        let original = self
+            .torrent
+            .original
+            .as_ref()
+            .context(crate::i18n::text(CHANGED))?;
         let source = Path::new(&self.torrent.source);
         ensure!(
             source.parent() == Some(cache)

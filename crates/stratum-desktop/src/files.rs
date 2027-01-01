@@ -69,9 +69,12 @@ impl Stamp {
         let (reader, current) = native::open_released(path)?;
         ensure!(
             self.same_file(&current) && required_size.is_none_or(|size| current.size == size),
-            crate::tr_format!("Файл изменился во время загрузки — {}", "The file changed during download — {}",
-            display_path(path)
-        ));
+            crate::tr_format!(
+                "Файл изменился во время загрузки — {}",
+                "The file changed during download — {}",
+                display_path(path)
+            )
+        );
         *self = current;
         Ok(reader)
     }
@@ -108,9 +111,12 @@ pub(crate) fn read_stamp(
     };
     ensure!(
         links == 1,
-        crate::tr_format!("У файла несколько жёстких ссылок. Выберите другую папку для {}", "The file has multiple hard links. Choose a different folder for {}",
-        display_path(path)
-    ));
+        crate::tr_format!(
+            "У файла несколько жёстких ссылок. Выберите другую папку для {}",
+            "The file has multiple hard links. Choose a different folder for {}",
+            display_path(path)
+        )
+    );
     Ok(Stamp {
         identity,
         created: attr.created().ok(),
@@ -124,7 +130,13 @@ fn attributes(path: &Path) -> Result<Option<fs::Metadata>> {
         Ok(attr) => attr,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(e).with_context(|| crate::tr_format!("Не удалось проверить {}", "Could not verify {}", display_path(path)));
+            return Err(e).with_context(|| {
+                crate::tr_format!(
+                    "Не удалось проверить {}",
+                    "Could not verify {}",
+                    display_path(path)
+                )
+            });
         }
     };
     #[cfg(windows)]
@@ -135,7 +147,10 @@ fn attributes(path: &Path) -> Result<Option<fs::Metadata>> {
             crate::i18n::text("Путь содержит точку повторного анализа")
         );
     }
-    ensure!(!attr.is_symlink(), crate::i18n::text("В пути обнаружена ссылка"));
+    ensure!(
+        !attr.is_symlink(),
+        crate::i18n::text("В пути обнаружена ссылка")
+    );
     Ok(Some(attr))
 }
 
@@ -153,9 +168,12 @@ fn check_directory(root: &Path) -> Result<()> {
         if let Some(attr) = attributes(&path)? {
             ensure!(
                 attr.is_dir(),
-                crate::tr_format!("Вместо папки найден файл {}", "Expected a folder but found a file at {}",
-                display_path(&path)
-            ));
+                crate::tr_format!(
+                    "Вместо папки найден файл {}",
+                    "Expected a folder but found a file at {}",
+                    display_path(&path)
+                )
+            );
         } else {
             break;
         }
@@ -164,15 +182,21 @@ fn check_directory(root: &Path) -> Result<()> {
 }
 
 pub(crate) fn inspect_file(path: &Path) -> Result<Option<Stamp>> {
-    check_directory(path.parent().context(crate::i18n::text("У файла нет папки"))?)?;
+    check_directory(
+        path.parent()
+            .context(crate::i18n::text("У файла нет папки"))?,
+    )?;
     let Some(attr) = attributes(path)? else {
         return Ok(None);
     };
     ensure!(
         attr.is_file(),
-        crate::tr_format!("Вместо файла найдена папка или устройство {}", "Expected a file but found a folder or device at {}",
-        display_path(path)
-    ));
+        crate::tr_format!(
+            "Вместо файла найдена папка или устройство {}",
+            "Expected a file but found a folder or device at {}",
+            display_path(path)
+        )
+    );
     Ok(Some(read_stamp(path, &attr, None)?))
 }
 
@@ -182,7 +206,9 @@ pub fn selected(files: &[u32], id: u32) -> bool {
 
 pub fn output(t: &Torrent) -> Result<&Path> {
     Ok(Path::new(
-        t.directory.as_deref().context(crate::i18n::text("Не указана папка"))?,
+        t.directory
+            .as_deref()
+            .context(crate::i18n::text("Не указана папка"))?,
     ))
 }
 
@@ -254,7 +280,9 @@ pub(crate) fn mark_busy(
             insert(name);
         }
     } else {
-        let meta = meta.context(crate::i18n::text("Не удалось проверить занятые файлы другой раздачи"))?;
+        let meta = meta.context(crate::i18n::text(
+            "Не удалось проверить занятые файлы другой раздачи",
+        ))?;
         for file in &meta.files {
             if selected(&t.files, file.id) {
                 insert(&file.name);
@@ -326,7 +354,9 @@ fn cache_path(preview: &Preview, cache: &Path) -> Result<PathBuf> {
         }
         return Ok(path);
     }
-    bail!(crate::i18n::text("Нет свободного имени для метаданных раздачи"))
+    bail!(crate::i18n::text(
+        "Нет свободного имени для метаданных раздачи"
+    ))
 }
 
 /// Snapshot of the *specific* files to which an overwrite prompt applies.
@@ -361,7 +391,10 @@ impl Plan {
         let meta = &preview.meta;
         validate_files(meta, &mut files)?;
         check_directory(parent)?;
-        ensure!(parent.is_dir(), crate::i18n::text("Выберите существующую папку"));
+        ensure!(
+            parent.is_dir(),
+            crate::i18n::text("Выберите существующую папку")
+        );
         let root = if subfolder {
             parent.join(meta.folder_name())
         } else {
@@ -370,7 +403,9 @@ impl Plan {
         check_directory(&root)?;
         let owns_root = subfolder && !root.try_exists()?;
         let mut existing = BTreeMap::new();
-        let forbidden = cache.parent().context(crate::i18n::text("Нет папки профиля"))?;
+        let forbidden = cache
+            .parent()
+            .context(crate::i18n::text("Нет папки профиля"))?;
         let reserved = normalized(forbidden) + "/";
         for f in meta.files.iter().filter(|f| selected(&files, f.id)) {
             let path = root.join(&f.name);
@@ -381,9 +416,12 @@ impl Plan {
             );
             ensure!(
                 available(&path, busy)?,
-                crate::tr_format!("Этот файл уже принадлежит другой раздаче — {}", "This file already belongs to another torrent — {}",
-                f.name
-            ));
+                crate::tr_format!(
+                    "Этот файл уже принадлежит другой раздаче — {}",
+                    "This file already belongs to another torrent — {}",
+                    f.name
+                )
+            );
             if let Some(stamp) = inspect_file(&path)? {
                 existing.insert(f.id, stamp);
             }
@@ -470,8 +508,13 @@ impl Plan {
 }
 
 fn create_new(path: &Path) -> Result<Stamp> {
-    let file = fs::File::create_new(path)
-        .with_context(|| crate::tr_format!("Не удалось создать {}", "Could not create {}", display_path(path)))?;
+    let file = fs::File::create_new(path).with_context(|| {
+        crate::tr_format!(
+            "Не удалось создать {}",
+            "Could not create {}",
+            display_path(path)
+        )
+    })?;
     drop(file);
     inspect_file(path)?.context(crate::i18n::text("Созданный файл недоступен"))
 }
@@ -483,9 +526,13 @@ fn publication_path(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
     {
         use std::os::windows::ffi::OsStrExt;
         if path.as_os_str().encode_wide().count() >= 248 {
-            let parent = path.parent().context(crate::i18n::text("Нет папки метаданных"))?;
+            let parent = path
+                .parent()
+                .context(crate::i18n::text("Нет папки метаданных"))?;
             check_directory(parent)?;
-            let name = path.file_name().context(crate::i18n::text("Нет имени файла метаданных"))?;
+            let name = path
+                .file_name()
+                .context(crate::i18n::text("Нет имени файла метаданных"))?;
             return Ok(std::borrow::Cow::Owned(parent.canonicalize()?.join(name)));
         }
     }
@@ -494,7 +541,10 @@ fn publication_path(path: &Path) -> Result<std::borrow::Cow<'_, Path>> {
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = publication_path(path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context(crate::i18n::text("Нет папки метаданных"))?)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .context(crate::i18n::text("Нет папки метаданных"))?,
+    )?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
@@ -513,8 +563,11 @@ impl Reservations {
     // second write or a queue rollback must not leave the passkey behind.
     fn write_new(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
         let target = publication_path(path)?;
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(target.parent().context(crate::i18n::text("Нет папки метаданных"))?)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(
+            target
+                .parent()
+                .context(crate::i18n::text("Нет папки метаданных"))?,
+        )?;
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
         // Keep a reader on the original object through the rename. Closing
@@ -546,7 +599,9 @@ impl Reservations {
     }
 
     fn create(&mut self, root: &Path, path: &Path) -> Result<Stamp> {
-        let parent = path.parent().context(crate::i18n::text("Не указан каталог файла"))?;
+        let parent = path
+            .parent()
+            .context(crate::i18n::text("Не указан каталог файла"))?;
         for dir in parent.ancestors().take_while(|d| *d != root) {
             if dir.try_exists()? {
                 break;
@@ -616,7 +671,9 @@ impl Ownership {
             // Alpha 1 created all files exclusively, before this index existed.
             Err(e) if e.kind() == ErrorKind::NotFound && legacy(t) => Ok(Self::default()),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                bail!(crate::i18n::text("Нет списка файлов для проверки. Данные сохранены"))
+                bail!(crate::i18n::text(
+                    "Нет списка файлов для проверки. Данные сохранены"
+                ))
             }
             Err(e) => Err(e.into()),
         }
@@ -628,9 +685,12 @@ impl Ownership {
         if let Some(old) = self.files.get(&id) {
             ensure!(
                 old.same_file(current),
-                crate::tr_format!("Файл подменён после добавления. Операция отменена — {}", "The file was replaced after the torrent was added. Operation canceled — {}",
-                path.display()
-            ));
+                crate::tr_format!(
+                    "Файл подменён после добавления. Операция отменена — {}",
+                    "The file was replaced after the torrent was added. Operation canceled — {}",
+                    path.display()
+                )
+            );
         } else if !self.files.is_empty() {
             bail!(crate::i18n::text("Неизвестный файл раздачи"));
         }
@@ -641,12 +701,34 @@ impl Ownership {
 /// Only an explicit recovery may replace a missing reservation. Validate the
 /// entire scope before creating anything. Existing files are never truncated.
 pub(crate) fn reserve_repair(t: &Torrent, meta: &Meta, file: Option<u32>) -> Result<Reservations> {
+    reserve_download(t, meta, file, None)
+}
+
+/// A user-initiated check permits completing Shardis' own selection. It
+/// cannot adopt an older, imported or reused target or trim unrelated bytes.
+pub(crate) fn reserve_checked_download(
+    t: &Torrent,
+    meta: &Meta,
+    audit: &Audit,
+    busy: &HashSet<String>,
+) -> Result<Reservations> {
+    reserve_download(t, meta, None, Some((audit, busy)))
+}
+
+fn reserve_download(
+    t: &Torrent,
+    meta: &Meta,
+    file: Option<u32>,
+    checked: Option<(&Audit, &HashSet<String>)>,
+) -> Result<Reservations> {
     writable(t)?;
     let root = output(t)?;
     check_directory(root)?;
     let mut ownership = Ownership::load(t)?;
     let legacy = ownership.files.is_empty();
     let mut guard = Reservations::default();
+    let review = crate::i18n::text("Проверьте файлы и разрешения перед восстановлением");
+    ensure!(checked.is_none() || (!legacy && ownership.imported.is_none()), review);
     ensure!(
         !legacy || file.is_none(),
         crate::i18n::text("Сначала проверьте всю раздачу старой версии")
@@ -658,7 +740,18 @@ pub(crate) fn reserve_repair(t: &Torrent, meta: &Meta, file: Option<u32>) -> Res
         .filter(|f| selected(&t.files, f.id) && file.is_none_or(|id| id == f.id))
     {
         let path = root.join(&f.name);
-        if let Some(stamp) = inspect_file(&path)? {
+        let current = inspect_file(&path)?;
+        if let Some((audit, busy)) = checked {
+            ensure!(
+                !ownership.reused.contains(&f.id)
+                    && ownership.files.contains_key(&f.id)
+                    && current.is_none() == audit.missing.contains(&f.id)
+                    && current.as_ref().is_none_or(|stamp| stamp.size <= f.size)
+                    && available(&path, busy)?,
+                review
+            );
+        }
+        if let Some(stamp) = current {
             if legacy {
                 ownership.files.insert(f.id, stamp);
             } else {
@@ -677,7 +770,9 @@ pub(crate) fn reserve_repair(t: &Torrent, meta: &Meta, file: Option<u32>) -> Res
         }
     }
     for (id, path) in missing {
-        let parent = path.parent().context(crate::i18n::text("Нет папки файла"))?;
+        let parent = path
+            .parent()
+            .context(crate::i18n::text("Нет папки файла"))?;
         fs::create_dir_all(parent)?;
         check_directory(parent)?;
         let stamp = create_new(&path)?;
@@ -722,7 +817,10 @@ struct StoragePlan {
 
 fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
     writable(t)?;
-    ensure!(t.key == meta.key, crate::i18n::text("Изменился хеш раздачи"));
+    ensure!(
+        t.key == meta.key,
+        crate::i18n::text("Изменился хеш раздачи")
+    );
     let root = output(t)?;
     check_directory(root)?;
     let scratch = Path::new(&t.source).with_extension("parts");
@@ -738,7 +836,11 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
             .inspect_err(|_| note("access"))?
             .with_context(|| {
                 note("missing");
-                crate::tr_format!("Нет файла {}. Нажмите «Восстановить»", "File {} is missing. Click “Repair”", f.name)
+                crate::tr_format!(
+                    "Нет файла {}. Нажмите «Восстановить»",
+                    "File {} is missing. Click “Repair”",
+                    f.name
+                )
             })?;
         if legacy {
             ownership.files.insert(f.id, current.clone());
@@ -762,9 +864,12 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
                 }
                 ensure!(
                     ownership.files.get(&f.id) == Some(&current),
-                    crate::tr_format!("Файл изменился после подтверждения. Добавьте торрент заново — {}", "The file changed after confirmation. Add the torrent again — {}",
-                    path.display()
-                ));
+                    crate::tr_format!(
+                        "Файл изменился после подтверждения. Добавьте торрент заново — {}",
+                        "The file changed after confirmation. Add the torrent again — {}",
+                        path.display()
+                    )
+                );
                 originals.insert(
                     f.id as usize,
                     Original {
@@ -835,9 +940,12 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
         let path = root.join(&f.name);
         ensure!(
             available(&path, busy)?,
-            crate::tr_format!("Файл используется другой раздачей — {}", "Another torrent is using this file — {}",
-            f.name
-        ));
+            crate::tr_format!(
+                "Файл используется другой раздачей — {}",
+                "Another torrent is using this file — {}",
+                f.name
+            )
+        );
         let Some(current) = inspect_file(&path)? else {
             continue;
         };
@@ -860,7 +968,13 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
             inspect_file(&path)?.as_ref() == Some(&expected),
             crate::i18n::text("Файлы изменились, удаление остановлено")
         );
-        fs::remove_file(&path).with_context(|| crate::tr_format!("Не удалось удалить {}", "Could not delete {}", path.display()))?;
+        fs::remove_file(&path).with_context(|| {
+            crate::tr_format!(
+                "Не удалось удалить {}",
+                "Could not delete {}",
+                path.display()
+            )
+        })?;
     }
     for dir in dirs.into_iter().rev() {
         let _ = fs::remove_dir(dir);
@@ -906,8 +1020,12 @@ impl StorageFactory for SelectiveStorage {
             if file.attrs.padding {
                 paths.push(None);
             } else if let Some((path, stamp)) = self.plan.paths.get(&i) {
-                let current = inspect_file(path)?.context(crate::i18n::text("Файл исчез до начала загрузки"))?;
-                ensure!(stamp.same_file(&current), crate::i18n::text("Файл заменён до начала загрузки"));
+                let current = inspect_file(path)?
+                    .context(crate::i18n::text("Файл исчез до начала загрузки"))?;
+                ensure!(
+                    stamp.same_file(&current),
+                    crate::i18n::text("Файл заменён до начала загрузки")
+                );
                 paths.push(Some((path.clone(), current)));
             } else {
                 let path = self.plan.scratch.join(i.to_string());
@@ -1012,7 +1130,9 @@ impl TorrentStorage for CheckedStorage {
         }))
     }
     fn remove_file(&self, _id: usize, _path: &Path) -> Result<()> {
-        bail!(crate::i18n::text("Удаление доступно только через проверку списка файлов"))
+        bail!(crate::i18n::text(
+            "Удаление доступно только через проверку списка файлов"
+        ))
     }
     fn remove_directory_if_empty(&self, _path: &Path) -> Result<()> {
         Ok(())

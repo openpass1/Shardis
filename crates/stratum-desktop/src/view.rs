@@ -105,9 +105,12 @@ pub fn settings(p: Options) -> Result<Settings> {
         UploadMode::Manual => {
             ensure!(
                 (1..=UploadLimit::MAX_MBPS as i32).contains(&p.upload_mbps),
-                crate::tr_format!("Лимит отдачи от 1 до {} Мбит/с", "Set an upload limit of 1 to {} Mbps",
-                UploadLimit::MAX_MBPS
-            ));
+                crate::tr_format!(
+                    "Лимит отдачи от 1 до {} Мбит/с",
+                    "Set an upload limit of 1 to {} Mbps",
+                    UploadLimit::MAX_MBPS
+                )
+            );
             UploadLimit::Mbps(NonZeroU32::new(p.upload_mbps as u32).unwrap())
         }
         UploadMode::Legacy => UploadLimit::LegacyKib(
@@ -165,15 +168,27 @@ pub fn settings(p: Options) -> Result<Settings> {
 pub fn upload_label(rate: Option<NonZeroU32>) -> SharedString {
     match rate.map(NonZeroU32::get) {
         None => crate::i18n::text("без ограничений").into(),
-        Some(rate) if rate.is_multiple_of(125_000) => crate::tr_format!("{} Мбит/с", "{} Mbps", rate / 125_000).into(),
-        Some(rate) if rate.is_multiple_of(1024) => crate::tr_format!("{} КиБ/с", "{} KiB/s", rate / 1024).into(),
+        Some(rate) if rate.is_multiple_of(125_000) => {
+            crate::tr_format!("{} Мбит/с", "{} Mbps", rate / 125_000).into()
+        }
+        Some(rate) if rate.is_multiple_of(1024) => {
+            crate::tr_format!("{} КиБ/с", "{} KiB/s", rate / 1024).into()
+        }
         Some(rate) => crate::tr_format!("{} Б/с", "{} B/s", rate).into(),
     }
 }
 
 pub fn bytes(n: u64) -> String {
     let mut v = n as f64;
-    let mut units = [crate::i18n::text("Б"), crate::i18n::text("КБ"), crate::i18n::text("МБ"), crate::i18n::text("ГБ"), crate::i18n::text("ТБ"), crate::i18n::text("ПБ")].into_iter();
+    let mut units = [
+        crate::i18n::text("Б"),
+        crate::i18n::text("КБ"),
+        crate::i18n::text("МБ"),
+        crate::i18n::text("ГБ"),
+        crate::i18n::text("ТБ"),
+        crate::i18n::text("ПБ"),
+    ]
+    .into_iter();
     let mut unit = units.next().unwrap();
     while v >= 1024.0
         && let Some(next) = units.next()
@@ -192,9 +207,15 @@ fn upload_summary(uploaded: u64, verified: u64) -> SharedString {
     let ratio = if verified == 0 {
         "—".to_owned()
     } else {
-        format!("{:.2}", uploaded as f64 / verified as f64).replace('.', if crate::i18n::english() { "." } else { "," })
+        format!("{:.2}", uploaded as f64 / verified as f64)
+            .replace('.', if crate::i18n::english() { "." } else { "," })
     };
-    crate::tr_format!("Отдано {}   ·   Коэффициент {ratio}", "Uploaded {}   ·   Ratio {ratio}", bytes(uploaded)).into()
+    crate::tr_format!(
+        "Отдано {}   ·   Коэффициент {ratio}",
+        "Uploaded {}   ·   Ratio {ratio}",
+        bytes(uploaded)
+    )
+    .into()
 }
 
 fn speed(n: u64) -> SharedString {
@@ -407,16 +428,22 @@ impl View {
                 label
             };
             let mut note = match status {
-                Status::RetryAt(at) => crate::tr_format!("Нет новых данных. Возврат в очередь через {}", "No new data. Returning to the queue in {}",
+                Status::RetryAt(at) => crate::tr_format!(
+                    "Нет новых данных. Возврат в очередь через {}",
+                    "No new data. Returning to the queue in {}",
                     time(at.saturating_sub(now()))
                 ),
                 Status::Failed(msg) => crate::i18n::saved_message(msg),
                 _ if checking => crate::i18n::text("Проверяем файлы на диске").into(),
-                _ if t.original.is_some() => crate::i18n::text("Исходные файлы • только чтение").into(),
+                _ if t.original.is_some() => {
+                    crate::i18n::text("Исходные файлы • только чтение").into()
+                }
                 _ if entry.complete() && audit.is_some() => {
                     crate::i18n::text("Проверено · все выбранные файлы совпадают").into()
                 }
-                Status::Queued if entry.forced() => crate::i18n::text("Ожидает остановки предыдущей загрузки").into(),
+                Status::Queued if entry.forced() => {
+                    crate::i18n::text("Ожидает остановки предыдущей загрузки").into()
+                }
                 Status::Queued => crate::i18n::text("Ожидает свободного места в очереди").into(),
                 Status::Downloading
                     if connected == 0
@@ -426,16 +453,28 @@ impl View {
                     peers::status(status, live, now())
                 }
                 _ if entry.repair_file().is_some() => label.into(),
-                _ => crate::tr_format!("Папка загрузки   ·   {path}", "Download folder   ·   {path}"),
+                _ => crate::tr_format!(
+                    "Папка загрузки   ·   {path}",
+                    "Download folder   ·   {path}"
+                ),
             };
             if let Some(last) = entry.last_known_downloaded() {
-                note = crate::tr_format!("Ранее подтверждено {}. {note}", "Previously verified {}. {note}", bytes(last));
+                note = crate::tr_format!(
+                    "Ранее подтверждено {}. {note}",
+                    "Previously verified {}. {note}",
+                    bytes(last)
+                );
             }
             if suspect {
-                note = crate::tr_format!("Требуется проверка. {note}", "Verification required. {note}");
+                note = crate::tr_format!(
+                    "Требуется проверка. {note}",
+                    "Verification required. {note}"
+                );
             }
             if let (Some(n), Some(size)) = (entry.repair_downloaded(), repair_size) {
-                note.push_str(&crate::tr_format!(" · выбранный файл {} из {}", " · selected file {} of {}",
+                note.push_str(&crate::tr_format!(
+                    " · выбранный файл {} из {}",
+                    " · selected file {} of {}",
                     bytes(n.min(size)),
                     bytes(size)
                 ));
@@ -678,7 +717,8 @@ impl View {
                                 }
                                 lines.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
                             }
-                            Err(_) => lines.push(line(crate::i18n::text("Список подключений недоступен"), "")),
+                            Err(_) => lines
+                                .push(line(crate::i18n::text("Список подключений недоступен"), "")),
                         }
                     }
                 }
@@ -736,9 +776,15 @@ impl View {
             ""
         };
         let summary = if forced_downloads == 0 {
-            crate::tr_format!("{hint}Активных загрузок   {} из {limit}", "{hint}Active downloads   {} of {limit}", counts[1])
+            crate::tr_format!(
+                "{hint}Активных загрузок   {} из {limit}",
+                "{hint}Active downloads   {} of {limit}",
+                counts[1]
+            )
         } else {
-            crate::tr_format!("Загрузки   {} из {limit} + {forced_downloads} вне лимита", "Downloads   {} of {limit} + {forced_downloads} forced",
+            crate::tr_format!(
+                "Загрузки   {} из {limit} + {forced_downloads} вне лимита",
+                "Downloads   {} of {limit} + {forced_downloads} forced",
                 counts[1] - forced_downloads
             )
         };

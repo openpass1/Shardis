@@ -23,7 +23,11 @@ impl Selection {
         }
         let root = output(t)?;
         check_directory(root)?;
-        let reserved = normalized(cache.parent().context(crate::i18n::text("Нет папки профиля"))?) + "/";
+        let reserved = normalized(
+            cache
+                .parent()
+                .context(crate::i18n::text("Нет папки профиля"))?,
+        ) + "/";
         let ownership = Ownership::load(t)?;
         ensure!(
             !ownership.files.is_empty(),
@@ -39,18 +43,24 @@ impl Selection {
             );
             ensure!(
                 super::available(&path, busy)?,
-                crate::tr_format!("Этот файл уже принадлежит другой раздаче — {}", "This file already belongs to another torrent — {}",
-                f.name
-            ));
+                crate::tr_format!(
+                    "Этот файл уже принадлежит другой раздаче — {}",
+                    "This file already belongs to another torrent — {}",
+                    f.name
+                )
+            );
             if selected(&t.files, f.id) {
                 continue;
             }
             let stamp = inspect_file(&path)?;
             ensure!(
                 stamp.is_none() || ownership.files.get(&f.id) == stamp.as_ref(),
-                crate::tr_format!("На диске уже есть другой файл «{}». Переместите его и повторите выбор", "A different file named “{}” already exists on disk. Move it and select the file again",
-                f.name
-            ));
+                crate::tr_format!(
+                    "На диске уже есть другой файл «{}». Переместите его и повторите выбор",
+                    "A different file named “{}” already exists on disk. Move it and select the file again",
+                    f.name
+                )
+            );
             added.insert(f.id, stamp);
         }
         Ok(Self { files: ids, added })

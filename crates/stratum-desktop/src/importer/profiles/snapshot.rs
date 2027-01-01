@@ -42,7 +42,8 @@ pub(super) fn local(path: &Path) -> Result<()> {
                 let _ = drive;
             }
             Component::Normal(name) => {
-                check_name(name.to_str().context(crate::i18n::text(UNSAFE))?).map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
+                check_name(name.to_str().context(crate::i18n::text(UNSAFE))?)
+                    .map_err(|_| anyhow!(crate::i18n::text(UNSAFE)))?;
             }
             Component::RootDir => (),
             _ => bail!(crate::i18n::text(UNSAFE)),
@@ -129,12 +130,16 @@ impl<'a> Snapshot<'a> {
     }
 
     pub(super) fn running(&self) -> Result<()> {
-        ensure!(!self.cancel.load(Ordering::Acquire), crate::i18n::text("Поиск отменён"));
+        ensure!(
+            !self.cancel.load(Ordering::Acquire),
+            crate::i18n::text("Поиск отменён")
+        );
         Ok(())
     }
 
     pub(super) fn directory(&mut self, path: &Path) -> Result<()> {
-        let version = inspect(path, true)?.context(crate::i18n::text("Папка профиля не найдена"))?;
+        let version =
+            inspect(path, true)?.context(crate::i18n::text("Папка профиля не найдена"))?;
         self.watched.push((path.to_owned(), true, Some(version)));
         Ok(())
     }
@@ -150,7 +155,10 @@ impl<'a> Snapshot<'a> {
         self.running()?;
         let expected = inspect(path, false)?.context(crate::i18n::text(READ))?;
         let len = expected.len;
-        ensure!(len <= limit as u64 && len <= self.remaining, crate::i18n::text(LIMIT));
+        ensure!(
+            len <= limit as u64 && len <= self.remaining,
+            crate::i18n::text(LIMIT)
+        );
         self.remaining -= len;
         let mut options = File::options();
         options.read(true);
@@ -172,7 +180,9 @@ impl<'a> Snapshot<'a> {
         let mut copy = vec![0; len as usize];
         for chunk in copy.chunks_mut(128 * 1024) {
             self.running()?;
-            input.read_exact(chunk).context(crate::i18n::text(CHANGED))?;
+            input
+                .read_exact(chunk)
+                .context(crate::i18n::text(CHANGED))?;
         }
         ensure!(
             stamp(&input.metadata().context(crate::i18n::text(READ))?, false)? == expected,
@@ -186,7 +196,10 @@ impl<'a> Snapshot<'a> {
         self.running()?;
         for (path, directory, version) in &self.watched {
             self.running()?;
-            ensure!(inspect(path, *directory)? == *version, crate::i18n::text(CHANGED));
+            ensure!(
+                inspect(path, *directory)? == *version,
+                crate::i18n::text(CHANGED)
+            );
         }
         Ok(())
     }
