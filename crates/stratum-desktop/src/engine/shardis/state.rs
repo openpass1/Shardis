@@ -363,7 +363,7 @@ pub(super) struct State {
     upload_grants: AtomicU64,
     upload_busy: AtomicU64,
     upload_interested: AtomicU64,
-    upload_requests: AtomicU64,
+    early_requests: AtomicU64,
     seed_requests: AtomicU64,
     upload_cancels: AtomicU64,
     upload_refused: AtomicU64,
@@ -438,7 +438,7 @@ impl State {
             upload_grants: 0.into(),
             upload_busy: 0.into(),
             upload_interested: 0.into(),
-            upload_requests: 0.into(),
+            early_requests: 0.into(),
             seed_requests: 0.into(),
             upload_cancels: 0.into(),
             upload_refused: 0.into(),
@@ -578,6 +578,13 @@ impl State {
         stats.discovered = pool.addresses.len() as u32;
         let requests = *self.requests.lock().unwrap();
         let seed_ready = self.seed_ready.load(Ordering::Acquire);
+        // Use the same sample for the subset and the total, even as a
+        // network worker processes more requests during this snapshot.
+        let seed_requests = if seed_ready {
+            self.seed_requests.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let rare = self.rules.rare;
         stats.sources = Some(Sources {
             private: self.private,
@@ -598,8 +605,8 @@ impl State {
             upload_grants: self.upload_grants.load(Ordering::Relaxed),
             upload_busy: self.upload_busy.load(Ordering::Relaxed),
             upload_interested: self.upload_interested.load(Ordering::Relaxed),
-            upload_requests: self.upload_requests.load(Ordering::Relaxed),
-            seed_requests: self.seed_requests.load(Ordering::Relaxed),
+            upload_requests: self.early_requests.load(Ordering::Relaxed) + seed_requests,
+            seed_requests,
             upload_cancels: self.upload_cancels.load(Ordering::Relaxed),
             upload_refused: self.upload_refused.load(Ordering::Relaxed),
             upload_slots_used: self.workers.used(),
@@ -972,12 +979,10 @@ impl Monitor for State {
         use network::UploadActivity;
         let counter = match activity {
             UploadActivity::Interested => &self.upload_interested,
-            UploadActivity::Request => {
-                if self.seed_ready.load(Ordering::Acquire) {
-                    self.seed_requests.fetch_add(1, Ordering::Relaxed);
-                }
-                &self.upload_requests
+            UploadActivity::Request if self.seed_ready.load(Ordering::Acquire) => {
+                &self.seed_requests
             }
+            UploadActivity::Request => &self.early_requests,
             UploadActivity::Cancel => &self.upload_cancels,
             UploadActivity::Refused => &self.upload_refused,
         };
@@ -1175,6 +1180,26 @@ impl Monitor for State {
             self.activity.lock().unwrap().new_block = true;
         }
     }
+}
+
+#[test]
+fn demand_before_and_after_seed_admission_is_counted_once() {
+    use network::UploadActivity::{Cancel, Interested, Refused, Request};
+    let state = State::new(Scope::Loopback, Arc::default(), 64);
+    for event in [Interested, Request, Cancel] {
+        state.upload_activity(event);
+    }
+    let before = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!((before.upload_requests, before.seed_requests), (1, 0));
+    state.seed_ready.store(true, Ordering::Release);
+    for event in [Request, Refused, Request] {
+        state.upload_activity(event);
+    }
+    let after = state.snapshot().unwrap().sources.unwrap();
+    assert_eq!((after.upload_requests, after.seed_requests), (3, 2));
+    assert_eq!(after.upload_cancels, 1);
+    assert_eq!(after.upload_interested, 1);
+    assert_eq!(after.upload_refused, 1);
 }
 
 #[test]
