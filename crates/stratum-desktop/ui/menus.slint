@@ -59,7 +59,7 @@ export component Context inherits Panel {
             Item { label: @tr("Open folder"); hint: @tr("Double-click"); glyph: @image-url("icons/folder.svg"); clicked => { root.choose("folder"); } }
             Item { label: @tr("Files tab"); glyph: @image-url("icons/file.svg"); clicked => { root.choose("files"); } }
             if root.item.can-choose: Item { label: @tr("Select files…"); glyph: @image-url("icons/all.svg"); enabled: !root.item.auditing; clicked => { root.choose("edit-files"); } }
-            Item { label: @tr("Verify files"); glyph: @image-url("icons/verify.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("verify"); } }
+            Item { label: @tr("Verify and resume"); glyph: @image-url("icons/verify.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("verify"); } }
             Item { label: @tr("Repair"); glyph: @image-url("icons/download.svg"); enabled: !root.item.auditing && !root.item.original; clicked => { root.choose("repair"); } }
             Item { label: @tr("Transfer rules…"); glyph: @image-url("icons/queue.svg"); clicked => { root.choose("rules"); } }
             Item { label: @tr("Copy magnet link"); glyph: @image-url("icons/link.svg"); enabled: root.item.magnet != ""; clicked => { root.choose("magnet"); } }

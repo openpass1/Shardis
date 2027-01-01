@@ -401,7 +401,9 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Command::VerifySuspect => {
-                self.engine.verify_suspect().await?;
+                if self.engine.verify_suspect().await? != 0 {
+                    self.view.filter = 0;
+                }
             }
             Command::Monitor(_) | Command::MonitorRestart => {
                 let across = matches!(cmd, Command::MonitorRestart);
@@ -481,7 +483,10 @@ impl Worker {
             }
             Command::Sort(index) => self.view.sort(index),
             Command::Verify(key) => {
-                self.engine.verify_and_resume(key).await?;
+                self.engine.verify_and_resume(key.clone()).await?;
+                // Keep Stop targeting the same task while it changes state.
+                self.view.key = key;
+                self.view.filter = 0;
             }
             Command::Repair(key, file) => {
                 self.engine.repair(key, file).await?;

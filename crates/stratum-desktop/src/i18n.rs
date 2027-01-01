@@ -81,12 +81,24 @@ pub(crate) fn unconfirmed_file(message: &str) -> Option<&str> {
 
 type Templates = [(&'static str, &'static str); 2];
 const MISSING: Templates = [
-    ("Отсутствует файлов · ", ". Откройте вкладку «Файлы» или выберите «Восстановить»."),
-    ("Missing files · ", ". Open the “Files” tab or select “Repair”."),
+    (
+        "Отсутствует файлов · ",
+        ". Откройте вкладку «Файлы» или выберите «Восстановить».",
+    ),
+    (
+        "Missing files · ",
+        ". Open the “Files” tab or select “Repair”.",
+    ),
 ];
 const MISMATCH: Templates = [
-    ("Не прошли проверку · ", ". Выберите «Восстановить» для докачки."),
-    ("Files that failed verification · ", ". Select “Repair” to download the affected pieces again."),
+    (
+        "Не прошли проверку · ",
+        ". Выберите «Восстановить» для докачки.",
+    ),
+    (
+        "Files that failed verification · ",
+        ". Select “Repair” to download the affected pieces again.",
+    ),
 ];
 
 pub(crate) enum AuditProblem {
@@ -99,10 +111,14 @@ impl AuditProblem {
         fn count(templates: Templates, message: &str) -> Option<usize> {
             templates.into_iter().find_map(|(prefix, suffix)| {
                 let digits = message.strip_prefix(prefix)?.strip_suffix(suffix)?;
-                digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
+                digits
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| digits.parse().ok())?
             })
         }
-        count(MISSING, message).map(Self::Missing)
+        count(MISSING, message)
+            .map(Self::Missing)
             .or_else(|| count(MISMATCH, message).map(Self::Mismatch))
     }
 
@@ -131,9 +147,9 @@ pub(crate) const VERIFY_CONTEXT: [&str; 2] = ["Проверка не удала�
 pub fn saved_message(message: &str) -> String {
     if OLD_GEOMETRY.contains(&message) {
         return if english() {
-            "An older version rejected the v1 piece layout (invalid v1 piece geometry). Select Resume to read the metadata again."
+            "An older version rejected the v1 piece layout (invalid v1 piece geometry). Select Resume to read the metadata again. If blocked, select Check."
         } else {
-            "Старая версия отклонила разметку частей v1 (invalid v1 piece geometry). Нажмите «Продолжить», чтобы заново прочитать метаданные."
+            "Старая версия отклонила разметку частей v1 (invalid v1 piece geometry). Нажмите «Продолжить», чтобы заново прочитать метаданные. Если запуск заблокирован, нажмите «Проверить»."
         }.into();
     }
     if let Some(problem) = AuditProblem::parse(message) {
@@ -141,7 +157,11 @@ pub fn saved_message(message: &str) -> String {
     }
     for contexts in [VERIFY_CONTEXT, SEED_CONTEXT] {
         if let Some(detail) = contexts.iter().find_map(|&p| message.strip_prefix(p)) {
-            return format!("{}{}", contexts[usize::from(english())], translate_detail(detail));
+            return format!(
+                "{}{}",
+                contexts[usize::from(english())],
+                translate_detail(detail)
+            );
         }
     }
     translate_detail(message)
@@ -183,10 +203,20 @@ mod tests {
         assert_eq!(catalog::to_english("Загрузка"), "Downloading");
         assert_eq!(catalog::to_russian("Downloading"), "Загрузка");
         assert_eq!(saved_message("example.txt"), "example.txt");
-        assert_eq!(saved_message("Missing files · 2. Open the “Files” tab or select “Repair”."), AuditProblem::Missing(2).message());
-        assert_eq!(saved_message("Shardis · Could not verify the torrent files. The file changed after verification"),
-                   "Shardis · Не удалось проверить файлы раздачи. Файл изменился после проверки");
+        assert_eq!(
+            saved_message("Missing files · 2. Open the “Files” tab or select “Repair”."),
+            AuditProblem::Missing(2).message()
+        );
+        assert_eq!(
+            saved_message(
+                "Shardis · Could not verify the torrent files. The file changed after verification"
+            ),
+            "Shardis · Не удалось проверить файлы раздачи. Файл изменился после проверки"
+        );
         assert!(saved_message(OLD_GEOMETRY[0]).contains("Продолжить"));
-        assert!(AuditProblem::parse("Missing files · SECRET. Open the “Files” tab or select “Repair”.").is_none());
+        assert!(
+            AuditProblem::parse("Missing files · SECRET. Open the “Files” tab or select “Repair”.")
+                .is_none()
+        );
     }
 }

@@ -26,6 +26,7 @@ const MAX_JOBS: usize = 10_000;
 const LIMIT: &str = "Профиль слишком большой для импорта за один раз";
 const INVALID: &str = "Повреждённая или неподдерживаемая запись профиля";
 const TRACKERS: &str = "Не удалось восстановить список трекеров из профиля";
+const PRIVATE_TRACKERS: &str = "Приватная раздача. Проверьте трекеры в исходном клиенте";
 const HASH: &str = "Хеш метаданных не совпадает с записью профиля";
 const SELECTED: &str = "Выбраны не все файлы. Нужна полная раздача";
 const PARTIAL: &str = "Загрузка не завершена. Закончите её в исходном клиенте";
@@ -94,6 +95,137 @@ impl Candidate {
     }
 }
 
+// Check raw delimiters before Url::parse can repair them. Validate host,
+// port and query syntax locally, without resolving names or logging input.
+fn tracker_url(bytes: &[u8]) -> Option<reqwest::Url> {
+    if bytes.len() > 2048 {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (_, rest) = text.split_once(':')?;
+    let address = rest.strip_prefix("//")?;
+    let authority = address.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.ends_with(':')
+        || text
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(text).ok()?;
+    tracker::validate_in(Scope::Public, &url)
+        .or_else(|_| tracker::validate_in(Scope::Loopback, &url))
+        .ok()?;
+    Some(url)
+}
+
+// Some Classic versions nest groups inside a tier. The resume decoder
+// bounds nesting depth. Only public Classic profiles admit mixed nesting.
+fn tracker_group(
+    group: &[Value<'_>],
+    strict: Option<&'static str>,
+    add: &mut impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    if let Some(message) = strict {
+        ensure!(!group.is_empty(), message);
+    }
+    for value in group {
+        match value {
+            Value::Bytes(bytes) => add(bytes)?,
+            Value::List(items) if strict.is_none() => tracker_group(items, strict, add)?,
+            _ => {
+                if let Some(message) = strict {
+                    anyhow::bail!(message);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Classic mixes individual URLs, groups and pasted text in the same list.
+// Each outer item starts a tier. Older multiline values separate tiers by
+// blank lines. Split bytes first so one bad encoding cannot hide other URLs.
+// libtorrent always writes lists of tiers. Keep its structure strict for
+// qBittorrent. In either format only public URLs are optional hints.
+fn tracker_tiers(source: &Value<'_>, classic: bool, private: bool) -> Result<Vec<u8>> {
+    let flexible = classic && !private;
+    let message = if private {
+        crate::i18n::text(PRIVATE_TRACKERS)
+    } else {
+        crate::i18n::text(TRACKERS)
+    };
+    let entries = if classic && source.list().is_none() {
+        std::slice::from_ref(source)
+    } else {
+        source.list().context(message)?
+    };
+    let mut tiers = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0;
+    let mut add = |bytes: &[u8], new_tier: &mut bool| -> Result<()> {
+        if count == 32 {
+            ensure!(!private, message);
+            return Ok(());
+        }
+        let Some(url) = tracker_url(bytes) else {
+            ensure!(!private, message);
+            return Ok(());
+        };
+        if !private && !seen.insert(url) {
+            return Ok(());
+        }
+        // Open a tier only after accepting its first URL.
+        if *new_tier {
+            if !tiers.is_empty() {
+                tiers.push(b'e');
+            }
+            tiers.push(b'l');
+            *new_tier = false;
+        }
+        count += 1;
+        tiers.extend(format!("{}:", bytes.len()).bytes());
+        tiers.extend_from_slice(bytes);
+        Ok(())
+    };
+    for entry in entries {
+        let mut new_tier = true;
+        if let Some(text) = entry.bytes().filter(|_| classic) {
+            for line in text.split(|&b| b == b'\n') {
+                let line = line.trim_ascii();
+                if line.is_empty() {
+                    new_tier = true;
+                    continue;
+                }
+                if !private && line.starts_with(b"#") {
+                    continue;
+                }
+                let parts = line.split(u8::is_ascii_whitespace);
+                for url in parts.filter(|s| !s.is_empty()) {
+                    add(url, &mut new_tier)?;
+                }
+            }
+        } else if let Some(group) = entry.list() {
+            // libtorrent writes empty lists to fill gaps in tier indices.
+            if !classic && group.is_empty() {
+                continue;
+            }
+            tracker_group(group, (!flexible).then_some(message), &mut |bytes| {
+                add(bytes, &mut new_tier)
+            })?;
+        } else {
+            ensure!(flexible, message);
+        }
+    }
+    if !tiers.is_empty() {
+        tiers.push(b'e');
+    }
+    ensure!(!private || !tiers.is_empty(), message);
+    Ok(tiers)
+}
+
 // An explicit list is the current profile state, even when it is empty.
 // The old .torrent may contain removed trackers or obsolete personal URLs.
 // Copy only the original encoded info dictionary into the new envelope.
@@ -101,76 +233,20 @@ fn restore_trackers(metadata: &mut Vec<u8>, resume: &Value<'_>, classic: bool) -
     let Some(source) = resume.get(b"trackers") else {
         return Ok(());
     };
-    let mut tiers = Vec::new();
-    let mut count = 0;
-    let mut add = |tier: &mut Vec<u8>, bytes: &[u8]| -> Result<()> {
-        count += 1;
-        ensure!(
-            count <= 32 && bytes.len() <= 2048,
-            crate::i18n::text(TRACKERS)
-        );
-        let text = std::str::from_utf8(bytes).context(crate::i18n::text(TRACKERS))?;
-        ensure!(
-            !text.contains(char::is_whitespace),
-            crate::i18n::text(TRACKERS)
-        );
-        let url = reqwest::Url::parse(text).context(crate::i18n::text(TRACKERS))?;
-        tracker::validate_in(Scope::Public, &url)
-            .or_else(|_| tracker::validate_in(Scope::Loopback, &url))
-            .context(crate::i18n::text(TRACKERS))?;
-        tier.extend(format!("{}:", bytes.len()).bytes());
-        tier.extend_from_slice(bytes);
-        Ok(())
-    };
-    // Classic may store tiers as strings, with blank lines separating
-    // additional tiers. Reject mixed shapes instead of guessing order.
-    let entries = if classic && source.bytes().is_some() {
-        std::slice::from_ref(source)
-    } else {
-        source.list().context(crate::i18n::text(TRACKERS))?
-    };
-    let flat = classic && entries.first().is_some_and(|v| v.bytes().is_some());
-    for entry in entries {
-        let start = tiers.len();
-        tiers.push(b'l');
-        if flat {
-            let text = std::str::from_utf8(entry.bytes().context(crate::i18n::text(TRACKERS))?)
-                .context(crate::i18n::text(TRACKERS))?;
-            let mut separator = false;
-            for line in text.lines() {
-                if line.trim().is_empty() {
-                    separator = true;
-                    continue;
-                }
-                if separator && tiers.len() > start + 1 {
-                    tiers.extend_from_slice(b"el");
-                }
-                separator = false;
-                for url in line.split_ascii_whitespace() {
-                    add(&mut tiers, url.as_bytes())?;
-                }
-            }
-        } else {
-            for value in entry.list().context(crate::i18n::text(TRACKERS))? {
-                add(
-                    &mut tiers,
-                    value.bytes().context(crate::i18n::text(TRACKERS))?,
-                )?;
-            }
-        }
-        if tiers.len() == start + 1 {
-            tiers.pop();
-        } else {
-            tiers.push(b'e');
-        }
-    }
-
-    // Reject malformed dictionaries and v2 layers before discarding fields.
+    // Privacy comes from the original info dictionary. Candidate::validate
+    // still checks the exact info hash and the complete session policy.
     let fields = parse_resume(metadata).context(crate::i18n::text(INVALID))?;
     ensure!(
         fields.get(b"piece layers").is_none(),
         crate::i18n::text(INVALID)
     );
+    let info = fields.get(b"info").context(crate::i18n::text(INVALID))?;
+    let private = match info.get(b"private") {
+        None | Some(Value::Int(0)) => false,
+        Some(Value::Int(1)) => true,
+        _ => anyhow::bail!(crate::i18n::text(INVALID)),
+    };
+    let tiers = tracker_tiers(source, classic, private)?;
     let torrent =
         librqbit::torrent_from_bytes(metadata).map_err(|_| anyhow!(crate::i18n::text(INVALID)))?;
     let mut result = vec![b'd'];

@@ -4,7 +4,7 @@ import { Original } from "original.slint";
 import { Context } from "menus.slint";
 import { Wordmark } from "identity.slint";
 import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, Palette } from "std-widgets.slint";
-import { Colors, Label, Hint, Glyph, Action, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
+import { Colors, Label, Hint, Glyph, Action, ModeTab, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
 import { Row, Line, Sample, Sidebar, Transfers, Inspector, Details } from "table.slint";
 import { FileSelection, Choice, ChoiceAction } from "selection.slint";
 export { Row, Line, Sample, Colors, Choice, ChoiceAction, ImportRow }
@@ -53,7 +53,8 @@ component RemovalAction inherits Action {
 
 export component App inherits Window {
     out property <string> add-title: @tr("Add torrent — Shardis");
-    title: root.modal == 1 ? root.add-title
+    private property <bool> add-dialog: modal == 1 || modal == 16;
+    title: root.add-dialog ? root.add-title
         : root.modal == 3 ? root.choice-title + " — Shardis"
         : root.modal == 13 ? @tr("Create torrent — Shardis")
         : root.modal == 14 ? @tr("Seed existing files — Shardis") : logo.product + " " + root.version;
@@ -282,7 +283,7 @@ export component App inherits Window {
                     VRule { cross-axis-self-alignment: center; height: 35px; }
                     Tool { width: 59px; label: @tr("Up"); glyph: @image-url("icons/up.svg"); enabled: root.current.raise; clicked => { root.action("up"); } }
                     Tool { width: 59px; label: @tr("Down"); glyph: @image-url("icons/down.svg"); enabled: root.current.lower; clicked => { root.action("down"); } }
-                    Tool { width: 78px; label: @tr("Check"); glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing && !root.current.original; clicked => { root.action("verify"); } }
+                    verify-button := Tool { width: 78px; label: @tr("Check"); accessible-description: root.check-hint; glyph: @image-url("icons/verify.svg"); enabled: root.current.key != "" && !root.current.auditing && !root.current.original; clicked => { root.action("verify"); } }
                     Tool { width: 69px; label: @tr("Remove"); glyph: @image-url("icons/bin.svg"); enabled: root.current.key != ""; clicked => { root.request-remove(root.current,false); } }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
@@ -365,6 +366,21 @@ export component App inherits Window {
         accessible-role: button; accessible-label: @tr("About");
         mouse-cursor: pointer; clicked => { root.modal = 7; }
     }
+    private property <string> check-hint: @tr("Verify files, then resume seeding or download missing pieces.");
+    private property <bool> over-check: verify-button.hovered && verify-button.enabled && root.menu == 0 && root.modal == 0;
+    private property <bool> show-check-hint;
+    changed over-check => { show-check-hint = false; }
+    Timer {
+        interval: 450ms;
+        running: root.over-check && !root.show-check-hint;
+        triggered => { root.show-check-hint = true; }
+    }
+    if root.show-check-hint && root.over-check: Panel {
+        width: 310px; height: 55px;
+        x: verify-button.absolute-position.x + (verify-button.width - self.width)/2;
+        y: verify-button.absolute-position.y + verify-button.height + 5px;
+        Label { x: 10px; width: parent.width - 20px; text: root.check-hint; wrap: word-wrap; horizontal-alignment: center; }
+    }
     if root.menu != 0 && root.modal == 0: Rectangle {
         TouchArea {
             pointer-event(e) => { if e.kind == PointerEventKind.down { root.menu = 0; } }
@@ -390,9 +406,9 @@ export component App inherits Window {
         background: (Colors.dark ? #000000 : Colors.text).transparentize(0.8);
         TouchArea { clicked => { root.cancel(); } }
         Panel {
-            width: root.modal == 13 || root.modal == 14 || root.modal == 16 ? min(900px, root.width - 80px)
+            width: root.modal == 13 || root.modal == 14 || root.add-dialog ? min(900px, root.width - 80px)
                 : root.modal == 3 ? min(900px, root.width - 130px)
-                : root.modal == 1 ? 688px : root.modal == 10 ? 726px : 596px;
+                : root.modal == 10 ? 726px : 596px;
             height: root.modal == 15 ? min(514px, root.height - 42px)
                 : root.modal == 13 || root.modal == 14 || root.modal == 16 ? min(720px, root.height - 44px)
                 : root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
@@ -401,8 +417,19 @@ export component App inherits Window {
                 padding: 23px; spacing: 15px;
                 HorizontalLayout {
                     height: 33px;
-                    Label {
-                        text: root.modal == 16 ? @tr("Import torrents") : root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
+                    if root.add-dialog: HorizontalLayout {
+                        horizontal-stretch: 1; spacing: 6px; padding-right: 10px;
+                        for title[i] in [@tr("Add torrent"), @tr("Import torrents")]: ModeTab {
+                            label: title; horizontal-stretch: 1;
+                            selected: i == 0 ? root.modal == 1 : root.modal == 16;
+                            enabled: i == 1 || root.import-work < 2;
+                            clicked => {
+                                if !self.selected { root.import-command(i == 0 ? "back" : "open", 0); }
+                            }
+                        }
+                    }
+                    if !root.add-dialog: Label {
+                        text: root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
                             : root.modal == 13 ? @tr("Create torrent") : root.modal == 11 ? @tr("Monitoring") : root.modal == 3 ? root.choice-title : root.modal == 10 ? @tr("Component licenses") : root.modal == 9 ? @tr("Who’s using this file?") : root.modal == 7 ? @tr("About") : root.modal == 4 ? @tr("Settings") : root.modal == 5 ? @tr("Updates") : root.modal == 6 ? (root.with-files ? @tr("Remove torrent and delete its files?") : @tr("Remove torrent from the list?")) : root.modal == 8 ? @tr("Files already exist") : @tr("Add torrent");
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
@@ -474,7 +501,6 @@ export component App inherits Window {
                     HorizontalLayout {
                         alignment: start; spacing: 14px;
                         Action { label: @tr("Open .torrent file"); glyph: @image-url("icons/folder.svg"); width: 204px; selected: true; clicked => { root.action("file"); } }
-                        Action { label: @tr("Import from other clients…"); glyph: @image-url("icons/upload.svg"); width: 242px; clicked => { root.import-command("open", 0); } }
                         if root.running-engine == EngineChoice.shardis: Hint { text: @tr("v1, v2 and hybrids"); }
                     }
                     Hint {
@@ -498,13 +524,13 @@ export component App inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 6px;
-                        Action { width: 227px; label: @tr("Create torrent…  Ctrl+N"); glyph: @image-url("icons/torrent.svg"); clicked => { root.creator("open"); } }
-                        Action { width: 248px; label: @tr("Seed existing files…"); glyph: @image-url("icons/upload.svg"); clicked => { root.creator("site"); } }
-                        Rectangle { horizontal-stretch: 1; }
-                        Action { primary: true; width: 140px; label: @tr("Search"); glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
+                        Action { horizontal-stretch: 1; label: @tr("Create torrent…  Ctrl+N"); glyph: @image-url("icons/torrent.svg"); clicked => { root.creator("open"); } }
+                        Action { horizontal-stretch: 1; label: @tr("Seed existing files…"); glyph: @image-url("icons/upload.svg"); clicked => { root.creator("site"); } }
+                        Action { primary: true; horizontal-stretch: 1; label: @tr("Search"); glyph: @image-url("icons/link.svg"); enabled: root.magnet != ""; clicked => { root.action("magnet"); } }
                     }
                 }
                 if root.modal == 16: Importer {
+                    configured: root.running-engine == EngineChoice.shardis && root.prefs.seed;
                     client: root.import-client;
                     profile: root.import-profile;
                     torrents: root.import-torrents;

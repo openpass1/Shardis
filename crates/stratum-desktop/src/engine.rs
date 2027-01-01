@@ -767,13 +767,18 @@ impl Engine {
         }
         self.drain().await?;
         self.integrity.before_command(&input).await?;
-        // A cancelled batch must not erase the only marker of a legacy failure.
+        // Cancelling a check should preserve the last failure, including
+        // a refusal to repair. There is no live transfer to stop in that case.
         if let Input::Stop(key) = &input
             && self
                 .queue
                 .entries()
                 .iter()
-                .any(|e| e.torrent().key == *key && Self::legacy_error(e))
+                .any(|e| {
+                    e.torrent().key == *key
+                        && e.run_id().is_none()
+                        && (Self::legacy_error(e) || crate::recheck::failure::failed_check(e))
+                })
         {
             return Ok(());
         }
@@ -829,6 +834,7 @@ impl Engine {
         let previous = self.queue.settings().engine;
         match &input {
             Input::Repair { key, .. }
+            | Input::ResumeChecked(key)
             | Input::ChangeFiles { key, .. }
             | Input::Checked { key, .. }
             | Input::CheckFailed { key, .. }

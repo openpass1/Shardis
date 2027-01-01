@@ -24,6 +24,16 @@ pub(crate) fn seed_changed(message: &str) -> bool {
     )
 }
 
+pub(crate) fn failed_check(entry: &Entry) -> bool {
+    // A failed post-repair scan retains its single-file scope. Resume
+    // must be able to retry that scan without widening the selection.
+    entry.repair_file().is_none()
+        && matches!(
+            reason(entry),
+            Some("missing" | "repair_required" | "repair_blocked" | "audit_failed")
+        )
+}
+
 pub fn reason(entry: &Entry) -> Option<&'static str> {
     let Status::Failed(message) = entry.status() else {
         return None;
@@ -88,7 +98,10 @@ fn classify(message: &str) -> &'static str {
         )
     {
         "invalid_v1_piece_geometry"
-    } else if starts("Не удалось безопасно начать докачку · ", "Could not safely resume downloading · ") {
+    } else if starts(
+        "Не удалось безопасно начать докачку · ",
+        "Could not safely resume downloading · ",
+    ) {
         "repair_blocked"
     } else if VERIFY_CONTEXT.iter().any(|&p| message.starts_with(p)) {
         "audit_failed"

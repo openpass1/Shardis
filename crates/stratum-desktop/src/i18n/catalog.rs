@@ -19,6 +19,7 @@ macro_rules! catalog {
 }
 
 catalog! {
+    "Файл больше ожидаемого. Проверьте его перед продолжением" => "The file is larger than expected. Check it before resuming.",
     "Проверьте файлы и разрешения перед восстановлением" => "Check the files and permissions before repairing",
     "Не удалось безопасно начать докачку" => "Could not safely resume downloading",
     "Magnet-ссылка изменилась." => "The magnet link changed.",
@@ -335,6 +336,7 @@ catalog! {
     "Приватная" => "Private",
     "Приватная v1 • только трекер" => "Private v1 • tracker only",
     "Приватная раздача" => "Private torrent",
+    "Приватная раздача. Проверьте трекеры в исходном клиенте" => "Private torrent. Check the trackers in the source client",
     "Принудительная загрузка · " => "Force download · ",
     "Проверено" => "Verified",
     "Проверено · все выбранные файлы совпадают" => "Verified · all selected files match",

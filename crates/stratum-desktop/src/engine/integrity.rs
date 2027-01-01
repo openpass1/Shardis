@@ -165,10 +165,7 @@ impl Engine {
         }
         // A pre-upgrade failure may have no previous byte count at all.
         // Do not mistake a failed offline check for permission to download.
-        let failed_check = matches!(
-            crate::recheck::failure::reason(entry),
-            Some("missing" | "repair_required" | "repair_blocked" | "audit_failed")
-        );
+        let failed_check = crate::recheck::failure::failed_check(entry);
         ensure!(
             entry.torrent().original.is_some()
                 || entry.complete()
@@ -222,9 +219,13 @@ impl Engine {
                 let cache = self.cache.clone();
                 self.checkpoints.take(&key);
                 let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
-                self.integrity
-                    .checks
-                    .insert(key, Check { after: AfterCheck::Resume, scan });
+                self.integrity.checks.insert(
+                    key,
+                    Check {
+                        after: AfterCheck::Resume,
+                        scan,
+                    },
+                );
             }
         }
         Ok(())
@@ -335,10 +336,14 @@ impl Engine {
     /// downloading the other files, even if the full check finds a mismatch.
     pub async fn verify_and_resume(&mut self, key: String) -> Result<()> {
         crate::recheck::event(&key, "check", "manual", None, 0, None);
-        let single = self.queue.entries().iter()
+        let single = self
+            .queue
+            .entries()
+            .iter()
             .any(|e| e.torrent().key == key && e.repair_file().is_some());
         if single {
-            self.begin_check(key, self.queue.settings().seed_after_completion).await
+            self.begin_check(key, self.queue.settings().seed_after_completion)
+                .await
         } else {
             self.start_check(key, AfterCheck::Resume).await
         }
@@ -455,8 +460,11 @@ impl Engine {
         let t = self.transfer(key)?;
         files::check_source(&t, &self.cache)?;
         let (meta, bytes) = Meta::load(&t)?;
-        self.backend.validate(&meta, &bytes, crate::metainfo::Admission::Queued(key))?;
-        let audit = self.audit(key).context(crate::i18n::text("Сбой задачи проверки"))?;
+        self.backend
+            .validate(&meta, &bytes, crate::metainfo::Admission::Queued(key))?;
+        let audit = self
+            .audit(key)
+            .context(crate::i18n::text("Сбой задачи проверки"))?;
         let guard = files::reserve_checked_download(&t, &meta, audit, &self.occupied(key)?)?;
         Ok((meta, guard))
     }
@@ -475,7 +483,11 @@ impl Engine {
             return Ok(());
         }
         if ok {
-            let action = if seed { "seed" } else { "complete" };
+            let action = match self.queue.entries().iter().find(|e| e.torrent().key == key) {
+                Some(e) if e.status() == Status::Seeding => "seed",
+                Some(e) if e.status() == Status::Stopped && e.complete() => "complete",
+                _ => "blocked",
+            };
             crate::recheck::event(&key, "after_check", action, None, 0, None);
             return Ok(());
         }
@@ -493,14 +505,22 @@ impl Engine {
                 return self.drain().await;
             }
         };
-        let effects = self.queue.apply(super::now(), Input::Repair { key: key.clone(), file: None })?;
+        let effects = self
+            .queue
+            .apply(super::now(), Input::ResumeChecked(key.clone()))?;
         guard.committed = true;
         self.integrity.clear(&key);
         self.checkpoints.take(&key);
-        crate::recheck::event(&key, "after_check", "download", None, 0, None);
-        self.meta.insert(key, Arc::new(meta));
+        self.meta.insert(key.clone(), Arc::new(meta));
         self.effects(effects).await?;
-        self.drain().await
+        self.drain().await?;
+        let started = self.queue.entries().iter().any(|e| {
+            e.torrent().key == key
+                && matches!(e.status(), Status::Downloading | Status::Queued | Status::RetryAt(_))
+        });
+        let action = if started { "download" } else { "blocked" };
+        crate::recheck::event(&key, "after_check", action, None, 0, None);
+        Ok(())
     }
 
     pub(super) async fn poll_integrity(&mut self) -> Result<()> {

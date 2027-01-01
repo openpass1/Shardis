@@ -118,6 +118,7 @@ export component Action inherits Rectangle {
     in property <bool> destructive;
     in property <bool> enabled: true;
     in property <bool> vertical;
+    out property <bool> hovered: area.has-hover;
     in property <bool> has-icon: true;
     callback clicked;
     accessible-role: button;
@@ -152,6 +153,29 @@ export component Action inherits Rectangle {
         color: root.tone;
     }
     area := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component ModeTab inherits Action {
+    has-icon: false;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            if event.text == Key.Return || event.text == Key.Space {
+                if root.enabled && !event.repeat { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if keyboard.has-focus && root.enabled: Rectangle {
+        x: -2px; y: -2px; width: root.width + 4px; height: root.height + 4px;
+        border-width: 1px; border-radius: 10px; border-color: Colors.ink;
+    }
 }
 
 export component Meter inherits Rectangle {

@@ -269,6 +269,108 @@ fn current_trackers_replace_stale_tiers_and_preserve_raw_info() -> Result<()> {
 }
 
 #[test]
+fn classic_mixed_tracker_groups_keep_all_28_public_jobs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut profile = vec![b'd'];
+    let mut expected = std::collections::HashSet::new();
+    let c = blob(b"http://127.0.0.1/c");
+    let group = [
+        b"l".to_vec(),
+        blob(b"udp://tracker.local:8080/SECRET"),
+        blob(b"http://127.0.0.1/a"),
+        blob(b"\xff"),
+        b"i1el".to_vec(),
+        blob(b"http://127.0.0.1/b"),
+        b"ee".to_vec(),
+    ]
+    .concat();
+    for (i, &name) in b"abcdefghijklmnopqrstuvwxyz01".iter().enumerate() {
+        let file = format!("{i}.torrent");
+        let mut metadata = b"d8:announce23:http://127.0.0.1/SECRET".to_vec();
+        metadata.extend_from_slice(&SINGLE[1..]);
+        let at = metadata.iter().position(|&b| b == b'x').unwrap();
+        metadata[at] = name;
+        let hash = TorrentFile::parse(&metadata)?.hash;
+        assert!(expected.insert(hash));
+        fs::write(root.join(&file), metadata)?;
+        let mut trackers = vec![b'l'];
+        if i % 2 == 0 {
+            trackers.extend_from_slice(&c);
+        }
+        trackers.extend_from_slice(&group);
+        trackers.extend_from_slice(&c);
+        trackers.push(b'e');
+        let entry = dict(&[
+            ("info", blob(&hash)),
+            ("path", path_bytes(&root.join(format!("{i}.bin")))),
+            ("prio", blob(&[8])),
+            ("trackers", trackers),
+        ]);
+        profile.extend(blob(file.as_bytes()));
+        profile.extend(entry);
+    }
+    profile.push(b'e');
+    fs::write(root.join("resume.dat"), &profile)?;
+    for client in [Client::Utorrent, Client::Bittorrent] {
+        let rows = scan(client, root)?;
+        assert_eq!(rows.len(), 28);
+        let mut hashes = std::collections::HashSet::new();
+        for row in rows {
+            assert_eq!(row.issue, None);
+            let file = TorrentFile::parse(&row.metadata)?;
+            assert!(hashes.insert(file.hash));
+            assert_eq!(file.trackers.len(), 3);
+            assert!(!String::from_utf8_lossy(&row.metadata).contains("SECRET"));
+            let fields = parse_resume(&row.metadata)?;
+            let tiers = list(&fields, b"announce-list")?;
+            assert_eq!(tiers.len(), 2);
+            let sizes: Vec<_> = tiers.iter().map(|t| t.list().unwrap().len()).collect();
+            assert!(sizes == [1, 2] || sizes == [2, 1]);
+            assert!(!row.source.exists());
+        }
+        assert_eq!(hashes, expected);
+    }
+    assert_eq!(fs::read(root.join("resume.dat"))?, profile);
+    Ok(())
+}
+
+#[test]
+fn classic_public_hints_never_restore_removed_urls_or_change_identity() -> Result<()> {
+    let mut stale = b"d8:announce23:http://127.0.0.1/SECRET".to_vec();
+    stale.extend_from_slice(&SINGLE[1..]);
+    for value in [
+        b"le".to_vec(),
+        blob(b"wss://tracker.example.org/SECRET\r\n\xff\nhttp://tracker.local/"),
+        blob(b"# http://127.0.0.1/SECRET\nhttp:///127.0.0.1/SECRET"),
+        blob(&[b'a'; 2049]),
+    ] {
+        let profile = dict(&[("trackers", value)]);
+        let mut metadata = stale.clone();
+        restore_trackers(&mut metadata, &parse_resume(&profile)?, true)?;
+        assert_eq!(metadata, SINGLE);
+    }
+    let mut lines = vec![0xff, b'\n'];
+    for i in 0..40 {
+        lines.extend(format!("http://127.0.0.1/{i}\r\n").bytes());
+    }
+    let profile = dict(&[("trackers", blob(&lines))]);
+    restore_trackers(&mut stale, &parse_resume(&profile)?, true)?;
+    let file = TorrentFile::parse(&stale)?;
+    assert_eq!(file.trackers.len(), 32);
+    assert_eq!(file.trackers[31].path(), "/31");
+    assert_eq!(file.hash, TorrentFile::parse(SINGLE)?.hash);
+    let row = Candidate::read(0, |row| {
+        row.metadata = stale;
+        row.validate(&[0; 20])?;
+        Ok(())
+    });
+    assert_eq!(row.issue.as_deref(), Some(HASH));
+    assert!(row.metadata.is_empty());
+    Ok(())
+}
+
+#[test]
 fn classic_private_trackers_are_authoritative_and_never_merged() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -277,12 +379,17 @@ fn classic_private_trackers_are_authoritative_and_never_merged() -> Result<()> {
     old.extend_from_slice(b"7:privatei1eee");
     let hash = TorrentFile::parse_for_session(&old, Scope::Loopback)?.hash;
     fs::write(root.join("x.torrent"), &old)?;
-    for (trackers, valid) in [
-        (blob(b"http://127.0.0.1/new"), true),
-        (b"l20:http://127.0.0.1/newe".to_vec(), true),
-        (b"ll20:http://127.0.0.1/newee".to_vec(), true),
-        (b"le".to_vec(), false),
-        (b"l20:http://127.0.0.1/newlee".to_vec(), false),
+    for (trackers, count) in [
+        (blob(b"http://127.0.0.1/new"), 1),
+        (b"l20:http://127.0.0.1/newe".to_vec(), 1),
+        (b"ll20:http://127.0.0.1/newee".to_vec(), 1),
+        (
+            b"l20:http://127.0.0.1/newl18:http://127.0.0.1/bee".to_vec(),
+            2,
+        ),
+        (b"le".to_vec(), 0),
+        (b"l20:http://127.0.0.1/newlee".to_vec(), 0),
+        (blob(b"http://127.0.0.1/new\nftp://127.0.0.1/SECRET"), 0),
     ] {
         let entry = dict(&[
             ("info", blob(&hash)),
@@ -293,15 +400,16 @@ fn classic_private_trackers_are_authoritative_and_never_merged() -> Result<()> {
         for client in [Client::Utorrent, Client::Bittorrent] {
             let rows = scan(client, root)?;
             let row = &rows[0];
-            if valid {
+            if count > 0 {
                 assert_eq!(row.issue, None);
                 let file = TorrentFile::parse_for_session(&row.metadata, Scope::Loopback)?;
                 assert!(file.info.is_private());
                 assert_eq!(file.hash, hash);
-                assert_eq!(file.trackers.len(), 1);
+                assert_eq!(file.trackers.len(), count);
                 assert_eq!(file.trackers[0].path(), "/new");
+                assert!(!String::from_utf8_lossy(&row.metadata).contains("/old"));
             } else {
-                assert!(row.issue.is_some());
+                assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS));
                 assert!(row.metadata.is_empty());
             }
         }
@@ -328,6 +436,130 @@ fn database(root: &Path, version: i64) -> Result<()> {
             resume(root, &hash, &[])
         ],
     )?;
+    Ok(())
+}
+
+// qBittorrent stores the same libtorrent record beside the torrent in
+// BT_backup or in its own SQLite column, independently of the metadata.
+fn qb_trackers(metadata: &[u8], trackers: Option<&[u8]>) -> Result<[Candidate; 2]> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let hash = TorrentFile::parse_for_session(metadata, Scope::Loopback)?.hash;
+    let id = data_encoding::HEXLOWER.encode(&hash);
+    let mut fields = vec![
+        ("pieces", blob(&[1])),
+        ("file_priority", b"li4ee".to_vec()),
+        ("auto_managed", b"i0e".to_vec()),
+    ];
+    if let Some(value) = trackers {
+        fields.push(("trackers", value.to_vec()));
+    }
+    let record = resume(root, &hash, &fields);
+    let backup = root.join("BT_backup");
+    fs::create_dir(&backup)?;
+    let torrent = backup.join(format!("{id}.torrent"));
+    let fastresume = backup.join(format!("{id}.fastresume"));
+    fs::write(&torrent, metadata)?;
+    fs::write(&fastresume, &record)?;
+    database(root, 11)?;
+    let path = root.join("torrents.db");
+    Connection::open(&path)?.execute(
+        "UPDATE torrents SET torrent_id = ?1, metadata = ?2, libtorrent_resume_data = ?3",
+        params![id, metadata, record],
+    )?;
+    let original = fs::read(&path)?;
+    let mut files = scan(Client::Qbittorrent, &backup)?;
+    let mut db = scan(Client::Qbittorrent, root)?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(db.len(), 1);
+    assert_eq!(fs::read(torrent)?, metadata);
+    assert_eq!(fs::read(fastresume)?, record);
+    assert_eq!(fs::read(path)?, original);
+    assert!(!root.join("x").exists());
+    Ok([files.remove(0), db.remove(0)])
+}
+
+#[test]
+fn qb_trackers_distinguish_absent_empty_and_sparse_tiers_in_both_stores() -> Result<()> {
+    for private in [false, true] {
+        let mut metadata = b"d8:announce23:http://127.0.0.1/SECRET".to_vec();
+        metadata.extend_from_slice(&SINGLE[1..SINGLE.len() - 2]);
+        if private {
+            metadata.extend_from_slice(b"7:privatei1e");
+        }
+        metadata.extend_from_slice(b"ee");
+        let hash = TorrentFile::parse_for_session(&metadata, Scope::Loopback)?.hash;
+        for row in qb_trackers(&metadata, None)? {
+            assert_eq!(row.issue, None);
+            assert_eq!(row.metadata, metadata);
+        }
+        for trackers in [b"le".as_slice(), b"llelee"] {
+            for row in qb_trackers(&metadata, Some(trackers))? {
+                if private {
+                    assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS));
+                    assert!(row.metadata.is_empty());
+                } else {
+                    assert_eq!(row.issue, None);
+                    assert_eq!(row.metadata, SINGLE);
+                }
+            }
+        }
+        let sparse = b"llel20:http://127.0.0.1/newee";
+        for row in qb_trackers(&metadata, Some(sparse))? {
+            assert_eq!(row.issue, None);
+            assert!(!String::from_utf8_lossy(&row.metadata).contains("SECRET"));
+            let file = TorrentFile::parse_for_session(&row.metadata, Scope::Loopback)?;
+            assert_eq!(file.hash, hash);
+            assert_eq!(file.info.is_private(), private);
+            assert_eq!(file.trackers.len(), 1);
+            assert_eq!(file.trackers[0].path(), "/new");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qb_skips_only_unsupported_public_urls_and_limits_unique_trackers() -> Result<()> {
+    let mut old = b"d8:announce23:http://127.0.0.1/SECRET".to_vec();
+    old.extend_from_slice(&SINGLE[1..]);
+    let bad = [
+        blob(b"wss://tracker.example.org/SECRET"),
+        blob(b"http:/127.0.0.1/SECRET?next=https://example.com/"),
+        blob(&[0xff]),
+    ]
+    .concat();
+    let mut tier = b"ll".to_vec();
+    tier.extend(bad);
+    let invalid = [tier.as_slice(), b"ee"].concat();
+    for row in qb_trackers(&old, Some(&invalid))? {
+        assert_eq!(row.issue, None);
+        assert_eq!(row.metadata, SINGLE);
+    }
+    tier.extend(blob(b"http://127.0.0.1/0"));
+    let mixed = [tier.as_slice(), b"ee"].concat();
+    tier.extend_from_slice(b"elel");
+    for i in 0..40 {
+        tier.extend(blob(format!("http://127.0.0.1/{i}").as_bytes()));
+    }
+    tier.extend_from_slice(b"ee");
+    for row in qb_trackers(&old, Some(&tier))? {
+        assert_eq!(row.issue, None);
+        assert!(!String::from_utf8_lossy(&row.metadata).contains("SECRET"));
+        let file = TorrentFile::parse(&row.metadata)?;
+        assert_eq!(file.hash, TorrentFile::parse(SINGLE)?.hash);
+        assert_eq!(file.trackers.len(), 32);
+        assert_eq!(file.trackers[31].path(), "/31");
+    }
+    for row in qb_trackers(&old, Some(b"lli0eee"))? {
+        assert_eq!(row.issue.as_deref(), Some(TRACKERS));
+        assert!(row.metadata.is_empty());
+    }
+    old.truncate(old.len() - 2);
+    old.extend_from_slice(b"7:privatei1eee");
+    for row in qb_trackers(&old, Some(&mixed))? {
+        assert_eq!(row.issue.as_deref(), Some(PRIVATE_TRACKERS));
+        assert!(row.metadata.is_empty());
+    }
     Ok(())
 }
 

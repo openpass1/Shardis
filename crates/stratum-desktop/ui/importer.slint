@@ -1,5 +1,5 @@
 import { ListView, CheckBox } from "std-widgets.slint";
-import { Action, Label, Hint, Rule, Colors, Meter, Toggle } from "controls.slint";
+import { Action, ModeTab, Label, Hint, Rule, Colors, Meter, Toggle } from "controls.slint";
 
 export struct ImportRow {
     name: string, path: string, detail: string, size: string,
@@ -7,6 +7,7 @@ export struct ImportRow {
 }
 
 export component Importer inherits VerticalLayout {
+    in property <bool> configured;
     in property <int> client;
     in property <string> profile;
     in property <string> torrents;
@@ -25,16 +26,16 @@ export component Importer inherits VerticalLayout {
     spacing: 9px;
     HorizontalLayout {
         height: 34px; spacing: 6px;
-        for title[i] in ["qBittorrent", "µTorrent Classic", "BitTorrent Classic"]: Action {
-            label: title; has-icon: false; selected: root.client == i;
-            enabled: root.idle; width: 156px;
-            clicked => { root.request("client", i); }
+        for title[i] in ["qBittorrent", "µTorrent Classic", "BitTorrent Classic"]: ModeTab {
+            label: title; selected: root.client == i;
+            enabled: root.work < 2; width: 156px;
+            clicked => { if root.client != i { root.request("client", i); } }
         }
-        Rectangle { horizontal-stretch: 1; }
-        Action {
-            label: @tr("Find torrents"); width: 159px; glyph: @image-url("icons/refresh.svg");
-            enabled: root.idle && root.profile != ""; clicked => { root.request("scan", 0); }
-        }
+        Hint { text: @tr("Keep the other client closed during import."); horizontal-stretch: 1; horizontal-alignment: right; wrap: word-wrap; }
+    }
+    if !root.configured: Hint {
+        height: 20px; color: Colors.ink;
+        text: @tr("To import, select the Shardis engine and enable seeding after completion in Settings.");
     }
     HorizontalLayout {
         height: 32px; spacing: 9px;
@@ -43,7 +44,7 @@ export component Importer inherits VerticalLayout {
             enabled: root.idle; clicked => { root.request("profile", 0); }
         }
         Label { text: root.profile == "" ? @tr("Choose the client’s profile folder") : root.profile; min-width: 0px; horizontal-stretch: 1; }
-        Action { label: @tr("Auto"); has-icon: false; width: 64px; enabled: root.idle; clicked => { root.request("client", root.client); } }
+        Action { label: @tr("Auto"); has-icon: false; width: 64px; enabled: root.idle; clicked => { root.request("auto", 0); } }
     }
     if root.client != 0: HorizontalLayout {
         height: 32px; spacing: 9px;
@@ -64,8 +65,8 @@ export component Importer inherits VerticalLayout {
     HorizontalLayout {
         height: 30px; spacing: 6px;
         Label { font-weight: 600; horizontal-stretch: 1; text: @tr("Found ") + root.rows.length + @tr("    ·    Selected ") + root.selected-count + @tr("    ·    Verified ") + root.ready-count; }
-        Action { label: @tr("All"); width: 56px; has-icon: false; enabled: root.idle; clicked => { root.request("all", 0); } }
-        Action { label: @tr("Deselect all"); width: 93px; has-icon: false; enabled: root.idle; clicked => { root.request("none", 0); } }
+        Action { label: @tr("All"); width: 56px; has-icon: false; enabled: root.idle && root.rows.length > 0; clicked => { root.request("all", 0); } }
+        Action { label: @tr("Deselect all"); width: 93px; has-icon: false; enabled: root.idle && root.rows.length > 0; clicked => { root.request("none", 0); } }
     }
     Rule {}
     Rectangle {
@@ -73,7 +74,7 @@ export component Importer inherits VerticalLayout {
         if root.rows.length == 0: VerticalLayout {
             alignment: center; spacing: 7px;
             Label { horizontal-alignment: center; font-weight: 600; text: @tr("Import completed v1 torrents"); }
-            Hint { horizontal-alignment: center; text: @tr("Close the other client and click Find torrents. Your files will stay in place."); }
+            Hint { horizontal-alignment: center; text: @tr("Shardis scans the selected profile automatically. Your files stay in place."); }
         }
         ListView {
             for row[i] in root.rows: Rectangle {
@@ -108,7 +109,7 @@ export component Importer inherits VerticalLayout {
     HorizontalLayout {
         height: 37px; spacing: 8px;
         if root.work == 2: Action { label: root.paused ? @tr("Resume") : @tr("Pause"); width: 136px; has-icon: false; clicked => { root.request("pause", 0); } }
-        Action { label: root.idle ? @tr("Close") : @tr("import" => "Cancel"); enabled: root.work != 3; has-icon: false; width: 114px; clicked => { root.request("cancel", 0); } }
+        Action { label: root.work < 2 ? @tr("Close") : @tr("import" => "Cancel"); enabled: root.work != 3; has-icon: false; width: 114px; clicked => { root.request("cancel", 0); } }
         Rectangle { horizontal-stretch: 1; }
         Action { label: @tr("Verify files"); width: 174px; glyph: @image-url("icons/verify.svg"); enabled: root.idle && root.selected-count > 0; clicked => { root.request("verify", 0); } }
         Action { primary: true; label: @tr("Import"); width: 164px; glyph: @image-url("icons/plus.svg"); enabled: root.idle && root.ready-count > 0 && root.ready-count == root.selected-count; clicked => { root.request("commit", 0); } }

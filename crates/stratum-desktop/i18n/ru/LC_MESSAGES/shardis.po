@@ -167,9 +167,6 @@ msgstr "Выберите папки, в которых разрешено про
 msgid "Choose the client’s profile folder"
 msgstr "Укажите папку профиля клиента"
 
-msgid "Close the other client and click Find torrents. Your files will stay in place."
-msgstr "Закройте исходный клиент и нажмите «Найти раздачи». Файлы останутся на месте."
-
 msgid "Close"
 msgstr "Закрыть"
 
@@ -335,9 +332,6 @@ msgstr "Файлы"
 msgid "File…"
 msgstr "Файл…"
 
-msgid "Find torrents"
-msgstr "Найти раздачи"
-
 msgid "Finding peers may take up to 60 seconds."
 msgstr "Поиск пиров может занять до 60 секунд."
 
@@ -392,9 +386,6 @@ msgstr "Если файлы .torrent хранятся отдельно, выбе
 msgid "Import completed v1 torrents"
 msgstr "Импорт готовых раздач v1"
 
-msgid "Import from other clients…"
-msgstr "Импорт из других клиентов…"
-
 msgid "Import torrents"
 msgstr "Импорт раздач"
 
@@ -421,6 +412,9 @@ msgstr "JSONL   ·   до 64 МиБ"
 
 msgid "Known addresses"
 msgstr "Известно адресов"
+
+msgid "Keep the other client closed during import."
+msgstr "Не открывайте исходный клиент до конца импорта."
 
 msgid "Language"
 msgstr "Язык"
@@ -707,6 +701,9 @@ msgstr "Настройки"
 msgid "Shardis records snapshots every 5 seconds during transfers and once a minute when idle. Reasons for rechecks are logged separately."
 msgstr "Снимки каждые 5 секунд при передаче и раз в минуту в простое. Причины перепроверки записываются отдельно."
 
+msgid "Shardis scans the selected profile automatically. Your files stay in place."
+msgstr "Поиск в выбранном профиле запускается автоматически. Файлы останутся на месте."
+
 msgid "Shardis will ask before overwriting files"
 msgstr "Перед перезаписью клиент запросит подтверждение"
 
@@ -862,6 +859,15 @@ msgstr "Суперсид для первичной раздачи полной �
 
 msgid "Verified"
 msgstr "Проверено"
+
+msgid "To import, select the Shardis engine and enable seeding after completion in Settings."
+msgstr "Для импорта выберите в настройках движок Shardis и включите раздачу после завершения."
+
+msgid "Verify and resume"
+msgstr "Проверить и продолжить"
+
+msgid "Verify files, then resume seeding or download missing pieces."
+msgstr "Проверить файлы и продолжить раздачу или докачать недостающие части."
 
 msgid "Verify files"
 msgstr "Проверить файлы"

@@ -728,7 +728,10 @@ fn reserve_download(
     let legacy = ownership.files.is_empty();
     let mut guard = Reservations::default();
     let review = crate::i18n::text("Проверьте файлы и разрешения перед восстановлением");
-    ensure!(checked.is_none() || (!legacy && ownership.imported.is_none()), review);
+    ensure!(
+        checked.is_none() || (!legacy && ownership.imported.is_none()),
+        review
+    );
     ensure!(
         !legacy || file.is_none(),
         crate::i18n::text("Сначала проверьте всю раздачу старой версии")
@@ -842,6 +845,13 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
                     f.name
                 )
             })?;
+        // A file can grow after an audit while a job waits in the queue.
+        // Only a previously confirmed overwrite of this exact reused file
+        // can authorize truncation. Its stamp is checked again below.
+        if current.size > f.size && !ownership.reused.contains(&f.id) {
+            note("size");
+            bail!(crate::i18n::text("Файл больше ожидаемого. Проверьте его перед продолжением"));
+        }
         if legacy {
             ownership.files.insert(f.id, current.clone());
         } else {
@@ -1348,6 +1358,22 @@ mod tests {
                 .open(path)?,
         );
         handles.close();
+        Ok(())
+    }
+
+    #[test]
+    fn checked_download_rejects_growth_while_waiting_for_a_slot() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let preview = preview();
+        let path = home.path().join("first.dat");
+        let t = reserve_native(home.path(), &preview, vec![0])?;
+        let mut audit = Audit::default();
+        audit.mismatched.insert(0);
+        let mut ready = reserve_checked_download(&t, &preview.meta, &audit, &HashSet::new())?;
+        ready.committed = true;
+        fs::write(&path, b"ok-and-something-else")?;
+        assert!(prepare_storage(&t, &preview.meta).is_err());
+        assert_eq!(fs::read(path)?, b"ok-and-something-else");
         Ok(())
     }
 

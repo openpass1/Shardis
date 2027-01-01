@@ -511,7 +511,10 @@ async fn check_never_truncates_an_extended_file_or_replaces_a_new_owner() -> Res
         }
         fs::write(&job.path, &data)?;
         check_and_wait(&mut engine, &job.key).await?;
-        assert!(matches!(engine.queue.entries()[0].status(), Status::Failed(_)));
+        assert!(matches!(
+            engine.queue.entries()[0].status(),
+            Status::Failed(_)
+        ));
         assert!(engine.active.is_empty());
         assert_eq!(fs::read(&job.path)?, data);
         engine.shutdown().await?;

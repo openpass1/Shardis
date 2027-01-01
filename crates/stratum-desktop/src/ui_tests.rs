@@ -148,7 +148,7 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_add_title(), "Добавить торрент — Shardis");
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     bind_documents(&app, tx.clone());
-    bind(&app, tx);
+    bind(&app, tx.clone());
     let mut prefs = view::prefs(&stratum_core::Settings::default());
     assert_eq!(prefs.engine, EngineChoice::Shardis);
     // Exercise both alternatives starting from an existing libtorrent profile.
@@ -176,20 +176,7 @@ fn desktop_views() -> Result<()> {
     app.set_magnet("magnet:?tr=private-marker".into());
     app.invoke_cancel();
     assert!(app.get_magnet().is_empty());
-    // Opening the importer does not enqueue or announce any torrents.
-    app.set_modal(1);
-    app.invoke_import_command("open".into(), 0);
-    assert_eq!(app.get_modal(), 16);
-    assert!(!app.get_import_start());
-    for client in 0..3 {
-        app.invoke_import_command("client".into(), client);
-        assert_eq!(app.get_import_client(), client);
-        assert_eq!(app.get_import_count(), 0);
-        assert!(app.get_import_roots().is_empty());
-        capture(&app, &format!("import-client-{client}"))?;
-    }
-    app.invoke_cancel();
-    assert_eq!(app.get_modal(), 0);
+    importer::tests::exercise(&app, tx)?;
     assert!(rx.try_recv().is_err());
     // Explorer must not replace the current preview or approve any download.
     app.set_modal(3);
@@ -309,6 +296,18 @@ fn desktop_views() -> Result<()> {
     app.set_up("5,2 МБ/с".into());
     app.set_summary("Активных загрузок   1 из 1".into());
     capture(&app, "light")?;
+    app.window().set_size(LogicalSize::new(1480., 762.));
+    app.window().take_snapshot()?;
+    click(&app, 1160., 115.);
+    assert!(matches!(rx.try_recv(), Ok(Command::Sort(9))));
+    app.set_sort_column(9);
+    capture(&app, "remaining-hover")?;
+    slint::select_bundled_translation("en").unwrap();
+    capture(&app, "remaining-en")?;
+    slint::select_bundled_translation("ru").unwrap();
+    app.set_sort_column(0);
+    app.window().set_size(LogicalSize::new(1240., 762.));
+    app.window().take_snapshot()?;
     let first = app.get_current();
     click(&app, 620., 42.);
     assert!(matches!(rx.try_recv(),Ok(Command::Verify(key)) if key=="0"));

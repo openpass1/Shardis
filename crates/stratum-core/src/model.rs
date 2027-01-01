@@ -532,6 +532,9 @@ pub enum Input {
         key: String,
         file: Option<u32>,
     },
+    /// Immediately after a partial Checked result and a successful reservation.
+    /// Keep the audited bytes while waiting for a regular download slot.
+    ResumeChecked(String),
     Stop(String),
     Resume(String),
     /// Run this job outside the download count and idle rotation. All

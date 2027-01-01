@@ -453,7 +453,11 @@ impl Slot {
         };
         let stamp = read_stamp(&self.path, &file.metadata()?, Some(&file))?;
         if self.expected.as_ref() != Some(&stamp) {
-            log(self.expected.as_ref().and_then(|s| s.difference(&stamp)).unwrap_or("unknown"));
+            log(self
+                .expected
+                .as_ref()
+                .and_then(|s| s.difference(&stamp))
+                .unwrap_or("unknown"));
             anyhow::bail!(crate::tr_format!(
                 "Файл раздачи изменён — {}",
                 "A file in the torrent has changed — {}",
@@ -461,12 +465,16 @@ impl Slot {
             ));
         }
         if matches!(self.access, Access::Verified) {
-            self.tracking.check_released(&file).inspect_err(|_| log("usn"))?;
+            self.tracking
+                .check_released(&file)
+                .inspect_err(|_| log("usn"))?;
             if tracked && !self.tracking.enabled() {
                 log("journal_unavailable");
             }
         } else {
-            self.tracking.check(&file).inspect_err(|_| log("usn_unconfirmed"))?;
+            self.tracking
+                .check(&file)
+                .inspect_err(|_| log("usn_unconfirmed"))?;
         }
         Ok(file)
     }
@@ -735,7 +743,10 @@ mod tests {
         for len in [0, 1] {
             let observed = std::cell::Cell::new("");
             let mut buf = vec![0; len];
-            assert!(slot.read_with(0, &mut buf, |reason| observed.set(reason)).is_err());
+            assert!(
+                slot.read_with(0, &mut buf, |reason| observed.set(reason))
+                    .is_err()
+            );
             assert_eq!(observed.get(), "mtime");
         }
         Ok(())

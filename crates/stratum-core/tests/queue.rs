@@ -944,3 +944,36 @@ fn an_uncertain_seed_keeps_history_and_never_uses_a_download_slot() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn resuming_an_audited_partial_file_keeps_its_progress_while_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("queue.sqlite");
+    let mut q = Queue::open(&db).unwrap();
+    q.apply(0, limit(1)).unwrap();
+    q.apply(0, add("first")).unwrap();
+    q.apply(0, add("partial")).unwrap();
+    q.apply(1, Stop("partial".into())).unwrap();
+    q.apply(
+        2,
+        Checked {
+            key: "partial".into(),
+            downloaded: 987,
+            problem: Some("two missing pieces".into()),
+            seed: false,
+        },
+    )
+    .unwrap();
+    let effects = q.apply(3, ResumeChecked("partial".into())).unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(entry(&q, "partial").status(), Status::Queued);
+    assert_eq!(entry(&q, "partial").downloaded(), 987);
+    assert!(q.apply(4, ResumeChecked("partial".into())).is_err());
+    drop(q);
+
+    let mut q = Queue::open(&db).unwrap();
+    q.apply(5, Tick).unwrap();
+    assert_eq!(entry(&q, "partial").status(), Status::Queued);
+    assert_eq!(entry(&q, "partial").downloaded(), 987);
+    assert_eq!(entry(&q, "partial").last_known_downloaded(), None);
+}

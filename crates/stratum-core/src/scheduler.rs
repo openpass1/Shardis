@@ -216,6 +216,20 @@ impl State {
                 entry.job.complete = false;
                 entry.job.intent = Intent::Failed(reason);
             }
+            Input::ResumeChecked(key) => {
+                let entry = self.ordinary(&key)?;
+                if entry.run.is_some()
+                    || entry.job.complete
+                    || entry.job.rechecking
+                    || entry.job.repair_file.is_some()
+                    || !matches!(entry.job.intent, Intent::Failed(_))
+                {
+                    return Err(Error::Invalid("expected a partial verification result"));
+                }
+                entry.forced = false;
+                entry.job.last_known_downloaded = None;
+                entry.job.intent = Intent::Enabled;
+            }
             Input::Repair { key, file } => {
                 let entry = self.ordinary(&key)?;
                 if entry.run.is_some() {
