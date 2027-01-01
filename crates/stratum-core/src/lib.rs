@@ -154,6 +154,8 @@ impl Queue {
         }
         for entry in &mut next.entries {
             entry.job.uploaded = entry.uploaded();
+            entry.run = None;
+            entry.forced = false;
         }
         let saved = self
             .store

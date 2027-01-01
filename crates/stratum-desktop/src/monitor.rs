@@ -608,7 +608,7 @@ impl Recorder {
 
     fn attach(&mut self, salt: [u8; 32]) {
         let capture = Capture::begin(salt, self.started);
-        self.imports = Some(import::Sink::subscribe(capture.task(""), self.started));
+        self.imports = Some(import::Sink::subscribe(capture.clone(), self.started));
         self.ids.capture = Some(capture);
     }
 

@@ -1,3 +1,5 @@
+mod recording;
+
 use super::*;
 use crate::ui_tests::{capture, click};
 use slint::Model;
@@ -371,4 +373,107 @@ fn database_error_reports_the_selected_store_without_falling_back() -> Result<()
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn addition_while_paused_and_stop_during_queue_transaction_keep_only_saved_rows() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let profile = classic_profile(dir.path(), 3)?;
+    let mut batch = Batch::default();
+    let mut engine = engine(dir.path()).await?;
+    batch.scan(Client::Utorrent, &profile, None, &Progress::default())?;
+    batch.select("all", 0);
+    let first = &batch.rows[0];
+    let mut other = Some(engine.original_context()?.check(
+        first.preview.clone().unwrap(),
+        &first.path,
+        &AtomicBool::new(false),
+        |_| {},
+    )?);
+    for phase in [Operation::Verify, Operation::Commit] {
+        let p = Arc::new(Progress::default());
+        p.paused
+            .store(phase == Operation::Verify, Ordering::Release);
+        let progress = p.clone();
+        let source = profile.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let job = tokio::task::spawn_blocking(move || -> Result<Batch> {
+            batch.process(phase, &source, &tx, &progress, false, false)?;
+            Ok(batch)
+        });
+        while let Some(command) = rx.recv().await {
+            match command {
+                Command::OriginalContext(reply) => {
+                    let before = engine.original_context();
+                    reply.send(before).unwrap();
+                    if let Some(checked) = other.take() {
+                        engine.import_original(checked, false, false).await?;
+                        assert_eq!(p.done.load(Ordering::Acquire), 0);
+                        p.paused.store(false, Ordering::Release);
+                    }
+                }
+                Command::ImportOriginal(checked, active, fast, reply) => {
+                    assert!(phase == Operation::Commit);
+                    p.cancel.store(true, Ordering::Release);
+                    reply
+                        .send(engine.import_original(*checked, active, fast).await)
+                        .unwrap();
+                }
+                _ => panic!("unexpected command"),
+            }
+        }
+        batch = job.await??;
+        assert!(batch.rows[0].preview.is_none());
+        if phase == Operation::Verify {
+            assert!(
+                batch.rows[1..]
+                    .iter()
+                    .all(|r| r.selected && r.checked.is_some())
+            );
+        }
+    }
+    assert_eq!(engine.queue.entries().len(), 2);
+    assert!(batch.rows[1].preview.is_none());
+    assert!(batch.rows[2].preview.is_some() && batch.rows[2].checked.is_none());
+    assert!(batch.rows[2].selected);
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn same_target_in_two_torrents_can_be_reselected_but_never_added_twice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = classic_profile(dir.path(), 2)?;
+    let resume = profile.join("resume.dat");
+    let mut bytes = fs::read(&resume)?;
+    let target = bytes
+        .windows(9)
+        .rposition(|name| name == b"file-0001")
+        .unwrap();
+    bytes[target + 8] = b'0';
+    fs::write(&resume, &bytes)?;
+    let mut engine = engine(dir.path()).await?;
+    let mut batch = Batch::default();
+    batch.scan(Client::Utorrent, &profile, None, &Progress::default())?;
+    batch.select("all", 0);
+    let (progress, _) = run_step(&mut batch, &profile, &mut engine, Operation::Verify).await?;
+    assert_eq!(progress.done.load(Ordering::Acquire), 1);
+    assert!(batch.rows[0].checked.is_some());
+    assert!(!batch.rows[1].selected && !batch.rows[1].message.is_empty());
+    assert!(batch.select("toggle", 0));
+    assert!(batch.select("toggle", 1));
+    run_step(&mut batch, &profile, &mut engine, Operation::Verify).await?;
+    run_step(&mut batch, &profile, &mut engine, Operation::Commit).await?;
+    assert!(batch.select("all", 0));
+    let (progress, _) = run_step(&mut batch, &profile, &mut engine, Operation::Verify).await?;
+    assert_eq!(progress.done.load(Ordering::Acquire), 0);
+    assert!(
+        batch
+            .rows
+            .iter()
+            .all(|r| !r.selected && r.checked.is_none())
+    );
+    assert_eq!(engine.queue.entries().len(), 1);
+    assert_eq!(fs::read(&resume)?, bytes);
+    engine.shutdown().await
 }

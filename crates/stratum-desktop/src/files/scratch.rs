@@ -40,8 +40,8 @@ impl Packed {
         disk_len <= self.head + (size - self.tail)
     }
 
-    pub(super) fn prefix_only(self, disk_len: u64) -> bool {
-        disk_len <= self.head
+    pub(super) fn matches_legacy(self, disk_len: u64) -> bool {
+        self.head == self.tail || disk_len <= self.head
     }
 
     pub(crate) fn physical(self, offset: u64, len: u64) -> Option<u64> {
@@ -112,17 +112,24 @@ pub(super) fn ranges(meta: &Meta, files: &[u32]) -> BTreeMap<u32, Vec<Range<u64>
     ranges
 }
 
-pub(super) fn required(meta: &Meta, files: &[u32]) -> BTreeMap<u32, u64> {
-    let spans = ranges(meta, files);
-    meta.files
-        .iter()
-        .filter_map(|file| {
-            let span = spans.get(&file.id)?.last()?;
-            let packed = Packed::new(meta, file)?;
+/// Translate the spans into the same compact or legacy layout the writer
+/// will use. A sparse volume need not allocate an untouched first edge.
+pub(super) fn required(
+    meta: &Meta,
+    file: &File,
+    spans: &mut [Range<u64>],
+    disk_len: u64,
+) -> std::io::Result<()> {
+    if let Some(packed) = Packed::new(meta, file).filter(|p| p.compatible(file.size, disk_len)) {
+        for span in spans {
             let len = span.end - span.start;
-            Some((file.id, packed.physical(span.start, len)? + len))
-        })
-        .collect()
+            let start = packed
+                .physical(span.start, len)
+                .ok_or(ErrorKind::InvalidData)?;
+            *span = start..start + len;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -150,8 +157,12 @@ mod tests {
             piece_length: piece,
             offsets: vec![0, 3, 3 + len, 3 + len + 11],
         });
-        assert!(required(meta, &[]).is_empty());
-        assert_eq!(required(meta, &[0, 3]), BTreeMap::from([(1, head + 55)]));
+        assert!(ranges(meta, &[]).is_empty());
+        let mut spans = ranges(meta, &[0, 3]).remove(&1).unwrap();
+        required(meta, &meta.files[1], &mut spans, len).unwrap();
+        assert_eq!(spans, [0..head, tail..len]);
+        required(meta, &meta.files[1], &mut spans, 0).unwrap();
+        assert_eq!(spans, [0..head, head..head + 55]);
         assert_eq!(ranges(meta, &[0, 3])[&1], [0..head, tail..len]);
         let layout = Packed::new(meta, &meta.files[1]).unwrap();
         assert_eq!(layout.physical(0, head), Some(0));
@@ -165,6 +176,6 @@ mod tests {
         assert_eq!(layout.read(head, &mut block, head + 55).unwrap(), None);
         assert_eq!(block, [0; 16384]);
         meta.v1_layout = None;
-        assert!(required(meta, &[0, 3]).is_empty());
+        assert!(ranges(meta, &[0, 3]).is_empty());
     }
 }

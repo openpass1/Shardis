@@ -163,6 +163,51 @@ pub(crate) fn exercise() -> anyhow::Result<()> {
     ctrl("к");
     assert!(rx.try_recv().is_err());
     app.set_pending_action(false);
+    // Same exact group for a toolbar action and a Russian keyboard shortcut.
+    click(&app, 330., 42.);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Batch(Request::Submit { action: Action::Resume, keys, .. })) if keys == ["2", "4", "5", "8"])
+    );
+    app.set_pending_action(false);
+    ctrl("у");
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Batch(Request::Submit { action: Action::Verify, keys, .. })) if keys == ["2", "4", "5", "8"])
+    );
+    app.set_pending_action(false);
+    tap(Key::Delete);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Batch(Request::Submit { action: Action::Remove, keys, .. })) if keys == ["2", "4", "5", "8"])
+    );
+    // Simulate the worker's preflight response, then dismiss the dialog.
+    app.set_pending_action(false);
+    app.set_batch_remove(true);
+    app.set_modal(6);
+    app.invoke_cancel();
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel)));
+    assert!(!app.get_batch_remove());
+    down(Key::Shift);
+    tap(Key::Delete);
+    up(Key::Shift);
+    let token = app.get_batch_token();
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Batch(Request::Submit { action: Action::Purge, keys, .. })) if keys == ["2", "4", "5", "8"])
+    );
+    app.set_pending_action(false);
+    app.set_batch_remove(true);
+    app.set_with_files(true);
+    app.set_batch_summary("К удалению 4 · пропущено 0 · ошибок 0".into());
+    app.set_batch_detail("Удаление с диска · до 5,1 ГБ".into());
+    app.set_modal(6);
+    capture(&app, "remove-group")?;
+    tap(Key::Return);
+    tap(Key::Return);
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Batch(Request::Confirm { token: current, purge: true })) if current == token)
+    );
+    assert!(rx.try_recv().is_err());
+    app.set_batch_remove(false);
+    app.set_pending_action(false);
+    app.set_modal(0);
     right(&app, 305., 154.);
     assert_eq!(chosen(), ["1"]);
     app.set_menu(0);

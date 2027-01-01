@@ -292,6 +292,9 @@ impl Engine {
         if !self.shutdown.started {
             self.shutdown.started = true;
             self.lookups.revoke();
+            if !self.shutdown.abnormal {
+                self.pending.extend(self.integrity.interrupted_checks());
+            }
             // Notify every worker before waiting for any joins. Preserve
             // this distinction if the shutdown future is interrupted.
             for (&run, active) in &self.active {

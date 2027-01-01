@@ -232,11 +232,11 @@ jobs:
           retention-days: 30
 
   stable_setup:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.1 (#72)')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.2 (#73)')
     uses: ./.github/workflows/installer.yml
 
   publish_stable:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.1 (#72)')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'openpass1/Shardis' && startsWith(github.event.head_commit.message, 'Release Shardis 1.0.2 (#73)')
     needs: [formatting, interoperability, windows, stable_setup]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -250,7 +250,7 @@ jobs:
         with:
           name: Shardis-Stable-Windows-x64
           path: dist
-      - name: Verify the assets and publish Shardis 1.0.1
+      - name: Verify the assets and publish Shardis 1.0.2
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/publish-stable.sh

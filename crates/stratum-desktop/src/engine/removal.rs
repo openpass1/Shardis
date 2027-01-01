@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result, ensure};
-use stratum_core::{Entry, Input};
+use stratum_core::{Entry, Input, Status};
 
 use super::Engine;
 use crate::{files, metainfo::Meta};
@@ -37,7 +37,12 @@ impl Engine {
             let meta = self.meta.get(&t.key);
             if t.original.is_none() && meta.is_none() {
                 // A missing cache file cannot prove that the directory is free.
-                unknown.insert(files::normalized(files::output(t)?));
+                let root = files::output(t)?;
+                let real = root.canonicalize().context(crate::i18n::text(
+                    "Не удалось проверить занятые файлы другой раздачи",
+                ))?;
+                unknown.insert(files::normalized(root));
+                unknown.insert(files::normalized(&real));
                 continue;
             }
             let mut names = HashSet::new();
@@ -120,16 +125,25 @@ impl PurgeScope<'_> {
                 .iter()
                 .filter(|f| files::selected(&t.files, f.id))
             {
+                let path = root.join(&f.name);
+                let real = files::inspect_file(&path)?
+                    .map(|_| path.canonicalize())
+                    .transpose()?;
                 ensure!(
-                    !root
-                        .join(&f.name)
+                    !path
                         .ancestors()
+                        .chain(real.iter().flat_map(|p| p.ancestors()))
                         .any(|dir| self.unknown.contains(&files::normalized(dir))),
                     crate::i18n::text("Не удалось проверить занятые файлы другой раздачи")
                 );
             }
         }
-        let files = files::plan_removal(t, &meta, &self.shared, entry.run_id().is_some())?;
+        let files = files::plan_removal(
+            t,
+            &meta,
+            &self.shared,
+            entry.status() == Status::Downloading,
+        )?;
         Ok(PurgePlan {
             entry: entry.clone(),
             files,
@@ -137,11 +151,17 @@ impl PurgeScope<'_> {
     }
 
     pub async fn remove(&mut self, plan: PurgePlan) -> Result<()> {
-        let key = self.current(&plan.entry)?.torrent().key.clone();
+        let active = self.current(&plan.entry)?;
+        let key = active.torrent().key.clone();
+        // Only uninterrupted downloads can be writing to an approved file.
+        // A seed, a completed job, a pause or a fresh run must match exactly.
+        let writing = active.status() == Status::Downloading
+            && plan.entry.status() == Status::Downloading
+            && active.run_id() == plan.entry.run_id();
         self.engine.stop_for_removal(&key, true).await?;
         let current = self.plan(&plan.entry)?;
         ensure!(
-            current.files.matches(&plan.files),
+            current.files.matches(&plan.files, writing),
             crate::i18n::text("Файлы изменились, удаление остановлено")
         );
         current.files.delete()?;

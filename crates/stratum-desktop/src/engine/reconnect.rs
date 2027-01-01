@@ -4,6 +4,9 @@
 use super::*;
 use crate::files::volumes::{self, Disconnected};
 
+#[cfg(test)]
+mod tests;
+
 impl Engine {
     pub(super) fn disconnected_run(&self, run: RunId) -> Option<Disconnected> {
         let active = self.active.get(&run)?;

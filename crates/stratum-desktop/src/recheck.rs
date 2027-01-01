@@ -50,6 +50,7 @@ struct Sink {
 
 // Shardis has one queue worker per desktop process. The weak subscription
 // cannot keep a log, a file, or the user's consent alive on its own.
+#[derive(Clone)]
 pub struct Capture(Arc<Sink>);
 
 impl Capture {

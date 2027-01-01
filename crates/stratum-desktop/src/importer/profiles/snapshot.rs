@@ -77,7 +77,7 @@ pub(super) fn local(path: &Path) -> Result<()> {
         // SAFETY: root is a NUL-terminated drive root, live until return.
         #[allow(unsafe_code)]
         let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-        ensure!(kind > 1, UNAVAILABLE);
+        ensure!(kind > 1, problem::DRIVE_UNAVAILABLE);
         ensure!(matches!(kind, 2 | 3 | 5 | 6), UNSAFE);
         Ok(())
     }

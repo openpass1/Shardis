@@ -5,6 +5,25 @@ use crate::{
 };
 use std::sync::Arc;
 
+impl Volume {
+    pub(crate) fn simulate_changed_medium(&mut self) {
+        self.serial ^= 1;
+    }
+}
+
+#[test]
+fn rollback_requires_the_original_volume_even_if_the_file_stamp_matches() -> Result<()> {
+    let home = data_dir()?;
+    let root = home.path();
+    let path = root.join("unchanged");
+    let mut guard = crate::files::Reservations::default();
+    guard.create(root, &path, &Volume::read(root)?)?;
+    guard.created[0].2.guid = Some("unrelated-guid".into());
+    drop(guard);
+    assert!(path.exists());
+    Ok(())
+}
+
 #[test]
 fn disconnected_mount_and_wrong_guid_do_not_authorize_repair() -> Result<()> {
     let home = data_dir()?;

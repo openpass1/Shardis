@@ -405,6 +405,7 @@ impl Plan {
             parent.to_owned()
         };
         check_directory(&root)?;
+        let volume = volumes::Volume::read(parent)?;
         let owns_root = subfolder && !root.try_exists()?;
         let mut existing = BTreeMap::new();
         let forbidden = cache
@@ -448,7 +449,7 @@ impl Plan {
             subfolder,
             existing,
             owns_root,
-            volume: volumes::Volume::read(parent)?,
+            volume,
         })
     }
 
@@ -479,8 +480,9 @@ impl Plan {
             ..Default::default()
         };
         if self.owns_root {
+            self.volume.check(root)?;
             fs::create_dir(root)?;
-            guard.folders.insert(root.to_owned());
+            guard.folders.insert(root.to_owned(), self.volume.clone());
         }
         for f in preview
             .meta
@@ -498,7 +500,7 @@ impl Plan {
                 ownership.reused.insert(f.id);
                 current
             } else {
-                guard.create(root, &path)?
+                guard.create(root, &path, &self.volume)?
             };
             ownership.files.insert(f.id, stamp);
         }
@@ -506,8 +508,9 @@ impl Plan {
             // Reserve the scratch directory exclusively too. A directory
             // created after the preflight cannot supply someone else's data.
             let scratch = source.with_extension("parts");
+            let profile = volumes::Volume::read(cache)?;
             fs::create_dir(&scratch)?;
-            guard.folders.insert(scratch);
+            guard.folders.insert(scratch, profile);
             guard.write_new(source, &preview.bytes)?;
             guard.write_new(
                 &Ownership::path(&self.torrent),
@@ -567,8 +570,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 #[derive(Default)]
 pub struct Reservations {
-    created: Vec<(PathBuf, Stamp)>,
-    folders: BTreeSet<PathBuf>,
+    created: Vec<(PathBuf, Stamp, volumes::Volume)>,
+    folders: BTreeMap<PathBuf, volumes::Volume>,
     pub committed: bool,
 }
 
@@ -577,11 +580,11 @@ impl Reservations {
     // second write or a queue rollback must not leave the passkey behind.
     fn write_new(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
         let target = publication_path(path)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(
-            target
-                .parent()
-                .context(crate::i18n::text("Нет папки метаданных"))?,
-        )?;
+        let parent = target
+            .parent()
+            .context(crate::i18n::text("Нет папки метаданных"))?;
+        let volume = volumes::Volume::read(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
         // Keep a reader on the original object through the rename. Closing
@@ -596,9 +599,10 @@ impl Reservations {
             written.same_file(&before) && before.size == bytes.len() as u64,
             crate::i18n::text("Временный файл метаданных изменился")
         );
+        volume.check(parent)?;
         tmp.persist_noclobber(target).map_err(|e| e.error)?;
         // Keep a rollback entry even if querying the published handle fails.
-        self.created.push((path.to_owned(), before.clone()));
+        self.created.push((path.to_owned(), before.clone(), volume));
         let stamp = read_stamp(path, &reader.metadata()?, Some(&reader))?;
         ensure!(
             stamp.size == before.size && stamp.modified == before.modified,
@@ -612,7 +616,7 @@ impl Reservations {
         Ok(())
     }
 
-    fn create(&mut self, root: &Path, path: &Path) -> Result<Stamp> {
+    fn create(&mut self, root: &Path, path: &Path, volume: &volumes::Volume) -> Result<Stamp> {
         let parent = path
             .parent()
             .context(crate::i18n::text("Не указан каталог файла"))?;
@@ -620,12 +624,18 @@ impl Reservations {
             if dir.try_exists()? {
                 break;
             }
-            self.folders.insert(dir.to_owned());
+            self.folders.insert(dir.to_owned(), volume.clone());
         }
-        fs::create_dir_all(parent)?;
+        // A multi-file reservation may span a sleep or media change.
+        if !parent.try_exists()? {
+            volume.check(parent)?;
+            fs::create_dir_all(parent)?;
+        }
         check_directory(parent)?;
+        volume.check(parent)?;
         let stamp = create_new(path)?;
-        self.created.push((path.to_owned(), stamp.clone()));
+        self.created
+            .push((path.to_owned(), stamp.clone(), volume.clone()));
         Ok(stamp)
     }
 
@@ -637,13 +647,17 @@ impl Reservations {
 impl Drop for Reservations {
     fn drop(&mut self) {
         if !self.committed {
-            for (file, stamp) in &self.created {
-                if inspect_file(file).ok().flatten().as_ref() == Some(stamp) {
+            for (file, stamp, volume) in &self.created {
+                if file.parent().is_some_and(|dir| volume.check(dir).is_ok())
+                    && inspect_file(file).ok().flatten().as_ref() == Some(stamp)
+                {
                     let _ = fs::remove_file(file);
                 }
             }
-            for dir in self.folders.iter().rev() {
-                let _ = fs::remove_dir(dir);
+            for (dir, volume) in self.folders.iter().rev() {
+                if volume.check(dir).is_ok() {
+                    let _ = fs::remove_dir(dir);
+                }
             }
         }
     }
@@ -857,19 +871,16 @@ fn reserve_download(
             missing.push((f.id, path));
         }
     }
+    ensure!(
+        !legacy || !ownership.files.is_empty(),
+        crate::i18n::text("Сначала возобновите раздачу для проверки файлов старой версии")
+    );
     let scope = file.as_slice();
     volumes::check_space(t, meta, if scope.is_empty() { &t.files } else { scope }, 0)?;
     let volume = ownership.volume(t)?;
     ownership.volume_guid.clone_from(&volume.guid);
     for (id, path) in missing {
-        volume.check(root)?;
-        let parent = path
-            .parent()
-            .context(crate::i18n::text("Нет папки файла"))?;
-        fs::create_dir_all(parent)?;
-        check_directory(parent)?;
-        let stamp = create_new(&path)?;
-        guard.created.push((path, stamp.clone()));
+        let stamp = guard.create(root, &path, &volume)?;
         ownership.reused.remove(&id);
         ownership.pending_trims.remove(&id);
         ownership.files.insert(id, stamp);
@@ -997,18 +1008,22 @@ fn prepare_storage(t: &Torrent, meta: &Meta) -> Result<StoragePlan> {
         crate::i18n::text("Неверный список выбранных файлов")
     );
     if legacy {
+        ownership.volume_guid = ownership.volume(t)?.guid;
         ownership.save(t)?;
     }
     let guard = if originals.is_empty() {
         None
     } else {
+        let mut options = fs::OpenOptions::new();
+        // FlushFileBuffers needs a writable handle. On Windows use
+        // GENERIC_WRITE and seek under the same lock as the append.
+        #[cfg(windows)]
+        options.write(true);
+        #[cfg(not(windows))]
+        options.append(true);
         Some(Arc::new(WriteLog {
             originals,
-            log: Mutex::new(
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(Ownership::path(t))?,
-            ),
+            log: Mutex::new(options.open(Ownership::path(t))?),
         }))
     };
     Ok(StoragePlan {
@@ -1047,10 +1062,10 @@ pub fn remove_selected(t: &Torrent, meta: &Meta, busy: &HashSet<String>) -> Resu
 }
 
 pub(crate) struct Removal {
+    volume: volumes::Volume,
     victims: Vec<(PathBuf, Stamp)>,
     dirs: BTreeSet<PathBuf>,
     pub(crate) bytes: u64,
-    writing: bool,
 }
 
 pub(crate) fn plan_removal(
@@ -1107,16 +1122,17 @@ pub(crate) fn plan_removal(
         victims.push((path, current));
     }
     Ok(Removal {
+        volume: ownership.volume(t)?,
         victims,
         dirs,
         bytes,
-        writing,
     })
 }
 
 impl Removal {
-    pub(crate) fn matches(&self, confirmed: &Self) -> bool {
+    pub(crate) fn matches(&self, confirmed: &Self, writing: bool) -> bool {
         self.bytes <= confirmed.bytes
+            && self.volume == confirmed.volume
             && self.dirs == confirmed.dirs
             && self.victims.len() == confirmed.victims.len()
             && self
@@ -1124,12 +1140,16 @@ impl Removal {
                 .iter()
                 .zip(&confirmed.victims)
                 .all(|((path, now), (name, old))| {
-                    path == name && (now == old || (confirmed.writing && now.same_file(old)))
+                    path == name && (now == old || (writing && now.same_file(old)))
                 })
     }
 
     pub(crate) fn delete(self) -> Result<()> {
         for (path, expected) in self.victims {
+            self.volume.check(
+                path.parent()
+                    .context(crate::i18n::text("Нет папки файла"))?,
+            )?;
             ensure!(
                 inspect_file(&path)?.as_ref() == Some(&expected),
                 crate::i18n::text("Файлы изменились, удаление остановлено")
@@ -1143,7 +1163,9 @@ impl Removal {
             })?;
         }
         for dir in self.dirs.into_iter().rev() {
-            let _ = fs::remove_dir(dir);
+            if self.volume.check(&dir).is_ok() {
+                let _ = fs::remove_dir(dir);
+            }
         }
         Ok(())
     }
@@ -1257,7 +1279,15 @@ impl WriteLog {
             .map_err(|_| anyhow::anyhow!(crate::i18n::text("Ошибка журнала файлов")))?;
         if !file.changed.load(Ordering::Relaxed) {
             // A one-element JSON array makes torn records fail closed.
+            #[cfg(windows)]
+            {
+                use std::io::{Seek, SeekFrom};
+                log.seek(SeekFrom::End(0))?;
+            }
             log.write_all(format!("\n[{id}]").as_bytes())?;
+            // Once per reused file, before any completion or checkpoint
+            // can rely on the recorded modification.
+            log.sync_all()?;
             file.changed.store(true, Ordering::Release);
         }
         Ok(())

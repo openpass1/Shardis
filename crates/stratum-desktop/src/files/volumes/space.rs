@@ -3,7 +3,7 @@
 use super::{Meta, Torrent, Volume, check_directory, existing, output, selected};
 use crate::files::{attributes, scratch};
 use anyhow::{Context, Result, ensure};
-use std::{fs, path::Path};
+use std::{fs, ops::Range, path::Path};
 
 pub(super) struct Disk {
     pub(super) volume: Volume,
@@ -40,34 +40,72 @@ impl Disk {
     }
 
     fn remaining(&self, path: &Path, length: u64) -> Result<u64> {
-        let needed = self.rounded(length);
-        if needed == 0 {
+        self.remaining_ranges(path, std::slice::from_mut(&mut (0..length)), None)
+    }
+
+    fn clusters(&self, span: Range<u64>, previous: u64) -> Range<u64> {
+        let first = if self.sparse {
+            span.start / self.cluster * self.cluster
+        } else {
+            0
+        };
+        first.max(previous)..self.rounded(span.end)
+    }
+
+    fn remaining_ranges(
+        &self,
+        path: &Path,
+        spans: &mut [Range<u64>],
+        scratch_file: Option<(&Meta, &crate::metainfo::File)>,
+    ) -> Result<u64> {
+        if spans.is_empty() || spans.iter().all(Range::is_empty) {
             return Ok(0);
         }
         check_directory(
             path.parent()
                 .context(crate::i18n::text("Нет папки файла"))?,
         )?;
-        let Some(attr) = attributes(path)? else {
-            return Ok(needed);
-        };
+        let attr = attributes(path)?;
         ensure!(
-            attr.is_file(),
+            attr.as_ref().is_none_or(fs::Metadata::is_file),
             crate::i18n::text("Неверный список выбранных файлов")
         );
-        let file = fs::File::open(path)?;
+        let len = attr.as_ref().map_or(0, fs::Metadata::len);
+        if let Some((meta, file)) = scratch_file {
+            scratch::required(meta, file, spans, len)?;
+        }
+        let file = attr.map(|_| fs::File::open(path)).transpose()?;
+        let mut previous = 0;
+        let mut needed = 0u64;
         #[cfg(windows)]
-        let allocated = super::windows::allocated(&file, self, needed)?;
+        let mut allocated = 0u64;
         #[cfg(unix)]
-        let allocated = {
-            let all = fs2::FileExt::allocated_size(&file)?;
-            // Blocks beyond the allowed prefix cannot prove that a hole
-            // inside it is allocated, even if an old file is much larger.
-            if self.sparse {
-                all.saturating_sub(self.rounded(attr.len()).saturating_sub(needed))
-            } else {
-                all
+        let mut overlap = 0u64;
+        // The two edges may share a cluster. Charge it exactly once.
+        for span in spans {
+            let range = self.clusters(span.clone(), previous);
+            if range.is_empty() {
+                continue;
             }
+            previous = range.end;
+            needed = needed.saturating_add(range.end - range.start);
+            #[cfg(windows)]
+            if let Some(file) = &file {
+                allocated = allocated.saturating_add(super::windows::allocated(file, self, range)?);
+            }
+            #[cfg(unix)]
+            {
+                overlap = overlap
+                    .saturating_add(range.end.min(self.rounded(len)).saturating_sub(range.start));
+            }
+        }
+        #[cfg(unix)]
+        let allocated = if let Some(file) = file {
+            // Blocks outside the spans cannot prove allocation inside them.
+            fs2::FileExt::allocated_size(&file)?
+                .saturating_sub(self.rounded(len).saturating_sub(overlap))
+        } else {
+            0
         };
         Ok(needed.saturating_sub(allocated))
     }
@@ -134,8 +172,16 @@ fn for_selection(t: &Torrent, meta: &Meta, files: &[u32], metadata: u64) -> Resu
             .rounded(metadata)
             .saturating_add(profile_disk.cluster);
     }
-    for (id, length) in scratch::required(meta, files) {
-        let missing = profile_disk.remaining(&parts.join(id.to_string()), length)?;
+    let mut ranges = scratch::ranges(meta, files);
+    for file in &meta.files {
+        let Some(spans) = ranges.get_mut(&file.id) else {
+            continue;
+        };
+        let missing = profile_disk.remaining_ranges(
+            &parts.join(file.id.to_string()),
+            spans,
+            Some((meta, file)),
+        )?;
         usage.profile = usage.profile.saturating_add(missing);
     }
     Ok(usage)
@@ -144,7 +190,7 @@ fn for_selection(t: &Torrent, meta: &Meta, files: &[u32], metadata: u64) -> Resu
 pub(crate) fn check_space(t: &Torrent, meta: &Meta, files: &[u32], metadata: u64) -> Result<()> {
     let usage = for_selection(t, meta, files, metadata)?;
     if let Some((reason, need, free)) = usage.shortage() {
-        crate::recheck::event(&t.key, "volume", reason, None, need, None);
+        crate::recheck::event(&t.key, "volume", reason, None, 0, None);
         let place = crate::i18n::text(match reason {
             "data_space" => "Недостаточно места на диске загрузки",
             "profile_space" => "Недостаточно места для служебных файлов в профиле",
@@ -164,7 +210,7 @@ mod tests {
 
     #[test]
     fn exfat_tail_is_not_just_one_download_block() {
-        let disk = Disk {
+        let mut disk = Disk {
             volume: Volume {
                 serial: 1,
                 guid: None,
@@ -175,7 +221,10 @@ mod tests {
         };
         let end = 64 * 1024 * 1024;
         let write = 16 * 1024;
-        assert_eq!(disk.rounded(end - write + write), end);
+        assert_eq!(disk.clusters(end - write..end, 0), 0..end);
+        disk.sparse = true;
+        assert_eq!(disk.clusters(end - write..end, 0), end - disk.cluster..end);
+        assert!(disk.clusters(18..4096, disk.cluster).is_empty());
         assert_eq!(disk.rounded(1), 128 * 1024);
         assert_eq!(disk.rounded(0), 0);
         assert_eq!(disk.rounded(u64::MAX), u64::MAX);

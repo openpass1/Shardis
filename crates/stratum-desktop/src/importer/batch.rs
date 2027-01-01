@@ -140,7 +140,7 @@ impl Batch {
             counts: self.counts(),
             start,
             fast,
-            paths: HashSet::new(),
+            reused: HashSet::new(),
         };
         p.total.store(task.counts.selected, Ordering::Release);
         let outcome = task.run(self, op);
@@ -222,7 +222,7 @@ struct Task<'a> {
     counts: ImportCounts,
     start: bool,
     fast: bool,
-    paths: HashSet<String>,
+    reused: HashSet<usize>,
 }
 
 impl Task<'_> {
@@ -243,7 +243,7 @@ impl Task<'_> {
         let session = stamp
             .begin(&self.p.cancel)
             .inspect_err(|error| self.stale(batch, 0, error))?;
-        let context = context(self.tx).inspect_err(|_| {
+        let mut context = context(self.tx).inspect_err(|_| {
             self.log.row(0, "queue", "unavailable", 0);
             self.counts.failed = self.counts.selected;
         })?;
@@ -279,7 +279,7 @@ impl Task<'_> {
                 .and_then(|_| profiles::check_source(self.profile, &row.path, preview.meta.multi))
                 .and_then(|_| match op {
                     Operation::Verify => self
-                        .verify(row, &context, number, previous)
+                        .verify(row, &mut context, number, previous)
                         .and_then(|_| guard.confirm()),
                     Operation::Commit => self.commit(row, &context, number, previous, &guard),
                     Operation::Scan => unreachable!(),
@@ -297,19 +297,57 @@ impl Task<'_> {
                     return Err(error);
                 }
                 self.log.row(number, stage, code, read);
-                row.selected = false;
-                row.checked = None;
                 row.message = error.to_string();
-                if matches!(code, "already_added" | "path_conflict") {
-                    self.counts.skipped += 1;
-                    if code == "already_added" {
-                        row.preview = None;
-                    }
-                } else {
-                    self.counts.failed += 1;
-                }
+                self.reject(row, code);
             }
             self.p.processed.fetch_add(1, Ordering::Release);
+        }
+        if op == Operation::Verify && self.counts.verified > 0 && self.p.wait() {
+            self.review_queue(batch)?;
+        }
+        Ok(())
+    }
+
+    fn reject(&mut self, row: &mut Row, code: &str) {
+        row.checked = None;
+        row.selected = false;
+        if matches!(code, "already_added" | "path_conflict") {
+            self.counts.skipped += 1;
+            if code == "already_added" {
+                row.preview = None;
+            }
+        } else {
+            self.counts.failed += 1;
+        }
+    }
+
+    // One fresh queue snapshot after the last file has been read catches
+    // additions made during a long scan. Commit validates against the
+    // live queue again, without relying on this snapshot for admission.
+    fn review_queue(&mut self, batch: &mut Batch) -> Result<()> {
+        let queue = context(self.tx).inspect_err(|_| {
+            self.log.row(0, "queue", "unavailable", 0);
+            self.counts.failed += self.counts.verified;
+            self.counts.verified = 0;
+            self.counts.reused = 0;
+        })?;
+        for (index, row) in batch
+            .rows
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, row)| row.selected)
+        {
+            let Some(preview) = row.preview.as_ref() else {
+                continue;
+            };
+            if let Err(error) = queue.preview_import(preview, &row.path) {
+                let (stage, code) = diagnostic(&error, Operation::Verify);
+                self.log.row(index + 1, stage, code, 0);
+                self.counts.verified -= 1;
+                self.counts.reused -= usize::from(self.reused.contains(&(index + 1)));
+                row.message = error.to_string();
+                self.reject(row, code);
+            }
         }
         Ok(())
     }
@@ -338,7 +376,7 @@ impl Task<'_> {
     fn verify(
         &mut self,
         row: &mut Row,
-        context: &OriginalContext,
+        context: &mut OriginalContext,
         number: usize,
         previous: u64,
     ) -> Result<()> {
@@ -346,28 +384,6 @@ impl Task<'_> {
             .preview
             .as_ref()
             .context(crate::i18n::text("Нет метаданных"))?;
-        let targets = preview.meta.files.iter().map(|file| {
-            let target = if preview.meta.multi {
-                row.path.join(&file.name)
-            } else {
-                row.path.clone()
-            };
-            let name = target
-                .components()
-                .collect::<PathBuf>()
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_uppercase();
-            name.strip_prefix("//?/").unwrap_or(&name).to_owned()
-        });
-        if targets.clone().any(|name| self.paths.contains(&name)) {
-            self.log.row(number, "path", "path_conflict", 0);
-            row.checked = None;
-            row.selected = false;
-            row.message = crate::i18n::text("Путь выбран в другой задаче").into();
-            self.counts.skipped += 1;
-            return Ok(());
-        }
         let old = row.checked.take().filter(|checked| {
             if !checked.reusable() {
                 self.log.row(number, "verify", "no_journal", 0);
@@ -379,7 +395,8 @@ impl Task<'_> {
                 true
             }
         });
-        row.checked = Some(if let Some(checked) = old {
+        let checked = if let Some(checked) = old {
+            self.reused.insert(number);
             self.counts.reused += 1;
             self.log.row(number, "verify", "reused", 0);
             checked
@@ -390,8 +407,9 @@ impl Task<'_> {
             let read = self.p.done.load(Ordering::Acquire).saturating_sub(previous);
             self.log.row(number, "verify", "ok", read);
             Box::new(checked)
-        });
-        self.paths.extend(targets);
+        };
+        context.claim_import(&checked)?;
+        row.checked = Some(checked);
         self.counts.verified += 1;
         Ok(())
     }
@@ -437,7 +455,7 @@ impl Task<'_> {
             return saved;
         }
         let read = self.p.done.load(Ordering::Acquire).saturating_sub(previous);
-        self.log.row(number, "save", "added", read);
+        self.log.added(number, read, &preview.meta.key);
         self.counts.added += 1;
         self.counts.verified += 1;
         self.counts.reused += usize::from(!recheck);

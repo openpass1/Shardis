@@ -594,11 +594,11 @@ impl Entry {
             }
             return Err("unconfirmed");
         };
-        // A 1.0.1 proof has no packed field. A cached prefix still has
-        // identical offsets. Reject only the affected file for any other
-        // representation change, retaining unrelated confirmed pieces.
+        // A 1.0.1 proof has no packed field. A cached prefix and files
+        // without an interior gap retain their offsets. Reject only the
+        // affected file when the representation really changed.
         if self.packed != slot.packed
-            && !(self.packed.is_none() && slot.packed.is_some_and(|p| p.prefix_only(stamp.size)))
+            && !(self.packed.is_none() && slot.packed.is_some_and(|p| p.matches_legacy(stamp.size)))
         {
             return Err("layout_changed");
         }

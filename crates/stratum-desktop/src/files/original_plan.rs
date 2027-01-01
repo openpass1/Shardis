@@ -178,22 +178,25 @@ impl<'a> Paths<'a> {
         self.available(&path)?;
         // Reject links and junctions in the original spelling first.
         let prior = inspect_file(&path)
-            .map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?
+            .map_err(|_| OriginalPlan::issue("file_access", crate::i18n::text(UNAVAILABLE)))?
             .ok_or_else(|| {
                 OriginalPlan::issue("file_missing", crate::i18n::text("файл отсутствует"))
             })?;
         self.available(
             &path
                 .canonicalize()
-                .map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?,
+                .map_err(|_| OriginalPlan::issue("file_access", crate::i18n::text(UNAVAILABLE)))?,
         )?;
         ensure!(
             prior.size == size,
             OriginalPlan::issue("size_mismatch", crate::i18n::text("размер не совпадает"))
         );
-        let (file, stamp) =
-            open_released(&path).map_err(|_| anyhow!(crate::i18n::text(UNAVAILABLE)))?;
-        ensure!(stamp == prior, crate::i18n::text(CHANGED));
+        let (file, stamp) = open_released(&path)
+            .map_err(|_| OriginalPlan::issue("file_access", crate::i18n::text(UNAVAILABLE)))?;
+        ensure!(
+            stamp == prior,
+            OriginalPlan::issue("file_changed", crate::i18n::text(CHANGED))
+        );
         let revision = revision(&file);
         let marker = super::native::verified_marker(&file);
         Ok((
@@ -512,7 +515,8 @@ impl OriginalPlan {
             )
         };
         let paths = Paths::new(root, cache, busy)?;
-        let volume = Volume::read(root)?;
+        let volume =
+            Volume::read(root).map_err(|e| OriginalPlan::issue("unavailable", e.to_string()))?;
         let snapshots = verify(&info, &paths, &files, stop, progress)?;
         let mut ownership = Ownership {
             volume_guid: volume.guid.clone(),

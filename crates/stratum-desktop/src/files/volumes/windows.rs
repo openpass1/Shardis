@@ -80,6 +80,7 @@ pub(super) fn disk(dir: &Path) -> io::Result<Disk> {
     const SPARSE: u32 = 0x40;
     let (volume, root, flags) = mounted(dir).map_err(io::Error::other)?;
     let (mut sectors, mut bytes, mut free) = (0, 0, 0);
+    let (mut free_clusters, mut total_clusters) = (0, 0);
     // SAFETY: root is terminated and all non-null outputs refer to valid
     // scalars. Use the 64-bit quota-aware query for available bytes.
     unsafe {
@@ -87,8 +88,8 @@ pub(super) fn disk(dir: &Path) -> io::Result<Disk> {
             root.as_ptr(),
             &mut sectors,
             &mut bytes,
-            null_mut(),
-            null_mut(),
+            &mut free_clusters,
+            &mut total_clusters,
         ) == 0
             || GetDiskFreeSpaceExW(root.as_ptr(), &mut free, null_mut(), null_mut()) == 0
         {
@@ -103,19 +104,25 @@ pub(super) fn disk(dir: &Path) -> io::Result<Disk> {
     })
 }
 
-pub(super) fn allocated(file: &File, disk: &Disk, required: u64) -> io::Result<u64> {
+pub(super) fn allocated(
+    file: &File,
+    disk: &Disk,
+    required: std::ops::Range<u64>,
+) -> io::Result<u64> {
     let attr = file.metadata()?;
     if !disk.sparse || attr.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE == 0 {
         // On exFAT a write at the end consumes the entire preceding gap.
-        return Ok(fs2::FileExt::allocated_size(file)?.min(required));
+        return Ok(fs2::FileExt::allocated_size(file)?
+            .min(required.end)
+            .saturating_sub(required.start));
     }
     // Ask only about the target prefix. Counting the whole physical file
     // can over-credit a sparse, user-approved oversized tail. A driver may
     // return multiple batches, with the final batch smaller or empty.
     let mut ranges = [FILE_ALLOCATED_RANGE_BUFFER::default(); 128];
-    let mut cursor = 0;
+    let mut cursor = required.start;
     let mut total = 0u64;
-    let end = required.min(attr.len()).min(i64::MAX as u64);
+    let end = required.end.min(attr.len()).min(i64::MAX as u64);
     while cursor < end {
         let query = FILE_ALLOCATED_RANGE_BUFFER {
             FileOffset: cursor as i64,
@@ -157,5 +164,5 @@ pub(super) fn allocated(file: &File, disk: &Disk, required: u64) -> io::Result<u
         }
     }
     // Windows may clip the final allocated cluster to EOF.
-    Ok(disk.rounded(total).min(required))
+    Ok(disk.rounded(total).min(required.end - required.start))
 }

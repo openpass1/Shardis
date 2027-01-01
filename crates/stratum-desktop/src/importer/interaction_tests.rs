@@ -109,6 +109,24 @@ fn verified_controls(app: &App, mut rows: Vec<ImportRow>) {
 
 #[test]
 fn import_buttons_shortcuts_and_copy() -> Result<()> {
+    // Rust-side messages and the Slint catalog have to use the same
+    // language. Run English in a child to leave other tests in Russian.
+    const ENGLISH: &str = "SHARDIS_TEST_IMPORT_ENGLISH";
+    let language = if std::env::var_os(ENGLISH).is_some() {
+        crate::i18n::init(stratum_core::Language::English);
+        "en"
+    } else {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(ENGLISH, "1")
+            .status()?;
+        assert!(result.success());
+        "ru"
+    };
     slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
         renderer_name: Some("software".into()),
         mock_time: true,
@@ -116,6 +134,7 @@ fn import_buttons_shortcuts_and_copy() -> Result<()> {
     })))
     .unwrap();
     let app = App::new()?;
+    slint::select_bundled_translation(language).unwrap();
     let mut prefs = view::prefs(&stratum_core::Settings::default());
     prefs.seed = true;
     prefs.motion = false;
@@ -139,18 +158,12 @@ fn import_buttons_shortcuts_and_copy() -> Result<()> {
     let rows = app.get_import_rows().iter().collect::<Vec<_>>();
     let reason = &rows[1];
     assert!(reason.has_message && !reason.available && !reason.detail.is_empty());
+    assert_eq!(reason.detail.is_ascii(), language == "en");
+    assert!(reason.detail.contains("resume.dat"));
 
     // Click through the rendered Slint tree at the minimum logical window
     // size. The last row is never instantiated by ListView during this test.
-    for (language, scale_factor) in [
-        ("en", 1.),
-        ("en", 1.5),
-        ("en", 2.),
-        ("ru", 1.),
-        ("ru", 2.),
-        ("ru", 1.5),
-    ] {
-        slint::select_bundled_translation(language).unwrap();
+    for scale_factor in [1., 2., 1.5] {
         // The testing adapter stores set_size at scale 1. Supply its physical
         // buffer size, then the matching logical resize as a real backend does.
         let size = LogicalSize::new(930., 600.);
@@ -213,7 +226,15 @@ fn import_buttons_shortcuts_and_copy() -> Result<()> {
     click(&app, 187., 151.);
     assert_eq!(app.get_import_status(), empty);
     click(&app, 790., 110.);
-    capture(&app, "import-empty-manual")?;
+    capture(&app, &format!("import-empty-manual-{language}"))?;
+    // Both stores now exist. Even a failed database scan must identify
+    // the selected store and must not silently show an empty backup.
+    fs::write(qb.join("torrents.db"), b"broken")?;
+    click(&app, 835., 152.); // Auto, with manual setup still open.
+    wait_for_scan(&app);
+    assert_eq!(app.get_import_storage(), "torrents.db");
+    assert_ne!(app.get_import_status(), empty);
+    capture(&app, &format!("import-database-error-manual-{language}"))?;
 
     // Read the testing backend's clipboard through a local text field.
     click(&app, 235., 62.);

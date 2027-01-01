@@ -942,3 +942,6 @@ msgstr "Shardis безвозвратно удалит созданные или 
 
 msgid "Shardis will stop these torrents and remove them from the list. All files will stay on disk."
 msgstr "Shardis остановит эти раздачи и удалит их из списка. Все файлы останутся на диске."
+
+msgid "Locate drive folder…"
+msgstr "Указать папку на диске…"

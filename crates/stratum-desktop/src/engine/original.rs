@@ -74,6 +74,16 @@ impl OriginalContext {
         Ok(())
     }
 
+    /// Claims only this offline snapshot. A second selection must see the
+    /// same lexical and canonical path aliases as the live queue would.
+    pub fn claim_import(&mut self, checked: &CheckedOriginal) -> Result<()> {
+        let busy = self
+            .busy
+            .as_mut()
+            .map_err(|error| OriginalPlan::issue("unverified_paths", error.to_string()))?;
+        files::mark_busy(busy, checked.plan.torrent(), None)
+    }
+
     pub fn confirm_import(&self, checked: &CheckedOriginal, stop: &AtomicBool) -> Result<()> {
         checked
             .plan

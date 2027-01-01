@@ -6,7 +6,10 @@ use stratum_core::{EngineKind, Queue, Torrent};
 use super::*;
 
 async fn open(home: &Path) -> Result<Engine> {
-    let mut queue = Queue::open(home.join("queue.db"))?;
+    let profile = home.join("profile");
+    fs::create_dir(&profile)?;
+    fs::create_dir(home.join("downloads"))?;
+    let mut queue = Queue::open(profile.join("queue.db"))?;
     let mut settings = queue.settings().clone();
     settings.engine = EngineKind::Shardis;
     settings.shardis_dht = false;
@@ -15,7 +18,7 @@ async fn open(home: &Path) -> Result<Engine> {
     settings.seed_after_completion = true;
     settings.max_downloads = std::num::NonZeroU32::new(1);
     queue.apply(0, Input::Configure(settings))?;
-    Engine::open(queue, home).await
+    Engine::open(queue, &profile).await
 }
 
 fn preview(home: &Path, name: &str) -> Result<Preview> {
@@ -31,7 +34,6 @@ async fn add(engine: &mut Engine, home: &Path, name: &str, reused: bool) -> Resu
     let preview = preview(home, name)?;
     let target = home.join("downloads");
     if reused {
-        fs::create_dir_all(&target)?;
         fs::write(target.join(name), b"data")?;
     }
     let plan = engine.plan(&preview, &target, vec![0], false)?;
@@ -195,6 +197,134 @@ async fn newly_shared_path_is_rechecked_before_group_delete() -> Result<()> {
     assert_eq!((report.accepted, report.failed), (1, 1));
     assert!(has(&engine, &key) && !has(&engine, &other));
     assert_eq!(fs::read(home.join("downloads/shared"))?, b"data");
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn a_pause_revokes_permission_for_writes_while_confirming_removal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut engine = open(home).await?;
+    let key = add(&mut engine, home, "paused", false).await?;
+    let other = add(&mut engine, home, "other", false).await?;
+
+    // Drive the real scheduler without starting a network worker.
+    engine.queue.apply(0, Input::Resume(key.clone()))?;
+    let run = engine
+        .queue
+        .entries()
+        .iter()
+        .find(|e| e.torrent().key == key)
+        .unwrap()
+        .run_id()
+        .unwrap();
+    let group = Group::select(
+        &mut engine,
+        1,
+        Action::Purge,
+        0,
+        vec![key.clone(), other.clone()],
+    );
+    engine.queue.apply(0, Input::Stop(key.clone()))?;
+    engine
+        .queue
+        .apply(0, Input::Report(run, stratum_core::Report::Stopped))?;
+    let path = home.join("downloads/paused");
+    let modified = path.metadata()?.modified()? + std::time::Duration::from_secs(60);
+    fs::write(&path, b"edit")?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    let report = group.execute(&mut engine, 0).await;
+    assert_eq!((report.accepted, report.failed), (1, 1));
+    assert!(has(&engine, &key) && !has(&engine, &other));
+    assert_eq!(fs::read(path)?, b"edit");
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn missing_metadata_cannot_bypass_protection_via_a_directory_alias() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut engine = open(home).await?;
+    let key = add(&mut engine, home, "shared", false).await?;
+    let mut alias = Torrent::new("other", "missing");
+    // Canonicalization uses verbatim paths on Windows. The extra path
+    // component exercises the alias on platforms without that syntax.
+    alias.directory = Some(
+        home.join("downloads/../downloads")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    engine.queue.apply(0, Input::Add(alias))?;
+    let group = Group::select(
+        &mut engine,
+        1,
+        Action::Purge,
+        0,
+        vec![key.clone(), "other".into()],
+    );
+    assert!(group.targets.is_empty());
+    assert_eq!(group.report.failed, 2);
+    assert!(has(&engine, &key));
+    assert_eq!(fs::read(home.join("downloads/shared"))?, b"data");
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn resume_obeys_the_download_limit_and_only_two_checks_take_jobs_off_the_queue() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let mut engine = open(home).await?;
+    let busy = add(&mut engine, home, "busy", false).await?;
+    let mut keys = Vec::new();
+    for name in ["one", "two", "three", "four"] {
+        keys.push(add(&mut engine, home, name, false).await?);
+    }
+    // Reserve the only download slot without opening network connections.
+    engine
+        .queue
+        .apply(shardis::engine::now(), Input::Resume(busy.clone()))?;
+    let run = engine
+        .queue
+        .entries()
+        .iter()
+        .find(|e| e.torrent().key == busy)
+        .unwrap()
+        .run_id()
+        .unwrap();
+    let mut all = keys.clone();
+    all.push(busy.clone());
+    let report = Group::select(&mut engine, 1, Action::Resume, 0, all)
+        .execute(&mut engine, 0)
+        .await;
+    assert_eq!((report.accepted, report.skipped), (4, 1));
+    let queued = |engine: &Engine| {
+        engine
+            .queue
+            .entries()
+            .iter()
+            .filter(|e| e.status() == Status::Queued)
+            .count()
+    };
+    assert_eq!(queued(&engine), 4);
+    let report = Group::select(&mut engine, 2, Action::Verify, 2, keys.clone())
+        .execute(&mut engine, 2)
+        .await;
+    assert_eq!(report.accepted, 4);
+    assert_eq!(queued(&engine), 2);
+    assert!(keys.iter().all(|key| engine.checking(key)));
+    let report = Group::select(&mut engine, 3, Action::Stop, 0, keys)
+        .execute(&mut engine, 0)
+        .await;
+    assert_eq!(report.accepted, 4);
+    assert_eq!(queued(&engine), 0);
+    engine.queue.apply(0, Input::Stop(busy))?;
+    engine
+        .queue
+        .apply(0, Input::Report(run, stratum_core::Report::Stopped))?;
     engine.shutdown().await
 }
 

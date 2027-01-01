@@ -9,9 +9,10 @@ use std::{
 };
 
 use serde::Serialize;
+use shardis::recheck::Capture;
 
-// Enough for a 10,000-row profile, verification and commit between two ticks.
-// Keep space for summaries even if the disk is busy during several scans.
+// Bound unflushed observations, not the number of torrents in the profile.
+// A row can have multiple outcomes. Reserve space for summaries on overflow.
 const ROW_LIMIT: usize = 32_768;
 const LIMIT: usize = ROW_LIMIT + 64;
 static ACTIVE: Mutex<Weak<Sink>> = Mutex::new(Weak::new());
@@ -47,6 +48,8 @@ pub(super) struct Observation {
     stage: &'static str,
     code: &'static str,
     row: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recheck_task: Option<u64>,
     bytes_read: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     counts: Option<Box<ImportCounts>>,
@@ -63,15 +66,17 @@ struct Pending {
 }
 
 pub(super) struct Sink {
+    capture: Capture,
     session: u64,
     started: Instant,
     pending: Mutex<Pending>,
 }
 
 impl Sink {
-    pub fn subscribe(session: u64, started: Instant) -> Arc<Self> {
+    pub fn subscribe(capture: Capture, started: Instant) -> Arc<Self> {
         let sink = Arc::new(Self {
-            session,
+            session: capture.task(""),
+            capture,
             started,
             pending: Mutex::default(),
         });
@@ -116,6 +121,13 @@ pub(crate) struct ImportLog {
     client: &'static str,
 }
 
+enum Detail<'a> {
+    Source(&'static str),
+    Row,
+    Saved(&'a str),
+    Summary(ImportCounts),
+}
+
 impl ImportLog {
     pub fn new(client: &'static str) -> Self {
         Self {
@@ -132,15 +144,25 @@ impl ImportLog {
             "resume.dat" | "BT_backup" | "torrents.db" => source,
             _ => "unknown",
         };
-        self.send(0, phase, "begin", 0, Some(source), None);
+        self.send(0, phase, "begin", 0, Detail::Source(source));
     }
 
     pub fn row(self, index: usize, stage: &'static str, code: &'static str, read_bytes: u64) {
-        self.send(index, stage, code, read_bytes, None, None);
+        self.send(index, stage, code, read_bytes, Detail::Row);
+    }
+
+    pub fn added(self, index: usize, read_bytes: u64, key: &str) {
+        self.send(index, "save", "added", read_bytes, Detail::Saved(key));
     }
 
     pub fn finish(self, phase: &'static str, counts: ImportCounts) {
-        self.send(0, phase, "finish", counts.bytes_read, None, Some(counts));
+        self.send(
+            0,
+            phase,
+            "finish",
+            counts.bytes_read,
+            Detail::Summary(counts),
+        );
     }
 
     fn send(
@@ -149,8 +171,7 @@ impl ImportLog {
         stage: &'static str,
         code: &'static str,
         bytes_read: u64,
-        source: Option<&'static str>,
-        counts: Option<ImportCounts>,
+        detail: Detail<'_>,
     ) {
         let Some(sink) = ACTIVE.lock().ok().and_then(|active| active.upgrade()) else {
             return;
@@ -166,7 +187,7 @@ impl ImportLog {
             p.source = "unknown";
             p.phase = "unknown";
         }
-        if let Some(source) = source {
+        if let Detail::Source(source) = detail {
             p.source = source;
             if stage != "source" {
                 p.phase = tag(stage);
@@ -187,8 +208,16 @@ impl ImportLog {
             stage: tag(stage),
             code: tag(code),
             row: (index != 0).then_some(index),
+            // Only the existing per-recording alias crosses to the writer.
+            recheck_task: match detail {
+                Detail::Saved(key) => Some(sink.capture.task(key)),
+                _ => None,
+            },
             bytes_read,
-            counts: counts.map(Box::new),
+            counts: match detail {
+                Detail::Summary(counts) => Some(Box::new(counts)),
+                _ => None,
+            },
         };
         p.rows.push(row);
     }

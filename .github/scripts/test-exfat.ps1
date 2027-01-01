@@ -23,6 +23,33 @@ foreach ($test in $checks) {
     if ($listed -notcontains "${test}: test") { throw "Missing $test" }
 }
 if (!($listed -match '^files::volumes::')) { throw 'Missing volume checks' }
+$rebind = 'engine::reconnect::tests::vhdx_rebind'
+if ($listed -notcontains "$($rebind): test") { throw 'Missing drive letter check' }
+
+# Always derive the object from this run's image. Neither a drive letter
+# nor a disk number by itself may authorize a partition change.
+function Get-ShardisTestPartition([char]$ExpectedLetter) {
+    $source = Get-DiskImage -ImagePath $image
+    $disks = @($source | Get-Disk)
+    if (!$source.Attached -or $source.ImagePath -ne $image -or $disks.Count -ne 1 -or
+        $disks[0].IsBoot -or $disks[0].IsSystem -or $disks[0].Number -ne $disk[0].Number -or
+        $disks[0].Guid -ne $diskGuid -or $disks[0].PartitionStyle -ne 'GPT' -or
+        $disks[0].Size -ne 1024MB -or $disks[0].BusType -ne 'File Backed Virtual') {
+        throw 'Lost the disposable image'
+    }
+    $matchesOnImage = @($disks[0] | Get-Partition | Where-Object {
+        $_.DiskNumber -eq $disks[0].Number -and $_.PartitionNumber -eq $partition.PartitionNumber -and
+        $_.Guid -eq $partition.Guid -and $_.DriveLetter -eq $ExpectedLetter -and
+        !$_.IsBoot -and !$_.IsSystem
+    })
+    if ($matchesOnImage.Count -ne 1) { throw 'Lost the disposable partition' }
+    $current = @($matchesOnImage[0] | Get-Volume)
+    if ($current.Count -ne 1 -or $current[0].UniqueId -ne $volume.UniqueId -or
+        $current[0].FileSystemLabel -ne 'ShardisTest' -or $current[0].FileSystem -ne 'exFAT') {
+        throw 'Lost the disposable exFAT volume'
+    }
+    return $matchesOnImage[0]
+}
 
 $root = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))).FullName
 foreach ($dir in @($root, [IO.Path]::GetTempPath())) {
@@ -67,6 +94,35 @@ try {
         $env:SHARDIS_TEST_TARGET = if ($layout -eq 'cache') { $root } else { $exfat }
         & $exe --nocapture --test-threads=1 --exact @checks
     }
+
+    # Close all test handles between invocations. Persist the queue on the
+    # control disk, then rebind only this VHDX to an unused drive letter.
+    $diskGuid = (Get-DiskImage -ImagePath $image | Get-Disk).Guid
+    if (!$diskGuid -or !$partition.Guid -or !$volume.UniqueId) {
+        throw 'Missing disposable disk, partition or volume identity'
+    }
+    $oldLetter = $partition.DriveLetter
+    $null = Get-ShardisTestPartition $oldLetter
+    $env:SHARDIS_REBIND_CONTROL = (New-Item -ItemType Directory -Path (Join-Path $root 'rebind')).FullName
+    $env:SHARDIS_REBIND_STAGE = 'prepare'
+    & $exe --nocapture --test-threads=1 --ignored --exact $rebind
+    $reserved = @((Get-PSDrive).Name) + @((Get-Volume).DriveLetter) + @((Get-Partition).DriveLetter)
+    $newLetter = 90..68 | ForEach-Object { [char]$_ } |
+        Where-Object { $_ -notin $reserved -and $_ -ne $oldLetter } | Select-Object -First 1
+    if (!$newLetter) { throw 'No available test drive letter' }
+    Get-ShardisTestPartition $oldLetter | Set-Partition -NewDriveLetter $newLetter -Confirm:$false
+    $returned = "$($newLetter):\lab"
+    foreach ($attempt in 1..50) {
+        if (![IO.Directory]::Exists($exfat) -and [IO.Directory]::Exists($returned)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    $null = Get-ShardisTestPartition $newLetter
+    if ([IO.Directory]::Exists($exfat) -or ![IO.Directory]::Exists($returned)) {
+        throw 'Expected the original path to disappear and the new path to resolve'
+    }
+    $env:SHARDIS_TEST_EXFAT = $returned
+    $env:SHARDIS_REBIND_STAGE = 'return'
+    & $exe --nocapture --test-threads=1 --ignored --exact $rebind
 } finally {
     if ($mounted) { Dismount-DiskImage -ImagePath $image }
 }

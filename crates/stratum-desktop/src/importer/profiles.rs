@@ -316,10 +316,17 @@ pub(super) fn scan_profile(
                 classic::scan(&mut snapshot, profile, torrents),
             )
         }
-        Client::Qbittorrent if snapshot.probe(&profile.join("torrents.db"))?.is_some() => (
-            "torrents.db",
-            qbittorrent::database::scan(&mut snapshot, profile),
-        ),
+        Client::Qbittorrent
+            if snapshot
+                .probe(&profile.join("torrents.db"))
+                .map_err(|error| in_store(error, "torrents.db"))?
+                .is_some() =>
+        {
+            (
+                "torrents.db",
+                qbittorrent::database::scan(&mut snapshot, profile),
+            )
+        }
         Client::Qbittorrent => ("BT_backup", qbittorrent::scan(&mut snapshot, profile)),
     };
     let rows = rows.map_err(|e| in_store(e, source))?;

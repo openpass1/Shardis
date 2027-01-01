@@ -45,6 +45,9 @@ enum AfterCheck {
 struct Check {
     after: AfterCheck,
     scan: Scan<Result<Audit>>,
+    // A manual check temporarily stops the previous worker. An interrupted
+    // check must not turn a previously active job into a user pause.
+    resume_on_exit: bool,
 }
 
 const MAX_BATCH_CHECKS: usize = 2;
@@ -70,6 +73,13 @@ pub(super) struct Integrity {
 }
 
 impl Integrity {
+    pub(super) fn interrupted_checks(&self) -> impl Iterator<Item = Input> + '_ {
+        self.checks
+            .iter()
+            .filter(|(_, job)| job.resume_on_exit && !job.scan.cancel.load(Ordering::Relaxed))
+            .map(|(key, _)| Input::Resume(key.clone()))
+    }
+
     // Keep ownership across await, even if a Stop or shutdown future is
     // dropped. Removing a live spawn_blocking handle detaches the reader.
     async fn stop_check(&mut self, key: &str) {
@@ -242,6 +252,7 @@ impl Engine {
                     Check {
                         after: AfterCheck::Resume,
                         scan,
+                        resume_on_exit: false,
                     },
                 );
             }
@@ -478,13 +489,37 @@ impl Engine {
     }
 
     async fn start_check(&mut self, key: String, after: AfterCheck) -> Result<()> {
-        self.validate_check(&key)?;
+        let entry = self.validate_check(&key)?;
+        let was_complete = entry.complete();
+        let resume_on_exit = entry.repair_file().is_none()
+            && match entry.status() {
+                Status::Seeding => was_complete,
+                Status::Downloading => matches!(after, AfterCheck::Resume),
+                _ => false,
+            };
         self.stop_for_edit(&key).await?;
+        // A release can revoke a previous proof. Never reinterpret that
+        // transition as permission to repair a former seed.
+        let resume_on_exit = resume_on_exit
+            && self.queue.entries().iter().any(|entry| {
+                entry.torrent().key == key
+                    && entry.status() == Status::Stopped
+                    && entry.complete() == was_complete
+                    && entry.last_known_downloaded().is_none()
+                    && !entry.needs_verification()
+            });
         self.integrity.protected.remove(&key);
         let t = self.transfer(&key)?;
         let cache = self.cache.clone();
         let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
-        self.integrity.checks.insert(key, Check { after, scan });
+        self.integrity.checks.insert(
+            key,
+            Check {
+                after,
+                scan,
+                resume_on_exit,
+            },
+        );
         Ok(())
     }
 

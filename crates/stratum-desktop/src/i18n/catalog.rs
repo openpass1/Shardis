@@ -19,6 +19,17 @@ macro_rules! catalog {
 }
 
 catalog! {
+    "Диск по сохранённому пути недоступен. Подключите его или исправьте путь в исходном клиенте" => "The saved drive is unavailable. Reconnect it or update the path in the source client",
+    "Выберите прежнюю папку раздачи на подключённом диске" => "Select the original torrent folder on the reconnected drive",
+    "Диск недоступен. Подключите его и нажмите «Продолжить». Если буква изменилась, выберите «Указать папку на диске…»" => "The drive is unavailable. Reconnect it and click Resume. If its letter has changed, choose Locate drive folder…",
+    "По этому пути подключён другой диск. Подключите исходный диск или выберите «Указать папку на диске…»" => "This path leads to a different drive. Reconnect the original drive or choose Locate drive folder…",
+    "В выбранной папке нет прежних файлов раздачи. Путь не изменён" => "The selected folder does not contain the original torrent files. The path is unchanged.",
+    "Не удалось определить размер кластера диска" => "Could not determine the drive’s cluster size",
+    "Недостаточно места на диске загрузки" => "Not enough space on the download drive",
+    "Недостаточно места для служебных файлов в профиле" => "Not enough space for cache files on the profile drive",
+    "Недостаточно места на общем диске загрузки и профиля" => "Not enough space on the drive shared by the download and profile",
+    "Папка найдена. Чтобы проверить данные и запустить раздачу, нажмите «Продолжить»" => "Folder located. Click Resume to verify the data and start the torrent.",
+    "Папка загрузки" => "Download folder",
     "Диск не подтверждает неизменность файлов. Повторите проверку." => "The drive cannot confirm the files are unchanged. Verify them again.",
     "При добавлении ещё раз прочитаем файлы без журнала изменений." => "Files without a change journal will be read again when added.",
     "Повторная сверка без журнала изменений" => "Rechecking files without a change journal",

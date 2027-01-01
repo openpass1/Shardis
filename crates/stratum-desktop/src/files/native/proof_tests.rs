@@ -121,6 +121,32 @@ fn packed_upgrade_accepts_101_proofs_with_absent_or_prefix_only_scratch() -> Res
 }
 
 #[test]
+fn packed_upgrade_accepts_101_proof_for_a_whole_skipped_file_inside_one_piece() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut sample = preview();
+    let meta = std::sync::Arc::get_mut(&mut sample.meta).unwrap();
+    meta.files[0].size = 3;
+    meta.v1_layout = Some(crate::metainfo::V1Layout {
+        piece_length: 32768,
+        offsets: vec![0, 3],
+    });
+    let t = reserve_native(home.path(), &sample, vec![1])?;
+    let source = before_shardis_start(&t, &sample.meta)?;
+    source.write(0, 0, b"abc")?;
+    source.write(1, 0, b"done")?;
+    let Some(mut proof) = seal(&source) else {
+        return Ok(());
+    };
+    proof.entries[0].packed = None;
+    let destination = before_shardis_start(&t, &sample.meta)?;
+    assert!(destination.restore(&proof));
+    assert!(proof.covers(0, 3));
+    assert!(proof.covers(1, 4));
+    destination.close();
+    Ok(())
+}
+
+#[test]
 fn partial_files_and_shared_scratch_survive_reopen_and_completion() -> Result<()> {
     let home = tempfile::tempdir()?;
     let preview = preview();

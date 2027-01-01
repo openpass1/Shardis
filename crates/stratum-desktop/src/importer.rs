@@ -325,7 +325,7 @@ impl Dialog {
                 "cancel" if work >= Operation::Verify as i32 => {
                     job.progress.cancel.store(true, Ordering::Release);
                     app.set_import_status(if work == Operation::Commit as i32 {
-                        crate::tr_format!("Останавливаем импорт…", "Stopping import…").into()
+                        crate::i18n::text("Остановка").into()
                     } else {
                         crate::i18n::text("Останавливаем проверку…").into()
                     });

@@ -146,3 +146,8 @@ pub(super) const UNSAFE: Problem = path(
     "Нужен локальный путь без ссылок и переходов к родительской папке",
 );
 pub(super) const UNAVAILABLE: Problem = path("unavailable", "Файл или папка недоступны");
+#[cfg(windows)]
+pub(super) const DRIVE_UNAVAILABLE: Problem = path(
+    "drive_unavailable",
+    "Диск по сохранённому пути недоступен. Подключите его или исправьте путь в исходном клиенте",
+);

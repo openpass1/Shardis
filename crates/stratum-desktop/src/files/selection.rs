@@ -73,6 +73,8 @@ impl Selection {
         super::writable(t)?;
         let root = output(t)?;
         let mut ownership = Ownership::load(t)?;
+        let volume = ownership.volume(t)?;
+        ownership.volume_guid.clone_from(&volume.guid);
         let mut guard = Reservations::default();
         let mut created = BTreeMap::new();
         for f in &meta.files {
@@ -89,7 +91,7 @@ impl Selection {
                     );
                 } else {
                     created.insert(f.id, guard.created.len());
-                    let stamp = guard.create(root, &path)?;
+                    let stamp = guard.create(root, &path, &volume)?;
                     ownership.files.insert(f.id, stamp);
                     ownership.reused.remove(&f.id);
                 }
@@ -108,7 +110,7 @@ impl Selection {
         let edges = Edges::new(t, meta, &self.files);
         for f in &meta.files {
             if let Some(&index) = created.get(&f.id) {
-                let (path, stamp) = &mut guard.created[index];
+                let (path, stamp, _) = &mut guard.created[index];
                 let copied = edges.copy(f, path, stamp, true);
                 // Even a failed copy may update the rollback reservation.
                 if let Some(after) = inspect_file(path)?

@@ -37,6 +37,7 @@ async fn hold(engine: &mut Engine, dir: &Path, key: &str) -> Result<mpsc::Sender
         Check {
             after: AfterCheck::Resume,
             scan,
+            resume_on_exit: false,
         },
     );
     Ok(release)
@@ -207,5 +208,31 @@ async fn sqlite_commit_failure_preserves_pending_reports_and_blocks_restart() ->
     );
     assert_eq!(queue.entries()[0].downloaded(), 0);
     assert_eq!(queue.entries()[0].status(), Status::Stopped);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_checks_restore_active_intent_but_never_override_a_user_stop() -> Result<()> {
+    for stop in [false, true] {
+        let home = tempfile::tempdir()?;
+        let mut engine = open(home.path()).await?;
+        let release = hold(&mut engine, home.path(), "a").await?;
+        engine.integrity.checks.get_mut("a").unwrap().resume_on_exit = true;
+        if stop {
+            interrupt(engine.apply(Input::Stop("a".into()))).await;
+        }
+        interrupt(engine.shutdown()).await;
+        release.send(Ok(Audit::default())).unwrap();
+        engine.shutdown().await?;
+        assert!(engine.active.is_empty());
+        drop(engine);
+        let queue = Queue::open(home.path().join("queue.db"))?;
+        let expected = if stop {
+            Status::Stopped
+        } else {
+            Status::Queued
+        };
+        assert_eq!(queue.entries()[0].status(), expected);
+    }
     Ok(())
 }
