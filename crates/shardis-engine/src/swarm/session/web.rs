@@ -228,3 +228,7 @@ impl Worker<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "web/tests.rs"]
+mod tests;
