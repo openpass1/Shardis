@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+bash -n .github/scripts/publish-stable.sh
 mkdir dist
 echo 'app binary' >dist/Shardis-1.0.0-windows-x64.exe
 echo 'setup binary' >dist/Shardis-1.0.0-Setup-x64.exe
