@@ -291,7 +291,10 @@ mod tests {
             string(&mut mixed, raw.as_bytes());
         }
         for i in 0..10 {
-            string(&mut mixed, format!("https://cdn.example.org/{i}").as_bytes());
+            string(
+                &mut mixed,
+                format!("https://cdn.example.org/{i}").as_bytes(),
+            );
         }
         mixed.extend(b"ee");
         let filtered = torrent.web_seeds(&mixed, Scope::Public)?;
@@ -312,7 +315,11 @@ mod tests {
         string(&mut private, b"http://127.0.0.1/file");
         private.push(b'e');
         let private_file = TorrentFile::parse_for_session(&private, Scope::Loopback)?;
-        assert!(private_file.web_seeds(&private, Scope::Loopback)?.is_empty());
+        assert!(
+            private_file
+                .web_seeds(&private, Scope::Loopback)?
+                .is_empty()
+        );
         Ok(())
     }
 
