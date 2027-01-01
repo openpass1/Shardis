@@ -325,9 +325,10 @@ async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() ->
         let first = events(&before);
         let last = events(&after);
         let has = |rows: &serde_json::Value, stage: &str, reason: &str| {
-            rows.as_array().unwrap().iter().any(|r| {
-                r["task"] == task && r["stage"] == stage && r["reason"] == reason
-            })
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["task"] == task && r["stage"] == stage && r["reason"] == reason)
         };
         assert!(has(&first, "exit", "release"));
         assert!(has(&first, "save", "committed"));

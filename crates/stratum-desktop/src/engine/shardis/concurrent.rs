@@ -371,7 +371,10 @@ async fn reopen(home: &std::path::Path, folder: &std::path::Path) -> Result<()> 
             if !approved && matches!(failed.status(), Status::Failed(_)) {
                 assert!(!failed.complete());
                 assert_eq!(failed.downloaded(), BLOCK as u64);
-                assert_eq!(failed.last_known_downloaded(), Some(expected[BAD].len() as u64));
+                assert_eq!(
+                    failed.last_known_downloaded(),
+                    Some(expected[BAD].len() as u64)
+                );
                 assert_eq!(fs::read(&paths[BAD])?, damaged);
                 assert!(!seen_download);
                 restored.repair(key.clone(), None).await?;
