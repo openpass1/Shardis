@@ -1,0 +1,86 @@
+name: Shardis 1.0.1 Windows on Arm active window paste
+on:
+  push:
+    branches: [codex/shardis-101-platform-study]
+    paths: [.github/workflows/arm-window.yml]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+jobs:
+  installed:
+    runs-on: windows-11-arm
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 920b64cf1025e10d256f4c7931d69a20b8074b42
+          persist-credentials: false
+      - name: Identify Windows and verify published x64 files
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber
+          $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          "Windows CPU architecture = $arch"
+          if ($arch -ne 'Arm64') { throw 'Expected Arm64 host' }
+          $base = 'https://github.com/openpass1/Shardis/releases/download/v1.0.1'
+          New-Item target/installer,target/release -Type Directory
+          $setup = 'Shardis-1.0.1-Setup-x64.exe'
+          Invoke-WebRequest "$base/$setup" -OutFile "target/installer/$setup"
+          Invoke-WebRequest "$base/Shardis-1.0.1-windows-x64.exe" -OutFile target/release/shardis.exe
+          if ((Get-FileHash "target/installer/$setup").Hash -ne 'a9ca5baa071224b99d7aea1ba1a8a42774c5ad3d25bdfd7285dcfda112946266') { throw 'Setup checksum mismatch' }
+          if ((Get-FileHash target/release/shardis.exe).Hash -ne 'f21d47a82dc680fb58ff920e1dae81bf5f445f748d4f4c0f21123914f1d801b9') { throw 'Client checksum mismatch' }
+      - name: Test both layouts after selecting the installed Shardis window
+        env:
+          SHARDIS_RUNNER: ${{ runner.environment }}
+        shell: pwsh
+        run: |
+          $smoke = Get-Content -Raw .github/scripts/test-installer.ps1
+          $call = 'Test-MagnetPaste $app'
+          if ([regex]::Matches($smoke, [regex]::Escape($call)).Count -ne 1) { throw 'Unexpected installer test format' }
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          using System.Threading;
+          public static class SelectClientWindow {
+              [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left,Top,Right,Bottom; }
+              [StructLayout(LayoutKind.Sequential)] struct Pt { public int X,Y; }
+              [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+              [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+              [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Pt point);
+              [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+              [DllImport("user32.dll")] static extern bool GetCursorPos(out Pt point);
+              [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+              public static bool Focus(IntPtr window) {
+                  if (window == IntPtr.Zero) throw new Exception("No document window");
+                  for (int i=0; i<10; i++) {
+                      if (GetForegroundWindow() == window) return true;
+                      if (!GetWindowRect(window,out var b)) return false;
+                      var point=new Pt{X=(b.Left+b.Right)/2,Y=b.Top+19};
+                      if (WindowFromPoint(point)==window && SetCursorPos(point.X,point.Y)) {
+                          Thread.Sleep(150);
+                          if (GetCursorPos(out var now) && WindowFromPoint(now)==window && point.X==now.X && point.Y==now.Y) {
+                              Console.WriteLine("Clicking the Shardis title bar on the disposable desktop");
+                              mouse_event(2,0,0,0,UIntPtr.Zero);
+                              mouse_event(4,0,0,0,UIntPtr.Zero);
+                          }
+                      }
+                      Thread.Sleep(700);
+                  }
+                  return GetForegroundWindow() == window;
+              }
+          }
+          '@
+          $select = @'
+          $app.Refresh()
+          if ($app.MainWindowTitle -ne $mainTitle -or $app.Path -ne $exe) { throw 'Not the installed Shardis instance' }
+          if (![SelectClientWindow]::Focus($app.MainWindowHandle)) { throw 'Interactive Shardis window unavailable' }
+          Write-Host 'Main window active. Running the stock physical keyboard checks.'
+          Test-MagnetPaste $app
+          '@
+          $smoke.Replace($call, $select) | Set-Content -Encoding utf8 -LiteralPath .github/scripts/arm-focus.ps1
+          ./.github/scripts/arm-focus.ps1
