@@ -109,11 +109,13 @@ impl Row {
                 } else {
                     crate::i18n::text("Ожидает проверки")
                 };
-                detail = crate::tr_format!(
-                    "{verified}  ·  {state}  ·  {kind}  ·  файлов {}",
-                    "{verified}  ·  {state}  ·  {kind}  ·  {} files",
-                    p.meta.files.len()
-                );
+                let count = p.meta.files.len();
+                let files = if count == 1 {
+                    crate::tr_format!("{count} файл", "{count} file")
+                } else {
+                    crate::tr_format!("файлов {count}", "{count} files")
+                };
+                detail = format!("{verified}  ·  {state}  ·  {kind}  ·  {files}");
             }
             view::bytes(self.size())
         } else {

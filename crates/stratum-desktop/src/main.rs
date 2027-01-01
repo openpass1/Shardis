@@ -639,7 +639,10 @@ fn run() -> Result<()> {
         .map_err(|_| anyhow::anyhow!(crate::i18n::text("Поток загрузок завершился с ошибкой")))??;
     event_loop?;
     match exit {
-        service::Exit::Quit => (),
+        service::Exit::Quit => {
+            #[cfg(windows)]
+            launch::confirm_setup_exit();
+        }
         service::Exit::Restart => {
             // The engine, SQLite session and pipe are gone. Never replay a .torrent argument.
             let exe =

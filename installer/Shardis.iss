@@ -1,6 +1,7 @@
 ﻿; Build with installer/build.ps1. The installer and the app updater use distinct asset names.
 [Setup]
 AppId={{A6C70CF8-EF40-4AA2-B9BC-1F7D965C0E90}
+SetupMutex=Local\Shardis.Setup.A6C70CF8-EF40-4AA2-B9BC-1F7D965C0E90
 AppName=Shardis
 AppVersion={#ShardisVersion}
 VersionInfoVersion={#FileVersion}
@@ -60,6 +61,10 @@ english.CloseForUpdate=Close Shardis to update it? Shardis will stop transfers a
 russian.CloseForUpdate=Закрыть Shardis для обновления? Клиент остановит передачи и сохранит очередь.
 english.UpdateCancelled=Setup was canceled. Shardis is still running.
 russian.UpdateCancelled=Установка отменена. Shardis продолжает работать.
+english.SaveUnconfirmed=Update canceled. Shardis did not confirm that it saved the files and queue. Check available disk space and any error reported by Shardis, then restart Shardis and run Setup again.
+russian.SaveUnconfirmed=Обновление отменено. Shardis не подтвердил сохранение файлов и очереди. Проверьте свободное место и сообщение об ошибке в Shardis, затем перезапустите клиент и заново запустите установщик.
+english.ExitTimeout=Shardis is taking longer than expected to close. Let it finish, then retry. Setup has not replaced any files.
+russian.ExitTimeout=Shardis завершает работу дольше обычного. Дождитесь выхода и повторите попытку. Установщик не заменял файлы.
 english.CannotReplace=The Shardis executable is in use or write-protected. Right-click the Shardis icon in the system tray and select Exit. Closing the window may just hide Shardis.
 russian.CannotReplace=Файл Shardis занят или недоступен для записи. Щёлкните правой кнопкой мыши по значку Shardis в трее и выберите «Выход». Крестик окна может только скрыть программу.
 english.RetryAfterExit=After Shardis exits, click Retry.
@@ -108,12 +113,23 @@ Filename: "{app}\shardis.exe"; Description: "{cm:LaunchShardis}"; Flags: nowait 
 Filename: "ms-settings:defaultapps"; Description: "{cm:ChooseDefaults}"; Flags: shellexec nowait postinstall skipifsilent unchecked; Tasks: torrent
 
 [Code]
+var
+  PendingSave: THandle;
+  PendingExe: String;
+
 function OpenEvent(Access: Cardinal; Inherit: BOOL; Name: String): THandle;
   external 'OpenEventW@kernel32.dll stdcall';
 function SetEvent(Event: THandle): BOOL;
   external 'SetEvent@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+function WaitForSave(Event: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+
+procedure DeinitializeSetup;
+begin
+  if PendingSave <> 0 then CloseHandle(PendingSave);
+end;
 
 function SupportsAppSettings: Boolean;
 var
@@ -171,7 +187,7 @@ begin
   end;
 end;
 
-function FindExitEvent(const Exe: String): THandle;
+function FindExitEvent(const Exe: String; var Saved: THandle; var Current: Boolean): THandle;
 var
   I: Integer;
   Profile, Name: String;
@@ -179,6 +195,8 @@ var
   Session: AnsiString;
 begin
   Result := 0;
+  Saved := 0;
+  Current := False;
   for I := 1 to ParamCount do
     if CompareText(ParamStr(I), '/NOCLOSEAPPLICATIONS') = 0 then Exit;
 
@@ -201,21 +219,64 @@ begin
   end;
   Name := 'Local\Shardis.Setup.' + Lowercase(GetSHA256OfString(Utf8Encode(Exe))) +
           '.' + Lowercase(GetSHA256OfString(Session));
-  Result := OpenEvent($0002, False, Name);  { EVENT_MODIFY_STATE }
+  Result := OpenEvent($0002, False, Name + '.v2');  { EVENT_MODIFY_STATE }
+  if Result <> 0 then begin
+    Current := True;
+    Saved := OpenEvent($00100000, False, Name + '.saved');  { SYNCHRONIZE }
+  end else begin
+    { 1.0.1 only supported a request. New clients do not expose this name. }
+    Result := OpenEvent($0002, False, Name);
+  end;
+end;
+
+function AwaitSavedExit(const Exe: String): String;
+var
+  I: Integer;
+begin
+  Result := CustomMessage('SaveUnconfirmed');
+  if CompareText(Exe, PendingExe) <> 0 then Exit;
+  { Keep the manual-reset event through process exit and wizard retries.
+    No second lookup of the profile can substitute a newer session. }
+  for I := 1 to 300 do begin
+    if CanReplace(Exe) then begin
+      if WaitForSave(PendingSave, 0) <> 0 then begin
+        Log('Shardis exit was not confirmed');
+        Exit;
+      end;
+      Log('Shardis confirmed a clean shutdown');
+      CloseHandle(PendingSave);
+      PendingSave := 0;
+      Result := '';
+      Exit;
+    end;
+    Sleep(100);
+  end;
+  Result := CustomMessage('ExitTimeout');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Exe: String;
-  Event: THandle;
+  Event, Saved: THandle;
+  Current: Boolean;
   I: Integer;
 begin
   Result := '';
   Exe := ExpandConstant('{app}\shardis.exe');
+  if PendingSave <> 0 then begin
+    Result := AwaitSavedExit(Exe);
+    Exit;
+  end;
   if CanReplace(Exe) then Exit;
-  Event := FindExitEvent(Exe);
+  Event := FindExitEvent(Exe, Saved, Current);
   if Event <> 0 then begin
     try
+      if Current then begin
+        if (Saved = 0) or (WaitForSave(Saved, 0) <> 258) then begin  { WAIT_TIMEOUT }
+          Result := CustomMessage('SaveUnconfirmed');
+          Exit;
+        end;
+      end;
       if not WizardSilent then
         if MsgBox(CustomMessage('CloseForUpdate'), mbConfirmation, MB_OKCANCEL) <> IDOK then begin
           Result := CustomMessage('UpdateCancelled');
@@ -223,12 +284,23 @@ begin
         end;
       if SetEvent(Event) then begin
         Log('Requested normal Shardis exit');
-        for I := 1 to 50 do begin
+        if Current then begin
+          PendingExe := Exe;
+          PendingSave := Saved;
+          Saved := 0;
+          Result := AwaitSavedExit(Exe);
+          Exit;
+        end;
+        for I := 1 to 300 do begin
           Sleep(100);
           if CanReplace(Exe) then Exit;
         end;
+      end else if Current then begin
+        Result := CustomMessage('SaveUnconfirmed');
+        Exit;
       end;
     finally
+      if Saved <> 0 then CloseHandle(Saved);
       CloseHandle(Event);
     end;
   end;

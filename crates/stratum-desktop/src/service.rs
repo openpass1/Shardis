@@ -960,6 +960,8 @@ pub async fn start(
     let result = worker.run(rx).await;
     worker.previews.shutdown().await;
     let reason = match &result {
+        #[cfg(windows)]
+        Ok(Exit::Quit) if crate::launch::setup_requested() => "setup",
         Ok(Exit::Quit) => "quit",
         Ok(Exit::Install(_)) => "install",
         Ok(Exit::Restart) => "restart",
