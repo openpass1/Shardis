@@ -156,7 +156,9 @@ async fn exercise(kind: EngineKind) -> Result<()> {
     let session = local(&target).await?;
     let mut engine = client(&db, &session, cache, kind)?;
     assert_eq!(engine.queue.entries()[0].torrent().files, [1]);
-    engine.apply(Input::Resume(key.clone())).await?;
+    // The row is already part of the selection. Download still needs to
+    // restart the paused transfer after a session change.
+    engine.set_files(&key, vec![1], true).await?;
     wait_for_seed(&mut engine).await?;
     assert_eq!(engine.queue.entries()[0].downloaded(), two.len() as u64);
     fs::write(&first, b"external edit")?;

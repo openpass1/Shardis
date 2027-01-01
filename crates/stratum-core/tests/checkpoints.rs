@@ -90,6 +90,33 @@ fn crash_before_shutdown_cannot_replay_checkpoints() {
 }
 
 #[test]
+fn a_new_download_cannot_replay_a_previous_seed_proof_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.sqlite");
+    let mut q = queue(&path, &["a"]);
+    q.apply(0, Input::Resume("a".into())).unwrap();
+    let run = q.entries()[0].run_id().unwrap();
+    let done = stratum_core::Report::Completed { downloaded: 42 };
+    q.apply(1, Input::Report(run, done)).unwrap();
+    assert!(q.save_seed_proof(run, &[1, 2, 3]).unwrap());
+    q.apply(
+        2,
+        Input::ChangeFiles {
+            key: "a".into(),
+            files: vec![1, 2],
+            released: Some(run),
+            resume: true,
+        },
+    )
+    .unwrap();
+    drop(q);
+    assert_eq!(saved_count(&path), 1);
+    let mut q = Queue::open(path).unwrap();
+    assert!(!q.entries()[0].complete());
+    assert!(q.take_shardis_checkpoints().is_empty());
+}
+
+#[test]
 fn switching_engines_discards_checkpoints_on_both_read_and_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("queue.sqlite");

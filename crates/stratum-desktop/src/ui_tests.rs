@@ -724,6 +724,16 @@ fn file_row_selection(
     press(UiKey::Space);
     assert_eq!(marked(), [0]);
     assert!(app.get_file_marks().can_skip);
+    let lines = app.get_lines();
+    let mut last = lines.row_data(1).unwrap();
+    last.empty_file = true;
+    lines.set_row_data(1, last.clone());
+    file_rows::sync(app);
+    assert!(!app.get_file_marks().can_skip);
+    last.empty_file = false;
+    lines.set_row_data(1, last);
+    file_rows::sync(app);
+    assert!(app.get_file_marks().can_skip);
     click(app, 875., 575.);
     assert!(matches!(
         rx.try_recv(),
