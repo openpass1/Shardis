@@ -1,0 +1,459 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Colors, Label, Hint, Action, ModeTab, Rule, Panel, Toggle, VRule } from "controls.slint";
+import { LibraryCard, LibraryFolder, LibraryCandidate, LibraryEdit, LanguageSwitch, Poster } from "library-common.slint";
+
+component SourceTabs inherits HorizontalLayout {
+    in-out property <int> value;
+    in property <bool> local;
+    spacing: 5px; height: 36px;
+    if root.local: ModeTab {
+        horizontal-stretch: 1; selected: root.value == 0;
+        label: @tr("Local only"); clicked => { root.value = 0; }
+    }
+    ModeTab {
+        horizontal-stretch: 1; selected: root.value == 1;
+        label: "TMDB"; clicked => { root.value = 1; }
+    }
+    ModeTab {
+        width: 215px; selected: root.value == 2;
+        label: "Kinopoisk API Unofficial"; clicked => { root.value = 2; }
+    }
+}
+
+component FolderSettings inherits VerticalLayout {
+    in property <[LibraryFolder]> folders;
+    in property <bool> downloads;
+    in property <bool> busy;
+    private property <bool> recursive: true;
+    callback request(string,string,string,string);
+    callback detach(LibraryFolder);
+    spacing: 10px;
+    Toggle {
+        text: @tr("Completed Shardis downloads"); checked: root.downloads;
+        enabled: !root.busy;
+        toggled(value) => { root.request("downloads", value ? "1" : "0", "", ""); }
+    }
+    Hint {
+        text: @tr("Keep tracking these videos after the torrent leaves the queue. Deleting a file also removes it from the library.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    Rule {}
+    Rectangle {
+        vertical-stretch: 1; min-height: 65px;
+        if root.folders.length == 0: VerticalLayout {
+            alignment: center; spacing: 8px;
+            Label { horizontal-alignment: center; font-weight: 600; text: @tr("No folders connected"); }
+            Hint { horizontal-alignment: center; text: @tr("Add a video folder without creating a torrent."); }
+        }
+        ListView {
+            for folder in root.folders: Rectangle {
+                height: 69px;
+                HorizontalLayout {
+                    padding-right: 17px; spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 3px;
+                        Label { text: folder.path; min-width: 0px; max-height: 35px; wrap: char-wrap; font-weight: 600; }
+                        Hint {
+                            text: (folder.available ? @tr("Files") + " · " + folder.count : @tr("Unavailable"))
+                                + (folder.recursive ? @tr("   ·   Include subfolders") : "");
+                            color: folder.available ? Colors.green : Colors.muted;
+                            min-width: 0px;
+                        }
+                    }
+                    ModeTab {
+                        width: 116px; label: @tr("Disconnect");
+                        cross-axis-self-alignment: center; enabled: !root.busy;
+                        clicked => { root.detach(folder); }
+                    }
+                }
+                Rule { y: parent.height - 1px; }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 14px; height: 36px;
+        Action {
+            label: @tr("Add folder"); glyph: @image-url("icons/plus.svg"); width: 159px;
+            enabled: !root.busy; primary: true;
+            clicked => { root.request("add-folder", root.recursive ? "1" : "0", "", ""); }
+        }
+        Toggle {
+            cross-axis-self-alignment: center;
+            text: @tr("Include subfolders"); checked: root.recursive;
+            toggled(value) => { root.recursive = value; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+component SourceSettings inherits VerticalLayout {
+    in-out property <int> choice;
+    in property <bool> configured;
+    in property <bool> busy;
+    callback request(string,string,string,string);
+    private property <string> token;
+    changed choice => { token = ""; }
+    spacing: 9px;
+    SourceTabs { local: true; value <=> root.choice; }
+    if root.choice == 0: VerticalLayout {
+        alignment: center; spacing: 9px;
+        Label { text: @tr("Your files stay on this computer"); font-weight: 600; horizontal-alignment: center; }
+        Hint {
+            text: @tr("Browse your videos and search saved descriptions without contacting a provider.");
+            wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
+    }
+    if root.choice != 0: VerticalLayout {
+        spacing: 8px; alignment: start;
+        HorizontalLayout {
+            height: 22px;
+            Label {
+                text: root.choice == 1 ? "TMDB · API Read Access Token (v4)" : "Kinopoisk API Unofficial · X-API-KEY";
+                font-weight: 600; horizontal-stretch: 1;
+            }
+            Hint { text: root.configured ? @tr("Key saved") : @tr("No saved key"); color: root.configured ? Colors.green : Colors.muted; }
+        }
+        LibraryEdit {
+            input-type: password; text <=> root.token;
+            accessible-label: @tr("API key");
+            placeholder-text: root.configured ? @tr("Paste a new key to replace the saved one") : @tr("Paste your access token or API key");
+        }
+        HorizontalLayout {
+            height: 35px; spacing: 6px;
+            ModeTab {
+                label: @tr("Save key"); width: 150px; selected: true;
+                enabled: !root.busy && root.token != "";
+                clicked => {
+                    root.request("save-key", "" + root.choice, root.token, "");
+                    root.token = "";
+                }
+            }
+            ModeTab {
+                horizontal-stretch: 1; label: @tr("Test connection");
+                enabled: !root.busy && (root.configured || root.token != "");
+                clicked => { root.request("check-key", "" + root.choice, root.token, ""); }
+            }
+            ModeTab {
+                label: @tr("Remove key"); width: 142px; enabled: !root.busy && root.configured;
+                clicked => { root.token = ""; root.request("remove-key", "" + root.choice, "", ""); }
+            }
+        }
+        Hint {
+            text: @tr("Keys are stored in Windows Credential Manager. Each provider needs its own key.");
+            wrap: word-wrap; min-width: 0px;
+        }
+        if root.choice == 1: Hint {
+            text: @tr("This product uses the TMDB API but is not endorsed or certified by TMDB.");
+            wrap: word-wrap; min-width: 0px;
+        }
+        if root.choice == 2: Hint {
+            text: @tr("This third-party service is independent of Kinopoisk. English descriptions may be unavailable.");
+            wrap: word-wrap; min-width: 0px;
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+    Hint {
+        text: @tr("Changing the source only affects future requests. Saved movie details stay unchanged.");
+        min-width: 0px; wrap: word-wrap;
+    }
+}
+
+component SearchForm inherits VerticalLayout {
+    in property <LibraryCard> movie;
+    in property <bool> compare;
+    in-out property <int> choice;
+    in-out property <string> name;
+    in-out property <string> year;
+    spacing: 10px;
+    Label {
+        text: root.compare ? @tr("Send the same movie query to both providers") : @tr("Choose a provider for this movie");
+        font-weight: 600;
+    }
+    if !root.compare: SourceTabs { value <=> root.choice; }
+    if root.compare: Hint { text: "TMDB   ·   Kinopoisk API Unofficial"; color: Colors.ink; }
+    HorizontalLayout {
+        height: 35px; spacing: 10px;
+        LibraryEdit {
+            horizontal-stretch: 1; placeholder-text: @tr("Movie title");
+            accessible-label: @tr("Movie title"); text <=> root.name;
+        }
+        LibraryEdit {
+            width: 107px; placeholder-text: @tr("Year");
+            accessible-label: @tr("Year"); text <=> root.year;
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px; height: 32px;
+        ModeTab { label: @tr("From file"); width: 150px; clicked => { root.name = root.movie.query; } }
+        if root.movie.title != root.movie.query: ModeTab {
+            label: @tr("Current title"); width: 171px; clicked => { root.name = root.movie.title; }
+        }
+        if root.movie.original != "" && root.movie.original != root.movie.title && root.movie.original != root.movie.query: ModeTab {
+            label: @tr("Original title"); width: 154px; clicked => { root.name = root.movie.original; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    Rule {}
+    Label {
+        text: @tr("Only the title and year shown above and the movie type will be sent. File paths and torrent details stay on your computer.");
+        min-width: 0px; wrap: word-wrap;
+    }
+    if root.movie.restricted: Label {
+        text: @tr("This video came from a private torrent. Searching will disclose its title to the selected service.");
+        color: Colors.red; font-weight: 600; min-width: 0px; wrap: word-wrap;
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+// Keep both columns scrollable and independent while the second service replies.
+component SearchColumn inherits VerticalLayout {
+    in property <[LibraryCandidate]> candidates;
+    in property <int> provider;
+    in property <bool> english;
+    callback apply(string);
+    spacing: 7px;
+    Label { text: root.provider == 1 ? "TMDB" : "Kinopoisk API Unofficial"; font-weight: 650; color: Colors.ink; }
+    list := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        content-height: results.preferred-height;
+        results := VerticalLayout {
+            height: self.preferred-height; width: max(0px, list.visible-width - 16px);
+            for item in root.candidates: Rectangle {
+                visible: root.provider == item.source;
+                height: self.visible ? row.preferred-height : 0px;
+                row := VerticalLayout {
+                    spacing: 7px; padding-bottom: 14px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        if item.selectable: Poster {
+                            width: 62px; height: 93px; picture: item.poster; title: item.title;
+                            cross-axis-self-alignment: start;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 4px;
+                            Label { text: item.title; font-weight: 600; wrap: word-wrap; min-width: 0px; }
+                            if item.selectable: Hint {
+                                text: item.year + (item.has-ru ? "   RU" : "") + (item.has-en ? "   EN" : "");
+                                min-width: 0px;
+                            }
+                            if item.detail != "": Hint { text: item.detail; min-width: 0px; wrap: word-wrap; }
+                        }
+                    }
+                    if item.selectable: ModeTab {
+                        label: root.provider == 1 ? @tr("Use TMDB") : @tr("Use Kinopoisk");
+                        selected: true; horizontal-stretch: 1;
+                        clicked => { root.apply(item.id); }
+                    }
+                    if item.selectable: Label {
+                        text: item.description != "" ? item.description : root.english
+                            ? @tr("No English description") : @tr("No Russian description");
+                        color: item.description == "" ? Colors.muted : Colors.text;
+                        min-width: 0px; wrap: word-wrap;
+                    }
+                    Rule {}
+                }
+            }
+        }
+    }
+}
+
+export component LibraryDialog inherits Rectangle {
+    in-out property <int> page;
+    in property <int> source;
+    in property <int> missing;
+    in property <bool> tmdb;
+    in property <bool> kp;
+    in property <bool> english;
+    in property <bool> downloads;
+    in property <bool> compare;
+    in property <bool> busy;
+    in property <string> status;
+    in property <LibraryCard> movie;
+    in property <[LibraryFolder]> folders;
+    in property <[LibraryCandidate]> candidates;
+    callback request(string,string,string,string);
+    callback cancel();
+    private property <LibraryFolder> removing;
+    private property <int> provider: source;
+    private property <int> lookup-source: source == 2 ? 2 : 1;
+    private property <string> name: movie.query;
+    private property <string> year: movie.year;
+    private property <bool> configured: provider == 0 || (provider == 1 ? tmdb : kp);
+    private property <bool> ready: compare ? tmdb || kp : lookup-source == 1 ? tmdb : kp;
+    private property <bool> missing-key: !ready || (compare && (!tmdb || !kp));
+    private property <bool> settings: page == 1 || page == 2;
+    private property <bool> return-to-search;
+
+    background: (Colors.dark ? #000000 : Colors.text).transparentize(0.65);
+    TouchArea { clicked => { root.cancel(); } }
+    Panel {
+        width: root.page == 4 ? 726px : 596px;
+        height: root.page >= 5 ? 338px
+            : root.page == 3 ? 396px + (root.movie.restricted ? 47px : 0px) + (root.missing-key ? 47px : 0px)
+            : 520px;
+        TouchArea {}
+        VerticalLayout {
+            padding: 21px; spacing: 11px;
+            HorizontalLayout {
+                height: 33px;
+                Label {
+                    text: root.settings ? @tr("Media library") : root.page == 5 ? @tr("Disconnect folder?")
+                        : root.page == 6 ? @tr("Get descriptions?") : root.page == 7 ? @tr("Clear the library?")
+                        : root.compare ? @tr("Compare sources") : @tr("Identify movie");
+                    font-size: 20px; font-weight: 650; horizontal-stretch: 1;
+                }
+                if root.page == 4: LanguageSwitch {
+                    english: root.english; change(language) => { root.request("language", language, "", ""); }
+                }
+                Action {
+                    width: 32px; height: 32px; glyph: @image-url("icons/close.svg");
+                    accessible-label: @tr("Close"); clicked => { root.cancel(); }
+                }
+            }
+            if root.settings && !root.return-to-search: HorizontalLayout {
+                height: 35px; spacing: 5px;
+                for title[i] in [@tr("Folders"), @tr("Metadata source")]: ModeTab {
+                    label: title; horizontal-stretch: 1; selected: root.page == i + 1;
+                    clicked => { root.page = i + 1; }
+                }
+            }
+            Rule {}
+            if root.page == 1: FolderSettings {
+                folders: root.folders; downloads: root.downloads; busy: root.busy;
+                detach(folder) => { root.removing = folder; root.page = 5; }
+                request(action, a, b, c) => { root.request(action, a, b, c); }
+            }
+            if root.page == 2: SourceSettings {
+                choice <=> root.provider; configured: root.configured; busy: root.busy;
+                request(action, a, b, c) => { root.request(action, a, b, c); }
+            }
+            if root.page == 3: SearchForm {
+                movie: root.movie; compare: root.compare; choice <=> root.lookup-source;
+                name <=> root.name; year <=> root.year;
+            }
+            if root.page == 4: HorizontalLayout {
+                vertical-stretch: 1; spacing: root.compare ? 14px : 0px;
+                for service in [1, 2]: Rectangle {
+                    width: root.compare ? (parent.width - 14px) / 2 : root.lookup-source == service ? parent.width : 0px;
+                    clip: true;
+                    if root.compare || root.lookup-source == service: SearchColumn {
+                        candidates: root.candidates; provider: service; english: root.english;
+                        apply(id) => {
+                            root.request("apply", id, "", "");
+                            root.page = 0;
+                        }
+                    }
+                }
+            }
+            if root.page == 5: VerticalLayout {
+                spacing: 10px; alignment: start;
+                Label { text: root.removing.path; min-width: 0px; wrap: char-wrap; max-height: 70px; font-weight: 600; }
+                Hint { text: @tr("Files in this folder") + " · " + root.removing.count; }
+                Label {
+                    text: @tr("Videos known only through this folder will leave the library. Your files stay on disk.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+            }
+            if root.page == 6: VerticalLayout {
+                spacing: 9px; alignment: start;
+                Label {
+                    text: (root.source == 1 ? "TMDB" : "Kinopoisk API Unofficial") + "   ·   " + @tr("Movies") + "  " + root.missing;
+                    font-weight: 600;
+                }
+                Label {
+                    text: @tr("Send cleaned movie titles and years from completed downloads and connected folders to this provider? This covers the entire library, including movies hidden by filters.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                Hint {
+                    text: @tr("Private torrents, movies without a year and movies with saved details are skipped. File paths stay on your computer.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+            }
+            if root.page == 7: VerticalLayout {
+                spacing: 12px; alignment: start;
+                Label {
+                    text: @tr("All movie entries and cached posters will be removed. Folders and completed downloads will be disconnected.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                Hint {
+                    text: @tr("Files, torrents and API keys will stay in place. The library will return to local mode.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+            }
+            if root.page == 3 && root.missing-key: HorizontalLayout {
+                height: 36px; spacing: 6px;
+                Hint {
+                    text: root.compare && root.ready ? (root.tmdb ? "Kinopoisk API Unofficial" : "TMDB") + " · " + @tr("No saved key")
+                        : @tr("A key is required for each service you want to use.");
+                    wrap: word-wrap; horizontal-stretch: 1; min-width: 0px;
+                }
+                ModeTab {
+                    width: 158px; label: @tr("Configure keys"); selected: true;
+                    clicked => {
+                        root.provider = root.compare ? (root.tmdb ? 2 : 1) : root.lookup-source;
+                        root.return-to-search = true;
+                        root.page = 2;
+                    }
+                }
+            }
+            if (root.page == 3 || root.page == 4) && root.movie.id == "": Hint {
+                text: @tr("This movie is no longer available."); color: Colors.red;
+            }
+            if (root.settings || (root.page == 4 && root.candidates.length == 0)) && root.status != "": Hint {
+                text: root.status; wrap: word-wrap; min-width: 0px; max-height: 34px; color: Colors.ink;
+            }
+            Rule {}
+            HorizontalLayout {
+                height: 36px; spacing: 6px;
+                if root.page == 1: ModeTab {
+                    width: 184px; label: @tr("Clear library…");
+                    enabled: !root.busy;
+                    clicked => { root.page = 7; }
+                }
+                if root.page == 4: ModeTab {
+                    width: 150px; label: @tr("Edit search");
+                    clicked => { root.request("clear-candidates", "", "", ""); root.page = 3; }
+                }
+                if root.page == 4: Hint { text: @tr("For this movie only"); }
+                Rectangle { horizontal-stretch: 1; }
+                ModeTab {
+                    width: 109px; label: root.page == 1 ? @tr("Close") : @tr("Cancel");
+                    clicked => {
+                        if root.page == 5 || root.page == 7 { root.page = 1; }
+                        else { root.cancel(); }
+                    }
+                }
+                if root.page == 2 && root.return-to-search: ModeTab {
+                    width: 180px; label: @tr("Back to search"); primary: true;
+                    clicked => { root.return-to-search = false; root.page = 3; }
+                }
+                if root.page == 2 && !root.return-to-search: ModeTab {
+                    width: 152px; label: @tr("Use source"); primary: true; enabled: root.configured && !root.busy;
+                    clicked => { root.request("provider", "" + root.provider, "", ""); root.page = 0; }
+                }
+                if root.page == 3: ModeTab {
+                    width: 152px; label: @tr("Search"); primary: true;
+                    enabled: root.name != "" && root.movie.id != "" && root.ready && !root.busy;
+                    clicked => {
+                        root.page = 4;
+                        root.request("lookup", root.name, root.year, root.compare ? "3" : "" + root.lookup-source);
+                    }
+                }
+                if root.page == 5: ModeTab {
+                    width: 148px; label: @tr("Disconnect"); primary: true; enabled: !root.busy;
+                    clicked => { root.request("detach-folder", root.removing.id, "", ""); root.page = 1; }
+                }
+                if root.page == 6: ModeTab {
+                    width: 183px; label: @tr("Get descriptions"); primary: true;
+                    enabled: root.missing > 0 && !root.busy && root.source != 0 && (root.source == 1 ? root.tmdb : root.kp);
+                    clicked => { root.request("metadata", "all", "", ""); root.page = 0; }
+                }
+                if root.page == 7: ModeTab {
+                    width: 170px; label: @tr("Clear library"); destructive: true; primary: true; enabled: !root.busy;
+                    clicked => { root.request("clear", "", "", ""); root.page = 0; }
+                }
+            }
+        }
+    }
+}

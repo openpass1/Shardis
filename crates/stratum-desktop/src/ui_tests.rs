@@ -421,6 +421,12 @@ fn desktop_views() -> Result<()> {
     assert!(rx.try_recv().is_err());
     app.set_pending_action(false);
     app.invoke_cancel();
+    app.set_library_open(true);
+    assert!(!delete_shortcut(&app, ModifiersState::empty()));
+    assert!(!delete_shortcut(&app, ModifiersState::SHIFT));
+    assert_eq!(app.get_modal(), 0);
+    assert!(rx.try_recv().is_err());
+    app.set_library_open(false);
     assert!(delete_shortcut(&app, ModifiersState::empty()));
     assert!(!app.get_with_files());
     press(UiKey::Tab);
@@ -1266,6 +1272,7 @@ async fn restart_only_after_saving_a_different_engine_or_language() -> Result<()
             slint::Weak::default(),
             rx,
             Queue::open(&database)?,
+            None,
         )
         .await?;
         if !invalid && (choice != settings.engine || language != 0) {

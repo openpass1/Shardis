@@ -1,0 +1,212 @@
+//! Convert the two providers' JSON envelopes to film records. Missing text
+//! stays empty so that the UI can distinguish a fallback from a translation.
+use super::{
+    KP_POSTERS, KP_PREVIEWS, Movie, Provider, TMDB_POSTERS, Value, allowed_poster, confident,
+    invalid_response, title_matches,
+};
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default().trim()
+}
+
+fn title(value: &Value) -> String {
+    text(value).chars().take(512).collect()
+}
+
+fn year(value: &Value) -> Option<i32> {
+    let raw = value.as_i64().or_else(|| {
+        let raw = text(value).split('-').next()?;
+        (raw.len() == 4).then(|| raw.parse().ok())?
+    })?;
+    (1800..=2200).contains(&raw).then_some(raw as i32)
+}
+
+fn summary(provider: Provider, item: &Value) -> Option<Movie> {
+    let mut movie = Movie {
+        provider,
+        ..Movie::default()
+    };
+    let id = match provider {
+        Provider::Tmdb => {
+            if item.get("media_type").is_some_and(|kind| kind != "movie") {
+                return None;
+            }
+            movie.original = title(&item["original_title"]);
+            // Search always requests ru-RU. The details endpoint can also
+            // provide a translated title for non-English originals.
+            movie.title_ru = title(&item["title"]);
+            movie.year = year(&item["release_date"]);
+            item["id"].as_u64()?
+        }
+        Provider::Kinopoisk => {
+            if item["type"] != "FILM" || item["serial"] == true {
+                return None;
+            }
+            movie.title_ru = title(&item["nameRu"]);
+            movie.title_en = title(&item["nameEn"]);
+            movie.original = title(&item["nameOriginal"]);
+            movie.year = year(&item["year"]);
+            item["kinopoiskId"].as_u64()?
+        }
+        Provider::Local => return None,
+    };
+    if id == 0
+        || (movie.title_ru.is_empty() && movie.title_en.is_empty() && movie.original.is_empty())
+    {
+        return None;
+    }
+    movie.id = id.to_string();
+    Some(movie)
+}
+
+pub(super) fn candidates(
+    provider: Provider,
+    page: &Value,
+    title: &str,
+    year: Option<i32>,
+) -> Result<Vec<Movie>, String> {
+    let (list, total, pages) = match provider {
+        Provider::Tmdb => ("results", "total_results", "total_pages"),
+        Provider::Kinopoisk => ("items", "total", "totalPages"),
+        Provider::Local => return Err(invalid_response()),
+    };
+    let items = page[list]
+        .as_array()
+        .filter(|items| items.len() <= 20)
+        .ok_or_else(invalid_response)?;
+    let mut movies: Vec<Movie> = items
+        .iter()
+        .filter_map(|item| summary(provider, item))
+        .collect();
+    // Decide uniqueness before limiting detail requests. Truncated, malformed
+    // or ambiguous pages must never become certain just by dropping entries.
+    let complete = page[pages] == 1
+        && page[total].as_u64() == Some(movies.len() as u64)
+        && items.len() == movies.len();
+    if complete && let Some(index) = confident(&movies, title, year) {
+        return Ok(vec![movies.swap_remove(index)]);
+    }
+    movies.sort_by_key(|m| (!title_matches(m, title), m.year != year));
+    movies.truncate(3);
+    for candidate in &mut movies {
+        candidate.incomplete_search = true;
+    }
+    Ok(movies)
+}
+
+// For each field independently, prefer ru-RU/en-US and then nonempty text
+// explicitly tagged with the same language from another region.
+fn translated<'a>(rows: &'a [Value], lang: &str, region: &str, field: &str) -> &'a str {
+    rows.iter()
+        .filter(|row| row["iso_639_1"] == lang && !text(&row["data"][field]).is_empty())
+        .max_by_key(|row| row["iso_3166_1"] == region)
+        .map_or("", |row| text(&row["data"][field]))
+}
+
+fn tmdb(movie: &mut Movie, item: &Value) -> Result<(), String> {
+    let translations = &item["translations"];
+    if translations.get("id").is_some_and(|id| id != &item["id"]) {
+        return Err(invalid_response());
+    }
+    let rows = translations["translations"]
+        .as_array()
+        .ok_or_else(invalid_response)?;
+    for (lang, region, title, overview) in [
+        ("ru", "RU", &mut movie.title_ru, &mut movie.overview_ru),
+        ("en", "US", &mut movie.title_en, &mut movie.overview_en),
+    ] {
+        let localized = translated(rows, lang, region, "title");
+        if !localized.is_empty() {
+            *title = localized.chars().take(512).collect();
+        } else if item["original_language"] == lang && !movie.original.is_empty() {
+            title.clone_from(&movie.original);
+        }
+        *overview = translated(rows, lang, region, "overview")
+            .chars()
+            .take(16_384)
+            .collect();
+    }
+    let path = text(&item["poster_path"]);
+    if let Some(name) = path.strip_prefix('/') {
+        let url = format!("{TMDB_POSTERS}{name}");
+        if allowed_poster(movie.provider, &url) {
+            movie.poster_url = url;
+        }
+    }
+    Ok(())
+}
+
+fn kinopoisk(movie: &mut Movie, item: &Value) {
+    // nameEn is only a title. This API has no English plot field.
+    if let Some(description) = ["description", "shortDescription"]
+        .into_iter()
+        .map(|field| text(&item[field]))
+        .find(|s| !s.is_empty())
+    {
+        movie.overview_ru = description.chars().take(16_384).collect();
+    }
+    for (field, prefix) in [("posterUrlPreview", KP_PREVIEWS), ("posterUrl", KP_POSTERS)] {
+        let url = format!("{prefix}{}.jpg", movie.id);
+        if text(&item[field]) == url {
+            movie.poster_url = url;
+            break;
+        }
+    }
+}
+
+pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
+    let updated = summary(movie.provider, item).ok_or_else(invalid_response)?;
+    if updated.id != movie.id {
+        return Err(invalid_response());
+    }
+    if movie.year != updated.year {
+        movie.incomplete_search = true;
+        movie.year = updated.year.or(movie.year);
+    }
+    if !updated.original.is_empty() {
+        movie.original = updated.original;
+    }
+    let (runtime, genre, imdb) = match movie.provider {
+        Provider::Tmdb => {
+            tmdb(&mut movie, item)?;
+            let imdb = text(&item["imdb_id"]);
+            let external = text(&item["external_ids"]["imdb_id"]);
+            (
+                "runtime",
+                "name",
+                if imdb.is_empty() { external } else { imdb },
+            )
+        }
+        Provider::Kinopoisk => {
+            if !updated.title_ru.is_empty() {
+                movie.title_ru = updated.title_ru;
+            }
+            if !updated.title_en.is_empty() {
+                movie.title_en = updated.title_en;
+            }
+            kinopoisk(&mut movie, item);
+            ("filmLength", "genre", text(&item["imdbId"]))
+        }
+        Provider::Local => return Err(invalid_response()),
+    };
+    if imdb
+        .strip_prefix("tt")
+        .is_some_and(|id| (7..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        movie.imdb = imdb.to_owned();
+    }
+    movie.runtime = item[runtime]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n > 0);
+    if let Some(genres) = item["genres"].as_array() {
+        movie.genres = genres
+            .iter()
+            .map(|g| text(&g[genre]))
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .take(16)
+            .map(str::to_owned)
+            .collect();
+    }
+    Ok(movie)
+}

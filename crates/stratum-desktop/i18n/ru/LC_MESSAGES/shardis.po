@@ -911,3 +911,270 @@ msgstr "Пропустить"
 msgctxt "files"
 msgid "Download"
 msgstr "Скачать"
+
+msgid "   ·   Include subfolders"
+msgstr "   ·   Включая подпапки"
+
+msgid "  ·  Files "
+msgstr "  ·  Файлов "
+
+msgid "A key is required for each service you want to use."
+msgstr "Для каждого сервиса нужен отдельный ключ."
+
+msgid "API key"
+msgstr "Ключ API"
+
+msgid "Add a video folder with its subfolders or include completed Shardis downloads."
+msgstr "Подключите папку с видео и её подпапки или добавьте готовые загрузки Shardis."
+
+msgid "Add a video folder without creating a torrent."
+msgstr "Подключите папку с видео без создания торрента."
+
+msgid "Add folder"
+msgstr "Добавить папку"
+
+msgid "Add your first movies"
+msgstr "Добавьте первые фильмы"
+
+msgid "All movie entries and cached posters will be removed. Folders and completed downloads will be disconnected."
+msgstr "Все карточки фильмов и сохранённые постеры будут удалены. Папки и готовые загрузки отключатся от медиатеки."
+
+msgid "Back to movies"
+msgstr "К фильмам"
+
+msgid "Back to search"
+msgstr "Вернуться к поиску"
+
+msgid "Browse your videos and search saved descriptions without contacting a provider."
+msgstr "Просматривайте видео и ищите по сохранённым описаниям без подключения к сервисам."
+
+msgid "By title"
+msgstr "По названию"
+
+msgid "By year"
+msgstr "По году"
+
+msgid "Changing the source only affects future requests. Saved movie details stay unchanged."
+msgstr "Выбор источника действует на следующие запросы. Сохранённые карточки фильмов останутся без изменений."
+
+msgid "Check files on disk without contacting metadata providers."
+msgstr "Проверить файлы на диске без запросов к сервисам."
+
+msgid "Choose a provider for this movie"
+msgstr "Выберите источник для этого фильма"
+
+msgid "Clear library"
+msgstr "Очистить медиатеку"
+
+msgid "Clear library…"
+msgstr "Очистить медиатеку…"
+
+msgid "Clear the library?"
+msgstr "Очистить медиатеку?"
+
+msgid "Compare"
+msgstr "Сравнить"
+
+msgid "Compare sources"
+msgstr "Сравнение источников"
+
+msgid "Completed Shardis downloads"
+msgstr "Готовые загрузки Shardis"
+
+msgid "Configure keys"
+msgstr "Настроить ключи"
+
+msgid "Connect a provider"
+msgstr "Подключить источник"
+
+msgid "Current title"
+msgstr "Текущее название"
+
+msgid "Disconnect"
+msgstr "Отключить"
+
+msgid "Disconnect folder?"
+msgstr "Отключить папку?"
+
+msgid "Edit search"
+msgstr "Уточнить поиск"
+
+msgid "Files in this folder"
+msgstr "Файлов в папке"
+
+msgid "Files, torrents and API keys will stay in place. The library will return to local mode."
+msgstr "Файлы, торренты и ключи API сохранятся. Медиатека вернётся в локальный режим."
+
+msgid "Folders"
+msgstr "Папки"
+
+msgid "For this movie only"
+msgstr "Только для этого фильма"
+
+msgid "From file"
+msgstr "Из имени файла"
+
+msgid "Get descriptions"
+msgstr "Загрузить описания"
+
+msgid "Get descriptions?"
+msgstr "Загрузить описания?"
+
+msgid "Identify"
+msgstr "Уточнить"
+
+msgid "Identify movie"
+msgstr "Уточнить фильм"
+
+msgid "Include subfolders"
+msgstr "Включая подпапки"
+
+msgid "KP · unofficial"
+msgstr "КП · неоф."
+
+msgid "Keep tracking these videos after the torrent leaves the queue. Deleting a file also removes it from the library."
+msgstr "После удаления торрента из очереди фильм останется в медиатеке. Если удалить файл с диска, он исчезнет из медиатеки."
+
+msgid "Key saved"
+msgstr "Ключ сохранён"
+
+msgid "Keys are stored in Windows Credential Manager. Each provider needs its own key."
+msgstr "Ключи хранятся в диспетчере учётных данных Windows. Для каждого сервиса нужен свой ключ."
+
+msgid "Local only"
+msgstr "Только локально"
+
+msgid "Media library"
+msgstr "Медиатека"
+
+msgid "Metadata source"
+msgstr "Источник данных"
+
+msgid "Movie title"
+msgstr "Название фильма"
+
+msgid "Movies"
+msgstr "Фильмы"
+
+msgid "No English description"
+msgstr "Нет описания на английском"
+
+msgid "No Russian description"
+msgstr "Нет описания на русском"
+
+msgid "No description yet. Identify this movie to look up its details."
+msgstr "Описания пока нет. Нажмите «Уточнить», чтобы найти фильм."
+
+msgid "No folders connected"
+msgstr "Нет подключённых папок"
+
+msgid "No matching movies"
+msgstr "Фильмы не найдены"
+
+msgid "No saved key"
+msgstr "Нет ключа"
+
+msgid "Only the English description is available."
+msgstr "Описание доступно только на английском."
+
+msgid "Only the Russian description is available."
+msgstr "Описание доступно только на русском."
+
+msgid "Only the title and year shown above and the movie type will be sent. File paths and torrent details stay on your computer."
+msgstr "Для поиска отправим указанные выше название и год, а также тип «фильм». Пути к файлам и сведения о торренте останутся на компьютере."
+
+msgid "Original title"
+msgstr "Оригинал"
+
+msgid "Paste a new key to replace the saved one"
+msgstr "Вставьте новый ключ для замены сохранённого"
+
+msgid "Paste your access token or API key"
+msgstr "Вставьте токен доступа или ключ API"
+
+msgid "Private torrent"
+msgstr "Приватная раздача"
+
+msgid "Private torrents, movies without a year and movies with saved details are skipped. File paths stay on your computer."
+msgstr "Приватные раздачи, фильмы без года выпуска и уже найденные фильмы пропускаются. Пути к файлам останутся на компьютере."
+
+msgid "Recently added"
+msgstr "Сначала новые"
+
+msgid "Remove key"
+msgstr "Удалить ключ"
+
+msgid "Rescan"
+msgstr "Сверить"
+
+msgid "Save key"
+msgstr "Сохранить ключ"
+
+msgid "Search the library"
+msgstr "Поиск по медиатеке"
+
+msgid "Send cleaned movie titles and years from completed downloads and connected folders to this provider? This covers the entire library, including movies hidden by filters."
+msgstr "Отправить этому сервису очищенные названия и годы выпуска фильмов из готовых загрузок и подключённых папок? Поиск охватит всю медиатеку, включая фильмы, скрытые фильтрами."
+
+msgid "Send the same movie query to both providers"
+msgstr "Одинаковый запрос для обоих сервисов"
+
+msgid "Show in Explorer"
+msgstr "Показать в Проводнике"
+
+msgid "Sort movies"
+msgstr "Порядок фильмов"
+
+msgid "Source"
+msgstr "Источник"
+
+msgid "Stop search"
+msgstr "Остановить поиск"
+
+msgid "Test connection"
+msgstr "Проверить подключение"
+
+msgid "This product uses the TMDB API but is not endorsed or certified by TMDB."
+msgstr "Приложение использует API TMDB. TMDB не одобряла и не сертифицировала это приложение."
+
+msgid "This movie is no longer available."
+msgstr "Фильм больше недоступен."
+
+msgid "This third-party service is independent of Kinopoisk. English descriptions may be unavailable."
+msgstr "Сторонний сервис, независимый от Кинопоиска. Английского описания может не быть."
+
+msgid "This video came from a private torrent. Searching will disclose its title to the selected service."
+msgstr "Файл из приватной раздачи. При поиске выбранные сервисы узнают название фильма."
+
+msgid "Title, file or plot"
+msgstr "Название, файл или сюжет"
+
+msgid "To identify"
+msgstr "Уточнить"
+
+msgid "Try another title or filter."
+msgstr "Попробуйте другое название или фильтр."
+
+msgid "Unavailable"
+msgstr "Недоступно"
+
+msgid "Use Kinopoisk"
+msgstr "Выбрать Кинопоиск"
+
+msgid "Use TMDB"
+msgstr "Выбрать TMDB"
+
+msgid "Use source"
+msgstr "Использовать"
+
+msgid "Videos known only through this folder will leave the library. Your files stay on disk."
+msgstr "Из медиатеки исчезнут видео, добавленные только из этой папки. Файлы останутся на диске."
+
+msgid "Year"
+msgstr "Год"
+
+msgid "Year unknown"
+msgstr "Год неизвестен"
+
+msgid "Your files stay on this computer"
+msgstr "Файлы остаются на вашем компьютере"

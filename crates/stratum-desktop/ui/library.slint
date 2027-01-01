@@ -1,0 +1,376 @@
+import { ComboBox, ListView, ScrollView } from "std-widgets.slint";
+import { Colors, Glyph, Panel, Label, Hint, Rule, VRule, Action, ModeTab } from "controls.slint";
+import { LibraryCard, LibraryFile, LibraryEdit, Poster, LanguageSwitch } from "library-common.slint";
+
+export component LibraryToolbar inherits HorizontalLayout {
+    in-out property <string> query;
+    in property <int> source;
+    in property <bool> busy;
+    in property <bool> batch;
+    in property <bool> active;
+    callback settings();
+    callback dialog(int);
+    callback request(string,string,string,string);
+    padding: 7px; spacing: 5px;
+    Action {
+        vertical: true; width: 78px; height: 56px;
+        label: @tr("Folders"); primary: true; glyph: @image-url("icons/folder.svg");
+        clicked => { root.dialog(1); }
+    }
+    if !root.batch: Action {
+        vertical: true; width: 78px; height: 56px;
+        label: @tr("Rescan"); glyph: @image-url("icons/refresh.svg"); enabled: !root.busy;
+        accessible-description: @tr("Check files on disk without contacting metadata providers.");
+        clicked => { root.request("sync", "", "", ""); }
+    }
+    if root.batch: Action {
+        vertical: true; width: 120px; height: 56px;
+        label: @tr("Stop search"); glyph: @image-url("icons/stop.svg"); danger: true;
+        clicked => { root.request("cancel-batch", "", "", ""); }
+    }
+    LibraryEdit {
+        min-width: 180px; horizontal-stretch: 1;
+        height: 37px; cross-axis-self-alignment: center;
+        accessible-label: @tr("Search the library");
+        placeholder-text: @tr("Title, file or plot");
+        text <=> root.query; enabled: root.active;
+        edited(value) => { root.request("query", value, "", ""); }
+    }
+    Rectangle {
+        width: 171px; height: 56px; border-radius: 8px;
+        background: choose.has-hover ? Colors.hover : transparent;
+        accessible-role: button;
+        accessible-label: @tr("Metadata source") + " · " + provider.text;
+        accessible-action-default => { root.dialog(2); }
+        VerticalLayout {
+            alignment: center; padding-left: 12px; padding-right: 10px; spacing: 2px;
+            Hint { text: @tr("Source"); }
+            HorizontalLayout {
+                provider := Label {
+                    text: root.source == 1 ? "TMDB" : root.source == 2 ? @tr("KP · unofficial") : @tr("Local only");
+                    font-weight: 600; horizontal-stretch: 1;
+                }
+                Glyph {
+                    source: @image-url("icons/down.svg"); width: 16px; height: 16px;
+                    cross-axis-self-alignment: center;
+                }
+            }
+        }
+        choose := TouchArea { mouse-cursor: pointer; clicked => { root.dialog(2); } }
+    }
+    VRule { cross-axis-self-alignment: center; height: 35px; }
+    Action {
+        vertical: true; width: 84px; height: 56px; label: @tr("Settings");
+        glyph: @image-url("icons/settings.svg"); clicked => { root.settings(); }
+    }
+}
+
+component MovieTile inherits Rectangle {
+    in property <LibraryCard> item;
+    in property <bool> selected;
+    in property <bool> focused;
+    callback choose();
+    accessible-role: button;
+    accessible-label: root.item.title + " " + root.item.year;
+    accessible-action-default => { root.choose(); }
+    private property <string> flag: !item.available ? @tr("Unavailable") : item.unresolved ? @tr("Identify") : "";
+    poster := Poster {
+        y: 3px; width: parent.width; height: round(self.width / 2px * 3) * 1px;
+        picture: root.item.poster; title: root.item.title; movie-id: root.item.id;
+        selected: root.selected || root.focused; hover: area.has-hover;
+    }
+    if root.flag != "": Rectangle {
+        x: 7px; y: poster.y + poster.height - 32px;
+        width: min(root.width - 14px, badge.preferred-width + 16px); height: 24px;
+        border-radius: 6px; background: Colors.paper;
+        badge := Hint {
+            x: 8px; width: parent.width - 16px;
+            text: root.flag; color: root.item.available ? Colors.ink : Colors.muted; font-weight: 600;
+        }
+    }
+    caption := Label {
+        y: poster.y + poster.height + 5px; width: root.width; height: 19px;
+        text: root.item.title; font-weight: 650;
+        color: root.selected || area.has-hover ? Colors.ink : Colors.text;
+    }
+    Hint {
+        width: root.width; height: 18px; y: caption.y + caption.height;
+        text: (root.item.year == "" ? @tr("Year unknown") : root.item.year)
+            + (root.item.copies > 1 ? @tr("  ·  Files ") + root.item.copies
+                : root.item.detail != "" ? "  ·  " + root.item.detail : "");
+    }
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
+// One ListView delegate per visible poster row. A large collection never needs a
+// full window tree for every movie just to display its first few covers.
+component MovieGrid inherits Rectangle {
+    in-out property <length> scroll <=> gallery.content-y;
+    in property <[LibraryCard]> cards;
+    in property <string> selected;
+    in property <bool> interactive;
+    in property <string> query;
+    in property <int> filter;
+    in property <int> order;
+    callback choose(string);
+    private property <int> columns: max(1, floor((self.width - 4px) / 158px));
+    private property <length> tile: max(1px, floor((self.width - 16px - (columns - 1) * 12px) / columns / 1px) * 1px);
+    private property <int> cursor: -1;
+    function reset() { cursor = -1; gallery.content-y = 0px; }
+    changed query => { reset(); }
+    changed filter => { reset(); }
+    changed order => { reset(); }
+    function select-index(index: int) {
+        if index < 0 || index >= cards.length { return; }
+        keys.focus(); cursor = index;
+        choose(cards[index].id);
+    }
+    keys := FocusScope {
+        enabled: root.interactive;
+        key-pressed(event) => {
+            if root.cards.length == 0 || event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            if event.text == Key.Return || event.text == Key.Space {
+                if !event.repeat { root.select-index(max(0, root.cursor)); }
+                return accept;
+            }
+            if event.text == Key.RightArrow { root.cursor += 1; }
+            else if event.text == Key.LeftArrow { root.cursor -= 1; }
+            else if event.text == Key.UpArrow { root.cursor -= root.columns; }
+            else if event.text == Key.DownArrow { root.cursor += root.columns; }
+            else if event.text == Key.Home { root.cursor = 0; }
+            else if event.text == Key.End { root.cursor = root.cards.length - 1; }
+            else { return reject; }
+            root.cursor = clamp(root.cursor, 0, root.cards.length - 1);
+            gallery.ensure-row-visible(floor(root.cursor / root.columns), ScrollBehavior.instant);
+            return accept;
+        }
+    }
+    gallery := ListView {
+        width: root.width; height: root.height;
+        for row[r] in ceil(root.cards.length / root.columns): Rectangle {
+            height: root.tile * 1.5 + 59px;
+            for column[c] in max(0, min(root.columns, root.cards.length - r * root.columns)): MovieTile {
+                property <int> index: r * root.columns + c;
+                x: c * (root.tile + 12px); width: root.tile; height: parent.height;
+                item: root.cards[index];
+                selected: self.item.id == root.selected;
+                focused: keys.has-focus && index == root.cursor;
+                choose => { root.select-index(self.index); }
+            }
+        }
+    }
+}
+
+component LibraryDetails inherits Panel {
+    in property <LibraryCard> movie;
+    in property <bool> active;
+    in property <string> status;
+    in property <[LibraryFile]> files;
+    in property <bool> english;
+    in property <bool> expanded;
+    callback back();
+    callback lookup(bool);
+    callback request(string,string,string,string);
+    private property <string> key: movie.id;
+    changed key => { scroll.content-y = 0px; }
+    VerticalLayout {
+        padding: 14px; padding-right: 4px; spacing: 10px;
+        HorizontalLayout {
+            height: 32px; spacing: 6px; padding-right: 10px;
+            if root.expanded: ModeTab {
+                label: @tr("Back to movies"); width: 128px; height: 32px;
+                selected: true; enabled: root.active; clicked => { root.back(); }
+            }
+            Hint {
+                text: root.movie.source; min-width: 0px;
+                horizontal-stretch: 1; color: Colors.ink; font-weight: 600;
+            }
+            LanguageSwitch {
+                enabled: root.active;
+                english: root.movie.has-en || root.movie.has-ru
+                    ? root.movie.has-en && (root.english || !root.movie.has-ru) : root.english;
+                change(language) => { root.request("language", language, "", ""); }
+            }
+            if !root.expanded: Action {
+                width: 30px; height: 30px; glyph: @image-url("icons/close.svg");
+                accessible-label: @tr("Close"); clicked => { root.back(); }
+            }
+        }
+        scroll := ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: body.preferred-height;
+            body := VerticalLayout {
+                width: max(0px, scroll.visible-width - 14px);
+                height: self.preferred-height; spacing: 11px;
+                HorizontalLayout {
+                    spacing: 12px; alignment: start;
+                    Poster {
+                        width: root.expanded ? 105px : 72px; height: self.width * 1.5;
+                        picture: root.movie.poster; title: root.movie.title; movie-id: root.movie.id;
+                        cross-axis-self-alignment: start;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 5px;
+                        Label { text: root.movie.title; font-size: 17px; font-weight: 650; wrap: word-wrap; min-width: 0px; }
+                        if root.movie.original != "" && root.movie.title != root.movie.original: Hint {
+                            text: root.movie.original; wrap: word-wrap; min-width: 0px;
+                        }
+                        if root.movie.year != "": Hint { text: root.movie.year; }
+                        if root.movie.restricted: Hint { text: @tr("Private torrent"); color: Colors.ink; }
+                    }
+                }
+                if root.movie.detail != "": Hint { text: root.movie.detail; wrap: word-wrap; min-width: 0px; }
+                if root.movie.description != "": Label { text: root.movie.description; min-width: 0px; wrap: word-wrap; }
+                if root.movie.description == "": Hint {
+                    text: @tr("No description yet. Identify this movie to look up its details.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.movie.description != "" && (root.english ? !root.movie.has-en : !root.movie.has-ru): Hint {
+                    text: root.english ? @tr("Only the Russian description is available.") : @tr("Only the English description is available.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ModeTab { label: @tr("Identify"); selected: true; enabled: root.active; horizontal-stretch: 1; clicked => { root.lookup(false); } }
+                    ModeTab { label: @tr("Compare"); enabled: root.active; horizontal-stretch: 1; clicked => { root.lookup(true); } }
+                }
+                Rule {}
+                Label { text: @tr("Files") + "  ·  " + root.files.length; font-weight: 650; }
+                for file in root.files: VerticalLayout {
+                    spacing: 4px;
+                    Label { text: file.name; font-weight: 600; wrap: char-wrap; min-width: 0px; }
+                    Hint { text: file.folder; wrap: char-wrap; min-width: 0px; }
+                    Hint { text: file.detail; min-width: 0px; wrap: word-wrap; }
+                    if !file.available: Hint { text: @tr("Unavailable"); }
+                    if file.available: Action {
+                        width: 228px; glyph: @image-url("icons/folder.svg"); label: @tr("Show in Explorer");
+                        clicked => { root.request("reveal", file.path, "", ""); }
+                    }
+                }
+                Rectangle { height: 4px; }
+            }
+        }
+        if root.expanded && root.status != "": Hint {
+            text: root.status; color: Colors.ink; min-width: 0px;
+            wrap: word-wrap; max-height: 36px;
+        }
+    }
+}
+
+export component LibraryView inherits Rectangle {
+    in-out property <length> scroll;
+    in property <[LibraryCard]> cards;
+    in property <[LibraryFile]> files;
+    in property <LibraryCard> current;
+    in property <bool> english;
+    in property <bool> wide;
+    in property <bool> busy;
+    in property <bool> active;
+    in property <bool> downloads;
+    in property <int> total;
+    in property <int> source;
+    in property <int> missing;
+    in property <int> order;
+    in property <int> filter;
+    in property <string> query;
+    in property <string> status;
+    in-out property <bool> details;
+    callback request(string,string,string,string);
+    callback dialog(int);
+    callback lookup(bool);
+    private property <bool> showing: details && current.id != "";
+    private property <bool> expanded: showing && !wide;
+    private property <length> inspector-width: expanded ? self.width : 300px;
+
+    Panel {
+        x: 0px; y: 0px;
+        visible: !root.expanded;
+        width: root.width - (root.wide && root.showing ? root.inspector-width + 10px : 0px);
+        height: root.height;
+        VerticalLayout {
+            padding: 14px; padding-bottom: 10px; spacing: 8px;
+            HorizontalLayout {
+                height: 34px; spacing: 10px;
+                Label { text: @tr("Media library"); font-size: 20px; font-weight: 650; }
+                Hint { text: root.cards.length; }
+                Rectangle { horizontal-stretch: 1; }
+                if root.total > 0 && root.missing > 0: ModeTab {
+                    width: 196px; label: root.source == 0 ? @tr("Connect a provider") : @tr("Get descriptions");
+                    selected: true; enabled: root.active && !root.busy;
+                    clicked => { root.dialog(root.source == 0 ? 2 : 6); }
+                }
+            }
+            if root.total > 0: HorizontalLayout {
+                height: 34px; spacing: 4px;
+                for title[i] in [@tr("All"), @tr("To identify"), @tr("Unavailable")]: ModeTab {
+                    label: title; height: 32px;
+                    width: i == 0 ? 54px : 108px; selected: root.filter == i;
+                    enabled: root.active;
+                    clicked => { root.details = false; root.request("filter", "" + i, "", ""); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ComboBox {
+                    width: 165px; cross-axis-self-alignment: center;
+                    enabled: root.active;
+                    accessible-label: @tr("Sort movies");
+                    model: [@tr("Recently added"), @tr("By title"), @tr("By year")];
+                    current-index: root.order;
+                    selected(value) => { root.request("order", "" + self.current-index, "", ""); }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                if root.cards.length == 0: VerticalLayout {
+                    spacing: 13px; alignment: center;
+                    Glyph {
+                        source: @image-url("icons/movies.svg"); width: 46px; height: 46px;
+                        cross-axis-self-alignment: center; colorize: Colors.ink;
+                    }
+                    Label {
+                        text: root.total == 0 ? @tr("Add your first movies") : @tr("No matching movies");
+                        font-size: 18px; font-weight: 600; horizontal-alignment: center;
+                    }
+                    Hint {
+                        text: root.total == 0 ? @tr("Add a video folder with its subfolders or include completed Shardis downloads.") : @tr("Try another title or filter.");
+                        horizontal-alignment: center; wrap: word-wrap; min-width: 0px;
+                    }
+                    if root.total == 0: HorizontalLayout {
+                        alignment: center; spacing: 12px;
+                        Action {
+                            width: 162px; primary: true; label: @tr("Add folder"); glyph: @image-url("icons/plus.svg");
+                            enabled: root.active && !root.busy;
+                            clicked => { root.request("add-folder", "1", "", ""); }
+                        }
+                        ModeTab {
+                            width: 242px; label: @tr("Completed Shardis downloads"); selected: root.downloads;
+                            enabled: root.active && !root.busy;
+                            clicked => { if root.downloads { root.dialog(1); } else { root.request("downloads", "1", "", ""); } }
+                        }
+                    }
+                }
+                MovieGrid {
+                    width: parent.width; height: parent.height;
+                    scroll <=> root.scroll;
+                    cards: root.cards; selected: root.current.id; query: root.query;
+                    filter: root.filter; order: root.order;
+                    interactive: root.active && !root.expanded;
+                    visible: root.cards.length > 0;
+                    choose(id) => { root.request("select", id, "", ""); root.details = true; }
+                }
+            }
+            if root.status != "": Hint {
+                text: root.status; color: Colors.ink; min-width: 0px;
+                wrap: word-wrap; max-height: 36px;
+            }
+        }
+    }
+    if root.showing: LibraryDetails {
+        x: root.width - root.inspector-width; width: root.inspector-width; height: root.height;
+        movie: root.current; files: root.files; english: root.english; expanded: root.expanded;
+        status: root.status; active: root.active;
+        back => { root.details = false; }
+        lookup(compare) => { root.lookup(compare); }
+        request(action, a, b, c) => { root.request(action, a, b, c); }
+    }
+}

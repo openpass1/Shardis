@@ -7,6 +7,10 @@ import { AboutSlint, ListView, LineEdit, TextEdit, CheckBox, ComboBox, SpinBox, 
 import { Colors, Label, Hint, Glyph, Action, ModeTab, Panel, Rule, VRule, Meter, Toggle } from "controls.slint";
 import { Row, Line, Sample, FileGesture, FileMark, FileMarks, Sidebar, Transfers, Inspector, Details } from "table.slint";
 import { FileSelection, Choice, ChoiceAction } from "selection.slint";
+import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate } from "library-common.slint";
+import { LibraryToolbar, LibraryView } from "library.slint";
+import { LibraryDialog } from "library-dialog.slint";
+export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate }
 export { Row, Line, Sample, FileGesture, FileMark, FileMarks, Colors, Choice, ChoiceAction, ImportRow }
 
 export enum EngineChoice { libtorrent, rqbit, shardis }
@@ -125,6 +129,47 @@ export component App inherits Window {
     in property <string> down;
     in property <string> up;
     in property <string> space;
+    in-out property <bool> library-open;
+    in-out property <int> library-dialog;
+    in-out property <[LibraryCard]> library-cards;
+    in-out property <[LibraryFolder]> library-folders;
+    in-out property <[LibraryFile]> library-files;
+    in-out property <[LibraryCandidate]> library-candidates;
+    in-out property <LibraryCard> library-current;
+    in-out property <int> library-source;
+    in-out property <int> library-order;
+    in-out property <int> library-filter;
+    in-out property <int> library-total;
+    in-out property <int> library-missing;
+    in-out property <bool> library-en;
+    in-out property <bool> library-shardis;
+    in-out property <bool> library-tmdb;
+    in-out property <bool> library-kp;
+    in-out property <bool> library-busy;
+    in-out property <bool> library-batch;
+    in-out property <string> library-query;
+    in-out property <string> library-status;
+    callback library-action(string,string,string,string);
+    in-out property <bool> library-details;
+    in-out property <bool> library-compare;
+    // Both pages own their scroll positions while the other one is visible.
+    private property <length> library-scroll;
+    private property <length> transfers-scroll;
+    private property <bool> library-active: library-open && library-dialog == 0 && modal == 0;
+    changed library-query => { library-details = false; }
+    public function library-back() {
+        if library-dialog == 4 { library-action("clear-candidates", "", "", ""); }
+        if library-dialog == 6 { library-action("cancel-metadata", "", "", ""); }
+        if library-dialog != 0 { library-dialog = 0; return; }
+        if library-details { library-details = false; return; }
+        if library-query != "" {
+            library-query = "";
+            library-action("query", "", "", "");
+            return;
+        }
+        library-open = false;
+        library-action("close", "", "", "");
+    }
     in property <string> summary;
     in property <int> filter;
     in property <int> tab;
@@ -176,7 +221,7 @@ export component App inherits Window {
     in-out property <bool> waiting-documents;
     Timer {
         interval: 100ms;
-        running: root.waiting-documents && root.modal == 0 && !root.pending-action && !root.updating;
+        running: root.waiting-documents && root.modal == 0 && root.library-dialog == 0 && !root.pending-action && !root.updating;
         triggered => { root.next-document(); }
     }
     in-out property <int> preview-request;
@@ -269,6 +314,7 @@ export component App inherits Window {
             Panel {
                 horizontal-stretch: 1;
                 HorizontalLayout {
+                    visible: !root.library-open;
                     padding: 7px; spacing: 3px;
                     Tool { primary: true; width: 88px; label: @tr("Add"); glyph: @image-url("icons/plus.svg"); clicked => { root.modal = 1; } }
                     Tool { width: 94px; label: @tr("Resume"); glyph: @image-url("icons/play.svg"); enabled: root.current.resume; clicked => { root.action("resume"); } }
@@ -293,16 +339,43 @@ export component App inherits Window {
                     if root.wide: Tool { label: @tr("Details"); glyph: @image-url("icons/card.svg"); selected: root.prefs.card; clicked => { root.action("card"); } }
                     Tool { width: 84px; label: @tr("Settings"); glyph: @image-url("icons/settings.svg"); clicked => { root.show-settings(); } }
                 }
+                if root.library-open: LibraryToolbar {
+                    query <=> root.library-query;
+                    batch: root.library-batch;
+                    source: root.library-source; busy: root.library-busy; active: root.library-active;
+                    settings => { root.show-settings(); }
+                    dialog(value) => { root.library-dialog = value; }
+                    request(name, a, b, c) => { root.library-action(name, a, b, c); }
+                }
             }
         }
         HorizontalLayout {
             spacing: 10px; vertical-stretch: 1;
             VerticalLayout {
                 width: 177px; spacing: 4px;
-                Sidebar { vertical-stretch: 1; compact: root.height < 670px; counts: root.counts; active: root.filter; down: root.down; up: root.up; space: root.space; chart: root.graph(root.history, Colors.ink, Colors.green);
-                    select(i) => { root.set-filter(i); }
+                Sidebar {
+                    vertical-stretch: 1;
+                    counts: root.counts; active: root.library-open ? 6 : root.filter;
+                    movies: root.library-total;
+                    down: root.down; up: root.up; space: root.space;
+                    chart: root.graph(root.history, Colors.ink, Colors.green);
+                    select(i) => {
+                        if i == 6 {
+                            if !root.library-open {
+                                root.menu = 0;
+                                root.library-open = true;
+                                root.library-action("open", "", "", "");
+                            }
+                        } else {
+                            if root.library-open {
+                                root.library-open = false;
+                                root.library-action("close", "", "", "");
+                            }
+                            root.set-filter(i);
+                        }
+                    }
                 }
-                if root.suspect-count > 0: Action {
+                if root.suspect-count > 0 && !root.library-open: Action {
                     height: 33px; width: 177px; glyph: @image-url("icons/verify.svg");
                     label: @tr("Recheck errors (") + root.suspect-count + ")";
                     clicked => { root.action("suspect"); }
@@ -314,11 +387,12 @@ export component App inherits Window {
                     clicked => { root.modal = 5; }
                 }
             }
-            HorizontalLayout {
+            if !root.library-open: HorizontalLayout {
                 horizontal-stretch: 1;
                 VerticalLayout {
                     horizontal-stretch: 1;
                     Transfers { mark: logo.mark; vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; columns: root.columns;
+                        scroll <=> root.transfers-scroll;
                         sorted: root.sort-column; descending: root.descending; dragging <=> root.dragging;
                         sort(i) => { root.sort(i); }
                         open(row) => { root.row-action("folder",row,root.menu-file); }
@@ -355,6 +429,28 @@ export component App inherits Window {
                 }
                 if root.prefs.card && root.wide: Inspector { width: min(root.card-width, root.width - 865px); item: root.current; close => { root.action("card"); } }
             }
+            if root.library-open: LibraryView {
+                horizontal-stretch: 1;
+                scroll <=> root.library-scroll;
+                cards: root.library-cards; current: root.library-current; files: root.library-files;
+                active: root.library-active; wide: root.wide; english: root.library-en;
+                details <=> root.library-details;
+                downloads: root.library-shardis;
+                order: root.library-order; filter: root.library-filter;
+                total: root.library-total; missing: root.library-missing;
+                query: root.library-query; source: root.library-source;
+                status: root.library-status; busy: root.library-busy;
+                dialog(value) => {
+                    if value == 6 && (root.library-source == 1 ? !root.library-tmdb : !root.library-kp) {
+                        root.library-dialog = 2;
+                    } else {
+                        if value == 6 { root.library-action("prepare-metadata", "", "", ""); }
+                        root.library-dialog = value;
+                    }
+                }
+                lookup(compare) => { root.library-compare = compare; root.library-dialog = 3; }
+                request(name, a, b, c) => { root.library-action(name, a, b, c); }
+            }
         }
     }
     }
@@ -364,7 +460,7 @@ export component App inherits Window {
         mouse-cursor: pointer; clicked => { root.modal = 7; }
     }
     private property <string> check-hint: @tr("Verify files, then resume seeding or download missing pieces.");
-    private property <bool> over-check: verify-button.hovered && verify-button.enabled && root.menu == 0 && root.modal == 0;
+    private property <bool> over-check: !root.library-open && verify-button.hovered && verify-button.enabled && root.menu == 0 && root.modal == 0;
     private property <bool> show-check-hint;
     changed over-check => { show-check-hint = false; }
     Timer {
@@ -403,6 +499,16 @@ export component App inherits Window {
                 } else { root.row-action(name, root.menu-row, root.menu-file); root.menu = 0; }
             }
         }
+    }
+    if root.library-open && root.library-dialog != 0: LibraryDialog {
+        page <=> root.library-dialog; compare: root.library-compare;
+        folders: root.library-folders; downloads: root.library-shardis;
+        tmdb: root.library-tmdb; kp: root.library-kp;
+        missing: root.library-missing; source: root.library-source;
+        candidates: root.library-candidates; movie: root.library-current;
+        busy: root.library-busy; english: root.library-en; status: root.library-status;
+        request(name, a, b, c) => { root.library-action(name, a, b, c); }
+        cancel => { root.library-back(); }
     }
     if root.modal != 0: Rectangle {
         background: (Colors.dark ? #000000 : Colors.text).transparentize(0.8);
