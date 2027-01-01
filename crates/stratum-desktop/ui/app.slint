@@ -12,6 +12,7 @@ export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
 export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
+    shardis-port: int, shardis-port-mapping: bool,
     engine: EngineChoice, shardis-dht: bool, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
     folder: string, theme: int, accent: int, motion: bool, map: bool, tray: bool,
     card: bool, preview: bool, automatic: bool,
@@ -103,7 +104,7 @@ export component App inherits Window {
         return choice == EngineChoice.shardis ? "Shardis" : choice == EngineChoice.rqbit ? "librqbit" : "libtorrent";
     }
     private property <bool> show-shardis-info: draft.engine == EngineChoice.shardis || running-engine == EngineChoice.shardis;
-    private property <string> magnet-hint: "При любом движке для magnet без tr и x.pe спросим разрешение на поиск в DHT.";
+    private property <string> magnet-hint: "Если источников нет или они не ответили, спросим разрешение на DHT.";
     in-out property <int> modal;
     in-out property <string> error-message;
     in-out property <string> magnet;
@@ -117,6 +118,9 @@ export component App inherits Window {
         triggered => { root.next-document(); }
     }
     in-out property <int> preview-request;
+    in property <bool> lookup-retry;
+    in property <string> lookup-status;
+    in property <float> lookup-progress;
     out property <int> lookup-request;
     out property <string> lookup-hash;
     private property <string> lookup-uri;
@@ -411,7 +415,7 @@ export component App inherits Window {
                 if root.modal == 12: VerticalLayout {
                     spacing: 14px;
                     Label {
-                        text: "В ссылке нет трекера или адреса пира. По хешу нельзя определить, приватная ли раздача.";
+                        text: (root.lookup-retry ? "Указанные источники не дали метаданных." : "В ссылке нет трекера или адреса пира.") + " По хешу нельзя определить, приватная ли раздача.";
                         wrap: word-wrap;
                     }
                     Label { text: "BTIH    " + root.lookup-hash; font-weight: 600; }
@@ -437,7 +441,9 @@ export component App inherits Window {
                 if root.modal == 2: VerticalLayout {
                     spacing: 14px; alignment: center;
                     Label { text: "Получаем метаданные…"; horizontal-alignment: center; }
-                    Hint { text: "При поиске пиров это может занять до 60 секунд."; horizontal-alignment: center; }
+                    if root.lookup-status != "": Hint { text: root.lookup-status; horizontal-alignment: center; }
+                    if root.lookup-progress > 0: Meter { progress: root.lookup-progress; tone: Colors.ink; live: true; }
+                    Hint { text: "Поиск пиров может занять до 60 секунд."; horizontal-alignment: center; }
                     HorizontalLayout { alignment: center;
                         Action { label: "Отмена"; has-icon: false; selected: true; clicked => { root.cancel(); } }
                     }
@@ -483,7 +489,7 @@ export component App inherits Window {
                     HorizontalLayout {
                         spacing: 5px; height: 35px;
                         for title[i] in ["Очередь","Загрузки","Сеть","Оформление"]: Action {
-                            label: title; has-icon: false; selected: root.settings-tab == i;
+                            label: title; has-icon: false; selected: root.settings-tab == i || (root.settings-tab == 4 && i == 2);
                             clicked => { root.settings-tab = i; }
                         }
                     }
@@ -561,10 +567,14 @@ export component App inherits Window {
                                 checked: root.draft.shardis-dht;
                                 toggled(v) => { root.draft.shardis-dht = v; }
                             }
+                            if root.draft.engine == EngineChoice.shardis: Action {
+                                height: 23px; width: 110px; has-icon: false; label: "Порты…"; selected: true;
+                                clicked => { root.settings-tab = 4; }
+                            }
                             Hint {
                                 text: root.draft.engine == EngineChoice.shardis
-                                    ? "Поиск пиров и объявление порта готового публичного сида."
-                                    : "Для magnet без tr и x.pe. Фоновая DHT движка не меняется.";
+                                    ? "DHT только для публичных раздач."
+                                    : "Поиск с разрешения. Фоновая DHT движка не меняется.";
                                 horizontal-stretch: 1; wrap: word-wrap;
                             }
                         }
@@ -608,6 +618,22 @@ export component App inherits Window {
                             text: "Сохранён лимит " + root.draft.legacy-kib + " КиБ/с. Для новой скорости выберите «Вручную».";
                             wrap: word-wrap;
                         }
+                    }
+                    if root.settings-tab == 4: VerticalLayout {
+                        spacing: 12px; alignment: start;
+                        HorizontalLayout {
+                            Label { text: "Входящие подключения Shardis"; font-weight: 600; horizontal-stretch: 1; }
+                            Action { label: "Назад к сети"; has-icon: false; width: 135px; clicked => { root.settings-tab = 2; } }
+                        }
+                        HorizontalLayout {
+                            Label { text: "Начальный порт TCP и µTP"; horizontal-stretch: 1; }
+                            SpinBox { accessible-label: "Начальный порт"; width: 158px; minimum: 0; maximum: 65535; value: root.draft.shardis-port; edited(v) => { root.draft.shardis-port = v; } }
+                        }
+                        Hint { text: "От 1024 до 65535. Каждая задача занимает отдельный порт. Если он занят, Shardis ищет следующий. При значении 0 порт выбирает система."; wrap: word-wrap; }
+                        Hint { text: "Номер применяется при следующем запуске задачи. Текущий порт виден на вкладке «Пиры»."; wrap: word-wrap; }
+                        Rule {}
+                        Toggle { text: "Открывать порты на роутере через UPnP или NAT-PMP"; checked: root.draft.shardis-port-mapping; toggled(v) => { root.draft.shardis-port-mapping = v; } }
+                        Hint { text: "Разрешайте только в доверенной сети. Роутер сможет направлять входящие подключения к вашему компьютеру. Для работы за NAT провайдера этого может быть недостаточно."; wrap: word-wrap; }
                     }
                     if root.settings-tab == 3: VerticalLayout {
                         spacing: 13px; alignment: start;

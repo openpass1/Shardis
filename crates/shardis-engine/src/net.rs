@@ -18,6 +18,7 @@ pub(super) use duplex::{Duplex, Packet, Query, UploadIdle, Work};
 
 pub(super) use super::memory::Payload;
 use peer::Connection;
+pub(crate) use peer::{Connection as MetadataSocket, dial_metadata};
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     io,
@@ -151,6 +152,7 @@ impl Receipts {
 }
 
 struct Policy {
+    seeding: bool,
     duplex: Option<Duplex>,
     upload_idle: Option<UploadIdle>,
     // BEP 52 requires exactly one PIECE or REJECT, even after CANCEL or
@@ -174,6 +176,7 @@ impl Policy {
 
     fn new(network: &Network, addr: SocketAddr, private: Option<Scope>) -> Self {
         Self {
+            seeding: false,
             duplex: None,
             upload_idle: None,
             pending: Default::default(),
@@ -255,12 +258,36 @@ pub(super) fn spawn_with(
     network: &Network,
     duplex: Option<(Duplex, UploadIdle)>,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
-    let mut geometry = Geometry::from(meta);
     let mut policy = Policy::new(network, addr, meta.private_scope);
     if let Some((source, idle)) = duplex {
         policy.duplex = Some(source);
         policy.upload_idle = Some(idle);
     }
+    spawn_peer(id, meta, events, policy)
+}
+
+// A dial by a seed announces verified pieces without asking for data.
+pub(super) fn spawn_seed(
+    id: usize,
+    addr: SocketAddr,
+    meta: &V1<'_>,
+    events: Events,
+    network: &Network,
+    source: Duplex,
+) -> (mpsc::Sender<Command>, JoinHandle<()>) {
+    let mut policy = Policy::new(network, addr, meta.private_scope);
+    policy.duplex = Some(source);
+    policy.seeding = true;
+    spawn_peer(id, meta, events, policy)
+}
+
+fn spawn_peer(
+    id: usize,
+    meta: &V1<'_>,
+    events: Events,
+    policy: Policy,
+) -> (mpsc::Sender<Command>, JoinHandle<()>) {
+    let mut geometry = Geometry::from(meta);
     let (sender, commands) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         let connection = async {
@@ -333,7 +360,9 @@ async fn handshake(
     } else {
         None
     };
-    policy.write(socket, codec::INTERESTED).await?;
+    if !policy.seeding {
+        policy.write(socket, codec::INTERESTED).await?;
+    }
     Ok(exchange)
 }
 

@@ -7,17 +7,19 @@ pub(crate) use responder::{PublicInfo, Responder};
 pub use seed::serve_one;
 
 use std::{
-    io::{self, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpStream},
-    sync::atomic::AtomicBool,
+    io::{self, ErrorKind},
+    net::SocketAddr,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
     bencode::{MAX_BYTES, Value, parse, prefix},
     network::{Scope, cancel},
+    wire::{MetadataSocket, dial_metadata},
 };
 
 const BLOCK: usize = 16 * 1024;
@@ -38,132 +40,71 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         .ok_or_else(|| ErrorKind::TimedOut.into())
 }
 
-struct Peer<'a> {
-    socket: TcpStream,
-    deadline: Instant,
-    guard: Option<cancel::Guard<'a>>,
+fn hello(hash: [u8; 20], peer_id: [u8; 20]) -> [u8; 68] {
+    let mut hello = [0; 68];
+    hello[..20].copy_from_slice(HEADER);
+    hello[25] = 0x10; // BEP 10 extension protocol
+    hello[28..48].copy_from_slice(&hash);
+    hello[48..].copy_from_slice(&peer_id);
+    hello
 }
 
-impl Read for Peer<'_> {
-    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.poll(|socket, left| {
-            socket.set_read_timeout(Some(left))?;
-            socket.read(data)
-        })
-    }
-}
+// TCP and µTP share one parser, including all size and request limits.
+// The enclosing operation enforces one absolute deadline for every frame.
+struct Peer<S>(S);
 
-impl Write for Peer<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.poll(|socket, left| {
-            socket.set_write_timeout(Some(left))?;
-            socket.write(data)
-        })
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
-    }
-}
-
-impl<'a> Peer<'a> {
-    // read_exact and write_all retry Interrupted. Return ConnectionAborted
-    // inside these adapters and map cancellation at the fetch boundary.
-    fn poll<T>(
+impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
+    async fn handshake(
         &mut self,
-        mut io: impl FnMut(&mut TcpStream, Duration) -> io::Result<T>,
-    ) -> io::Result<T> {
-        loop {
-            let mut left = remaining(self.deadline)?;
-            if let Some(guard) = self.guard {
-                if guard.check().is_err() {
-                    return Err(ErrorKind::ConnectionAborted.into());
-                }
-                left = left.min(cancel::POLL);
-            }
-            match io(&mut self.socket, left) {
-                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
-                result => return result,
-            }
-        }
-    }
-
-    fn new(
-        scope: Scope,
-        socket: TcpStream,
-        deadline: Instant,
-        guard: Option<cancel::Guard<'a>>,
-    ) -> io::Result<Self> {
-        if scope == Scope::Loopback {
-            scope.check(socket.local_addr()?)?;
-        }
-        scope.check(socket.peer_addr()?)?;
-        socket.set_nonblocking(false)?;
-        socket.set_nodelay(true)?;
-        Ok(Self {
-            socket,
-            deadline,
-            guard,
-        })
-    }
-
-    fn handshake(
-        &mut self,
-        hash: [u8; 20],
-        peer_id: [u8; 20],
+        hello: &[u8; 68],
+        first: u8,
         serving: Option<usize>,
     ) -> io::Result<()> {
-        let mut hello = [0; 68];
-        hello[..20].copy_from_slice(HEADER);
-        hello[25] = 0x10; // BEP 10 extension protocol
-        hello[28..48].copy_from_slice(&hash);
-        hello[48..].copy_from_slice(&peer_id);
-        if serving.is_none() {
-            self.write_all(&hello)?;
-        }
         let mut reply = [0; 68];
-        self.read_exact(&mut reply)?;
-        if &reply[..20] != HEADER || reply[28..48] != hash || reply[48..] == peer_id {
+        reply[0] = first;
+        self.0.read_exact(&mut reply[1..]).await?;
+        if &reply[..20] != HEADER || reply[28..48] != hello[28..48] || reply[48..] == hello[48..] {
             return Err(invalid("unexpected metadata peer handshake"));
         }
         if reply[25] & 0x10 == 0 {
             return Err(ErrorKind::Unsupported.into());
         }
         let size = if let Some(size) = serving {
-            self.write_all(&hello)?;
+            self.0.write_all(hello).await?;
             format!("13:metadata_sizei{size}e")
         } else {
             String::new()
         };
         self.send(0, format!("d1:md11:ut_metadatai{LOCAL_ID}ee{size}e"))
+            .await
     }
 
-    fn send(&mut self, id: u8, message: String) -> io::Result<()> {
-        self.send_data(id, &message, &[])
+    async fn send(&mut self, id: u8, message: String) -> io::Result<()> {
+        self.send_data(id, &message, &[]).await
     }
 
-    fn send_data(&mut self, id: u8, message: &str, data: &[u8]) -> io::Result<()> {
+    async fn send_data(&mut self, id: u8, message: &str, data: &[u8]) -> io::Result<()> {
         let size = 2 + message.len() + data.len();
         let mut frame = Vec::with_capacity(4 + size);
         frame.extend_from_slice(&(size as u32).to_be_bytes());
         frame.extend_from_slice(&[EXTENDED, id]);
         frame.extend_from_slice(message.as_bytes());
         frame.extend_from_slice(data);
-        self.write_all(&frame)
+        self.0.write_all(&frame).await
     }
 
     // EOF is clean only at a frame boundary. Never size a buffer from a peer.
-    fn frame<'b>(&mut self, buffer: &'b mut [u8]) -> io::Result<Option<&'b [u8]>> {
+    async fn frame<'b>(&mut self, buffer: &'b mut [u8]) -> io::Result<Option<&'b [u8]>> {
         let mut prefix = [0; 4];
-        match self.read_exact(&mut prefix[..1]) {
+        match self.0.read_exact(&mut prefix[..1]).await {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
             result => result?,
-        }
-        self.read_exact(&mut prefix[1..])?;
+        };
+        self.0.read_exact(&mut prefix[1..]).await?;
         let frame = buffer
             .get_mut(..u32::from_be_bytes(prefix) as usize)
             .ok_or_else(|| invalid("oversized extension frame"))?;
-        self.read_exact(frame)?;
+        self.0.read_exact(frame).await?;
         if frame == [EXTENDED] {
             return Err(invalid("missing extension id"));
         }
@@ -210,7 +151,11 @@ impl Transfer {
         Ok(size)
     }
 
-    fn negotiate(&mut self, peer: &mut Peer, body: &[u8]) -> io::Result<()> {
+    async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        peer: &mut Peer<S>,
+        body: &[u8],
+    ) -> io::Result<()> {
         let hello = parse(body)?;
         let id = remote_id(&hello, self.remote_id)?;
         if hello.get(b"metadata_size").is_some() {
@@ -218,12 +163,16 @@ impl Transfer {
         }
         if self.remote_id.replace(id).is_none() {
             // Some peers declare the size only in their first DATA header.
-            peer.send(id, "d8:msg_typei0e5:piecei0ee".into())?;
+            peer.send(id, "d8:msg_typei0e5:piecei0ee".into()).await?;
         }
         Ok(())
     }
 
-    fn message(&mut self, peer: &mut Peer, body: &[u8]) -> io::Result<bool> {
+    async fn message<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        peer: &mut Peer<S>,
+        body: &[u8],
+    ) -> io::Result<bool> {
         let id = self
             .remote_id
             .ok_or_else(|| invalid("metadata before extension handshake"))?;
@@ -236,7 +185,7 @@ impl Transfer {
             .map_err(|_| invalid("negative metadata piece"))?;
         if kind == 0 {
             // We cannot serve unverified metadata in this fetch-only session.
-            peer.send(id, format!("d8:msg_typei2e5:piecei{index}ee"))?;
+            peer.send(id, format!("d8:msg_typei2e5:piecei{index}ee")).await?;
             return Ok(false);
         }
         if index != self.info.len() / BLOCK {
@@ -258,7 +207,7 @@ impl Transfer {
             return Ok(true);
         }
         let next = index + 1;
-        peer.send(id, format!("d8:msg_typei0e5:piecei{next}ee"))?;
+        peer.send(id, format!("d8:msg_typei0e5:piecei{next}ee")).await?;
         Ok(false)
     }
 }
@@ -284,73 +233,133 @@ pub fn fetch_in(
     peer_id: [u8; 20],
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
-    fetch_in_with_stop(scope, peer, hash, peer_id, timeout, &AtomicBool::new(false))
-}
-
-pub(crate) fn fetch_in_with_stop(
-    scope: Scope,
-    peer: SocketAddr,
-    hash: [u8; 20],
-    peer_id: [u8; 20],
-    timeout: Duration,
-    stop: &AtomicBool,
-) -> io::Result<Vec<u8>> {
-    let guard = cancel::Guard::new(stop);
-    fetch_guarded(scope, peer, hash, peer_id, timeout, guard)
-}
-
-pub(crate) fn fetch_guarded(
-    scope: Scope,
-    peer: SocketAddr,
-    hash: [u8; 20],
-    peer_id: [u8; 20],
-    timeout: Duration,
-    guard: cancel::Guard<'_>,
-) -> io::Result<Vec<u8>> {
-    guard.check()?;
-    scope.check(peer)?;
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(ErrorKind::InvalidInput)?;
-    let socket = guard.run(async {
-        let connection = tokio::net::TcpStream::connect(peer);
-        tokio::time::timeout(remaining(deadline)?, connection)
-            .await
-            .map_err(|_| ErrorKind::TimedOut)??
-            .into_std()
-    })?;
-    guard.check()?;
-    if socket.peer_addr()? != peer {
-        return Err(invalid("unexpected metadata endpoint"));
-    }
-    let peer = Peer::new(scope, socket, deadline, Some(guard))?;
-    let result = receive(peer, hash, peer_id);
-    guard.check()?;
-    result
+    cancel::run(&AtomicBool::new(false), async {
+        fetch_until(scope, peer, hash, peer_id, deadline, None).await
+    })
 }
 
-fn receive(mut peer: Peer<'_>, hash: [u8; 20], peer_id: [u8; 20]) -> io::Result<Vec<u8>> {
-    peer.handshake(hash, peer_id, None)?;
+/// Per-peer counters. Only the discovery coordinator publishes snapshots.
+#[derive(Default)]
+pub(crate) struct Status {
+    pub utp: AtomicBool,
+    pub connected: AtomicBool,
+    pub matched: AtomicBool,
+    pub size: AtomicUsize,
+    pub bytes: AtomicUsize,
+}
+
+pub(crate) async fn fetch_until(
+    scope: Scope,
+    peer: SocketAddr,
+    hash: [u8; 20],
+    peer_id: [u8; 20],
+    deadline: Instant,
+    status: Option<&Status>,
+) -> io::Result<Vec<u8>> {
+    scope.check(peer)?;
+    let left = remaining(deadline)?;
+    let hello = hello(hash, peer_id);
+    // Keep the legacy standalone fetch TCP-only. A magnet may fall back
+    // to µTP only before receiving any TCP reply, within this peer's budget.
+    let fallback = status.map(|_| (left / 2).min(Duration::from_secs(1)));
+    let exchange = async {
+        let (socket, first) = dial_metadata(scope, peer, &hello, fallback, || {
+            if let Some(status) = status {
+                status.utp.store(true, Ordering::Relaxed);
+            }
+        })
+        .await?;
+        match socket {
+            MetadataSocket::Tcp(stream) => receive(Peer(stream), &hello, first, status).await,
+            MetadataSocket::Utp(stream, _guard) => receive(Peer(stream), &hello, first, status).await,
+        }
+    };
+    tokio::time::timeout(left, exchange).await?
+}
+
+async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
+    mut peer: Peer<S>,
+    hello: &[u8; 68],
+    first: u8,
+    status: Option<&Status>,
+) -> io::Result<Vec<u8>> {
+    peer.handshake(hello, first, None).await?;
+    if let Some(status) = status {
+        status.connected.store(true, Ordering::Relaxed);
+    }
     let mut transfer = Transfer::default();
     let mut buffer = vec![0; MAX_FRAME];
     // At most 128 DATA blocks. Allow unrelated messages, but also cap work
     // when an endpoint sends a stream of keepalives or unknown extensions.
     for _ in 0..MAX_MESSAGES {
-        let frame = peer.frame(&mut buffer)?.ok_or(ErrorKind::UnexpectedEof)?;
+        let frame = peer.frame(&mut buffer).await?.ok_or(ErrorKind::UnexpectedEof)?;
         match frame {
-            [EXTENDED, 0, body @ ..] => transfer.negotiate(&mut peer, body)?,
+            [EXTENDED, 0, body @ ..] => transfer.negotiate(&mut peer, body).await?,
             [EXTENDED, LOCAL_ID, body @ ..] => {
-                if !transfer.message(&mut peer, body)? {
-                    continue;
+                if transfer.message(&mut peer, body).await? {
+                    if digest(&SHA1_FOR_LEGACY_USE_ONLY, &transfer.info).as_ref() != &hello[28..48] {
+                        return Err(invalid("metadata info hash mismatch"));
+                    }
+                    if let Some(status) = status {
+                        status.matched.store(true, Ordering::Release);
+                    }
+                    return Ok(transfer.info);
                 }
-                if digest(&SHA1_FOR_LEGACY_USE_ONLY, &transfer.info).as_ref() != hash {
-                    return Err(invalid("metadata info hash mismatch"));
-                }
-                remaining(peer.deadline)?;
-                return Ok(transfer.info);
             }
-            _ => {} // keepalive, bitfield, non-metadata or unknown extension
+            _ => continue, // keepalive, bitfield, non-metadata or unknown extension
+        }
+        if let (Some(status), Some(size)) = (status, transfer.size) {
+            status.size.store(size, Ordering::Relaxed);
+            status.bytes.store(transfer.info.len(), Ordering::Relaxed);
         }
     }
     Err(invalid("too many messages during metadata exchange"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::magnet::{DiscoveryProgress, Magnet};
+    use data_encoding::HEXLOWER;
+    use librqbit_utp::{SocketOpts, UtpSocket};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    #[tokio::test]
+    async fn magnet_falls_back_to_utp_if_tcp_never_replies() -> io::Result<()> {
+        let local = (Ipv4Addr::LOCALHOST, 0);
+        let opts = SocketOpts {
+            disable_nagle: true,
+            ..Default::default()
+        };
+        let _shutdown = opts.cancellation_token.clone().drop_guard();
+        let socket = UtpSocket::new_udp_with_opts(local.into(), opts, Default::default())
+            .await
+            .map_err(io::Error::other)?;
+        let addr = socket.bind_addr();
+        let _silent_tcp = TcpListener::bind(addr)?;
+        let raw = b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:12345678901234567890e";
+        let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, raw);
+        let link = Magnet::parse(&format!(
+            "magnet:?xt=urn:btih:{}&x.pe={addr}",
+            HEXLOWER.encode(hash.as_ref())
+        ))?;
+        let info_hash = link.info_hash();
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut last = DiscoveryProgress::default();
+            let result = link.resolve_with_progress(6881, Duration::from_secs(8), &AtomicBool::new(false), |p| last = p);
+            result.map(|value| (value, last))
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = socket.accept().await.map_err(io::Error::other)?;
+            seed::serve(Peer(&mut stream), info_hash, [7; 20], raw).await?;
+            let (resolved, stats) = worker.await.map_err(io::Error::other)??;
+            assert_eq!(resolved.raw_info, raw);
+            assert_eq!(stats.utp_attempts, 1);
+            assert_eq!(stats.peers_connected, 1);
+            Ok(())
+        }).await?
+    }
 }

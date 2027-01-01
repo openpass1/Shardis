@@ -10,6 +10,7 @@ use shardis::{
     metainfo::{Preview, Source},
     update::{self, Update},
 };
+use shardis_engine::magnet::DiscoveryProgress;
 use slint::Weak;
 use stratum_core::{Input, Queue, UpdateChannel};
 use tokio::{
@@ -186,6 +187,55 @@ impl Worker {
         });
     }
 
+    fn offer_lookup(&mut self, request: i32, uri: String, lookup: PublicLookup, retry: bool) {
+        let hash = lookup.hash().to_owned();
+        self.lookup = Some((request, lookup));
+        let _ = self.ui.upgrade_in_event_loop(move |app| {
+            if app.get_preview_request() == request && app.get_modal() == 2 {
+                app.set_lookup_retry(retry);
+                app.invoke_offer_lookup(request, uri.into(), hash.into());
+            }
+        });
+    }
+
+    fn progress(&self, request: i32) -> Box<dyn FnMut(DiscoveryProgress) + Send> {
+        let ui = self.ui.clone();
+        Box::new(move |p| {
+            let _ = ui.upgrade_in_event_loop(move |app| {
+                if app.get_modal() != 2 || app.get_preview_request() != request {
+                    return;
+                }
+                let source = if p.dht {
+                    "Публичный поиск в DHT".to_owned()
+                } else if p.trackers_total == 0 {
+                    "Прямое подключение".to_owned()
+                } else {
+                    format!(
+                        "Трекеры {}/{} · ответили {}",
+                        p.trackers_done, p.trackers_total, p.trackers_ok
+                    )
+                };
+                let mut status = format!(
+                    "{source} · найдено адресов {}\nПопыток {} · подключено {} · µTP {}",
+                    p.peers_found, p.peers_tried, p.peers_connected, p.utp_attempts
+                );
+                if p.metadata_size > 0 {
+                    status.push_str(&format!(
+                        "\nМетаданные {} из {}",
+                        view::bytes(p.metadata_bytes as u64),
+                        view::bytes(p.metadata_size as u64)
+                    ));
+                }
+                app.set_lookup_status(status.into());
+                app.set_lookup_progress(if p.metadata_size > 0 {
+                    (p.metadata_bytes as f32 / p.metadata_size as f32).min(1.)
+                } else {
+                    0.
+                });
+            });
+        })
+    }
+
     fn preview(&mut self, request: i32, result: Result<Preview>) {
         match result {
             Ok(p) => {
@@ -211,6 +261,10 @@ impl Worker {
                 });
             }
             Err(e) => {
+                if let Some((uri, lookup)) = self.engine.retry_lookup(&e) {
+                    self.offer_lookup(request, uri, lookup, true);
+                    return;
+                }
                 let _ = self.ui.upgrade_in_event_loop(move |app| {
                     if app.get_modal() == 2 && app.get_preview_request() == request {
                         app.set_modal(1);
@@ -366,14 +420,10 @@ impl Worker {
                 let check = self.engine.public_lookup(&source);
                 match (source, check) {
                     (Source::Magnet(uri), Ok(Some(lookup))) => {
-                        let hash = lookup.hash().to_owned();
-                        self.lookup = Some((request, lookup));
-                        let _ = self.ui.upgrade_in_event_loop(move |app| {
-                            app.invoke_offer_lookup(request, uri.into(), hash.into());
-                        });
+                        self.offer_lookup(request, uri, lookup, false);
                     }
                     (source, Ok(None)) => {
-                        let preview = self.engine.preview(source);
+                        let preview = self.engine.preview_with_progress(source, self.progress(request));
                         self.previews.spawn(async move { (request, preview.await) });
                     }
                     (_, Err(e)) => self.preview(request, Err(e)),
@@ -386,7 +436,9 @@ impl Worker {
                 let consent = take_lookup(&mut self.lookup, request, &uri);
                 match consent {
                     Ok(Some(lookup)) => {
-                        let preview = self.engine.preview_public(lookup);
+                        let preview = self
+                            .engine
+                            .preview_public_with_progress(lookup, self.progress(request));
                         self.previews.spawn(async move { (request, preview.await) });
                     }
                     Ok(None) => (),

@@ -60,6 +60,8 @@ pub fn prefs(s: &Settings) -> Options {
         download: num(s.download_kib_per_sec),
         engine: s.engine.into(),
         shardis_dht: s.shardis_dht,
+        shardis_port: s.shardis_port.into(),
+        shardis_port_mapping: s.shardis_port_mapping,
         upload_mode,
         upload_mbps,
         legacy_kib: legacy_kib.into(),
@@ -88,6 +90,10 @@ pub fn settings(p: Options) -> Result<Settings> {
         p.download == 0 || (16..=4194303).contains(&p.download),
         "Допустимый лимит приёма от 16 до 4 194 303 КиБ/с или 0"
     );
+    ensure!(
+        p.shardis_port == 0 || (1024..=65535).contains(&p.shardis_port),
+        "Выберите порт от 1024 до 65535 или 0 для автоматического выбора"
+    );
     let upload = match p.upload_mode {
         UploadMode::Auto => UploadLimit::Auto,
         UploadMode::Unlimited => UploadLimit::Unlimited,
@@ -113,6 +119,8 @@ pub fn settings(p: Options) -> Result<Settings> {
         download_kib_per_sec: NonZeroU32::new(p.download as u32),
         engine: p.engine.into(),
         shardis_dht: p.shardis_dht,
+        shardis_port: p.shardis_port as u16,
+        shardis_port_mapping: p.shardis_port_mapping,
         upload,
         default_directory: Some(p.folder.to_string()),
         theme: match p.theme {

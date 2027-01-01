@@ -251,7 +251,9 @@ fn discover_with(
                     &state.stop,
                     &enabled,
                 );
-                if !publish && enabled.load(Ordering::Acquire) && !state.stopped() {
+                // The lookup preceding a public announcement can also
+                // return potential downloaders for outgoing seed sockets.
+                if enabled.load(Ordering::Acquire) && !state.stopped() {
                     state.discovery(Discovery::Dht, peers.as_deref().ok());
                 }
                 // A successful lookup on a new seed can return zero peers.

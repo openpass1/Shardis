@@ -2,6 +2,9 @@
 //! Ordinary resolution uses only explicit trackers and x.pe hints. Public
 //! DHT disclosure of an unknown hash requires a separate opt-in call.
 
+mod discovery;
+pub use discovery::{DiscoveryProgress, can_retry_public};
+
 use std::{
     fmt, io,
     net::SocketAddr,
@@ -15,10 +18,10 @@ use ring::rand::{SecureRandom, SystemRandom};
 use url::Url;
 
 use crate::{
-    dht, metadata,
+    dht,
     metainfo::Info,
     network::{Scope, cancel},
-    tracker::{self, Announce, Event},
+    tracker::{self, Announce},
 };
 
 const MAX_PEERS: usize = 32;
@@ -125,17 +128,6 @@ fn allowance(left: Duration, cap: u64, fallback: bool) -> Duration {
         .max(Duration::from_nanos(1))
 }
 
-fn add_peers(peers: &mut Vec<SocketAddr>, addresses: Vec<SocketAddr>) {
-    for peer in addresses {
-        if peers.len() == MAX_PEERS {
-            break;
-        }
-        if !peers.contains(&peer) {
-            peers.push(peer);
-        }
-    }
-}
-
 impl Magnet {
     /// Parse without network access. Accept hex or base32 btih, repeated
     /// trackers and optional x.pe endpoints. Ignore untrusted display hints.
@@ -171,14 +163,20 @@ impl Magnet {
                     .map_err(|_| invalid("invalid URI text"))
             };
             let key = decode(key)?.to_ascii_lowercase();
-            if !matches!(key.as_str(), "xt" | "tr" | "x.pe") {
+            // The numbered spelling is used by some magnet generators.
+            // Apply all normal endpoint, deduplication and consent rules.
+            let key = match key.strip_prefix("tr.") {
+                Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => "tr",
+                _ => key.as_str(),
+            };
+            if !matches!(key, "xt" | "tr" | "x.pe") {
                 continue;
             }
             let value = decode(value)?;
             if value.chars().any(char::is_control) || value.trim() != value {
                 return Err(invalid("invalid magnet value"));
             }
-            match key.as_str() {
+            match key {
                 "xt" => {
                     let requested = parse_hash(&value)?;
                     if hash.replace(requested).is_some_and(|old| old != requested) {
@@ -226,7 +224,7 @@ impl Magnet {
         })
     }
 
-    /// Explicit sources keep a magnet out of the opt-in DHT path.
+    /// Explicit sources keep a magnet out of the automatic bare-hash prompt.
     pub fn has_sources(&self) -> bool {
         !self.direct.is_empty() || !self.trackers.is_empty()
     }
@@ -271,34 +269,42 @@ impl Magnet {
         if self.has_sources() {
             return Err(invalid("DHT import requires a magnet without tr or x.pe"));
         }
+        self.resolve_after_consent(bootstrap, timeout, stop, enabled, |_| {})
+    }
+
+    /// Look up the hash in DHT only after specific, fresh user approval.
+    /// For an explicit-source magnet the caller must first observe
+    /// `can_retry_public`, rule out known hashes and ask again for this URI.
+    /// This separate attempt never announces a listener, contacts an explicit
+    /// endpoint or transfers tracker parameters to a DHT node.
+    pub fn resolve_after_consent(
+        &self,
+        bootstrap: &[SocketAddr],
+        timeout: Duration,
+        stop: &AtomicBool,
+        enabled: &AtomicBool,
+        mut progress: impl FnMut(DiscoveryProgress) + Send,
+    ) -> io::Result<Resolved> {
+        let guard = cancel::Guard::permitted(stop, enabled);
+        guard.check()?;
         let deadline = discovery_deadline(timeout)?;
+        progress(DiscoveryProgress {
+            dht: true,
+            ..Default::default()
+        });
         let budget = allowance(remaining(deadline)?, 8, true);
         let found = dht::lookup_magnet(self.scope, self.hash, bootstrap, budget, guard);
         guard.check()?;
-        let mut peers = Vec::new();
-        add_peers(&mut peers, found?);
+        let peers = found?;
         if peers.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no peers from DHT"));
         }
-
         let mut peer_id = *b"-SH0001-000000000000";
         SystemRandom::new()
             .fill(&mut peer_id[8..])
             .map_err(|_| io::Error::other("metadata peer ID generation failed"))?;
-        let mut last_error = io::ErrorKind::NotFound.into();
-        for (i, &peer) in peers.iter().enumerate() {
-            guard.check()?;
-            let budget = allowance(remaining(deadline)?, 8, i + 1 < peers.len());
-            let data = metadata::fetch_guarded(self.scope, peer, self.hash, peer_id, budget, guard);
-            guard.check()?;
-            match data {
-                Ok(raw) => return self.verified(peers, raw, guard),
-                Err(error) => last_error = error,
-            }
-        }
-        guard.check()?;
-        remaining(deadline)?;
-        Err(last_error)
+        let search = discovery::Search::public(self, deadline, peer_id, peers);
+        search.resolve(guard, progress)
     }
 
     /// Blocking one-shot discovery, including a best-effort stopped event
@@ -316,112 +322,37 @@ impl Magnet {
         timeout: Duration,
         stop: &AtomicBool,
     ) -> io::Result<Resolved> {
-        cancel::check(stop)?;
+        self.resolve_with_progress(port, timeout, stop, |_| {})
+    }
+
+    /// Report aggregate discovery progress without exposing the magnet,
+    /// its hash, tracker credentials, hostnames or peer addresses.
+    pub fn resolve_with_progress(
+        &self,
+        port: u16,
+        timeout: Duration,
+        stop: &AtomicBool,
+        progress: impl FnMut(DiscoveryProgress) + Send,
+    ) -> io::Result<Resolved> {
+        let guard = cancel::Guard::new(stop);
+        guard.check()?;
         let deadline = discovery_deadline(timeout)?;
         // A nonzero sentinel avoids announcing as a seed before we know
         // the size of the data. Discovery never sends a completed event.
-        let mut request = Announce::new(self.hash, port, 1)?;
-        let mut peers = Vec::new();
-        let mut attempted = 0;
-        let mut last_error = io::Error::new(
-            io::ErrorKind::NotFound,
-            match self.scope {
-                Scope::Loopback => "no peers for magnet",
-                Scope::Public => {
-                    "no peers from tr or x.pe; DHT is disabled until verified metadata rules out a private torrent"
-                }
-            },
-        );
-        // Resolve each direct hostname once and retain only numeric sockets.
-        // Leave most of the deadline available for trackers and BEP 9.
-        let lookup_until = Instant::now() + timeout / 4;
-        for (host, port) in &self.direct {
-            cancel::check(stop)?;
-            let budget = lookup_until.saturating_duration_since(Instant::now());
-            if budget.is_zero() && host.parse::<std::net::IpAddr>().is_err() {
-                continue;
-            }
-            match self.scope.resolve_with_stop(
-                host,
-                *port,
-                budget.min(Duration::from_secs(2)),
-                stop,
-            ) {
-                Ok(addresses) => add_peers(&mut peers, addresses),
-                Err(e) => last_error = e,
-            }
-            if peers.len() == MAX_PEERS {
-                break;
-            }
-        }
-        let sources = std::iter::once(None).chain(self.trackers.iter().map(Some));
-        for (number, tracker) in sources.enumerate() {
-            cancel::check(stop)?;
-            let more = number < self.trackers.len() && peers.len() < MAX_PEERS;
-            if let Some(url) = tracker {
-                let budget = allowance(remaining(deadline)?, 4, more);
-                match tracker::announce_in_with_stop(self.scope, url, &request, budget, stop) {
-                    Ok(reply) => add_peers(&mut peers, reply.peers),
-                    Err(e) => {
-                        last_error = e;
-                        continue;
+        let request = Announce::new(self.hash, port, 1)?;
+        if !self.has_sources() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                match self.scope {
+                    Scope::Loopback => "no peers for magnet",
+                    Scope::Public => {
+                        "no peers from tr or x.pe; DHT is disabled until verified metadata rules out a private torrent"
                     }
-                }
-            }
-            let mut verified = None;
-            while attempted < peers.len() {
-                cancel::check(stop)?;
-                let peer = peers[attempted];
-                attempted += 1;
-                let Ok(left) = remaining(deadline) else { break };
-                let budget = allowance(left, 8, more || attempted < peers.len());
-                match metadata::fetch_in_with_stop(
-                    self.scope,
-                    peer,
-                    self.hash,
-                    request.peer_id,
-                    budget,
-                    stop,
-                ) {
-                    Ok(raw) => {
-                        verified = Some(raw);
-                        break;
-                    }
-                    Err(e) => last_error = e,
-                }
-            }
-            cancel::check(stop)?;
-            if let Some(url) = tracker
-                && let Ok(left) = remaining(deadline)
-            {
-                let mut stopped = request.clone();
-                stopped.event = Event::Stopped;
-                stopped.num_want = 0;
-                let budget = if more && verified.is_none() {
-                    left / 4
-                } else {
-                    left
-                };
-                let _ = tracker::announce_in_with_stop(
-                    self.scope,
-                    url,
-                    &stopped,
-                    budget.min(Duration::from_millis(500)),
-                    stop,
-                );
-                cancel::check(stop)?;
-            }
-            if let Some(raw) = verified {
-                return self.verified(peers, raw, cancel::Guard::new(stop));
-            }
-            if peers.len() == MAX_PEERS {
-                break;
-            }
-            request.num_want = (MAX_PEERS - peers.len()) as u16;
+                },
+            ));
         }
-        cancel::check(stop)?;
-        remaining(deadline)?;
-        Err(last_error)
+        let search = discovery::Search::explicit(self, deadline, request);
+        search.resolve(guard, progress)
     }
 }
 
@@ -454,6 +385,25 @@ mod tests {
         assert!(Magnet::parse_in(Scope::Public, &extra).is_err());
         uri.push_str(&"b".repeat(32 * 1024));
         assert!(Magnet::parse_in(Scope::Public, &uri).is_err());
+    }
+
+    #[test]
+    fn numbered_trackers_are_explicit_and_follow_normal_validation() -> io::Result<()> {
+        let url = "http://127.0.0.1:8000/";
+        let link = Magnet::parse(&format!("{LINK}&tr.1={url}&tr={url}&TR%2E02={url}two"))?;
+        assert!(link.has_sources());
+        assert_eq!(link.trackers.len(), 2);
+        assert!(Magnet::parse_in(Scope::Public, &format!("{LINK}&tr.3={url}")).is_err());
+        assert!(!Magnet::parse(&format!("{LINK}&tr.foo={url}"))?.has_sources());
+        let err = link.resolve_public(
+            &[],
+            TIMEOUT,
+            &AtomicBool::new(false),
+            &AtomicBool::new(true),
+        ).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(!can_retry_public(&err));
+        Ok(())
     }
 
     #[test]

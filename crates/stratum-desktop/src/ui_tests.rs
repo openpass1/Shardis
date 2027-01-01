@@ -1000,6 +1000,8 @@ fn network_preferences_roundtrip() -> Result<()> {
                 };
                 for enabled in [true, false] {
                     settings.shardis_dht = enabled;
+                    settings.shardis_port_mapping = enabled;
+                    settings.shardis_port = if enabled { 65535 } else { 0 };
                     let draft = view::prefs(&settings);
                     assert_eq!(draft.shardis_dht, enabled);
                     assert_eq!(view::settings(draft)?, settings);
@@ -1012,6 +1014,12 @@ fn network_preferences_roundtrip() -> Result<()> {
         default_directory: folder,
         ..Default::default()
     });
+    assert!(!draft.shardis_port_mapping);
+    for port in [-1, 1, 1023, 65536] {
+        draft.shardis_port = port;
+        assert!(view::settings(draft.clone()).is_err());
+    }
+    draft.shardis_port = 1024;
     draft.upload_mode = UploadMode::Manual;
     for bad in [-1, 0, UploadLimit::MAX_MBPS as i32 + 1] {
         draft.upload_mbps = bad;

@@ -35,6 +35,8 @@ fn pasted_magnet(text: &str) -> Option<&str> {
 fn inspect(app: &App, tx: &Sender, source: Source) {
     app.invoke_clear_lookup();
     app.set_error_message("".into());
+    app.set_lookup_status("".into());
+    app.set_lookup_progress(0.);
     app.set_modal(2);
     let request = app.get_preview_request().wrapping_add(1);
     app.set_preview_request(request);
@@ -183,6 +185,8 @@ fn action(app: &App, tx: &Sender, name: &str) {
                 return;
             }
             // Leave the confirmation dialog before another click can fire.
+            app.set_lookup_status("Публичный поиск в DHT…".into());
+            app.set_lookup_progress(0.);
             app.set_modal(2);
             app.invoke_clear_lookup();
             Command::AllowLookup(request, app.get_magnet().to_string())

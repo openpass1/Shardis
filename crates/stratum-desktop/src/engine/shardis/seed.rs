@@ -13,7 +13,7 @@ use shardis_engine::{
     wire::{DiskVerified, LiveStorage, UploadEvent, UtpListener, UtpPeer},
 };
 
-use super::State;
+use super::{State, portmap};
 
 pub(super) const MAX_UPLOADS: usize = 8;
 const POLL: Duration = Duration::from_millis(20);
@@ -106,14 +106,28 @@ pub(super) fn serve(
                     .connector
                     .set(utp.as_ref().and_then(UtpListener::private_connector));
             }
+            let mut mapping = None;
+            let mut published = None;
             let mut tcp_first = false;
             while !state.stop.load(Ordering::Acquire) {
+                let udp = utp.is_some();
+                if state.mapping_enabled() {
+                    mapping.get_or_insert_with(|| portmap::start(local.port(), udp));
+                } else {
+                    mapping = None;
+                }
+                let status = mapping.as_ref().map(portmap::Lease::status_code);
+                if published != Some((udp, status)) {
+                    state.listening(local.port(), udp, status);
+                    published = Some((udp, status));
+                }
                 // Drive UDP even when all slots are occupied. Reap workers
                 // after waiting so both protocols see newly freed slots.
                 let mut ready = match tokio::time::timeout(POLL, next_utp(&mut utp, state)).await {
                     Ok(Ok(stream)) => Some(stream),
                     Ok(Err(_)) => {
                         utp = None;
+                        mapping = None;
                         continue;
                     }
                     Err(_) => None,

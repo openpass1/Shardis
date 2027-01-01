@@ -21,7 +21,7 @@ use crate::network::PeerTransport;
 const TCP_HEAD_START: Duration = Duration::from_secs(4);
 const UTP_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(super) enum Connection {
+pub(crate) enum Connection {
     Tcp(TcpStream),
     // Cancel only an isolated dispatcher on drop. A shared private
     // dispatcher belongs to the listener and may serve other streams.
@@ -41,6 +41,40 @@ pub(super) async fn start(
     policy: &Policy,
     hello: &[u8; 68],
 ) -> io::Result<(Connection, SocketAddr, u8)> {
+    start_with_budget(policy, hello, TCP_HEAD_START, || {}).await
+}
+
+/// A magnet uses only a pre-approved numeric endpoint. Reuse the same
+/// isolated µTP socket and first-byte rule as payload connections, without
+/// any upload, peer exchange or private-session listener.
+pub(crate) async fn dial_metadata(
+    scope: Scope,
+    remote: SocketAddr,
+    hello: &[u8; 68],
+    fallback: Option<Duration>,
+    attempted_utp: impl FnOnce(),
+) -> io::Result<(Connection, u8)> {
+    let network = crate::network::Network {
+        scope,
+        transport: if fallback.is_some() {
+            PeerTransport::TcpThenUtp
+        } else {
+            PeerTransport::Tcp
+        },
+        ..Default::default()
+    };
+    let policy = Policy::new(&network, remote, None);
+    let (socket, _, first) =
+        start_with_budget(&policy, hello, fallback.unwrap_or_default(), attempted_utp).await?;
+    Ok((socket, first))
+}
+
+async fn start_with_budget(
+    policy: &Policy,
+    hello: &[u8; 68],
+    head_start: Duration,
+    attempted_utp: impl FnOnce(),
+) -> io::Result<(Connection, SocketAddr, u8)> {
     let (network, private, remote) = (&policy.network, policy.private, policy.addr);
     if network.transport != PeerTransport::Utp {
         network.check_peer(private, remote)?;
@@ -49,7 +83,7 @@ pub(super) async fn start(
         // must not consume the entire deadline reserved for both transports.
         let attempt = tcp(policy, hello);
         let result = if fallback {
-            timeout(TCP_HEAD_START, attempt)
+            timeout(head_start, attempt)
                 .await
                 .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
         } else {
@@ -63,6 +97,7 @@ pub(super) async fn start(
     }
     // The tracker can withdraw an address while TCP or µTP is connecting.
     network.check_peer(private, remote)?;
+    attempted_utp();
     let (mut stream, guard, local) = if let Some(scope) = private
         && remote.is_ipv4()
         && let Some(connector) = network.private_session(scope)?.private_connector()

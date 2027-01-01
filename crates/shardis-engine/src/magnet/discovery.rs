@@ -1,0 +1,400 @@
+//! Explicit sources and consented DHT searches share a bounded BEP 9 race.
+//! No worker receives a URL other than its own. Progress is address-free.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::{self, ErrorKind},
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use tokio::task::JoinSet;
+
+use super::{MAX_PEERS, Magnet, Resolved};
+use crate::{
+    metadata,
+    network::{Scope, cancel},
+    tracker::{self, Announce, Event},
+};
+
+const TRACKERS: usize = 4;
+const LOOKUPS: usize = 2;
+// At most six independent 2 MiB metadata buffers, including completed
+// results waiting in the JoinSet. No per-block copies in the event stream.
+const FETCHES: usize = 6;
+const REPORT_INTERVAL: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveryProgress {
+    pub dht: bool,
+    pub trackers_total: usize,
+    pub trackers_done: usize,
+    pub trackers_ok: usize,
+    pub peers_found: usize,
+    pub peers_tried: usize,
+    pub peers_active: usize,
+    /// Total successful BitTorrent handshakes supporting extensions.
+    pub peers_connected: usize,
+    pub utp_attempts: usize,
+    /// One candidate, never the sum of duplicate blocks from several peers.
+    /// The size is zero until known. Only a verified result reaches 100%.
+    pub metadata_bytes: usize,
+    pub metadata_size: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Exhausted(&'static str);
+
+/// A UI may offer a separate, consent-gated public lookup only for this
+/// failure. Never infer permission from a timeout, a string or an invalid
+/// dictionary whose hash already matched (which could be private).
+pub fn can_retry_public(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<Exhausted>())
+}
+
+#[derive(Default)]
+struct Candidates {
+    seen: HashSet<SocketAddr>,
+    // Each tracker contributes at most 32 entries. New replies get a turn
+    // before more addresses from a single early response are considered.
+    groups: Vec<(Vec<SocketAddr>, usize)>,
+}
+
+impl Candidates {
+    fn add(&mut self, addresses: Vec<SocketAddr>) {
+        let fresh: Vec<_> = addresses.into_iter().filter(|a| self.seen.insert(*a)).collect();
+        if !fresh.is_empty() {
+            self.groups.push((fresh, 0));
+        }
+    }
+
+    fn next(&mut self, reserve: bool) -> Option<SocketAddr> {
+        let (group, cursor) = self.groups.iter_mut()
+            .filter(|(list, index)| *index < list.len() && (!reserve || *index == 0))
+            .min_by_key(|(_, index)| *index)?;
+        *cursor += 1;
+        Some(group[*cursor - 1])
+    }
+
+    fn handoff(&self, winner: SocketAddr) -> Vec<SocketAddr> {
+        // Preserve the bounded handoff to the downloader, distribute it
+        // across sources too, and never lose the authenticated peer.
+        let mut selected = Vec::new();
+        for index in 0..MAX_PEERS {
+            for (list, _) in &self.groups {
+                if let Some(&peer) = list.get(index) {
+                    selected.push(peer);
+                    if selected.len() == MAX_PEERS {
+                        if !selected.contains(&winner) {
+                            selected[MAX_PEERS - 1] = winner;
+                        }
+                        return selected;
+                    }
+                }
+            }
+        }
+        selected
+    }
+}
+
+// Dropping a Tokio blocking task does not stop synchronous DNS or tracker I/O.
+// Signal them on every exit path, including cancellation by the outer guard.
+#[derive(Default)]
+struct StopWorkers(Arc<AtomicBool>);
+
+impl Drop for StopWorkers {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+type Lookup = io::Result<Vec<SocketAddr>>;
+
+fn announce(
+    scope: Scope,
+    url: &url::Url,
+    mut request: Announce,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Lookup {
+    let budget = super::remaining(deadline)?;
+    let result = tracker::announce_in_with_stop(scope, url, &request, budget, stop)?;
+    // Best effort only. Finishing an announce must not hold up the next
+    // tracker in another slot, nor extend this worker's original deadline.
+    if let Ok(left) = super::remaining(deadline) {
+        request.event = Event::Stopped;
+        request.num_want = 0;
+        let _ = tracker::announce_in_with_stop(
+            scope,
+            url,
+            &request,
+            left.min(Duration::from_millis(250)),
+            stop,
+        );
+    }
+    Ok(result.peers)
+}
+
+#[derive(Default)]
+struct Sources {
+    names: VecDeque<(String, u16)>,
+    trackers: VecDeque<url::Url>,
+    dns: JoinSet<Lookup>,
+    announces: JoinSet<Lookup>,
+}
+
+impl Sources {
+    fn pending(&self) -> bool {
+        !self.names.is_empty() || !self.dns.is_empty()
+            || !self.trackers.is_empty() || !self.announces.is_empty()
+    }
+
+    fn launch(
+        &mut self,
+        scope: Scope,
+        request: &Announce,
+        stop: &StopWorkers,
+        left: Duration,
+        allow_trackers: bool,
+    ) {
+        while self.dns.len() < LOOKUPS {
+            let Some((name, port)) = self.names.pop_front() else { break };
+            let stop = stop.0.clone();
+            let budget = left.min(Duration::from_secs(2));
+            self.dns.spawn_blocking(move || scope.resolve_with_stop(&name, port, budget, &stop));
+        }
+        while allow_trackers && self.announces.len() < TRACKERS {
+            let Some(url) = self.trackers.pop_front() else { break };
+            let request = request.clone();
+            let stop = stop.0.clone();
+            // Always leave a share for later batches and for metadata.
+            let batches = (self.trackers.len() + self.announces.len() + 1).div_ceil(TRACKERS);
+            let budget = (left / (batches as u32 + 1)).min(Duration::from_secs(4));
+            let until = Instant::now() + budget;
+            self.announces.spawn_blocking(move || announce(scope, &url, request, until, &stop));
+        }
+    }
+}
+
+type Fetch = (SocketAddr, io::Result<Vec<u8>>);
+
+#[derive(Default)]
+struct Downloads {
+    tasks: JoinSet<Fetch>,
+    active: HashMap<SocketAddr, Arc<metadata::Status>>,
+}
+
+impl Downloads {
+    fn start(
+        &mut self,
+        magnet: &Magnet,
+        addr: SocketAddr,
+        peer_id: [u8; 20],
+        deadline: Instant,
+    ) {
+        let (scope, hash) = (magnet.scope, magnet.hash);
+        let status = Arc::new(metadata::Status::default());
+        self.active.insert(addr, status.clone());
+        self.tasks.spawn(async move {
+            let result = metadata::fetch_until(scope, addr, hash, peer_id, deadline, Some(&status)).await;
+            (addr, result)
+        });
+    }
+
+    fn snapshot(&self, mut progress: DiscoveryProgress) -> DiscoveryProgress {
+        progress.peers_active = self.active.len();
+        for status in self.active.values() {
+            progress.count(status);
+            let size = status.size.load(Ordering::Relaxed);
+            let bytes = status.bytes.load(Ordering::Relaxed);
+            if size > 0 && (progress.metadata_size == 0 || bytes > progress.metadata_bytes) {
+                progress.metadata_size = size;
+                progress.metadata_bytes = bytes;
+            }
+        }
+        progress
+    }
+}
+
+impl DiscoveryProgress {
+    fn count(&mut self, status: &metadata::Status) {
+        self.utp_attempts += usize::from(status.utp.load(Ordering::Relaxed));
+        self.peers_connected += usize::from(status.connected.load(Ordering::Relaxed));
+    }
+}
+
+pub(super) struct Search<'a> {
+    magnet: &'a Magnet,
+    deadline: Instant,
+    request: Option<Announce>,
+    peer_id: [u8; 20],
+    sources: Sources,
+    peers: Candidates,
+}
+
+impl<'a> Search<'a> {
+    pub(super) fn explicit(magnet: &'a Magnet, deadline: Instant, request: Announce) -> Self {
+        let mut sources = Sources {
+            trackers: magnet.trackers.iter().cloned().collect(),
+            ..Default::default()
+        };
+        let mut peers = Candidates::default();
+        for (host, port) in &magnet.direct {
+            if let Ok(ip) = host.parse() {
+                peers.add(vec![SocketAddr::new(ip, *port)]);
+            } else {
+                sources.names.push_back((host.clone(), *port));
+            }
+        }
+        Self {
+            magnet,
+            deadline,
+            peer_id: request.peer_id,
+            request: Some(request),
+            sources,
+            peers,
+        }
+    }
+
+    pub(super) fn public(magnet: &'a Magnet, deadline: Instant, peer_id: [u8; 20], found: Vec<SocketAddr>) -> Self {
+        let mut peers = Candidates::default();
+        peers.add(found);
+        Self {
+            magnet,
+            deadline,
+            peer_id,
+            request: None,
+            sources: Sources::default(),
+            peers,
+        }
+    }
+
+    pub(super) fn resolve(
+        mut self,
+        guard: cancel::Guard<'_>,
+        mut report: impl FnMut(DiscoveryProgress) + Send,
+    ) -> io::Result<Resolved> {
+        let mut stats = DiscoveryProgress {
+            trackers_total: self.sources.trackers.len(),
+            dht: self.request.is_none(),
+            peers_found: self.peers.seen.len(),
+            ..Default::default()
+        };
+        report(stats);
+        let result = guard.run(self.race(guard, &mut stats, &mut report));
+        guard.check()?;
+        stats.peers_active = 0;
+        if let Ok(value) = &result {
+            stats.metadata_size = value.raw_info.len();
+            stats.metadata_bytes = value.raw_info.len();
+        }
+        report(stats);
+        guard.check()?;
+        result
+    }
+
+    fn exhausted(&self, timeout: bool, cause: ErrorKind) -> io::Error {
+        let (kind, message) = if timeout {
+            (ErrorKind::TimedOut, "magnet discovery deadline expired")
+        } else if self.peers.seen.is_empty() {
+            (cause, "no peers from explicit magnet sources")
+        } else {
+            (cause, "no peer supplied verified magnet metadata")
+        };
+        if self.request.is_some() {
+            io::Error::new(kind, Exhausted(message))
+        } else {
+            io::Error::new(kind, message)
+        }
+    }
+
+    async fn race(
+        &mut self,
+        guard: cancel::Guard<'_>,
+        stats: &mut DiscoveryProgress,
+        report: &mut (impl FnMut(DiscoveryProgress) + Send),
+    ) -> io::Result<Resolved> {
+        let stop = StopWorkers::default();
+        let mut downloads = Downloads::default();
+        let started = Instant::now();
+        let mut next_report = started + REPORT_INTERVAL;
+        let mut cause = ErrorKind::NotFound;
+        // A working direct peer should not disclose the hash to a tracker
+        // unnecessarily. Stalled hints get only a short head start.
+        let grace = (self.deadline.saturating_duration_since(started) / 4).min(Duration::from_millis(750));
+        let trackers_after = started + grace;
+        loop {
+            guard.check()?;
+            let now = Instant::now();
+            let left = self.deadline.saturating_duration_since(now);
+            if left.is_zero() {
+                *stats = downloads.snapshot(*stats);
+                // A finished but not yet polled peer could already have
+                // authenticated a private dictionary at the deadline.
+                if downloads.active.values().any(|s| s.matched.load(Ordering::Acquire)) {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                return Err(self.exhausted(true, cause));
+            }
+            if let Some(request) = &self.request {
+                let allow = now >= trackers_after || (downloads.tasks.is_empty()
+                    && self.peers.seen.len() == stats.peers_tried
+                    && self.sources.names.is_empty() && self.sources.dns.is_empty());
+                self.sources.launch(self.magnet.scope, request, &stop, left, allow);
+            }
+            while downloads.tasks.len() < FETCHES {
+                // Leave two slots available for newly discovered sources.
+                let reserve = self.sources.pending() && downloads.tasks.len() >= FETCHES - 2;
+                let Some(addr) = self.peers.next(reserve) else { break };
+                let more = self.peers.seen.len() > stats.peers_tried + 1 || self.sources.pending();
+                let budget = super::allowance(left, 8, more);
+                downloads.start(self.magnet, addr, self.peer_id, now + budget);
+                stats.peers_tried += 1;
+            }
+            if downloads.tasks.is_empty() && !self.sources.pending() {
+                return Err(self.exhausted(false, cause));
+            }
+            if now >= next_report {
+                report(downloads.snapshot(*stats));
+                next_report = now + REPORT_INTERVAL;
+            }
+            tokio::select! {
+                Some(done) = downloads.tasks.join_next(), if !downloads.tasks.is_empty() => {
+                    let (peer, result) = done.map_err(io::Error::other)?;
+                    if let Some(status) = downloads.active.remove(&peer) {
+                        stats.count(&status);
+                    }
+                    match result {
+                        Ok(raw) => {
+                            // This hash already matched. Invalid or private metadata
+                            // is terminal and must never offer a public retry.
+                            guard.check()?;
+                            *stats = downloads.snapshot(*stats);
+                            return self.magnet.verified(self.peers.handoff(peer), raw, guard);
+                        }
+                        Err(error) => cause = error.kind(),
+                    }
+                }
+                Some(done) = self.sources.dns.join_next(), if !self.sources.dns.is_empty() => {
+                    if let Ok(addresses) = done.map_err(io::Error::other)? {
+                        self.peers.add(addresses);
+                    }
+                }
+                Some(done) = self.sources.announces.join_next(), if !self.sources.announces.is_empty() => {
+                    stats.trackers_done += 1;
+                    if let Ok(addresses) = done.map_err(io::Error::other)? {
+                        stats.trackers_ok += 1;
+                        self.peers.add(addresses);
+                    }
+                }
+                _ = tokio::time::sleep(next_report.min(self.deadline).saturating_duration_since(Instant::now())) => {}
+            }
+            stats.peers_found = self.peers.seen.len();
+        }
+    }
+}

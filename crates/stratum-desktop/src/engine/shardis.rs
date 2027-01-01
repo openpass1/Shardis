@@ -1,6 +1,8 @@
 //! Experimental engine. The scheduler owns the transitions between a local
 //! check, downloading and serving. No network activity during a local check.
 #[cfg(test)]
+mod active_seed;
+#[cfg(test)]
 mod concurrent;
 mod discovery;
 mod disk;
@@ -14,6 +16,7 @@ mod live_upload;
 mod private;
 #[cfg(test)]
 mod reconnect;
+mod portmap;
 mod seed;
 mod state;
 #[cfg(test)]
@@ -56,6 +59,7 @@ use state::{Limits, State};
 
 pub(super) struct Session {
     pub scope: Scope,
+    first_port: u16,
     limits: Arc<Limits>,
     // Only stopped torrents need a snapshot, keyed by the torrent, not
     // the short-lived RunId. Never persist peer addresses in SQLite.
@@ -64,13 +68,44 @@ pub(super) struct Session {
 }
 
 fn listen(scope: Scope) -> io::Result<TcpListener> {
+    listen_from(scope, 0)
+}
+
+fn listen_from(scope: Scope, first: u16) -> io::Result<TcpListener> {
     let bind = match scope {
         Scope::Loopback => Ipv4Addr::LOCALHOST,
         Scope::Public => Ipv4Addr::UNSPECIFIED,
     };
-    let listener = TcpListener::bind((bind, 0))?;
+    // Each active torrent owns its listener. Bound the search even when
+    // a large queue or another application occupies the whole range.
+    let mut ports = (first..=first.saturating_add(63)).chain([0]);
+    let listener = loop {
+        let port = ports.next().unwrap_or(0);
+        match TcpListener::bind((bind, port)) {
+            Ok(listener) => break listener,
+            Err(e)
+                if port != 0
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) => {}
+            Err(e) => return Err(e),
+        }
+    };
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+#[test]
+fn configured_listener_uses_the_preferred_port_then_skips_busy_ports() -> io::Result<()> {
+    let free = listen(Scope::Loopback)?.local_addr()?.port();
+    let first = listen_from(Scope::Loopback, free)?;
+    let second = listen_from(Scope::Loopback, free)?;
+    assert_eq!(first.local_addr()?.port(), free);
+    assert_ne!(second.local_addr()?.port(), free);
+    drop(first);
+    assert_eq!(listen_from(Scope::Loopback, free)?.local_addr()?.port(), free);
+    Ok(())
 }
 
 struct Cancel {
@@ -102,6 +137,7 @@ pub(super) async fn preview(
     scope: Scope,
     source: Source,
     search: Option<super::magnet::Search>,
+    progress: Box<dyn FnMut(shardis_engine::magnet::DiscoveryProgress) + Send>,
 ) -> Result<Preview> {
     // Dropping a Tokio blocking task only detaches the thread. Signal the
     // resolver explicitly when the add dialog or the application closes.
@@ -117,15 +153,25 @@ pub(super) async fn preview(
                 let timeout = Duration::from_secs(60);
                 let resolved = if let Some(search) = search {
                     magnet
-                        .resolve_public(&search.nodes, timeout, &stop, &search.enabled)
+                        .resolve_after_consent(
+                            &search.nodes,
+                            timeout,
+                            &stop,
+                            &search.enabled,
+                            progress,
+                        )
                         .context("Нет проверенных метаданных из DHT. Откройте .torrent")?
                 } else {
                     ensure!(magnet.has_sources(), "Нужен трекер (tr) или пир (x.pe)");
                     let listener = listen(scope)?;
                     let port = listener.local_addr()?.port();
-                    magnet
-                        .resolve_with_stop(port, timeout, &stop)
-                        .context("Не удалось получить метаданные от указанных источников")?
+                    match magnet.resolve_with_progress(port, timeout, &stop, progress) {
+                        Ok(data) => data,
+                        Err(e) if shardis_engine::magnet::can_retry_public(&e) => {
+                            return Err(anyhow::Error::new(e).context(super::magnet::Exhausted(uri)));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 };
                 let bytes = TorrentFile::from_magnet(&resolved)?;
                 metainfo::preview(bytes, resolved.peers, only)?
@@ -219,6 +265,7 @@ impl Session {
             } else {
                 Scope::Public
             },
+            first_port: 0,
             limits: Arc::default(),
             quarantines: HashMap::new(),
             cleanup_at: Instant::now(),
@@ -257,6 +304,13 @@ impl Session {
     pub(super) fn dht_enabled(&self) -> bool {
         self.limits.dht_permission().load(Ordering::Acquire)
     }
+    pub(super) fn set_ports(&mut self, port: u16, mapping: bool) {
+        if self.scope == Scope::Public {
+            self.first_port = if port >= 1024 { port } else { 0 };
+            self.limits.map_ports.store(mapping, Ordering::Release);
+        }
+    }
+
     pub(super) fn set_dht(&self, enabled: bool) {
         self.limits.set_dht(enabled);
     }
@@ -273,7 +327,7 @@ impl Session {
     ) -> Result<(Task, Handles)> {
         let scope = self.scope;
         let torrent = validated(meta, bytes, scope, metainfo::Admission::Queued(&t.key))?;
-        let listener = listen(scope)?;
+        let listener = listen_from(scope, self.first_port)?;
         #[cfg(test)]
         let address = listener.local_addr()?;
         let Opened {
@@ -465,10 +519,10 @@ fn wait_for_resume(rx: &mpsc::Receiver<()>, state: &State) -> bool {
     false
 }
 
-// This worker would otherwise wait in join(). Recheck idle originals too.
-// Waiting between passes must not hold a file mutex or delay Stop.
-fn watch_original(disk: &Disk, state: &State, uploads: &thread::ScopedJoinHandle<'_, ()>) {
-    while !state.stopped() && !uploads.is_finished() {
+// Verify idle originals independently of both network reactors.
+fn watch_original(disk: &Disk, state: &State) {
+    let _closed = Cancel::new(&state.stop);
+    while !state.stopped() {
         if let Err(e) = disk.0.validate_cached(&state.stop) {
             if !state.stopped() {
                 state.invalidate_source(format!("Ошибка проверки исходных файлов. {e}"));
@@ -477,7 +531,7 @@ fn watch_original(disk: &Disk, state: &State, uploads: &thread::ScopedJoinHandle
             return;
         }
         for _ in 0..60 {
-            if state.stopped() || uploads.is_finished() {
+            if state.stopped() {
                 return;
             }
             thread::sleep(Duration::from_millis(50));
@@ -534,6 +588,7 @@ fn run(
         let uploads = thread::Builder::new()
             .name("shardis-listener".into())
             .spawn_scoped(threads, || {
+                let _closed = Cancel::new(&state.stop);
                 // Initial checks (including an already complete torrent) must
                 // acquire the appropriate queue slot before any network I/O.
                 while !state.stopped() {
@@ -549,7 +604,7 @@ fn run(
             })?;
         let mut checking = true;
         let mut scan_update = None::<Instant>;
-        transfer.download(&[], |p| {
+        let report = |p: &shardis_engine::wire::Progress| {
             let checked = checking && !p.checking;
             let done = p.selected_bytes == p.verified_bytes;
             if checked && state.original && (!done || p.verified_piece_bytes != length) {
@@ -591,22 +646,21 @@ fn run(
                 state.wait_candidates(|| transfer.has_incoming_source());
             }
             checking = p.checking;
+        };
+        transfer.download_and_seed(&[], report, || {
+            state.offer_seeding();
+            if !wait_for_resume(&rx, state) {
+                return Ok(false);
+            }
+            if state.original {
+                thread::Builder::new()
+                    .name("shardis-validate".into())
+                    .spawn_scoped(threads, || watch_original(disk, state))?;
+            }
+            // No outbound seed dial or DHT publication before finalization.
+            state.seed_ready.store(true, Ordering::Release);
+            Ok(true)
         })?;
-        if state.stopped() {
-            return Ok(());
-        }
-        state.offer_seeding();
-        if !wait_for_resume(&rx, state) {
-            return Ok(());
-        }
-        // Publication requires a successful final flush and a seed slot.
-        // Zero bytes left alone can also mean we're still finishing.
-        state.seed_ready.store(true, Ordering::Release);
-        if state.original {
-            watch_original(disk, state, &uploads);
-        }
-        // Keep the same listener, verified map and upload budget when
-        // the queue switches from downloading to seeding.
         uploads
             .join()
             .map_err(|_| io::Error::other("Ошибка потока раздачи"))

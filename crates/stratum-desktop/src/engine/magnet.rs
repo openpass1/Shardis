@@ -9,7 +9,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use shardis_engine::{magnet::Magnet, network::Scope};
+use shardis_engine::{
+    magnet::{DiscoveryProgress, Magnet},
+    network::Scope,
+};
 use stratum_core::EngineKind;
 
 use super::{Engine, shardis};
@@ -65,6 +68,16 @@ impl Drop for Lookups {
     }
 }
 
+// A failed file read, cancelled preview or rejected metadata must not
+// produce a DHT prompt. Never format the source URI into an error.
+pub(super) struct Exhausted(pub String);
+
+impl std::fmt::Display for Exhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Не удалось получить метаданные от указанных источников")
+    }
+}
+
 pub(super) struct Search {
     pub enabled: Arc<AtomicBool>,
     pub nodes: Vec<SocketAddr>,
@@ -74,6 +87,16 @@ impl Engine {
     // No DNS or socket creation. Use exactly the same parser as the resolver.
     // Recheck even when a .torrent was removed after the last application run.
     pub fn public_lookup(&self, source: &Source) -> Result<Option<PublicLookup>> {
+        self.lookup_question(source, false)
+    }
+
+    pub fn retry_lookup(&self, error: &anyhow::Error) -> Option<(String, PublicLookup)> {
+        let uri = &error.downcast_ref::<Exhausted>()?.0;
+        let question = self.lookup_question(&Source::Magnet(uri.clone()), true);
+        Some((uri.clone(), question.ok()??))
+    }
+
+    fn lookup_question(&self, source: &Source, fallback: bool) -> Result<Option<PublicLookup>> {
         let Source::Magnet(uri) = source else {
             return Ok(None);
         };
@@ -81,7 +104,7 @@ impl Engine {
             .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
         let hash = data_encoding::HEXLOWER.encode(&magnet.info_hash());
         self.check_identity(&hash, None, false)?;
-        if magnet.has_sources() {
+        if magnet.has_sources() && !fallback {
             return Ok(None);
         }
         ensure!(
@@ -99,24 +122,45 @@ impl Engine {
         &self,
         source: Source,
     ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
-        self.checked_preview(source, None)
+        self.preview_with_progress(source, Box::new(|_| {}))
+    }
+
+    pub fn preview_with_progress(
+        &self,
+        source: Source,
+        progress: Box<dyn FnMut(DiscoveryProgress) + Send>,
+    ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
+        self.checked_preview(source, None, progress)
     }
 
     pub fn preview_public(
         &self,
         lookup: PublicLookup,
     ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
-        self.checked_preview(Source::Magnet(lookup.uri), Some(lookup.permission))
+        self.preview_public_with_progress(lookup, Box::new(|_| {}))
+    }
+
+    pub fn preview_public_with_progress(
+        &self,
+        lookup: PublicLookup,
+        progress: Box<dyn FnMut(DiscoveryProgress) + Send>,
+    ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
+        self.checked_preview(
+            Source::Magnet(lookup.uri),
+            Some(lookup.permission),
+            progress,
+        )
     }
 
     fn checked_preview(
         &self,
         source: Source,
         approval: Option<Arc<AtomicBool>>,
+        progress: Box<dyn FnMut(DiscoveryProgress) + Send>,
     ) -> impl Future<Output = Result<Preview>> + Send + 'static + use<> {
         // The user may have added this hash or switched DHT off while the
         // confirmation was visible. Consume the original URI and check again.
-        let question = self.public_lookup(&source);
+        let question = self.lookup_question(&source, approval.is_some());
         let scope = self.lookups.scope;
         let engine = self.running_engine();
         #[cfg(test)]
@@ -138,7 +182,7 @@ impl Engine {
             // their individual admission checks.
             let preview = match source {
                 Source::File(path) if engine != EngineKind::Shardis => inspect_file(&path)?,
-                source => shardis::preview(scope, source, search).await?,
+                source => shardis::preview(scope, source, search, progress).await?,
             };
             if engine == EngineKind::Libtorrent {
                 shardis_libtorrent::validate(

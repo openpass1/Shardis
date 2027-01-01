@@ -11,6 +11,7 @@ mod hashes;
 mod memory;
 #[path = "net.rs"]
 mod net;
+pub(crate) use net::{MetadataSocket, dial_metadata};
 #[path = "swarm.rs"]
 mod swarm;
 #[path = "utp.rs"]

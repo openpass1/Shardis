@@ -473,19 +473,59 @@ impl<'a, 's> LiveStorage<'a, 's> {
         if self.started.swap(true, Ordering::AcqRel) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        self.checked_download(peers, report, None)
+            .map(|done| done.stats)
+    }
+
+    /// Retain useful outbound sockets and seek additional receivers after
+    /// checking/downloading. The callback runs with outgoing sockets paused,
+    /// after all writes succeeded. It must grant permission explicitly.
+    /// The caller sets the shared stop flag and waits for this call before
+    /// releasing any resources. Run outside a Tokio runtime.
+    pub fn download_and_seed(
+        &self,
+        peers: &[SocketAddr],
+        report: impl FnMut(&Progress),
+        allow_seed: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if !self.duplex_enabled() {
+            return Err(invalid("active seeding requires a duplex host"));
+        }
+        if self.started.swap(true, Ordering::AcqRel) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.with_duplex(|duplex| {
+            let mut active = super::session::Active::new(duplex.unwrap());
+            let done = self.checked_download(peers, report, Some(&mut active))?;
+            if !self.options.stop.load(Ordering::Acquire) && allow_seed()? {
+                active.serve(&self.upload.meta, self.options, &done.verified.have)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn checked_download(
+        &self,
+        peers: &[SocketAddr],
+        report: impl FnMut(&Progress),
+        active: Option<&mut super::session::Active>,
+    ) -> io::Result<super::DiskResult<'a>> {
         let result = self.upload.meta.host_transfer(
             Some(peers),
             self.layout,
             self.io,
             self.options,
-            Some(self),
+            Some(super::Host {
+                source: self,
+                active,
+            }),
             report,
         );
         if result.is_err() {
             self.options.stop.store(true, Ordering::Release);
         }
         self.pieces.finish();
-        result.map(|done| done.stats)
+        result
     }
 
     // One bounded return queue per downloading task. A peer can have only

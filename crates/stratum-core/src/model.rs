@@ -101,6 +101,10 @@ pub struct Settings {
     pub engine: EngineKind,
     /// Allow peer lookup and seed announcements for public Shardis tasks only.
     pub shardis_dht: bool,
+    /// First listening port for the native engine. Zero delegates to the OS.
+    pub shardis_port: u16,
+    /// Router changes always require a separate opt-in.
+    pub shardis_port_mapping: bool,
     pub max_downloads: Option<NonZeroU32>,
     pub smart_queue: bool,
     pub idle_secs: NonZeroU32,
@@ -132,6 +136,8 @@ impl Default for Settings {
         Self {
             engine: EngineKind::default(),
             shardis_dht: true,
+            shardis_port: 48291,
+            shardis_port_mapping: false,
             max_downloads: NonZeroU32::new(1),
             smart_queue: true,
             idle_secs: NonZeroU32::new(120).unwrap(),

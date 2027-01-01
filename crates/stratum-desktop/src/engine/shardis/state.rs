@@ -116,6 +116,7 @@ impl Default for DhtPermission {
 #[derive(Default)]
 pub(super) struct Limits {
     dht: DhtPermission,
+    pub(super) map_ports: AtomicBool,
     #[cfg(test)]
     pub(super) test_node: OnceLock<SocketAddr>,
     memory: MemoryBudget,
@@ -128,6 +129,8 @@ pub(super) struct Limits {
     reads: Mutex<Queue<ReadBudget>>,
     workers: Slots<40>,
     handshakes: Slots<16>,
+    seed_sockets: Slots<40>,
+    next_dial: Mutex<Option<Instant>>,
 }
 impl Limits {
     pub(super) fn set_dht(&self, enabled: bool) {
@@ -197,6 +200,7 @@ impl Limits {
 }
 
 struct Latest {
+    seed_uploaded_bytes: u64,
     stats: Snapshot,
     have: Vec<bool>,
     hash_failures: u32,
@@ -330,6 +334,7 @@ pub(super) struct State {
     pub downloaded: AtomicU64,
     requests: Mutex<Requests>,
     pub uploaded: AtomicU64,
+    seed_dials: AtomicU64,
     pub left: AtomicU64,
     activity: Mutex<Activity>,
     scope: Scope,
@@ -384,6 +389,7 @@ impl State {
             downloaded: 0.into(),
             requests: Mutex::default(),
             uploaded: 0.into(),
+            seed_dials: 0.into(),
             left: length.into(),
             activity: Mutex::default(),
             scope,
@@ -395,6 +401,7 @@ impl State {
             upload_service: Arc::default(),
             read_service: Arc::default(),
             latest: Mutex::new(Latest {
+                seed_uploaded_bytes: 0,
                 stats: Snapshot {
                     phase: Phase::Checking,
                     progress_bytes: 0,
@@ -434,6 +441,17 @@ impl State {
     pub(super) fn dht_permission(&self) -> Arc<AtomicBool> {
         self.limits.dht_permission()
     }
+    pub(super) fn mapping_enabled(&self) -> bool {
+        self.scope == Scope::Public && self.limits.map_ports.load(Ordering::Acquire)
+    }
+
+    pub(super) fn listening(&self, port: u16, utp: bool, mapping: Option<&'static str>) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.sources.listen_port = port;
+        pool.sources.utp_listening = utp;
+        pool.sources.port_mapping = mapping;
+    }
+
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -498,6 +516,13 @@ impl State {
             private: self.private,
             group_slots: last.outgoing.len() as u32,
             incoming: last.uploads.len() as u32,
+            seed_uploaded_bytes: last.seed_uploaded_bytes,
+            seed_dials: self.seed_dials.load(Ordering::Relaxed),
+            seed_outgoing: if self.seed_ready.load(Ordering::Acquire) {
+                last.outgoing.iter().filter(|p| p.connected).count() as u32
+            } else {
+                0
+            },
             accepted_bytes: self.downloaded.load(Ordering::Relaxed),
             request_window: requests.target,
             requests_in_flight: requests.active,
@@ -645,9 +670,16 @@ impl State {
     pub fn reserve(&self, bytes: u32) -> io::Result<()> {
         self.reserve_upload(bytes, &|| false)
     }
+    fn account_upload(&self, latest: &mut Latest, bytes: u32) {
+        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        if latest.stats.finished && latest.stats.phase == Phase::Live {
+            latest.seed_uploaded_bytes += u64::from(bytes);
+        }
+    }
+
     pub fn sent(&self, addr: SocketAddr, bytes: u32) {
         let mut latest = self.latest.lock().unwrap();
-        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        self.account_upload(&mut latest, bytes);
         if let Some(sent) = latest.uploads.get_mut(&addr) {
             *sent += u64::from(bytes);
         }
@@ -690,6 +722,50 @@ impl Monitor for State {
         self.offer_seeding();
     }
 
+    fn try_seed_socket(&self, address: SocketAddr, dial: bool) -> Option<Box<dyn Send>> {
+        if self.stopped()
+            || !self.scope.allows(address)
+            || !self.allows_candidate(address)
+            || (self.private && !self.allows_private_peer(address))
+        {
+            return None;
+        }
+        let slot = self.limits.seed_sockets.acquire()?;
+        if dial {
+            if !self.seed_ready.load(Ordering::Acquire)
+                || self.uploads_full()
+                || self
+                    .latest
+                    .lock()
+                    .unwrap()
+                    .uploads
+                    .keys()
+                    .any(|&a| self.scope.same_peer(a, address))
+            {
+                return None;
+            }
+            // One clock across the entire client, no stored burst credits.
+            let now = Instant::now();
+            let mut next = self.limits.next_dial.lock().unwrap();
+            if next.is_some_and(|at| now < at) {
+                return None;
+            }
+            *next = Some(now + Duration::from_millis(250));
+            self.seed_dials.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Box::new(slot))
+    }
+
+    fn seed_uploaded(&self, address: SocketAddr) -> u64 {
+        self.latest
+            .lock()
+            .unwrap()
+            .reverse_uploads
+            .get(&address)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn try_upload(&self) -> Option<Box<dyn Send>> {
         if self.stopped() {
             return None;
@@ -714,7 +790,7 @@ impl Monitor for State {
 
     fn uploaded(&self, address: SocketAddr, bytes: u32) {
         let mut last = self.latest.lock().unwrap();
-        self.uploaded.fetch_add(bytes.into(), Ordering::Relaxed);
+        self.account_upload(&mut last, bytes);
         *last.reverse_uploads.entry(address).or_default() += u64::from(bytes);
     }
 

@@ -5464,6 +5464,7 @@ dependencies = [
  "restart-manager",
  "resvg",
  "rfd",
+ "roxmltree",
  "self-replace",
  "semver",
  "serde",

@@ -27,6 +27,9 @@ use crate::{
     picker::{BASE_REQUESTS, Picker},
 };
 
+#[path = "session/active.rs"]
+mod active;
+pub(super) use active::Active;
 #[path = "session/rotation.rs"]
 mod rotation;
 use rotation::{Origin, Recent, Redial};
@@ -199,6 +202,7 @@ pub(super) struct Session<'a> {
     deferred: Option<Deferred>,
     network: Network,
     pub(super) duplex: Option<net::Duplex>,
+    pub(super) active: Option<&'a mut Active>,
     changed: bool,
     attempts_changed: bool,
     last_block: Instant,
@@ -224,6 +228,7 @@ impl<'a> Session<'a> {
             deferred: None,
             network: Network::default(),
             duplex: None,
+            active: None,
             changed: false,
             attempts_changed: false,
             last_block: Instant::now(),
@@ -529,11 +534,18 @@ impl<'a> Session<'a> {
             self.attach(i, meta, &sender);
         }
         let result = self.transfer(clock, disk, &mut events, meta, &sender).await;
-        drop(sender);
         if let Some(monitor) = &self.network.monitor {
             monitor.request_window(0, 0);
             monitor.request_activity(self.picker.totals());
         }
+        if matches!(result, Ok(Outcome::Complete))
+            && let Some(active) = self.active.take()
+        {
+            active.capture(self, sender, events).await;
+            self.active = Some(active);
+            return result;
+        }
+        drop(sender);
         if matches!(result, Ok(Outcome::Complete)) {
             self.finish_returns(clock, &mut events).await;
         }

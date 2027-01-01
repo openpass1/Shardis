@@ -46,6 +46,12 @@ pub struct Sources {
     /// Connections in the current group, including closed positions.
     pub group_slots: u32,
     pub incoming: u32,
+    pub seed_uploaded_bytes: u64,
+    pub seed_dials: u64,
+    pub seed_outgoing: u32,
+    pub listen_port: u16,
+    pub utp_listening: bool,
+    pub port_mapping: Option<&'static str>,
     /// Accepted payload handed to the disk queue, before hash verification.
     pub accepted_bytes: u64,
     /// Last scheduling target, outstanding requests, and peak for this run.

@@ -234,6 +234,16 @@ pub trait Monitor: Send + Sync {
     /// A duplex host may authorize seeding while a partial peer finishes
     /// its last requests. Never block the network on that decision.
     fn ready_to_seed(&self) {}
+    /// Keep a useful existing socket or reserve one new outgoing seed dial.
+    /// No waiting: a busy host can decline either. Upload slots and bandwidth
+    /// are still acquired separately, only when this peer requests data.
+    fn try_seed_socket(&self, _address: SocketAddr, _dial: bool) -> Option<Box<dyn Send>> {
+        None
+    }
+    /// Completed outgoing payload writes, for expiring idle seed sockets.
+    fn seed_uploaded(&self, _address: SocketAddr) -> u64 {
+        0
+    }
     /// True if an idle incoming connection is taking the last handler.
     fn uploads_full(&self) -> bool {
         false

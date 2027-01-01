@@ -197,8 +197,10 @@ impl Engine {
 
     fn sync_dht(&mut self) {
         self.lookups.set_enabled(self.queue.settings().shardis_dht);
-        if let Backend::Shardis(session) = &self.backend {
-            session.set_dht(self.queue.settings().shardis_dht);
+        if let Backend::Shardis(session) = &mut self.backend {
+            let settings = self.queue.settings();
+            session.set_dht(settings.shardis_dht);
+            session.set_ports(settings.shardis_port, settings.shardis_port_mapping);
         }
     }
 
