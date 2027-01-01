@@ -18,7 +18,7 @@ use super::{State, portmap};
 pub(super) const MAX_UPLOADS: usize = 8;
 // One additional receiver can wait while choked. The active sender
 // semaphores (8 per torrent, 40 per client) still gate every payload.
-const MAX_HANDLERS: usize = MAX_UPLOADS + 1;
+pub(super) const MAX_HANDLERS: usize = MAX_UPLOADS + 1;
 const POLL: Duration = Duration::from_millis(20);
 
 struct Upload<'scope> {

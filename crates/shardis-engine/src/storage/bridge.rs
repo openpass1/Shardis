@@ -269,7 +269,12 @@ impl Layout {
         Ok(selected)
     }
 
-    pub(crate) fn validate_upload(&self, io: &dyn FileIo, offset: u64, len: usize) -> io::Result<()> {
+    pub(crate) fn validate_upload(
+        &self,
+        io: &dyn FileIo,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<()> {
         for span in self.spans(offset, len)? {
             if !span.padding {
                 io.validate_upload(span.id)?;

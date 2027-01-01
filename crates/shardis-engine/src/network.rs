@@ -252,9 +252,14 @@ pub trait Monitor: Send + Sync {
     fn seed_uploaded(&self, _address: SocketAddr) -> u64 {
         0
     }
-    /// True if an idle incoming connection is taking the last handler.
+    /// True if no more active upload slots remain.
     fn uploads_full(&self) -> bool {
         false
+    }
+    /// Pending inbound connections also have a bounded pool. Let the
+    /// listener retire idle sockets even when none has asked for payload.
+    fn incoming_full(&self) -> bool {
+        self.uploads_full()
     }
     /// Share a 30-second rotation schedule across torrents. Opting in
     /// moves incoming upload admission from accept time to INTERESTED.

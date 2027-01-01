@@ -355,6 +355,7 @@ pub(super) struct State {
     received: Mutex<HashMap<u32, [u64; BLOCK_WORDS]>>,
     limits: Arc<Limits>,
     workers: Slots<{ seed::MAX_UPLOADS }>,
+    handlers: Slots<{ seed::MAX_HANDLERS }>,
     handshakes: Slots<{ seed::MAX_UPLOADS }>,
     upload_service: Arc<AtomicU64>,
     read_service: Arc<AtomicU64>,
@@ -407,6 +408,7 @@ impl State {
             received: Mutex::default(),
             limits,
             workers: Slots::default(),
+            handlers: Slots::default(),
             handshakes: Slots::default(),
             upload_service: Arc::default(),
             read_service: Arc::default(),
@@ -682,7 +684,10 @@ impl State {
         self.latest.lock().unwrap().uploads.remove(&addr);
     }
     pub(super) fn try_handler(&self) -> Option<Box<dyn Send>> {
-        Some(Box::new(self.limits.handlers.acquire()?))
+        Some(Box::new((
+            self.handlers.acquire()?,
+            self.limits.handlers.acquire()?,
+        )))
     }
 
     pub(super) fn try_handshake(&self) -> Option<Box<dyn Send>> {
@@ -818,6 +823,10 @@ impl Monitor for State {
 
     fn uploads_full(&self) -> bool {
         self.workers.is_full() || self.limits.workers.is_full()
+    }
+
+    fn incoming_full(&self) -> bool {
+        self.uploads_full() || self.limits.handlers.is_full() || self.handlers.is_full()
     }
 
     fn before_upload_read(&self, bytes: u32, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {

@@ -493,7 +493,7 @@ impl<'a> Incoming<'a> {
             .network
             .monitor
             .as_ref()
-            .is_some_and(|m| m.uploads_full());
+            .is_some_and(|m| m.incoming_full());
         // Give a choked contender at least one full review period.
         let waiting = self.ticket.is_some() && self.slot.is_none();
         let limit = if waiting { 65 } else { 30 };
@@ -964,5 +964,56 @@ fn metadata_only_return_queue_bounds_pieces_and_proofs_during_pacing() -> io::Re
     assert!(matches!(replies.front(), Some(Query::Hashes(_))));
     replies.pop();
     assert!(matches!(replies.front(),Some(Query::Piece(p)) if p==b));
+    Ok(())
+}
+
+#[test]
+fn managed_incoming_waits_for_a_permit_and_releases_it_on_choke() -> io::Result<()> {
+    use crate::network::{Monitor, UploadSlots};
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+    };
+    use tokio::sync::Semaphore;
+
+    struct Host(UploadSlots, Arc<Semaphore>);
+    impl Monitor for Host {
+        fn upload_slots(&self) -> Option<&UploadSlots> {
+            Some(&self.0)
+        }
+
+        fn try_upload(&self) -> Option<Box<dyn Send>> {
+            Some(Box::new(self.1.clone().try_acquire_owned().ok()?))
+        }
+    }
+
+    let host = Arc::new(Host(UploadSlots::default(), Arc::new(Semaphore::new(1))));
+    let network = Network {
+        monitor: Some(host.clone()),
+        ..Network::default()
+    };
+    let spec = super::V1::new([3; 20], 64, 16384, &[[1; 20]])?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let (socket, addr) = listener.accept()?;
+    let mut hello = codec::Geometry::from(&spec).handshake(Some([42; 20]))?;
+    hello[27] = 0;
+    client.write_all(&hello)?;
+    let mut peer = Connection::accept(socket, &spec, codec::IDLE, &network, None)?;
+    client.read_exact(&mut hello)?;
+    let offers = Offers::default();
+    let mut link = Incoming::new(&offers, addr, &network);
+    let competitor = host.try_upload().unwrap();
+    assert!(!link.update_slot(&mut peer, true, 0)?);
+    assert!(!link.permit_response());
+    drop(competitor);
+    assert!(link.update_slot(&mut peer, true, 0)?);
+    assert!(host.try_upload().is_none());
+    assert!(!link.update_slot(&mut peer, false, 42)?);
+    assert!(host.try_upload().is_some());
+    let mut frames = [0; 10];
+    client.read_exact(&mut frames)?;
+    assert_eq!(frames, [0, 0, 0, 1, 1, 0, 0, 0, 1, 0]);
     Ok(())
 }
