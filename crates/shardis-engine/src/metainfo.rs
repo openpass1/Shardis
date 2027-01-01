@@ -5,7 +5,7 @@ mod hybrid;
 mod torrent;
 mod v2;
 pub use torrent::TorrentFile;
-pub(crate) use v2::{V2File, V2Pieces};
+pub(crate) use v2::{LayerPlan, V2File, V2Pieces};
 
 use std::{io, str};
 

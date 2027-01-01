@@ -1,6 +1,7 @@
 //! BEP 10 / BEP 9 metadata exchange. The caller authenticates and authorizes
 //! public v1 metadata before attaching it to a seeding connection.
 
+mod layers;
 mod responder;
 mod seed;
 pub(crate) use responder::{PublicInfo, Responder};
@@ -13,11 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, SHA256, digest};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
     bencode::{MAX_BYTES, Value, parse, prefix},
+    magnet::Topics,
+    metainfo::{Info, LayerPlan},
     network::{Scope, cancel},
     wire::{MetadataSocket, dial_metadata},
 };
@@ -61,10 +64,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         first: u8,
         serving: Option<usize>,
     ) -> io::Result<()> {
+        self.handshake_with_upgrade(hello, first, serving, None)
+            .await
+    }
+
+    async fn handshake_with_upgrade(
+        &mut self,
+        hello: &[u8; 68],
+        first: u8,
+        serving: Option<usize>,
+        upgrade: Option<[u8; 20]>,
+    ) -> io::Result<()> {
         let mut reply = [0; 68];
         reply[0] = first;
         self.0.read_exact(&mut reply[1..]).await?;
-        if &reply[..20] != HEADER || reply[28..48] != hello[28..48] || reply[48..] == hello[48..] {
+        let same_swarm = reply[28..48] == hello[28..48]
+            || upgrade.is_some_and(|prefix| prefix == reply[28..48]);
+        if &reply[..20] != HEADER || !same_swarm || reply[48..] == hello[48..] {
             return Err(invalid("unexpected metadata peer handshake"));
         }
         if reply[25] & 0x10 == 0 {
@@ -265,7 +281,9 @@ pub fn fetch_in(
         .checked_add(timeout)
         .ok_or(ErrorKind::InvalidInput)?;
     cancel::run(&AtomicBool::new(false), async {
-        fetch_until(scope, peer, hash, peer_id, deadline, None).await
+        fetch_until(scope, peer, Topics::V1(hash), peer_id, deadline, None)
+            .await
+            .map(|result| result.raw_info)
     })
 }
 
@@ -275,21 +293,30 @@ pub(crate) struct Status {
     pub utp: AtomicBool,
     pub connected: AtomicBool,
     pub matched: AtomicBool,
+    pub rejected: AtomicBool,
     pub size: AtomicUsize,
     pub bytes: AtomicUsize,
+}
+
+pub(crate) struct Fetched {
+    pub raw_info: Vec<u8>,
+    pub v2: Option<Info>,
 }
 
 pub(crate) async fn fetch_until(
     scope: Scope,
     peer: SocketAddr,
-    hash: [u8; 20],
+    topics: Topics,
     peer_id: [u8; 20],
     deadline: Instant,
     status: Option<&Status>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Fetched> {
     scope.check(peer)?;
     let left = remaining(deadline)?;
-    let hello = hello(hash, peer_id);
+    let mut hello = hello(topics.primary(), peer_id);
+    if matches!(topics, Topics::Hybrid(..)) {
+        hello[27] |= 0x10; // BEP 52 upgrade from the v1 swarm.
+    }
     // Keep the legacy standalone fetch TCP-only. A magnet may fall back
     // to µTP only before receiving any TCP reply, within this peer's budget.
     let fallback = status.map(|_| (left / 2).min(Duration::from_secs(1)));
@@ -301,9 +328,11 @@ pub(crate) async fn fetch_until(
         })
         .await?;
         match socket {
-            MetadataSocket::Tcp(stream) => receive(Peer(stream), &hello, first, status).await,
+            MetadataSocket::Tcp(stream) => {
+                receive(Peer(stream), &hello, first, scope, topics, status).await
+            }
             MetadataSocket::Utp(stream, _guard) => {
-                receive(Peer(stream), &hello, first, status).await
+                receive(Peer(stream), &hello, first, scope, topics, status).await
             }
         }
     };
@@ -314,9 +343,16 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     mut peer: Peer<S>,
     hello: &[u8; 68],
     first: u8,
+    scope: Scope,
+    topics: Topics,
     status: Option<&Status>,
-) -> io::Result<Vec<u8>> {
-    peer.handshake(hello, first, None).await?;
+) -> io::Result<Fetched> {
+    let upgrade = match topics {
+        Topics::Hybrid(_, hash) => Some(hash[..20].try_into().unwrap()),
+        _ => None,
+    };
+    peer.handshake_with_upgrade(hello, first, None, upgrade)
+        .await?;
     if let Some(status) = status {
         status.connected.store(true, Ordering::Relaxed);
     }
@@ -324,7 +360,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     let mut buffer = vec![0; MAX_FRAME];
     // At most 128 DATA blocks. Allow unrelated messages, but also cap work
     // when an endpoint sends a stream of keepalives or unknown extensions.
-    for _ in 0..MAX_MESSAGES {
+    for index in 0..MAX_MESSAGES {
         let frame = peer
             .frame(&mut buffer)
             .await?
@@ -333,14 +369,16 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
             [EXTENDED, 0, body @ ..] => transfer.negotiate(&mut peer, body).await?,
             [EXTENDED, LOCAL_ID, body @ ..] => {
                 if transfer.message(&mut peer, body).await? {
-                    if digest(&SHA1_FOR_LEGACY_USE_ONLY, &transfer.info).as_ref() != &hello[28..48]
-                    {
-                        return Err(invalid("metadata info hash mismatch"));
-                    }
-                    if let Some(status) = status {
-                        status.matched.store(true, Ordering::Release);
-                    }
-                    return Ok(transfer.info);
+                    let raw_info = transfer.info;
+                    let plan = authenticate(scope, topics, &raw_info, status)?;
+                    let v2 = match plan {
+                        Some(plan) => {
+                            let budget = MAX_MESSAGES - index - 1;
+                            Some(layers::fetch(&mut peer, plan, &mut buffer, budget).await?)
+                        }
+                        None => None,
+                    };
+                    return Ok(Fetched { raw_info, v2 });
                 }
             }
             _ => continue, // keepalive, bitfield, non-metadata or unknown extension
@@ -351,6 +389,41 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     Err(invalid("too many messages during metadata exchange"))
+}
+
+// Verify every supplied topic against exactly the bytes received. A conflicting
+// hybrid topic or a matched but invalid dictionary is terminal. A bad layer is
+// replaceable, because only its root is authenticated by the info dictionary.
+fn authenticate(
+    scope: Scope,
+    topics: Topics,
+    raw: &[u8],
+    status: Option<&Status>,
+) -> io::Result<Option<LayerPlan>> {
+    let v1 = topics
+        .v1()
+        .map(|hash| digest(&SHA1_FOR_LEGACY_USE_ONLY, raw).as_ref() == hash);
+    let v2 = topics
+        .v2()
+        .map(|hash| digest(&SHA256, raw).as_ref() == hash);
+    let matched = v1 == Some(true) || v2 == Some(true);
+    if let Some(status) = status {
+        status.matched.store(matched, Ordering::Release);
+    }
+    let result = if v1 == Some(false) || v2 == Some(false) {
+        Err(invalid("metadata info hash mismatch"))
+    } else if status.is_some() {
+        LayerPlan::for_magnet(raw, scope, v1.is_some(), v2.is_some())
+    } else {
+        Ok(None) // The standalone v1 API returns authenticated bytes.
+    };
+    if matched
+        && result.is_err()
+        && let Some(status) = status
+    {
+        status.rejected.store(true, Ordering::Release);
+    }
+    result
 }
 
 #[cfg(test)]

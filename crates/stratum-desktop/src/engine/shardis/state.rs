@@ -344,6 +344,9 @@ pub(super) struct State {
     scope: Scope,
     pub(super) private: bool,
     pub(super) original: bool,
+    pub(super) rules: crate::engine::Rules,
+    pub(super) web_seeds: Vec<String>,
+    rare_swarm: AtomicBool,
     // Initialized before discovery. None if our UDP port was busy.
     pub(super) connector: OnceLock<Option<PrivateConnector>>,
     pool: Mutex<Pool>,
@@ -383,6 +386,9 @@ impl State {
         Self {
             private,
             original: false,
+            rules: Default::default(),
+            web_seeds: Vec::new(),
+            rare_swarm: false.into(),
             connector: OnceLock::new(),
             stop: Arc::default(),
             started: false.into(),
@@ -557,7 +563,16 @@ impl State {
     pub fn connected(&self) -> Vec<Peer> {
         self.latest.lock().unwrap().connected()
     }
+    // Never cache the ephemeral source port of an incoming connection.
+    pub(super) fn useful(&self) -> Vec<SocketAddr> {
+        let last = self.latest.lock().unwrap();
+        last.outgoing.iter()
+            .filter(|p| p.connected && (p.received > 0 || last.reverse_uploads.get(&p.address).is_some_and(|&bytes| bytes > 0)))
+            .map(|p| p.address)
+            .collect()
+    }
     pub fn totals(&self, totals: Totals) {
+        self.rare_swarm.store(matches!((totals.seeds, totals.peers), (Some(n), Some(m)) if m > 0 && (n <= 2 || n.saturating_mul(4) < m)), Ordering::Relaxed);
         self.latest.lock().unwrap().stats.totals = totals;
     }
     pub fn phase(&self, phase: Phase, finished: bool) {

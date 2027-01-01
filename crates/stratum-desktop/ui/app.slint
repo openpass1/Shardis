@@ -10,6 +10,11 @@ export { Row, Line, Sample, Colors, Choice, ChoiceAction }
 
 export enum EngineChoice { libtorrent, rqbit, shardis }
 export enum UploadMode { auto, manual, unlimited, legacy }
+export struct RuleFile { id: int, name: string, high: bool }
+export struct TransferRules {
+    key: string, name: string, restricted: bool,
+    ratio: int, seed: int, idle: int, video: bool, super-seed: bool, rare: bool, remember: bool,
+}
 export struct Options {
     limit: int, smart: bool, idle: int, retry: int, start: bool, seed: bool, download: int,
     shardis-port: int, shardis-port-mapping: bool,
@@ -47,6 +52,9 @@ export component App inherits Window {
     in-out property <string> lock-path;
     in property <[string]> lock-users;
     callback row-action(string,Row,Line);
+    in-out property <TransferRules> rules;
+    in-out property <[RuleFile]> rule-files;
+    in-out property <int> rule-tab;
     callback column(int);
     callback sort(int);
     callback reorder(string,string);
@@ -343,7 +351,8 @@ export component App inherits Window {
             width: root.modal == 13 || root.modal == 14 ? min(900px, root.width - 80px)
                 : root.modal == 3 ? min(900px, root.width - 130px)
                 : root.modal == 1 ? 688px : root.modal == 10 ? 726px : 596px;
-            height: root.modal == 13 || root.modal == 14 ? min(720px, root.height - 44px)
+            height: root.modal == 15 ? min(514px, root.height - 42px)
+                : root.modal == 13 || root.modal == 14 ? min(720px, root.height - 44px)
                 : root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 || root.modal == 12 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
             VerticalLayout {
@@ -351,7 +360,7 @@ export component App inherits Window {
                 HorizontalLayout {
                     height: 33px;
                     Label {
-                        text: root.modal == 14 ? "Раздавать имеющиеся файлы"
+                        text: root.modal == 15 ? "Правила передачи" : root.modal == 14 ? "Раздавать имеющиеся файлы"
                             : root.modal == 13 ? "Создать раздачу" : root.modal == 12 ? "Разрешить публичный поиск в DHT?" : root.modal == 11 ? "Мониторинг" : root.modal == 3 ? root.choice-title : root.modal == 10 ? "Лицензии компонентов" : root.modal == 9 ? "Кто использует файл?" : root.modal == 7 ? "О программе" : root.modal == 4 ? "Настройки" : root.modal == 5 ? "Обновления" : root.modal == 6 ? (root.with-files ? "Удалить торрент вместе с файлами?" : "Удалить торрент из списка?") : root.modal == 8 ? "Файлы уже существуют" : "Добавить торрент";
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
                     }
@@ -359,6 +368,63 @@ export component App inherits Window {
                         width: 32px; height: 32px; glyph: @image-url("icons/close.svg");
                         enabled: !root.updating && !root.pending-action && !(root.modal == 14 && root.origin-committing);
                         clicked => { root.cancel(); }
+                    }
+                }
+                if root.modal == 15: VerticalLayout {
+                    spacing: 12px;
+                    Label { text: root.rules.name; overflow: elide; font-weight: 600; }
+                    HorizontalLayout {
+                        spacing: 6px; height: 34px;
+                        for title[i] in ["Остановка", "Передача", "Файлы"]: Action {
+                            label: title; has-icon: false; horizontal-stretch: 1;
+                            selected: root.rule-tab == i;
+                            enabled: i == 0 || root.running-engine == EngineChoice.shardis;
+                            clicked => { root.rule-tab = i; }
+                        }
+                    }
+                    if root.rule-tab == 0: VerticalLayout {
+                        alignment: start; spacing: 13px; vertical-stretch: 1;
+                        Hint { text: "Раздача остановится при первом выполненном условии. Ноль отключает условие. Файлы останутся на диске."; wrap: word-wrap; }
+                        HorizontalLayout {
+                            Label { text: "Отдано от размера загрузки, %"; horizontal-stretch: 1; }
+                            SpinBox { minimum: 0; maximum: 100000; width: 140px; value: root.rules.ratio; edited(v) => { root.rules.ratio = v; } }
+                        }
+                        HorizontalLayout {
+                            Label { text: "Время раздачи за сеанс, мин"; horizontal-stretch: 1; }
+                            SpinBox { minimum: 0; maximum: 525600; width: 140px; value: root.rules.seed; edited(v) => { root.rules.seed = v; } }
+                        }
+                        HorizontalLayout {
+                            Label { text: "Без отдачи, мин"; horizontal-stretch: 1; }
+                            SpinBox { minimum: 0; maximum: 525600; width: 140px; value: root.rules.idle; edited(v) => { root.rules.idle = v; } }
+                        }
+                        Hint { text: "100 % соответствует коэффициенту 1,0. Учитывается вся отдача с момента добавления торрента."; wrap: word-wrap; }
+                    }
+                    if root.rule-tab == 1: VerticalLayout {
+                        alignment: start; spacing: 10px; vertical-stretch: 1;
+                        Toggle { text: "Сначала начало и конец файла для просмотра"; checked: root.rules.video; toggled(v) => { root.rules.video = v; } }
+                        Toggle { text: "Повысить приоритет отдачи при нехватке сидов"; checked: root.rules.rare; toggled(v) => { root.rules.rare = v; } }
+                        if !root.rules.restricted: Toggle { text: "Суперсид для первичной раздачи полной копии"; checked: root.rules.super-seed; toggled(v) => { root.rules.super-seed = v; } }
+                        if !root.rules.restricted: Toggle { text: "Запоминать полезных пиров на сутки"; checked: root.rules.remember; toggled(v) => { root.rules.remember = v; } }
+                        Hint { text: root.rules.restricted ? "Для приватной раздачи адреса выдаёт только трекер." : "Адреса хранятся локально. Отключите запоминание, чтобы удалить список полезных пиров."; wrap: word-wrap; }
+                    }
+                    if root.rule-tab == 2: VerticalLayout {
+                        spacing: 9px; vertical-stretch: 1;
+                        Hint { text: "Отметьте файлы с высоким приоритетом. Исключённые файлы по-прежнему пропускаются."; wrap: word-wrap; }
+                        ListView {
+                            vertical-stretch: 1;
+                            for file[i] in root.rule-files: HorizontalLayout {
+                                height: 32px; spacing: 8px;
+                                CheckBox { checked: file.high; toggled => { root.rule-files[i].high = self.checked; } }
+                                Label { text: file.name; overflow: elide; horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                    if root.rule-tab != 0: Hint { text: "Изменения вступят в силу при следующем запуске задачи."; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px; height: 37px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Action { label: "Отмена"; has-icon: false; width: 114px; clicked => { root.cancel(); } }
+                        Action { label: "Сохранить"; has-icon: false; primary: true; width: 138px; enabled: !root.pending-action; clicked => { root.action("save-rules"); } }
                     }
                 }
                 if root.modal == 1: VerticalLayout {

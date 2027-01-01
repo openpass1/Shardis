@@ -85,6 +85,10 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
             let _ = tx.send(cmd);
             return Ok(());
         }
+        "rules" => {
+            let _ = tx.send(Command::Rules(key));
+            return Ok(());
+        }
         "folder" => return show_in_explorer(&row.path, false),
         "reveal" => return show_in_explorer(&file.path, true),
         "magnet" | "file-path" | "file-name" => {
@@ -224,6 +228,21 @@ fn action(app: &App, tx: &Sender, name: &str) {
             } else {
                 Command::ChangeFiles(key.to_string(), ids)
             }
+        }
+        "save-rules" if app.get_modal() == 15 && !app.get_pending_action() => {
+            use slint::Model;
+            let draft = app.get_rules();
+            app.set_pending_action(true);
+            Command::SaveRules(draft.key.to_string(), shardis::engine::Rules {
+                ratio_percent: draft.ratio.max(0) as u32,
+                seed_minutes: draft.seed.max(0) as u32,
+                idle_minutes: draft.idle.max(0) as u32,
+                video: draft.video,
+                rare: draft.rare,
+                super_seed: draft.super_seed,
+                remember: draft.remember,
+                high: app.get_rule_files().iter().filter(|row| row.high).map(|row| row.id as u32).collect(),
+            })
         }
         "cancel" => Command::Cancel,
         "auto" => Command::Auto,

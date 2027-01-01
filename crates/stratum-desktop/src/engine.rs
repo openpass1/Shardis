@@ -8,6 +8,8 @@ mod magnet;
 pub use magnet::PublicLookup;
 mod original;
 pub use original::{CheckedOriginal, OriginalContext};
+mod policy;
+pub use policy::Rules;
 mod resume;
 mod shardis;
 use std::{
@@ -119,6 +121,8 @@ pub struct Engine {
     pub log: VecDeque<String>,
     swarms: crate::swarm::Swarms,
     peers: HashMap<String, Vec<SocketAddr>>,
+    policies: HashMap<String, policy::Policy>,
+    seeding_since: HashMap<RunId, policy::SeedClock>,
     cache: PathBuf,
     pending: VecDeque<Input>,
     measuring: Option<TickMicros>,
@@ -169,11 +173,14 @@ impl Engine {
             integrity: integrity::Integrity::default(),
             swarms: crate::swarm::Swarms::new(),
             peers: HashMap::new(),
+            policies: HashMap::new(),
+            seeding_since: HashMap::new(),
             pending: VecDeque::new(),
             measuring: None,
             last_upload_save: Instant::now(),
             log: VecDeque::new(),
         };
+        engine.load_policies();
         engine.sync_dht();
         engine.sync_limits()?;
         Ok(engine)
@@ -401,6 +408,7 @@ impl Engine {
         self.invalidate_lookups();
         self.default_ssd = Self::default_ssd(&self.queue);
         self.meta.insert(key.clone(), preview.meta.clone());
+        self.import_hints(preview);
         if !preview.meta.private {
             self.peers.insert(key.clone(), preview.peers.clone());
         }
@@ -509,14 +517,21 @@ impl Engine {
             t
         };
         let ssd = crate::drive::is_ssd(files::output(t)?);
-        let peers = self
-            .peers
-            .get(&t.key)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let mut peers = self.peers.get(&t.key).cloned().unwrap_or_default();
+        let policy = self.policies.get(&t.key).cloned().unwrap_or_default();
+        if !meta.private && self.lookups.scope == shardis_engine::network::Scope::Public {
+            for addr in policy.peers(now()) {
+                if peers.len() < 32 && !peers.iter().any(|a| a.ip() == addr.ip()) {
+                    peers.push(addr);
+                }
+            }
+        }
+        if let Backend::Shardis(session) = &mut self.backend {
+            session.next_policy = policy;
+        }
         let (handle, handles) = self
             .backend
-            .start(t, &meta, bytes, peers, checkpoint)
+            .start(t, &meta, bytes, &peers, checkpoint)
             .await?;
         if let Running::Shardis(task) = &handle
             && task.restored > 0
@@ -538,6 +553,8 @@ impl Engine {
     }
 
     async fn release(&mut self, run: RunId, checkpoint: bool) -> Result<FinalState> {
+        self.seeding_since.remove(&run);
+        self.cache_useful(run);
         let Some(active) = self.active.get_mut(&run) else {
             return Ok(FinalState::default());
         };
@@ -734,6 +751,7 @@ impl Engine {
             let meta = self.meta.remove(&t.key);
             self.integrity.clear(&t.key);
             self.peers.remove(&t.key);
+            self.drop_policy(&t.key);
             self.swarms.forget(&t.key);
             if let Backend::Shardis(session) = &mut self.backend {
                 session.forget(&t.key);
@@ -959,8 +977,12 @@ impl Engine {
             }
             self.drain().await?;
         }
+        self.apply_seed_rules().await?;
         self.apply(Input::Tick).await?;
         if self.last_upload_save.elapsed().as_secs() >= 60 {
+            for run in self.active.keys().copied().collect::<Vec<_>>() {
+                self.cache_useful(run);
+            }
             self.queue.flush_uploads()?;
             self.last_upload_save = Instant::now();
         }

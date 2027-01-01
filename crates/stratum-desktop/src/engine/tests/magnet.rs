@@ -45,7 +45,7 @@ async fn bare_btih_requires_fresh_consent_for_each_backend() -> Result<()> {
         assert!(engine.public_lookup(&ambiguous).is_err());
         assert!(engine.preview(ambiguous).await.is_err());
         let hybrid = Source::Magnet(format!("{first}&XT=urn:btmh:1220{}", "a".repeat(64)));
-        assert!(engine.public_lookup(&hybrid).is_err());
+        assert_eq!(engine.public_lookup(&hybrid).is_ok(), kind == EngineKind::Shardis);
 
         let mut settings = engine.queue.settings().clone();
         settings.shardis_dht = false;

@@ -137,6 +137,25 @@ pub(super) fn parse(
     layers: Option<&Value<'_>>,
     scope: Scope,
 ) -> io::Result<Info> {
+    let layers = dict(layers.ok_or_else(|| invalid("missing v2 piece layers"))?)?;
+    let plan = layout(info, raw, scope)?;
+    plan.authenticate(layers.len(), |root| {
+        layers.get(root.as_slice()).and_then(Value::bytes)
+    })
+}
+
+/// The checked layout is deliberately opaque until the external piece layers
+/// have been authenticated. A draft can never be opened as a torrent.
+pub(crate) struct LayerPlan {
+    hash: Hash,
+    private_scope: Option<Scope>,
+    multi: bool,
+    name: String,
+    piece_size: u32,
+    tree: Tree,
+}
+
+fn layout(info: &Value<'_>, raw: &[u8], scope: Scope) -> io::Result<LayerPlan> {
     if info.get(b"piece layers").is_some() || attributes(info)? {
         return Err(invalid("misplaced v2 piece layers or padding"));
     }
@@ -146,10 +165,7 @@ pub(super) fn parse(
     if !(BLOCK_SIZE..=MAX_V2_PIECE_SIZE).contains(&piece_size) || !piece_size.is_power_of_two() {
         return Err(invalid("invalid v2 piece length"));
     }
-    let layers = dict(layers.ok_or_else(|| invalid("missing v2 piece layers"))?)?;
     let mut tree = Tree {
-        layers,
-        used_layers: 0,
         path_budget: bencode::MAX_BYTES,
         files: Vec::new(),
         lengths: Vec::new(),
@@ -165,10 +181,10 @@ pub(super) fn parse(
         .get(b"file tree")
         .ok_or_else(|| invalid("missing v2 file tree"))?;
     tree.visit(root, &mut Vec::new())?;
-    if tree.payload == 0 || tree.used_layers != layers.len() {
-        return Err(invalid("empty torrent or unreferenced v2 piece layers"));
+    if tree.payload == 0 {
+        return Err(invalid("empty v2 torrent"));
     }
-    tree.pieces.lengths = tree.lengths.into();
+    tree.pieces.lengths = std::mem::take(&mut tree.lengths).into();
     let has_files = info.get(b"files").is_some();
     let multi = if has_files || info.get(b"length").is_some() || info.get(b"pieces").is_some() {
         let (files, proof) =
@@ -182,25 +198,185 @@ pub(super) fn parse(
     };
     let hash = sha256(raw);
     V1::from_v2(hash, tree.length, piece_size, &tree.pieces)?;
-    Ok(Info {
-        digests: Digests::V2 {
-            hash,
-            pieces: tree.pieces,
-        },
-        public_v1: None,
+    Ok(LayerPlan {
+        hash,
         private_scope,
         multi,
         name,
-        files: tree.files,
-        length: tree.length,
-        payload_length: tree.payload,
         piece_size,
+        tree,
     })
 }
 
-struct Tree<'a, 'b> {
-    layers: &'b Dict<'a>,
-    used_layers: usize,
+impl LayerPlan {
+    /// Hashes have already matched the requested topics. Admit public v2
+    /// and hybrid layouts only, before sending any BEP 52 hash requests.
+    pub(crate) fn for_magnet(
+        raw: &[u8],
+        scope: Scope,
+        require_v1: bool,
+        require_v2: bool,
+    ) -> io::Result<Option<Self>> {
+        let data = [b"d4:info".as_slice(), raw, b"e"].concat();
+        let (fields, inner, sorted) = bencode::torrent(&data)?;
+        if inner.len() != raw.len() {
+            return Err(invalid("unexpected bytes after magnet info"));
+        }
+        let info = fields.get(b"info").unwrap();
+        if !require_v2 && info.get(b"meta version").is_none() {
+            return Ok(None);
+        }
+        if !sorted || !matches!(info.get(b"meta version"), Some(Value::Int(2))) {
+            return Err(invalid("expected ordered v2 metadata"));
+        }
+        private_scope(info, None)?;
+        super::check_new_paths(info)?;
+        let plan = layout(info, raw, scope)?;
+        if require_v1 && plan.tree.pieces.v1_hash().is_none() {
+            return Err(invalid("btih requires v1 or hybrid metadata"));
+        }
+        // Account for the exact bencoded dictionary, including root keys,
+        // before any remote layer data is requested or allocated.
+        let mut size = data.len() + b"12:piece layersde".len();
+        for (_, count) in plan.requests() {
+            let bytes = count * 32;
+            size += 35 + bytes.to_string().len() + 1 + bytes;
+        }
+        if size > bencode::MAX_BYTES {
+            return Err(invalid("v2 metadata and layers exceed 2 MiB"));
+        }
+        Ok(Some(plan))
+    }
+
+    pub(crate) fn level(&self) -> u32 {
+        self.tree.pieces.blocks_per_piece.ilog2()
+    }
+
+    pub(crate) fn requests(&self) -> impl Iterator<Item = (Hash, usize)> + '_ {
+        let pieces = &self.tree.pieces;
+        pieces.by_root.iter().filter_map(move |(&root, &index)| {
+            let file = &pieces.files[index];
+            let count = file.length.div_ceil(self.tree.size) as usize;
+            (count > 1).then_some((root, count))
+        })
+    }
+
+    /// Check the padded tail and the sibling path of one aligned BEP 52
+    /// range. The complete unpadded layer is also checked by authenticate.
+    pub(crate) fn check_range(
+        &self,
+        root: Hash,
+        index: usize,
+        real: usize,
+        hashes: &[Hash],
+        siblings: &[Hash],
+    ) -> io::Result<()> {
+        let pad = padding(self.level());
+        if hashes[real..].iter().any(|&hash| hash != pad) {
+            return Err(invalid("invalid v2 hash padding"));
+        }
+        let mut node = merkle(0, hashes.len(), &|i| hashes[i]);
+        let mut position = index / hashes.len();
+        for &sibling in siblings {
+            let pair = if position & 1 == 0 {
+                [node, sibling]
+            } else {
+                [sibling, node]
+            };
+            node = sha256(pair.as_flattened());
+            position >>= 1;
+        }
+        if node != root {
+            return Err(invalid("invalid v2 hash proof"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, layers: &BTreeMap<Hash, Vec<u8>>) -> io::Result<Info> {
+        self.authenticate(layers.len(), |root| layers.get(root).map(Vec::as_slice))
+    }
+
+    fn authenticate<'a>(
+        mut self,
+        supplied: usize,
+        layer: impl Fn(&Hash) -> Option<&'a [u8]>,
+    ) -> io::Result<Info> {
+        let pad = padding(self.level());
+        let pieces = &mut self.tree.pieces;
+        let mut used = 0;
+        for i in 0..pieces.files.len() {
+            let file = &pieces.files[i];
+            if !file.hashes.is_empty() {
+                continue;
+            }
+            let first = pieces.by_root[&file.root];
+            if first != i {
+                pieces.files[i].hashes = pieces.files[first].hashes.clone();
+                continue;
+            }
+            let count = file.length.div_ceil(self.tree.size) as usize;
+            let raw = layer(&file.root)
+                .filter(|b| b.len() == count * 32)
+                .ok_or_else(|| invalid("missing or mis-sized v2 piece layer"))?;
+            let (hashes, _) = raw.as_chunks::<32>();
+            if hashes.contains(&[0; 32]) {
+                return Err(invalid("missing v2 piece hash"));
+            }
+            let actual = merkle(0, count.next_power_of_two(), &|i| {
+                hashes.get(i).copied().unwrap_or(pad)
+            });
+            if actual != file.root {
+                return Err(invalid("v2 piece layer does not match file root"));
+            }
+            pieces.files[i].hashes = Arc::from(hashes);
+            used += 1;
+        }
+        if used != supplied {
+            return Err(invalid("unreferenced v2 piece layers"));
+        }
+        Ok(Info {
+            digests: Digests::V2 {
+                hash: self.hash,
+                pieces: self.tree.pieces,
+            },
+            public_v1: None,
+            private_scope: self.private_scope,
+            multi: self.multi,
+            name: self.name,
+            files: self.tree.files,
+            length: self.tree.length,
+            payload_length: self.tree.payload,
+            piece_size: self.piece_size,
+        })
+    }
+}
+
+// Beyond EOF the leaf hash is zero. Higher layers hash pairs of pad subtrees.
+fn padding(level: u32) -> Hash {
+    let mut pad = [0; 32];
+    for _ in 0..level {
+        pad = sha256([pad, pad].as_flattened());
+    }
+    pad
+}
+
+impl V2Pieces {
+    pub(super) fn write_layers(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"12:piece layersd");
+        for (root, &index) in &self.by_root {
+            let hashes = &self.files[index].hashes;
+            if hashes.len() > 1 {
+                out.extend_from_slice(b"32:");
+                out.extend_from_slice(root);
+                out.extend(format!("{}:", hashes.len() * 32).bytes());
+                out.extend_from_slice(hashes.as_flattened());
+            }
+        }
+        out.push(b'e');
+    }
+}
+
+struct Tree {
     path_budget: usize,
     files: Vec<FileSpec>,
     lengths: Vec<u32>,
@@ -210,7 +386,7 @@ struct Tree<'a, 'b> {
     payload: u64,
 }
 
-impl Tree<'_, '_> {
+impl Tree {
     fn visit(&mut self, node: &Value<'_>, path: &mut Vec<String>) -> io::Result<()> {
         let entries = dict(node)?;
         if let Some(properties) = node.get(b"") {
@@ -302,30 +478,8 @@ impl Tree<'_, '_> {
         } else if count == 1 {
             Arc::from([root])
         } else {
-            let raw = self
-                .layers
-                .get(root.as_slice())
-                .and_then(Value::bytes)
-                .filter(|b| b.len() == count * 32)
-                .ok_or_else(|| invalid("missing or mis-sized v2 piece layer"))?;
-            let (layer, _) = raw.as_chunks::<32>();
-            if layer.contains(&[0; 32]) {
-                return Err(invalid("missing v2 piece hash"));
-            }
-            // Beyond EOF the leaf hash is zero. At higher layers its
-            // ancestors are hashes of pairs of zero subtrees, not zero.
-            let mut pad = [0; 32];
-            for _ in 0..self.pieces.blocks_per_piece.ilog2() {
-                pad = sha256([pad, pad].as_flattened());
-            }
-            let actual = merkle(0, count.next_power_of_two(), &|i| {
-                layer.get(i).copied().unwrap_or(pad)
-            });
-            if actual != root {
-                return Err(invalid("v2 piece layer does not match file root"));
-            }
-            self.used_layers += 1;
-            Arc::from(layer)
+            // The piece layer lives outside the authenticated info dictionary.
+            Arc::default()
         };
         let file = V2File {
             first_piece: self.lengths.len() as u32,

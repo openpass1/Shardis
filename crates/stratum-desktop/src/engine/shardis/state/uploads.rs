@@ -293,7 +293,13 @@ impl State {
                 // Advance the virtual clock to the start of this grant.
                 // A competing torrent can be behind by at most one block.
                 q.floor = served.load(Ordering::Relaxed);
-                served.store(q.floor.saturating_add(u64::from(bytes)), Ordering::Relaxed);
+                // A rare swarm receives twice as many useful upload bytes
+                // per fair turn. Charge the real bytes to both physical limits.
+                let priority = Arc::ptr_eq(served, &self.upload_service)
+                    && self.rules.rare && self.seed_ready.load(Ordering::Acquire)
+                    && self.rare_swarm.load(Ordering::Relaxed);
+                let cost = if priority { bytes.div_ceil(2) } else { bytes };
+                served.store(q.floor.saturating_add(u64::from(cost)), Ordering::Relaxed);
                 if let Some(w) = waiting {
                     q.withdraw(&w);
                 }

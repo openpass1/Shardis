@@ -70,7 +70,7 @@ fn v2_single_file_uses_the_leaf_path_and_refuses_an_incomplete_hybrid() -> Resul
         );
         use shardis_engine::{magnet::Magnet, network::Scope};
         for scope in [Scope::Loopback, Scope::Public] {
-            assert!(Magnet::parse_in(scope, &magnet).is_err());
+            assert!(Magnet::parse_in(scope, &magnet).is_ok());
         }
     }
     Ok(())
@@ -166,7 +166,7 @@ async fn aligned_selection_audit_and_repair_survive_reopen() -> Result<()> {
     fs::write(&input, &raw)?;
     let mut engine = open(home)?;
     let preview = engine.preview(Source::File(input)).await?;
-    assert!(preview.meta.is_v2() && preview.meta.multi && preview.meta.magnet().is_empty());
+    assert!(preview.meta.is_v2() && preview.meta.multi && preview.meta.magnet().starts_with(&format!("magnet:?xt=urn:btmh:1220{key}")));
     assert_eq!(preview.meta.key, key);
     assert_eq!(preview.selected, [0, 2, 4]);
     assert_eq!(preview.meta.files[1].name, "d/b");
@@ -227,7 +227,7 @@ async fn cache_checks_full_hash_piece_layers_and_private_announce() -> Result<()
         let preview = engine.preview(Source::File(input)).await?;
         assert_eq!(preview.meta.private, private);
         assert_eq!(preview.meta.key, key);
-        assert!(preview.meta.magnet().is_empty());
+        assert_eq!(preview.meta.magnet().is_empty(), private);
         assert!(!format!("{:?}", preview.meta).contains(TOKEN));
         engine.add(&preview, home, vec![0]).await?;
         let t = engine.queue.entries()[0].torrent().clone();

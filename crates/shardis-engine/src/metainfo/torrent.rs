@@ -130,7 +130,7 @@ impl TorrentFile {
         })
     }
 
-    /// Cache an authenticated BEP 9 response as a portable v1 torrent.
+    /// Cache an authenticated BEP 9 response and any verified BEP 52 layers.
     /// Never serialize the magnet's display name, peer hints or web seeds.
     pub fn from_magnet(resolved: &crate::magnet::Resolved) -> io::Result<Vec<u8>> {
         if resolved.trackers.len() > 32 {
@@ -155,9 +155,17 @@ impl TorrentFile {
         }
         data.extend_from_slice(b"4:info");
         data.extend_from_slice(&resolved.raw_info);
+        if let super::Digests::V2 { pieces, .. } = &resolved.info.digests {
+            pieces.write_layers(&mut data);
+        }
         data.push(b'e');
-        let verified = Self::parse(&data)?;
-        if verified.info.full_hash() != resolved.info.full_hash() {
+        // Public sessions do not use the scope until tracker I/O. Recheck
+        // the complete envelope, its total size and both hybrid identities.
+        let verified = Self::parse_for_session(&data, Scope::Loopback)?;
+        if verified.info.is_private()
+            || verified.info.full_hash() != resolved.info.full_hash()
+            || verified.info.v1_hash() != resolved.info.v1_hash()
+        {
             return Err(invalid("magnet info hash changed"));
         }
         Ok(data)

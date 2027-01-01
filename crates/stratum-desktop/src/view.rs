@@ -477,7 +477,7 @@ impl View {
                     note: note.into(),
                     seeds: member_count(live.map(|_| seeds), totals.seeds),
                     peers: member_count(live.map(|_| peers), totals.peers),
-                    magnet: meta.map(|m| m.magnet().into()).unwrap_or_default(),
+                    magnet: meta.map(|m| m.magnet_for(t).into()).unwrap_or_default(),
                     original: t.original.is_some(),
                     can_choose: t.original.is_none() && meta.is_some_and(|m| m.files.len() > 1),
                     file_count: meta.map_or(0, |m| {

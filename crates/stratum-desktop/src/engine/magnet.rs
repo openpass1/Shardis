@@ -128,9 +128,15 @@ impl Engine {
             return Ok(None);
         };
         let magnet = Magnet::parse_in(self.lookups.scope, uri)
-            .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
-        let hash = data_encoding::HEXLOWER.encode(&magnet.info_hash());
-        self.check_identity(&hash, None, false)?;
+            .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка, BTIH или BTMH"))?;
+        let v1 = magnet.v1_hash().map(|h| data_encoding::HEXLOWER.encode(&h));
+        let hash = if let Some(v2) = magnet.v2_hash() {
+            ensure!(self.running_engine() == EngineKind::Shardis, "Для magnet v2 и гибридных ссылок выберите движок Shardis");
+            data_encoding::HEXLOWER.encode(&v2)
+        } else {
+            data_encoding::HEXLOWER.encode(&magnet.info_hash())
+        };
+        self.check_identity(&hash, v1.as_deref(), false)?;
         if magnet.has_sources() && !fallback {
             return Ok(None);
         }

@@ -201,7 +201,7 @@ impl Sources {
     }
 }
 
-type Fetch = (SocketAddr, io::Result<Vec<u8>>);
+type Fetch = (SocketAddr, io::Result<metadata::Fetched>);
 
 #[derive(Default)]
 struct Downloads {
@@ -211,12 +211,12 @@ struct Downloads {
 
 impl Downloads {
     fn start(&mut self, magnet: &Magnet, addr: SocketAddr, peer_id: [u8; 20], deadline: Instant) {
-        let (scope, hash) = (magnet.scope, magnet.hash);
+        let (scope, topics) = (magnet.scope, magnet.topics);
         let status = Arc::new(metadata::Status::default());
         self.active.insert(addr, status.clone());
         self.tasks.spawn(async move {
             let result =
-                metadata::fetch_until(scope, addr, hash, peer_id, deadline, Some(&status)).await;
+                metadata::fetch_until(scope, addr, topics, peer_id, deadline, Some(&status)).await;
             (addr, result)
         });
     }
@@ -413,17 +413,18 @@ impl<'a> Search<'a> {
             tokio::select! {
                 Some(done) = downloads.tasks.join_next(), if !downloads.tasks.is_empty() => {
                     let (peer, result) = done.map_err(io::Error::other)?;
-                    if let Some(status) = downloads.active.remove(&peer) {
-                        stats.count(&status);
-                    }
+                    let status = downloads.active.remove(&peer).unwrap();
+                    stats.count(&status);
                     match result {
-                        Ok(raw) => {
+                        Ok(fetched) => {
                             // This hash already matched. Invalid or private metadata
                             // is terminal and must never offer a public retry.
                             guard.check()?;
                             *stats = downloads.snapshot(*stats);
-                            return self.magnet.verified(self.peers.handoff(self.magnet.scope, peer), raw, guard);
+                            let peers = self.peers.handoff(self.magnet.scope, peer);
+                            return self.magnet.verified(peers, fetched, guard);
                         }
+                        Err(error) if status.rejected.load(Ordering::Acquire) => return Err(error),
                         Err(error) => cause = error.kind(),
                     }
                 }

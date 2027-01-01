@@ -59,6 +59,7 @@ use state::{Limits, State};
 
 pub(super) struct Session {
     pub scope: Scope,
+    pub(super) next_policy: super::policy::Policy,
     first_port: u16,
     limits: Arc<Limits>,
     // Only stopped torrents need a snapshot, keyed by the torrent, not
@@ -155,6 +156,7 @@ pub(super) async fn preview(
                     .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка или BTIH"))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
                 let timeout = Duration::from_secs(60);
+                let used_dht = search.is_some();
                 let resolved = if let Some(search) = search {
                     magnet
                         .resolve_after_consent(
@@ -180,7 +182,43 @@ pub(super) async fn preview(
                     }
                 };
                 let bytes = TorrentFile::from_magnet(&resolved)?;
-                metainfo::preview(bytes, resolved.peers, only)?
+                let mut preview = metainfo::shardis_preview(bytes, resolved.peers, only)?;
+                if !preview.meta.private && !stop.load(Ordering::Acquire) {
+                    let parsed = reqwest::Url::parse(&uri)?;
+                    let mut only_direct = !used_dht;
+                    let mut has_direct = false;
+                    for (key, value) in parsed.query_pairs() {
+                        if key.eq_ignore_ascii_case("x.pe") {
+                            has_direct = true;
+                            if let Ok(addr) = value.parse::<SocketAddr>()
+                                && scope.allows(addr)
+                                && !preview.direct.contains(&addr)
+                            {
+                                preview.direct.push(addr);
+                            }
+                        } else if key.eq_ignore_ascii_case("ws") && value.len() <= 4096
+                            && preview.web_seeds.len() < 8
+                            && let Ok(url) = reqwest::Url::parse(&value)
+                            && matches!(url.scheme(), "http" | "https")
+                            && url.username().is_empty() && url.password().is_none()
+                            && url.fragment().is_none()
+                        {
+                            preview.web_seeds.push(url.to_string());
+                        } else if key.eq_ignore_ascii_case("tr") || key.to_ascii_lowercase().starts_with("tr.") {
+                            only_direct = false;
+                        }
+                    }
+                    // DNS-resolved, explicit-only magnets contain no tracker
+                    // or DHT addresses. Keep those literal endpoints too.
+                    if only_direct && has_direct {
+                        for addr in &preview.peers {
+                            if !preview.direct.contains(addr) {
+                                preview.direct.push(*addr);
+                            }
+                        }
+                    }
+                }
+                preview
             }
         };
         validated(
@@ -272,6 +310,7 @@ impl Session {
                 Scope::Public
             },
             first_port: 0,
+            next_policy: Default::default(),
             limits: Arc::default(),
             quarantines: HashMap::new(),
             cleanup_at: Instant::now(),
@@ -362,6 +401,11 @@ impl Session {
             torrent.info.is_private(),
         );
         state.original = t.original.is_some();
+        let policy = std::mem::take(&mut self.next_policy);
+        state.rules = policy.rules;
+        if !meta.private {
+            state.web_seeds = policy.web_seeds;
+        }
         let state = Arc::new(state);
         if let Some(blocked) = self.quarantines.get(&t.key) {
             state.restore_quarantine(blocked);
@@ -459,6 +503,9 @@ impl Task {
     }
     pub fn pieces(&self) -> Vec<bool> {
         self.state.pieces()
+    }
+    pub(super) fn useful(&self) -> Vec<SocketAddr> {
+        self.state.useful()
     }
     pub fn peers(&self) -> Vec<Peer> {
         self.state.connected()
