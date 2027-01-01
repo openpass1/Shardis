@@ -157,7 +157,9 @@ impl Worker {
             && !exiting
             && let Err(e) = Recorder::disarm(&self.log_dir)
         {
-            self.monitor_status("Не удалось отменить запись следующего запуска. Повторите остановку.");
+            self.monitor_status(
+                "Не удалось отменить запись следующего запуска. Повторите остановку.",
+            );
             error(&self.ui, e.into());
             return;
         }
@@ -227,7 +229,13 @@ impl Worker {
         if let Some(recorder) = &mut self.recorder {
             recorder.end_lookup(&self.engine, "magnet_cancelled", false);
             if self.lookup.is_some() {
-                recorder.record(&self.engine, "magnet_cancelled", Duration::ZERO, false, None);
+                recorder.record(
+                    &self.engine,
+                    "magnet_cancelled",
+                    Duration::ZERO,
+                    false,
+                    None,
+                );
             }
         }
         self.lookup = None;
@@ -719,6 +727,16 @@ impl Worker {
             self.monitor_status("Запись выключена.");
         }
         self.engine.tick().await?;
+        // Scope the opt-in to work already admitted at startup. A new task
+        // or a later manual check must not extend the recording.
+        let startup_runs: std::collections::HashSet<_> = self
+            .engine
+            .queue
+            .entries()
+            .iter()
+            .filter(|_| self.after_restart)
+            .filter_map(|entry| entry.run_id())
+            .collect();
         if self.engine.queue.settings().check_updates {
             self.check();
         }
@@ -804,14 +822,17 @@ impl Worker {
                     && sample
                     && recorder.elapsed() >= Duration::from_secs(5)
                     && !self.engine.queue.entries().iter().any(|entry| {
-                        let key = &entry.torrent().key;
-                        self.engine.checking(key)
-                            || entry.run_id().is_some_and(|id| {
-                                self.engine.entry_needs_recheck(entry)
-                                    || self.engine.snapshot(id).is_some_and(|s| {
-                                        s.phase == shardis::engine::Phase::Checking
-                                    })
-                            })
+                        entry.run_id().is_some_and(|id| {
+                            startup_runs.contains(&id)
+                                && (self.engine.entry_needs_recheck(entry)
+                                    || self.engine.snapshot(id).is_none_or(|s| {
+                                        matches!(
+                                            s.phase,
+                                            shardis::engine::Phase::Checking
+                                                | shardis::engine::Phase::Ready
+                                        )
+                                    }))
+                        })
                     });
                 if recorder.finished() || restored {
                     self.stop_recording(false);

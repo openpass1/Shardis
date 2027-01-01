@@ -166,7 +166,14 @@ impl Storage for Native {
             let pending = matches!(slot.tracking, Tracking::Pending);
             let result = slot.read(offset, buf);
             if pending && !slot.tracking.enabled() {
-                crate::recheck::event(&self.hash, "scan_file", "journal_unavailable", Some(file), 0, None);
+                crate::recheck::event(
+                    &self.hash,
+                    "scan_file",
+                    "journal_unavailable",
+                    Some(file),
+                    0,
+                    None,
+                );
             }
             result
         })
@@ -230,7 +237,8 @@ impl HandleControl for Native {
             {
                 slot.validate_with(|reason| {
                     crate::recheck::event(&self.hash, "release_file", reason, Some(id), 0, None);
-                }).with_context(|| {
+                })
+                .with_context(|| {
                     format!(
                         "Не удалось подтвердить готовый файл — {}",
                         display_path(&slot.path)
@@ -380,8 +388,7 @@ impl Slot {
             return Ok(());
         };
         let writing = matches!(self.access, Access::Writing { .. });
-        let (reader, current) = open_current(&self.path, writing)
-            .inspect_err(|_| log("access"))?;
+        let (reader, current) = open_current(&self.path, writing).inspect_err(|_| log("access"))?;
         if matches!(self.access, Access::Verified) {
             let tracked = matches!(self.tracking, Tracking::Known(_));
             self.tracking.check_released(&reader).inspect_err(|_| {

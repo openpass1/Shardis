@@ -28,7 +28,10 @@ pub(super) struct ScanReport {
 
 impl ScanReport {
     pub fn new(key: String) -> Self {
-        Self { key, ..Self::default() }
+        Self {
+            key,
+            ..Self::default()
+        }
     }
 
     pub fn finish(&self, complete: bool) {
@@ -43,14 +46,34 @@ impl ScanReport {
         } else {
             "incomplete"
         };
-        crate::recheck::event(&self.key, "scan_result", reason, self.first_bad.load(Ordering::Relaxed).checked_sub(1), self.read.load(Ordering::Relaxed), Some(mismatched));
+        crate::recheck::event(
+            &self.key,
+            "scan_result",
+            reason,
+            self.first_bad.load(Ordering::Relaxed).checked_sub(1),
+            self.read.load(Ordering::Relaxed),
+            Some(mismatched),
+        );
     }
 
     pub fn interrupted(&self, cancelled: bool) {
         if !self.done.swap(true, Ordering::Relaxed) {
             let mismatched = self.mismatched.load(Ordering::Relaxed);
-            let reason = if cancelled { "cancelled" } else if mismatched > 0 { "hash_mismatch" } else { "read_error" };
-            crate::recheck::event(&self.key, "scan_result", reason, self.first_bad.load(Ordering::Relaxed).checked_sub(1), self.read.load(Ordering::Relaxed), Some(mismatched));
+            let reason = if cancelled {
+                "cancelled"
+            } else if mismatched > 0 {
+                "hash_mismatch"
+            } else {
+                "read_error"
+            };
+            crate::recheck::event(
+                &self.key,
+                "scan_result",
+                reason,
+                self.first_bad.load(Ordering::Relaxed).checked_sub(1),
+                self.read.load(Ordering::Relaxed),
+                Some(mismatched),
+            );
         }
     }
 }
@@ -66,8 +89,12 @@ fn failure(error: anyhow::Error) -> io::Error {
 
 impl FileIo for Disk {
     fn scan_mismatch(&self, file: Option<u32>) {
-        if self.3.mismatched.fetch_add(1, Ordering::Relaxed) == 0 && let Some(id) = file {
-            self.3.first_bad.store(id.saturating_add(1), Ordering::Relaxed);
+        if self.3.mismatched.fetch_add(1, Ordering::Relaxed) == 0
+            && let Some(id) = file
+        {
+            self.3
+                .first_bad
+                .store(id.saturating_add(1), Ordering::Relaxed);
         }
     }
 
@@ -109,20 +136,30 @@ impl FileIo for Disk {
         if self.1.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        self.0.read(id, offset, buf).map_err(failure).inspect_err(|error| {
-            if self.3.done.load(Ordering::Relaxed) {
-                return;
-            }
-            let short = error.kind() == io::ErrorKind::UnexpectedEof;
-            let file = id.saturating_add(1);
-            if short && self.3.last_short.swap(file, Ordering::Relaxed) == file {
-                return;
-            }
-            if !short && self.3.mismatched.load(Ordering::Relaxed) == 0 {
-                self.3.first_bad.store(file, Ordering::Relaxed);
-            }
-            crate::recheck::event(&self.3.key, "scan_file", if short { "short_read" } else { "access" }, Some(id), 0, None);
-        })?;
+        self.0
+            .read(id, offset, buf)
+            .map_err(failure)
+            .inspect_err(|error| {
+                if self.3.done.load(Ordering::Relaxed) {
+                    return;
+                }
+                let short = error.kind() == io::ErrorKind::UnexpectedEof;
+                let file = id.saturating_add(1);
+                if short && self.3.last_short.swap(file, Ordering::Relaxed) == file {
+                    return;
+                }
+                if !short && self.3.mismatched.load(Ordering::Relaxed) == 0 {
+                    self.3.first_bad.store(file, Ordering::Relaxed);
+                }
+                crate::recheck::event(
+                    &self.3.key,
+                    "scan_file",
+                    if short { "short_read" } else { "access" },
+                    Some(id),
+                    0,
+                    None,
+                );
+            })?;
         if !self.3.done.load(Ordering::Relaxed) {
             self.3.read.fetch_add(buf.len() as u64, Ordering::Relaxed);
         }

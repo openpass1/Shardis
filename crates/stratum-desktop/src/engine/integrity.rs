@@ -129,7 +129,9 @@ impl Engine {
     }
 
     pub(super) fn legacy_error(entry: &stratum_core::Entry) -> bool {
-        entry.torrent().original.is_none() && entry.repair_file().is_none() && matches!(entry.status(),
+        entry.torrent().original.is_none()
+            && entry.repair_file().is_none()
+            && matches!(entry.status(),
             Status::Failed(reason) if reason.starts_with("Не удалось подтвердить готовый файл — ")
                 && reason.ends_with("Файл изменился после проверки"))
     }
@@ -140,10 +142,16 @@ impl Engine {
             if entry.needs_verification() {
                 crate::recheck::event(key, "startup", "pending_check", None, 0, None);
             } else if matches!(entry.status(), Status::Failed(_)) {
-                let reason = if Self::legacy_error(entry) { "legacy_unconfirmed" } else { "unknown" };
+                let reason = if Self::legacy_error(entry) {
+                    "legacy_unconfirmed"
+                } else {
+                    "unknown"
+                };
                 crate::recheck::event(key, "saved_error", reason, None, 0, None);
-            } else if entry.torrent().original.is_none() && entry.complete()
-                && entry.status() == Status::Queued {
+            } else if entry.torrent().original.is_none()
+                && entry.complete()
+                && entry.status() == Status::Queued
+            {
                 self.integrity.protected.insert(key.clone());
                 crate::recheck::event(key, "startup", "active_seed", None, 0, None);
             }
@@ -159,21 +167,33 @@ impl Engine {
             self.start_suspects()?;
             return Ok(true);
         }
-        ensure!(entry.complete() || entry.last_known_downloaded().is_none() || entry.needs_verification(),
-            "Сначала проверьте файлы или выберите «Восстановить»");
+        ensure!(
+            entry.complete()
+                || entry.last_known_downloaded().is_none()
+                || entry.needs_verification(),
+            "Сначала проверьте файлы или выберите «Восстановить»"
+        );
         Ok(false)
     }
 
     pub fn suspect_count(&self) -> usize {
-        self.queue.entries().iter().filter(|e| Self::legacy_error(e) && !self.checking(&e.torrent().key)).count()
+        self.queue
+            .entries()
+            .iter()
+            .filter(|e| Self::legacy_error(e) && !self.checking(&e.torrent().key))
+            .count()
     }
 
     /// The previous intent is unknown. A successful batch audit stays paused.
     pub async fn verify_suspect(&mut self) -> Result<usize> {
         self.drain().await?;
-        let keys: Vec<_> = self.queue.entries().iter()
+        let keys: Vec<_> = self
+            .queue
+            .entries()
+            .iter()
             .filter(|e| Self::legacy_error(e) && !self.checking(&e.torrent().key))
-            .map(|e| e.torrent().key.clone()).collect();
+            .map(|e| e.torrent().key.clone())
+            .collect();
         let count = keys.len();
         self.integrity.pending.extend(keys);
         self.start_suspects()?;
@@ -182,8 +202,15 @@ impl Engine {
 
     fn start_suspects(&mut self) -> Result<()> {
         while self.integrity.checks.len() < 2 {
-            let Some(key) = self.integrity.pending.pop_front() else { break };
-            if self.queue.entries().iter().any(|e| e.torrent().key == key && Self::legacy_error(e)) {
+            let Some(key) = self.integrity.pending.pop_front() else {
+                break;
+            };
+            if self
+                .queue
+                .entries()
+                .iter()
+                .any(|e| e.torrent().key == key && Self::legacy_error(e))
+            {
                 crate::recheck::event(&key, "check", "legacy_batch", None, 0, None);
                 // These jobs own no live storage. Leave their saved error
                 // intact until an actual audit result commits, including if
@@ -192,7 +219,9 @@ impl Engine {
                 let cache = self.cache.clone();
                 self.checkpoints.take(&key);
                 let scan = Scan::spawn(move |cancel| files::verify(&t, &cache, cancel));
-                self.integrity.checks.insert(key, Check { seed: false, scan });
+                self.integrity
+                    .checks
+                    .insert(key, Check { seed: false, scan });
             }
         }
         Ok(())

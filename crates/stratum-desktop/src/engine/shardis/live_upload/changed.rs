@@ -262,17 +262,22 @@ async fn offline_ready(engine: &mut Engine) -> Result<usize> {
             if let Status::Failed(reason) = entry.status() {
                 bail!("seed did not resume: {reason}");
             }
-            if entry.complete() && let Some(id) = entry.run_id()
+            if entry.complete()
+                && let Some(id) = entry.run_id()
                 && let Running::Shardis(task) = &engine.active[&id].handle
-                && task.snapshot()?.phase == crate::engine::Phase::Live {
+                && task.snapshot()?.phase == crate::engine::Phase::Live
+            {
                 return Ok(task.restored);
             }
         }
-    }).await?
+    })
+    .await?
 }
 
 fn assert_restored(actual: usize, expected: usize) {
-    if cfg!(all(unix, not(feature = "engine-lab"))) || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some() {
+    if cfg!(all(unix, not(feature = "engine-lab")))
+        || std::env::var_os("SHARDIS_TEST_JOURNAL").is_some()
+    {
         assert_eq!(actual, expected);
     }
 }
@@ -283,12 +288,18 @@ async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() ->
     let home = dir.path();
     let (mut engine, job) = offline_pair(home).await?;
     let modified = job.path.metadata()?.modified()? + Duration::from_secs(60);
-    fs::OpenOptions::new().write(true).open(&job.path)?.set_modified(modified)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&job.path)?
+        .set_modified(modified)?;
     engine.shutdown().await?;
     drop(engine);
     let mut engine = open(home)?;
     assert!(engine.entry_needs_recheck(&engine.queue.entries()[0]));
-    assert_eq!(engine.queue.entries()[0].last_known_downloaded(), Some(job.data.len() as u64));
+    assert_eq!(
+        engine.queue.entries()[0].last_known_downloaded(),
+        Some(job.data.len() as u64)
+    );
     assert_restored(offline_ready(&mut engine).await?, 1);
     assert!(!engine.entry_needs_recheck(&engine.queue.entries()[0]));
     assert_eq!(fs::read(&job.path)?, job.data[..BLOCK]);
@@ -302,7 +313,10 @@ async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() ->
     let mut damaged = job.data[..BLOCK].to_vec();
     damaged[0] ^= 1;
     fs::write(&job.path, &damaged)?;
-    fs::OpenOptions::new().write(true).open(&job.path)?.set_modified(modified)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&job.path)?
+        .set_modified(modified)?;
     let mut engine = open(home)?;
     timeout(Duration::from_secs(8), async {
         let mut ticks = interval(Duration::from_millis(10));
@@ -318,7 +332,8 @@ async fn changed_seed_rechecks_locally_and_saves_the_result_across_restarts() ->
             }
         }
         Ok::<(), anyhow::Error>(())
-    }).await??;
+    })
+    .await??;
     assert!(engine.active.is_empty());
     assert_eq!(fs::read(&job.path)?, damaged);
     engine.shutdown().await
@@ -332,7 +347,12 @@ async fn legacy_batch_checks_only_eligible_failures_and_leaves_the_result_paused
     let id = engine.queue.entries()[0].run_id().unwrap();
     engine.release(id, false).await?;
     let reason = "Не удалось подтвердить готовый файл — local: Файл изменился после проверки";
-    engine.apply(Input::Report(id, stratum_core::Report::Invalidated(reason.into()))).await?;
+    engine
+        .apply(Input::Report(
+            id,
+            stratum_core::Report::Invalidated(reason.into()),
+        ))
+        .await?;
     engine.shutdown().await?;
     drop(engine);
     let mut engine = open(home)?;
@@ -346,7 +366,8 @@ async fn legacy_batch_checks_only_eligible_failures_and_leaves_the_result_paused
             engine.tick().await?;
         }
         Ok::<(), anyhow::Error>(())
-    }).await??;
+    })
+    .await??;
     let entry = &engine.queue.entries()[0];
     assert!(entry.complete());
     assert_eq!(entry.status(), Status::Stopped);

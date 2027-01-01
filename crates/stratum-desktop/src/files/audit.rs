@@ -74,10 +74,23 @@ pub(crate) fn verify(t: &Torrent, cache: &Path, cancel: &AtomicBool) -> Result<A
         Ok(()) if !result.mismatched.is_empty() => "size_or_short_read",
         Ok(()) => "verified",
     };
-    let id = if outcome.is_err() { result.current_file } else {
-        result.mismatched.first().or_else(|| result.missing.first()).copied()
+    let id = if outcome.is_err() {
+        result.current_file
+    } else {
+        result
+            .mismatched
+            .first()
+            .or_else(|| result.missing.first())
+            .copied()
     };
-    crate::recheck::event(&t.key, "audit_result", reason, id, result.bytes_read, Some(result.mismatched_pieces));
+    crate::recheck::event(
+        &t.key,
+        "audit_result",
+        reason,
+        id,
+        result.bytes_read,
+        Some(result.mismatched_pieces),
+    );
     outcome?;
     Ok(result)
 }

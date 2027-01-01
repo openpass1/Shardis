@@ -241,8 +241,10 @@ impl RqbitHandles {
             let writer = active_options(!read_only).open(&path)?;
             if self.1.get().is_some() && selected(id) {
                 let size = writer.metadata()?.len();
-                ensure!(size <= info.len && (!read_only || size == info.len),
-                    "Изменился размер файла. Проверьте файлы");
+                ensure!(
+                    size <= info.len && (!read_only || size == info.len),
+                    "Изменился размер файла. Проверьте файлы"
+                );
             }
             ensure!(
                 read_stamp(&path, &writer.metadata()?, Some(&writer))? == expected,

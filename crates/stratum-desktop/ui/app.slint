@@ -26,6 +26,31 @@ export struct Options {
 
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 
+// Keep Enter and tab navigation local to the two removal actions.
+component RemovalAction inherits Action {
+    callback focus-other();
+    forward-focus: keyboard;
+    keyboard := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                if root.enabled && !event.repeat { root.focus-other(); }
+                return accept;
+            }
+            if event.text == Key.Return {
+                if root.enabled && !event.repeat && !event.modifiers.shift { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if keyboard.has-focus && root.enabled: Rectangle {
+        x: -3px; y: -3px; width: root.width + 6px; height: root.height + 6px;
+        border-width: 1px; border-radius: 11px; border-color: Colors.ink;
+    }
+}
+
 export component App inherits Window {
     title: root.modal == 1 ? "Добавить торрент — Shardis"
         : root.modal == 3 ? root.choice-title + " — Shardis"
@@ -110,6 +135,7 @@ export component App inherits Window {
     in property <int> import-client;
     in property <string> import-profile;
     in property <string> import-torrents;
+    in property <string> import-roots;
     in property <[ImportRow]> import-rows;
     in property <int> import-count;
     in property <int> import-ready;
@@ -471,6 +497,7 @@ export component App inherits Window {
                     client: root.import-client;
                     profile: root.import-profile;
                     torrents: root.import-torrents;
+                    roots: root.import-roots;
                     rows: root.import-rows;
                     selected-count: root.import-count;
                     ready-count: root.import-ready;
@@ -857,8 +884,14 @@ export component App inherits Window {
                     }
                     HorizontalLayout {
                         height: 37px; alignment: end; spacing: 8px;
-                        Action { label: "Отмена"; has-icon: false; enabled: !root.pending-action; clicked => { root.cancel(); } }
-                        Action {
+                        cancel-remove := RemovalAction {
+                            label: "Отмена"; has-icon: false; enabled: !root.pending-action;
+                            focus-other => { confirm-remove.focus(); }
+                            clicked => { root.cancel(); }
+                        }
+                        confirm-remove := RemovalAction {
+                            init => { self.focus(); }
+                            focus-other => { cancel-remove.focus(); }
                             label: root.with-files ? "Удалить с файлами" : "Удалить из списка";
                             width: 177px; primary: true; has-icon: false; enabled: !root.pending-action;
                             destructive: root.with-files; clicked => { root.action("remove"); }

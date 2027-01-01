@@ -5,7 +5,7 @@ mod profiles;
 use std::{
     cell::RefCell,
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -44,8 +44,21 @@ struct Row {
     message: String,
 }
 
+// Component comparisons avoid prefix collisions such as Data and Data2.
+// The profile reader rejects parent components before this check. Opening
+// the payload independently rejects links and junctions in every component.
+fn allowed(source: &Path, roots: &[PathBuf]) -> bool {
+    !source.components().any(|c| c == std::path::Component::ParentDir)
+        && roots.iter().any(|root| source.starts_with(root))
+}
+
 impl Row {
-    fn new(item: Candidate, context: &OriginalContext, seen: &mut HashSet<String>) -> Self {
+    fn new(
+        item: Candidate,
+        context: &OriginalContext,
+        roots: &[PathBuf],
+        seen: &mut HashSet<String>,
+    ) -> Self {
         let mut row = Self {
             label: item.name,
             path: item.source,
@@ -64,7 +77,9 @@ impl Row {
             return row;
         };
         row.label.clone_from(&preview.meta.name);
-        if let Err(e) = context.preview_import(&preview, &row.path) {
+        if !allowed(&row.path, roots) {
+            row.message = "Вне выбранных папок. Укажите папку через «Данные…»".into();
+        } else if let Err(e) = context.preview_import(&preview, &row.path) {
             row.message = e.to_string();
         } else if !seen.insert(preview.meta.key.clone()) {
             row.message = "Повтор в профиле".into();
@@ -252,6 +267,7 @@ struct Job {
 struct Dialog {
     profile: Option<PathBuf>,
     torrents: Option<PathBuf>,
+    roots: Vec<PathBuf>,
     rows: Vec<Row>,
     job: Option<Job>,
 }
@@ -289,6 +305,13 @@ impl Dialog {
                 .map(|p| p.to_string_lossy().as_ref().into())
                 .unwrap_or_default(),
         );
+        let folders = self
+            .roots
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        app.set_import_roots(folders.into());
         app.set_import_torrents(
             self.torrents
                 .as_ref()
@@ -339,8 +362,22 @@ impl Dialog {
             "client" => {
                 self.profile = profiles::default_dir(client(index));
                 self.torrents = None;
+                self.roots.clear();
                 app.set_import_client(index);
                 self.reset(app);
+            }
+            "roots" => {
+                if let Some(roots) = rfd::FileDialog::new()
+                    .set_title("Папки с готовыми раздачами")
+                    .pick_folders()
+                {
+                    let scanned = !self.rows.is_empty();
+                    self.roots = roots;
+                    self.reset(app);
+                    if scanned {
+                        return self.command(app, service, "scan", 0);
+                    }
+                }
             }
             "profile" | "torrents" => {
                 let folder = rfd::FileDialog::new()
@@ -352,6 +389,7 @@ impl Dialog {
                     .pick_folder();
                 if let Some(folder) = folder {
                     if cmd == "profile" {
+                        self.roots.clear();
                         self.profile = Some(folder);
                         self.torrents = None;
                     } else {
@@ -379,6 +417,7 @@ impl Dialog {
                 let source = client(app.get_import_client());
                 let profile = self.profile.clone().context("Выберите профиль")?;
                 let torrents = self.torrents.clone();
+                let roots = self.roots.clone();
                 let tx = service.clone();
                 let start = app.get_import_start();
                 let fast = app.get_import_proof();
@@ -409,9 +448,15 @@ impl Dialog {
                                     if !p.wait() {
                                         break;
                                     }
-                                    rows.push(Row::new(item, &queue, &mut seen));
+                                    rows.push(Row::new(item, &queue, &roots, &mut seen));
                                 }
-                                Ok(if rows.is_empty() { "Раздач в этой папке нет." } else { HINT }.into())
+                                Ok(if rows.is_empty() {
+                                    "Раздач в этой папке нет."
+                                } else if roots.is_empty() {
+                                    "Проверьте пути. Выберите папки с файлами через «Данные…»."
+                                } else {
+                                    HINT
+                                }.into())
                             }
                             2 => {
                                 verify(&mut rows, &tx, &p)?;
@@ -521,4 +566,14 @@ pub fn bind(app: &App, service: Sender) {
             tick(ui.clone(), state.clone());
         }
     });
+}
+
+#[test]
+fn import_stays_within_the_selected_folders() {
+    let roots = [PathBuf::from("Data"), PathBuf::from("Other")];
+    assert!(allowed(Path::new("Data/Film/part"), &roots));
+    assert!(allowed(Path::new("Other"), &roots));
+    assert!(!allowed(Path::new("Data2/part"), &roots));
+    assert!(!allowed(Path::new("Data/../part"), &roots));
+    assert!(!allowed(Path::new("Data/part"), &[]));
 }

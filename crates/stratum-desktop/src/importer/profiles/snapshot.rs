@@ -23,10 +23,22 @@ pub(super) fn local(path: &Path) -> Result<()> {
     );
     for part in path.components() {
         match part {
-            Component::Prefix(prefix) => ensure!(
-                matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
-                UNSAFE
-            ),
+            Component::Prefix(prefix) => {
+                let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+                    bail!(UNSAFE);
+                };
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+                    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+                    // Removable, fixed, optical, or RAM drive. Reject network
+                    // mappings and unrecognized drives before probing any file.
+                    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+                    ensure!(matches!(kind, 2 | 3 | 5 | 6), UNSAFE);
+                }
+                #[cfg(not(windows))]
+                let _ = drive;
+            }
             Component::Normal(name) => {
                 check_name(name.to_str().context(UNSAFE)?).map_err(|_| anyhow!(UNSAFE))?;
             }

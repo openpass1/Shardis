@@ -10,6 +10,7 @@ export component Importer inherits VerticalLayout {
     in property <int> client;
     in property <string> profile;
     in property <string> torrents;
+    in property <string> roots;
     in property <[ImportRow]> rows;
     in property <int> selected-count;
     in property <int> ready-count;
@@ -51,6 +52,14 @@ export component Importer inherits VerticalLayout {
             enabled: root.idle; clicked => { root.request("torrents", 0); }
         }
         Hint { text: root.torrents == "" ? "Если файлы .torrent хранятся отдельно, выберите их папку" : root.torrents; horizontal-stretch: 1; min-width: 0px; }
+    }
+    HorizontalLayout {
+        height: 32px; spacing: 9px;
+        Action {
+            label: "Данные…"; width: 138px; glyph: @image-url("icons/folder.svg");
+            enabled: root.idle; clicked => { root.request("roots", 0); }
+        }
+        Hint { text: root.roots == "" ? "Выберите папки, в которых разрешено проверять и раздавать файлы" : root.roots; horizontal-stretch: 1; min-width: 0px; }
     }
     HorizontalLayout {
         height: 30px; spacing: 6px;

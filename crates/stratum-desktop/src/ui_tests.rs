@@ -293,7 +293,30 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_modal(), 6);
     assert_eq!(app.get_remove_row().key.as_str(), "1");
     assert!(!app.get_with_files());
-    app.invoke_cancel();
+    use slint::platform::{Key as UiKey, WindowEvent as UiEvent};
+    let press = |key: UiKey| {
+        app.window()
+            .dispatch_event(UiEvent::KeyPressed { text: key.into() });
+        app.window()
+            .dispatch_event(UiEvent::KeyReleased { text: key.into() });
+    };
+    // A held Enter must not confirm a newly opened removal dialog.
+    app.window().dispatch_event(UiEvent::KeyPressRepeated {
+        text: UiKey::Return.into(),
+    });
+    app.window().dispatch_event(UiEvent::KeyPressed {
+        text: UiKey::Control.into(),
+    });
+    press(UiKey::Return);
+    app.window().dispatch_event(UiEvent::KeyReleased {
+        text: UiKey::Control.into(),
+    });
+    assert!(!app.get_pending_action());
+    assert_eq!(app.get_modal(), 6);
+    press(UiKey::Tab);
+    press(UiKey::Return);
+    assert_eq!(app.get_modal(), 0);
+    assert!(rx.try_recv().is_err());
     right(&app, 353., 198.);
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
     // A worker refresh during confirmation must not retarget deletion.
@@ -302,14 +325,20 @@ fn desktop_views() -> Result<()> {
     assert_eq!(app.get_modal(), 6);
     capture(&app, "remove")?;
     app.set_current(first.clone());
+    press(UiKey::Return);
+    assert!(app.get_pending_action());
+    assert!(matches!(rx.try_recv(), Ok(Command::Remove(k, true)) if k == "1"));
+    press(UiKey::Return);
     app.invoke_action("remove".into());
-    assert!(matches!(rx.try_recv(),Ok(Command::Remove(k,true)) if k=="1"));
+    assert!(rx.try_recv().is_err());
     app.set_pending_action(false);
     app.invoke_cancel();
     assert!(delete_shortcut(&app, ModifiersState::empty()));
     assert!(!app.get_with_files());
-    app.invoke_action("remove".into());
-    assert!(matches!(rx.try_recv(),Ok(Command::Remove(k,false)) if k=="0"));
+    press(UiKey::Tab);
+    press(UiKey::Backtab);
+    press(UiKey::Return);
+    assert!(matches!(rx.try_recv(), Ok(Command::Remove(k, false)) if k == "0"));
     app.set_pending_action(false);
     app.invoke_cancel();
     right(&app, 318., 115.);
