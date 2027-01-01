@@ -436,7 +436,10 @@ impl Native {
                 backing,
             });
         }
-        let proof = FileProof { hash: self.hash.clone(), entries };
+        let proof = FileProof {
+            hash: self.hash.clone(),
+            entries,
+        };
         proof.reusable().then_some(proof)
     }
 

@@ -172,7 +172,11 @@ impl Original {
                 count == 1 && meta.files[0].id == 0,
                 crate::i18n::text(INVALID)
             );
-            ensure!(meta.files[0].name == meta.name, crate::i18n::text(INVALID));
+            // BEP 52 uses the leaf path for a single file. The suggested
+            // display name in the info dictionary may differ.
+            if !meta.is_v2() {
+                ensure!(meta.files[0].name == meta.name, crate::i18n::text(INVALID));
+            }
         }
         let root = output(t)?;
         let map = manifest(t, count)?;

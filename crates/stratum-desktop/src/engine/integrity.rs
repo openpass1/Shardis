@@ -280,18 +280,39 @@ impl Engine {
         ids.sort_unstable();
         ids.dedup();
         ensure!(
-            !ids.is_empty() && ids.iter().all(|id| meta.files.binary_search_by_key(id, |f| f.id).is_ok()),
+            !ids.is_empty()
+                && ids
+                    .iter()
+                    .all(|id| meta.files.binary_search_by_key(id, |f| f.id).is_ok()),
             crate::i18n::text("Выберите файлы для загрузки")
         );
-        if ids.iter().all(|id| files::selected(&t.files, *id) == download) {
-            if download && !entry.complete() && matches!(entry.status(), Status::Stopped | Status::RetryAt(_) | Status::Failed(_)) {
+        if ids
+            .iter()
+            .all(|id| files::selected(&t.files, *id) == download)
+        {
+            if download
+                && !entry.complete()
+                && matches!(
+                    entry.status(),
+                    Status::Stopped | Status::RetryAt(_) | Status::Failed(_)
+                )
+            {
                 return self.apply(Input::Resume(key.to_owned())).await;
             }
             return Ok(());
         }
-        let next = meta.files.iter().filter(|f| {
-            if ids.binary_search(&f.id).is_ok() { download } else { files::selected(&t.files, f.id) }
-        }).map(|f| f.id).collect();
+        let next = meta
+            .files
+            .iter()
+            .filter(|f| {
+                if ids.binary_search(&f.id).is_ok() {
+                    download
+                } else {
+                    files::selected(&t.files, f.id)
+                }
+            })
+            .map(|f| f.id)
+            .collect();
         let selection = files::Selection::plan(&t, &meta, next, &self.cache, &self.occupied(key)?)?;
         self.discard_paused(Some(key)).await?;
         self.checkpoints.take(key);

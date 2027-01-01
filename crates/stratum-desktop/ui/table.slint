@@ -513,7 +513,7 @@ export component Details inherits Panel {
     in property <FileMarks> file-marks;
     in property <bool> file-actions;
     private property <bool> editable: item.can-choose && !item.original;
-    private property <bool> compact: width < 750px;
+    private property <bool> compact: self.width < 750px;
     callback mark-file(FileGesture, int, bool, bool);
     callback set-files(bool);
     callback file-menu(Line,length,length);

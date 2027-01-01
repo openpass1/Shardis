@@ -47,9 +47,15 @@ impl Checkpoints {
         }
         let have = task.pieces();
         let data = match (&task.import_proof, &task.storage) {
-            (Some(proof), _) if !have.is_empty() && !have.contains(&false)
-                && proof.iter().any(|entry| entry.2.is_some()) => task.binding.seal(proof),
-            (_, Some(storage)) if have.contains(&true) => storage.seed_proof()
+            (Some(proof), _)
+                if !have.is_empty()
+                    && !have.contains(&false)
+                    && proof.iter().any(|entry| entry.2.is_some()) =>
+            {
+                task.binding.seal(proof)
+            }
+            (_, Some(storage)) if have.contains(&true) => storage
+                .seed_proof()
                 .and_then(|files| task.binding.encode(have, files)),
             _ => None,
         };

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use shardis_engine::{
@@ -9,7 +9,7 @@ use shardis_engine::{
 
 use super::{
     Candidate, INVALID, LIMIT, MAGNET, MAX_JOBS, PARTIAL, RENAMED, SELECTED, Snapshot, UNSAFE,
-    list, local, string, unfinished,
+    list, snapshot, string, unfinished,
 };
 
 const EXTERNAL: &str = "Выберите дополнительную папку с файлами .torrent";
@@ -43,7 +43,13 @@ pub(super) fn scan(
                 .get(b"path")
                 .and_then(Value::bytes)
                 .context(crate::i18n::text(INVALID))?;
-            item.set_source(PathBuf::from(string(path, true)?))?;
+            let path = PathBuf::from(string(path, true)?);
+            snapshot::path_syntax(&path)?;
+            ensure!(path.file_name().is_some(), crate::i18n::text(UNSAFE));
+            // Keep the saved hint visible if the .torrent is missing.
+            // Only the resolved, validated source can be selected.
+            item.source = path.clone();
+            ensure!(!unfinished(&path), crate::i18n::text(PARTIAL));
             let hash = resume
                 .get(b"info")
                 .and_then(Value::bytes)
@@ -59,6 +65,8 @@ pub(super) fn scan(
             item.metadata = snapshot.read(&metadata, TorrentFile::MAX_BYTES)?;
             super::restore_trackers(&mut item.metadata, &resume, true)?;
             let info = item.validate(hash)?;
+            // Resolve single-file overrides before checking drive availability.
+            item.set_source(targets(path, &info, &resume)?)?;
             if let Some(priority) = resume.get(b"prio") {
                 let bytes = priority.bytes().context(crate::i18n::text(INVALID))?;
                 ensure!(
@@ -72,7 +80,7 @@ pub(super) fn scan(
                     );
                 }
             }
-            targets(item, &info, &resume)
+            Ok(())
         }));
     }
     Ok(result)
@@ -98,7 +106,7 @@ fn find_torrent(
         crate::i18n::text(MAGNET)
     );
     if key.is_absolute() {
-        local(key)?;
+        snapshot::path_syntax(key)?;
         if key.parent() != Some(profile) {
             if let Some(dir) = torrents {
                 return Ok(dir.join(name));
@@ -117,7 +125,7 @@ fn find_torrent(
     Ok(torrents.context(crate::i18n::text(EXTERNAL))?.join(name))
 }
 
-fn targets(item: &mut Candidate, info: &Info, resume: &Value<'_>) -> Result<()> {
+fn targets(mut source: PathBuf, info: &Info, resume: &Value<'_>) -> Result<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     for target in list(resume, b"targets")? {
         let [id, name] = target.list().context(crate::i18n::text(INVALID))? else {
@@ -133,31 +141,39 @@ fn targets(item: &mut Candidate, info: &Info, resume: &Value<'_>) -> Result<()> 
             !file.padding && seen.insert(index),
             crate::i18n::text(INVALID)
         );
-        let relative = PathBuf::from(string(
+        let target = PathBuf::from(string(
             name.bytes().context(crate::i18n::text(INVALID))?,
             true,
         )?);
+        if target.is_absolute() {
+            snapshot::path_syntax(&target)?;
+        } else {
+            // Validate before join, which can normalize parent components
+            // when the original path has a Windows verbatim prefix.
+            ensure!(
+                target.file_name().is_some()
+                    && target
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_))),
+                crate::i18n::text(UNSAFE)
+            );
+        }
         if info.is_multi() {
-            let path = item.source.join(relative);
-            local(&path)?;
+            let path = source.join(target);
             ensure!(!unfinished(&path), crate::i18n::text(PARTIAL));
             ensure!(
-                path == item.source.join(file.path.join("/")),
+                path == source.join(file.path.join("/")),
                 crate::i18n::text(RENAMED)
             );
-        } else if relative.is_absolute() {
+        } else if target.is_absolute() {
             // A retargeted single file may be on a different local drive.
-            // Expose its exact path before selection, never an allowed root.
-            item.set_source(relative)?;
-        } else if relative != Path::new(&file.path.join("/")) {
+            source = target;
+        } else if target != Path::new(&file.path.join("/")) {
             // Classic can repeat the original single-file name in targets
             // even when path is the actual renamed file.
-            ensure!(!relative.has_root(), crate::i18n::text(UNSAFE));
-            let root = item.source.parent().context(crate::i18n::text(UNSAFE))?;
-            let path = root.join(relative);
-            ensure!(path.starts_with(root), crate::i18n::text(UNSAFE));
-            item.set_source(path)?;
+            let root = source.parent().context(crate::i18n::text(UNSAFE))?;
+            source = root.join(target);
         }
     }
-    Ok(())
+    Ok(source)
 }

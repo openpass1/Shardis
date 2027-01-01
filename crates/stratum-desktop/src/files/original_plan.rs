@@ -43,7 +43,11 @@ fn running(stop: &AtomicBool) -> Result<()> {
 fn validate(preview: &Preview) -> Result<Info> {
     let torrent = TorrentFile::parse_for_session(&preview.bytes, Scope::Public)
         .or_else(|_| TorrentFile::parse_for_session(&preview.bytes, Scope::Loopback))
-        .map_err(|_| anyhow!(crate::i18n::text("Выберите .torrent v1 или публичный v2 без гибридной разметки")))?;
+        .map_err(|_| {
+            anyhow!(crate::i18n::text(
+                "Выберите .torrent v1 или публичный v2 без гибридной разметки"
+            ))
+        })?;
     let info = torrent.info;
     let meta = &preview.meta;
     ensure!(
@@ -284,7 +288,10 @@ fn verify(
             used += n;
             position += n as u64;
             left -= n as u64;
-            if used == piece.len() || (info.is_v2() && left == 0) || position == info.payload_length() {
+            if used == piece.len()
+                || (info.is_v2() && left == 0)
+                || position == info.payload_length()
+            {
                 if readable && !info.check_piece(index, &piece[..used]) {
                     let part = index + 1;
                     let files = match (first, last) {

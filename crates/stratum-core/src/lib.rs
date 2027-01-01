@@ -74,8 +74,12 @@ impl Queue {
         if self.state.settings.engine != EngineKind::Shardis {
             return Ok(false);
         }
-        let entry = self.state.entries.iter()
-            .find(|e| e.run_id() == Some(run)).ok_or(Error::NotFound)?;
+        let entry = self
+            .state
+            .entries
+            .iter()
+            .find(|e| e.run_id() == Some(run))
+            .ok_or(Error::NotFound)?;
         if entry.repair_file().is_some() || entry.status() == Status::Stopping {
             return Ok(false);
         }

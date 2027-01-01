@@ -247,7 +247,10 @@ impl Plan {
 
     fn verify(&self, data: &[u8], info_end: usize) -> io::Result<()> {
         let (parsed, algorithm) = if self.layout.is_v2() {
-            (TorrentFile::parse_for_session(data, Scope::Public)?, &SHA256)
+            (
+                TorrentFile::parse_for_session(data, Scope::Public)?,
+                &SHA256,
+            )
         } else {
             (TorrentFile::parse(data)?, &SHA1_FOR_LEGACY_USE_ONLY)
         };

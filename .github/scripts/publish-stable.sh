@@ -2,7 +2,7 @@
 # The main workflow calls this once, after all checks on the release commit.
 set -euo pipefail
 
-version=1.0.0
+version=1.0.1
 tag="v$version"
 repo=openpass1/Shardis
 asset="Shardis-$version-windows-x64.exe"
@@ -11,6 +11,8 @@ setup="Shardis-$version-Setup-x64.exe"
 notes="$GITHUB_WORKSPACE/docs/releases/$version.md"
 [[ "$GITHUB_REPOSITORY" == "$repo" && "$GITHUB_REF" == refs/heads/main ]]
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && -s "$notes" ]]
+python3 -B .github/scripts/release_notes.py "$version" --output "$RUNNER_TEMP/notes.md"
+cmp "$notes" "$RUNNER_TEMP/notes.md"
 engines=$(python3 -B .github/scripts/engines.py)
 [[ "$engines" == "librqbit "*"libtorrent "* ]]
 cd dist

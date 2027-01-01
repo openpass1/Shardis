@@ -6,10 +6,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use crate::{App, Command, FileGesture, FileMark, FileMarks, Line, Row, Sender, view};
 
 fn interactive(app: &App) -> bool {
-    app.get_tab() == 1
-        && app.get_modal() == 0
-        && app.get_menu() == 0
-        && !app.get_pending_action()
+    app.get_tab() == 1 && app.get_modal() == 0 && app.get_menu() == 0 && !app.get_pending_action()
 }
 
 fn summarize(marks: &mut FileMarks, item: &Row, lines: &ModelRc<Line>) -> bool {

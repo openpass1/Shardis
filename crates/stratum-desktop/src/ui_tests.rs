@@ -661,8 +661,14 @@ fn file_row_selection(
 ) -> Result<()> {
     use slint::platform::{Key as UiKey, WindowEvent as Event};
 
-    let down = |key: UiKey| app.window().dispatch_event(Event::KeyPressed { text: key.into() });
-    let up = |key: UiKey| app.window().dispatch_event(Event::KeyReleased { text: key.into() });
+    let down = |key: UiKey| {
+        app.window()
+            .dispatch_event(Event::KeyPressed { text: key.into() })
+    };
+    let up = |key: UiKey| {
+        app.window()
+            .dispatch_event(Event::KeyReleased { text: key.into() })
+    };
     let press = |key: UiKey| {
         down(key);
         up(key);
@@ -728,8 +734,12 @@ fn file_row_selection(
     for letter in ["a", "ф"] {
         click(app, 329., 646.);
         down(UiKey::Control);
-        app.window().dispatch_event(Event::KeyPressed { text: letter.into() });
-        app.window().dispatch_event(Event::KeyReleased { text: letter.into() });
+        app.window().dispatch_event(Event::KeyPressed {
+            text: letter.into(),
+        });
+        app.window().dispatch_event(Event::KeyReleased {
+            text: letter.into(),
+        });
         up(UiKey::Control);
         assert_eq!(app.get_file_marks().count, 16);
     }
@@ -756,11 +766,18 @@ fn file_row_selection(
     app.set_pending_action(false);
     press(UiKey::Home);
     let current = app.get_current();
-    app.set_current(Row { resume: true, ..current.clone() });
+    app.set_current(Row {
+        resume: true,
+        ..current.clone()
+    });
     file_rows::sync(app);
     assert!(app.get_file_marks().can_download);
     for original in [true, false] {
-        app.set_current(Row { original, auditing: !original, ..current.clone() });
+        app.set_current(Row {
+            original,
+            auditing: !original,
+            ..current.clone()
+        });
         file_rows::sync(app);
         assert!(!app.get_file_marks().can_download && !app.get_file_marks().can_skip);
         app.invoke_set_files("0".into(), false);
@@ -827,9 +844,7 @@ fn file_selection(app: &App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Comma
     capture(app, "file-selection-marked")?;
     app.invoke_action("confirm".into());
     app.invoke_action("confirm".into());
-    assert!(
-        matches!(rx.try_recv(), Ok(Command::Confirm(_, ids, _)) if ids == [0, 2, 3])
-    );
+    assert!(matches!(rx.try_recv(), Ok(Command::Confirm(_, ids, _)) if ids == [0, 2, 3]));
     assert!(rx.try_recv().is_err());
     app.set_pending_action(false);
     app.invoke_cancel();

@@ -59,7 +59,10 @@ fn classic_external_folder_renamed_source_and_stopped_job() -> Result<()> {
     fs::write(profile.path().join("resume.dat"), &bytes)?;
     fs::write(&torrent, SINGLE)?;
     for client in [Client::Utorrent, Client::Bittorrent] {
-        assert!(scan(client, profile.path())?[0].issue.is_some());
+        let missing = scan(client, profile.path())?;
+        assert!(missing[0].issue.is_some());
+        assert_eq!(missing[0].source, source);
+        assert!(missing[0].metadata.is_empty());
         let rows = scan_with_torrents(
             client,
             profile.path(),
@@ -164,18 +167,112 @@ fn classic_single_file_retarget_can_use_another_local_directory() -> Result<()> 
     let root = dir.path();
     let data = tempfile::tempdir()?;
     let target = data.path().join("new.bin");
+    // Make the one-byte fixture verifiable all the way through OriginalPlan.
+    let mut metadata = SINGLE[..SINGLE.len() - 22].to_vec();
+    let piece = data_encoding::HEXLOWER.decode(b"11f6ad8ec52a2984abaafd7c3b516503785c2072")?;
+    metadata.extend(piece);
+    metadata.extend_from_slice(b"ee");
     let paths = [b"lli0e".to_vec(), path_bytes(&target), b"ee".to_vec()].concat();
     let entry = dict(&[
-        ("info", blob(&TorrentFile::parse(SINGLE)?.hash)),
+        ("info", blob(&TorrentFile::parse(&metadata)?.hash)),
         ("path", path_bytes(&root.join("old.bin"))),
         ("targets", paths),
     ]);
-    fs::write(root.join("x.torrent"), SINGLE)?;
+    fs::write(root.join("x.torrent"), &metadata)?;
     fs::write(root.join("resume.dat"), dict(&[("x.torrent", entry)]))?;
     let rows = scan(Client::Bittorrent, root)?;
     assert_eq!(rows[0].issue, None);
     assert_eq!(rows[0].source, target);
     assert!(!target.exists());
+    fs::write(&target, b"x")?;
+    check_source(root, &rows[0].source, false)?;
+    let preview = shardis::metainfo::Preview::import_original(rows[0].metadata.clone())?;
+    let cache = root.join("cache");
+    let plan = shardis::files::OriginalPlan::new(
+        &preview,
+        &rows[0].source,
+        &cache,
+        &std::collections::HashSet::new(),
+        &AtomicBool::new(false),
+        |_| {},
+    )?;
+    assert!(plan.torrent().original.is_some());
+    assert_eq!(fs::read(target)?, b"x");
+    assert!(!cache.exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn classic_can_replace_disconnected_metadata_and_data_drives() -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+    // SAFETY: this call has no arguments and returns a drive-letter mask.
+    #[allow(unsafe_code)]
+    let drives = unsafe { GetLogicalDrives() };
+    assert_ne!(drives, 0);
+    let Some(index) = (0..26u8).rev().find(|&n| drives & (1 << n) == 0) else {
+        return Ok(());
+    };
+    let letter = char::from(b'A' + index);
+    let key = format!(r"{letter}:\old\x.torrent");
+    let old = PathBuf::from(format!(r"{letter}:\old\x"));
+    snapshot::path_syntax(&old)?;
+    assert!(local(&old).is_err());
+
+    let profile = tempfile::tempdir()?;
+    let external = tempfile::tempdir()?;
+    let root = profile.path();
+    let data = external.path().join("new.bin");
+    let hash = TorrentFile::parse(SINGLE)?.hash;
+    let record = |name: &str, path: &Path, target: &Path, trackers: bool| {
+        let targets = [b"lli0e".to_vec(), path_bytes(target), b"ee".to_vec()].concat();
+        let mut fields = vec![
+            ("info", blob(&hash)),
+            ("path", path_bytes(path)),
+            ("targets", targets),
+        ];
+        if trackers {
+            fields.push(("trackers", b"le".to_vec()));
+        }
+        dict(&[(name, dict(&fields))])
+    };
+    let resume = root.join("resume.dat");
+    fs::write(root.join("x.torrent"), SINGLE)?;
+    fs::write(external.path().join("x.torrent"), SINGLE)?;
+    for client in [Client::Utorrent, Client::Bittorrent] {
+        fs::write(&resume, record(&key, &old, &data, true))?;
+        let auto = scan(client, root)?;
+        assert_eq!(auto[0].issue, None);
+        assert_eq!(auto[0].source, data);
+        assert_eq!(auto[0].metadata, SINGLE);
+
+        fs::write(&resume, record(&key, &old, &data, false))?;
+        assert!(scan(client, root)?[0].issue.is_some());
+        let manual = scan_with_torrents(
+            client,
+            root,
+            Some(external.path()),
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(manual[0].issue, None);
+        assert_eq!(manual[0].source, data);
+
+        let remote = Path::new(r"\\server\share\x");
+        for invalid in [
+            record(&key, &old, Path::new("x"), true),
+            record(&key, &data, &old, true),
+            record(&key, &data, remote, true),
+            record(&key, remote, &data, true),
+            record(r"\\server\share\x.torrent", &old, &data, true),
+        ] {
+            fs::write(&resume, invalid)?;
+            let rows = scan(client, root)?;
+            assert_eq!(rows[0].issue.as_deref(), Some(UNSAFE));
+            assert!(rows[0].metadata.is_empty());
+        }
+    }
+    assert!(!data.exists());
     Ok(())
 }
 
@@ -189,6 +286,7 @@ fn network_device_and_drive_relative_sources_are_rejected() {
         r"C:relative",
         r"\rooted",
     ] {
+        assert!(snapshot::path_syntax(Path::new(name)).is_err());
         assert!(local(Path::new(name)).is_err());
     }
 }

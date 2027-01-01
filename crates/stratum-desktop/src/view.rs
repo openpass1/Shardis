@@ -548,9 +548,13 @@ impl View {
                     peers: member_count(live.map(|_| peers), totals.peers),
                     magnet: meta.map(|m| m.magnet_for(t).into()).unwrap_or_default(),
                     original: t.original.is_some(),
-                    can_choose: t.original.is_none() && meta.is_some()
-                        && status != Status::Stopping && entry.repair_file().is_none()
-                        && !engine.entry_needs_recheck(entry) && !missing && !mismatch,
+                    can_choose: t.original.is_none()
+                        && meta.is_some()
+                        && status != Status::Stopping
+                        && entry.repair_file().is_none()
+                        && !suspect
+                        && !missing
+                        && !mismatch,
                     file_count: meta.map_or(0, |m| {
                         if t.files.is_empty() {
                             m.files.len()

@@ -198,7 +198,9 @@ pub(crate) fn cache_binding(t: &Torrent) -> Option<CacheBinding<'_>> {
         None
     };
     if let Some(source) = &t.original
-        && (!matches!(t.key.len(), 40 | 64) || btih.is_some() || digest != Some(source.digest.as_str()))
+        && (!matches!(t.key.len(), 40 | 64)
+            || btih.is_some()
+            || digest != Some(source.digest.as_str()))
     {
         return None;
     }
@@ -652,7 +654,7 @@ fn check_v1_envelope(mut input: &[u8], admission: Admission<'_>) -> Result<()> {
 }
 
 impl Meta {
-    pub(crate) fn is_v2(&self) -> bool {
+    pub fn is_v2(&self) -> bool {
         self.key.len() == 64
     }
 

@@ -84,10 +84,15 @@ impl Source {
         };
         // A single leaf directly under the BEP 52 file tree describes a
         // single file, even if the user originally picked a directory.
-        let multi = self.is_multi() && !(options.v2 && files.len() == 1 && files[0].path.len() == 1);
+        let multi =
+            self.is_multi() && !(options.v2 && files.len() == 1 && files[0].path.len() == 1);
         let create = if options.v2 { Plan::new_v2 } else { Plan::new };
         let plan = create(
-            if multi { self.name() } else { &files[0].path[0] },
+            if multi {
+                self.name()
+            } else {
+                &files[0].path[0]
+            },
             multi,
             &files,
             options.piece_size,
@@ -253,7 +258,11 @@ impl Selection<'_> {
         );
         let preview = metainfo::shardis_preview(checked, vec![], None)?;
         let hash = data_encoding::HEXLOWER.encode(expected.info.full_hash());
-        let name = if self.multi { self.source.name() } else { &self.source.items()[self.indices[0]].path()[0] };
+        let name = if self.multi {
+            self.source.name()
+        } else {
+            &self.source.items()[self.indices[0]].path()[0]
+        };
         ensure!(
             preview.meta.key == hash
                 && preview.meta.name == name
@@ -262,14 +271,14 @@ impl Selection<'_> {
             crate::i18n::text("Не удалось подтвердить сохранённые метаданные")
         );
         if !preview.meta.is_v2() {
-        // libtorrent can interpret a path as legacy padding even if the
-        // other parsers accept it. Its offline adapter checks every file ID.
-        shardis_libtorrent::validate(
-            &preview.bytes,
-            &preview.meta.key,
-            preview.meta.files.iter().map(|f| (f.id, f.size)).collect(),
-        )
-        .context(crate::i18n::text("Файл .torrent несовместим с libtorrent"))?;
+            // libtorrent can interpret a path as legacy padding even if the
+            // other parsers accept it. Its offline adapter checks every file ID.
+            shardis_libtorrent::validate(
+                &preview.bytes,
+                &preview.meta.key,
+                preview.meta.files.iter().map(|f| (f.id, f.size)).collect(),
+            )
+            .context(crate::i18n::text("Файл .torrent несовместим с libtorrent"))?;
         }
         for ((&index, file), entry) in self.indices.iter().zip(&readers).zip(&preview.meta.files) {
             running(stop)?;

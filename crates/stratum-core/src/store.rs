@@ -170,8 +170,10 @@ impl Store {
                 // Never use a seed proof for a later download/repair with
                 // the same hash. The adapter also checks the binding,
                 // selection, file identities and individual revisions.
-                if data.is_none() && (entry.complete() || entry.is_original())
-                    && !entry.needs_verification() && entry.repair_file().is_none()
+                if data.is_none()
+                    && (entry.complete() || entry.is_original())
+                    && !entry.needs_verification()
+                    && entry.repair_file().is_none()
                 {
                     data = lookup(&format!("seed/v1/{key}"))?;
                 }

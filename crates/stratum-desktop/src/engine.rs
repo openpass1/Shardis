@@ -1069,7 +1069,10 @@ impl Engine {
                 }
                 Ok(result)
             });
-            let first_completion = active.latest.as_ref().is_none_or(|s| !s.finished || s.phase == Phase::Checking);
+            let first_completion = active
+                .latest
+                .as_ref()
+                .is_none_or(|s| !s.finished || s.phase == Phase::Checking);
             let prior_upload = active.latest.as_ref().map_or(0, |s| s.uploaded_bytes);
             let (stats, downloaded) = match stats {
                 Ok(None) => continue,
@@ -1101,7 +1104,9 @@ impl Engine {
             }
             let already_complete = entry.complete();
             let rechecking = entry.needs_verification();
-            if first_completion && stats.finished && stats.phase != Phase::Checking
+            if first_completion
+                && stats.finished
+                && stats.phase != Phase::Checking
                 && active.invalidated.is_none()
                 && let Running::Shardis(task) = &active.handle
             {

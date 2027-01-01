@@ -636,7 +636,9 @@ impl Worker {
                 if download && self.view.key == key {
                     self.view.filter = 0;
                 }
-                let _ = self.ui.upgrade_in_event_loop(|app| app.set_pending_action(false));
+                let _ = self
+                    .ui
+                    .upgrade_in_event_loop(|app| app.set_pending_action(false));
             }
             Command::Confirm(folder, files, subfolder) => {
                 let preview = self

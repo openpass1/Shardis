@@ -173,7 +173,9 @@ async fn v2_creation_verifies_each_file_and_seeds_read_only_after_restart() -> R
         piece_size: Some(16384),
         ..Default::default()
     };
-    let single = source.prepare(&[2], &options)?.save(&home.join("one.torrent"), &stop, |_| {})?;
+    let single = source
+        .prepare(&[2], &options)?
+        .save(&home.join("one.torrent"), &stop, |_| {})?;
     assert!(!single.meta.multi && single.meta.is_v2());
     assert_eq!(single.meta.name, "данные");
     let output = home.join("many.torrent");
@@ -187,7 +189,9 @@ async fn v2_creation_verifies_each_file_and_seeds_read_only_after_restart() -> R
     let context = engine.original_context()?;
     context.check(single, &last, &stop, |_| {})?;
     let mut checked_bytes = 0;
-    let checked = context.check(Preview::open_original(&output)?, &root, &stop, |n| checked_bytes = n)?;
+    let checked = context.check(Preview::open_original(&output)?, &root, &stop, |n| {
+        checked_bytes = n
+    })?;
     assert_eq!(checked_bytes, plan.total());
     engine.seed_original(checked).await?;
     super::resume::wait_live(&mut engine).await?;

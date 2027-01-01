@@ -14,32 +14,23 @@ use super::{Client, LIMIT, UNSAFE};
 const CHANGED: &str = "Профиль изменился. Закройте исходный клиент и повторите поиск";
 const READ: &str = "Служебный файл недоступен. Закройте исходный клиент и проверьте папку";
 
-pub(super) fn local(path: &Path) -> Result<()> {
+// A copied Classic profile may contain old drive letters. Parse these
+// paths without probing any drive, while still rejecting UNC/device paths.
+fn parse_drive(path: &Path) -> Result<Option<u8>> {
     ensure!(
         path.is_absolute()
             && path.as_os_str().len() <= 32_767 * 4
             && path.components().take(257).count() <= 256,
         crate::i18n::text(UNSAFE)
     );
+    let mut drive = None;
     for part in path.components() {
         match part {
             Component::Prefix(prefix) => {
-                let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+                let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
                     bail!(crate::i18n::text(UNSAFE));
                 };
-                #[cfg(windows)]
-                {
-                    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-                    let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
-                    // Removable, fixed, optical, or RAM drive. Reject network
-                    // mappings and unrecognized drives before probing any file.
-                    // SAFETY: root is a NUL-terminated drive root, live until return.
-                    #[allow(unsafe_code)]
-                    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-                    ensure!(matches!(kind, 2 | 3 | 5 | 6), crate::i18n::text(UNSAFE));
-                }
-                #[cfg(not(windows))]
-                let _ = drive;
+                drive = Some(letter);
             }
             Component::Normal(name) => {
                 check_name(name.to_str().context(crate::i18n::text(UNSAFE))?)
@@ -49,7 +40,32 @@ pub(super) fn local(path: &Path) -> Result<()> {
             _ => bail!(crate::i18n::text(UNSAFE)),
         }
     }
-    Ok(())
+    Ok(drive)
+}
+
+pub(super) fn path_syntax(path: &Path) -> Result<()> {
+    parse_drive(path).map(|_| ())
+}
+
+// Require a current local drive for every path we actually use. inspect()
+// repeats this check before the first filesystem operation on each path.
+pub(super) fn local(path: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        path_syntax(path)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        let drive = parse_drive(path)?.context(crate::i18n::text(UNSAFE))?;
+        let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+        // Removable, fixed, optical, or RAM drive. Reject network mappings.
+        // SAFETY: root is a NUL-terminated drive root, live until return.
+        #[allow(unsafe_code)]
+        let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+        ensure!(matches!(kind, 2 | 3 | 5 | 6), crate::i18n::text(UNSAFE));
+        Ok(())
+    }
 }
 
 #[derive(Eq, PartialEq)]
