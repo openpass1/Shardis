@@ -101,7 +101,29 @@ struct Stats {
 }
 
 #[derive(Serialize)]
+struct Web {
+    sources: usize,
+    attempts: u64,
+    failures: u64,
+    block_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Modes {
+    video: bool,
+    high_priority_files: usize,
+    super_seed: bool,
+    remember_peers: bool,
+    rare: bool,
+    rare_priority: bool,
+}
+
+#[derive(Serialize)]
 struct Health {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web: Option<Web>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modes: Option<Modes>,
     incoming_handshakes: u64,
     seed_ready: bool,
     upload_grants: u64,
@@ -147,7 +169,23 @@ struct Health {
 
 impl From<Sources> for Health {
     fn from(s: Sources) -> Self {
+        let custom =
+            s.video || s.high_priority_files > 0 || s.super_seed || s.remember_peers || s.rare;
         Self {
+            web: (s.web_seeds > 0).then_some(Web {
+                sources: s.web_seeds,
+                attempts: s.web_attempts,
+                failures: s.web_failures,
+                block_bytes: s.web_bytes,
+            }),
+            modes: custom.then_some(Modes {
+                video: s.video,
+                high_priority_files: s.high_priority_files,
+                super_seed: s.super_seed,
+                remember_peers: s.remember_peers,
+                rare: s.rare,
+                rare_priority: s.rare_priority,
+            }),
             incoming: s.incoming,
             incoming_handshakes: s.incoming_handshakes,
             seed_ready: s.seed_ready,

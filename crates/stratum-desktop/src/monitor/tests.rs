@@ -204,6 +204,12 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         discovered: 4,
         sources: Some(Sources {
             private: true,
+            video: true,
+            high_priority_files: 2,
+            web_seeds: 3,
+            web_attempts: 4,
+            web_failures: 1,
+            web_bytes: 8192,
             tracker: Some(0),
             dht: Some(8),
             pex: 3,
@@ -290,6 +296,15 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
     assert!(!raw.contains("SECRET") && !raw.contains("111111111") && !raw.contains("private"));
     let v = serde_json::to_value(&sample)?;
     let health = &v["tasks"][0]["stats"]["shardis"];
+    assert_eq!(health["web"]["sources"], 3);
+    assert_eq!(health["web"]["attempts"], 4);
+    assert_eq!(health["web"]["failures"], 1);
+    assert_eq!(health["web"]["block_bytes"], 8192);
+    assert_eq!(health["modes"]["video"], true);
+    assert_eq!(health["modes"]["high_priority_files"], 2);
+    let ordinary = serde_json::to_value(Health::from(Sources::default()))?;
+    assert!(ordinary.get("web").is_none());
+    assert!(ordinary.get("modes").is_none());
     assert_eq!(health["tracker"], 0);
     assert_eq!(health["dht"], 8);
     assert_eq!(health["pex"], 3);

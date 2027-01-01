@@ -21,7 +21,7 @@ use url::Url;
 
 use super::{Clock, Command, Event, Network, Peer, Session, V1};
 use crate::{
-    network::http::web_seeds,
+    network::{Monitor, WebSeedEvent, http::web_seeds},
     pieces::Block,
     wire::{MemoryBudget, invalid, net::Payload, swarm::MAX_PEERS},
 };
@@ -92,6 +92,7 @@ impl Session<'_> {
         while pool.tokens.len() + pool.resolving.len() < ACTIVE && pool.next < pool.urls.len() {
             let url = pool.urls[pool.next].clone();
             pool.next += 1;
+            monitor.web_seed_event(WebSeedEvent::Attempt);
             let scope = self.network.scope;
             let stop = pool.stop.clone();
             pool.resolving
@@ -113,7 +114,10 @@ impl Session<'_> {
             let Some(result) = pool.resolving.try_join_next() else {
                 break;
             };
-            let Ok(Ok(seed)) = result else { continue };
+            let Ok(Ok(seed)) = result else {
+                monitor.web_seed_event(WebSeedEvent::Failed);
+                continue;
+            };
             if !monitor.allows_candidate(seed.address) {
                 continue;
             }
@@ -123,10 +127,12 @@ impl Session<'_> {
             let tx = events.clone();
             let files = pool.files.clone();
             let budget = monitor.memory_budget().cloned();
+            let observer = monitor.clone();
             let task = tokio::spawn(async move {
                 let worker = Worker {
                     token,
                     events: &tx,
+                    observer: observer.as_ref(),
                     budget,
                 };
                 if let Err(error) = worker.run(seed, files, rx, timeout).await {
@@ -156,6 +162,7 @@ impl Session<'_> {
 struct Worker<'a> {
     token: usize,
     events: &'a Events,
+    observer: &'a dyn Monitor,
     budget: Option<MemoryBudget>,
 }
 
@@ -202,7 +209,12 @@ impl Worker<'_> {
             tokio::pin!(get);
             let bytes = loop {
                 tokio::select! {
-                    result = &mut get => break result??,
+                    result = &mut get => {
+                        if !matches!(result, Ok(Ok(_))) {
+                            self.observer.web_seed_event(WebSeedEvent::Failed);
+                        }
+                        break result??;
+                    }
                     next = commands.recv() => match next {
                         None => return Ok(()),
                         Some(Command::Cancel(b)) if b == block => continue 'requests,
@@ -212,6 +224,7 @@ impl Worker<'_> {
                 }
             };
             let payload = self.payload(block, &bytes).await?;
+            self.observer.web_seed_event(WebSeedEvent::Block(block.len));
             self.emit(Event::Block(block, payload)).await?;
         }
         Ok(())
