@@ -21,7 +21,12 @@ pub(super) struct UnusedGrants {
 }
 
 impl UnusedGrants {
-    pub(super) fn blocked(&self, route: Route, protocol: Protocol, now: Instant) -> Option<Failure> {
+    pub(super) fn blocked(
+        &self,
+        route: Route,
+        protocol: Protocol,
+        now: Instant,
+    ) -> Option<Failure> {
         let grant = match protocol {
             Protocol::Tcp => self.tcp.as_ref(),
             Protocol::Udp => self.udp.as_ref(),
@@ -65,7 +70,8 @@ pub(super) async fn exchange(
         .await
         .map_err(|_| Failure::NoGateway)?;
     // A connected UDP socket only receives replies from this gateway:5351.
-    socket.connect((binding.route.router, service))
+    socket
+        .connect((binding.route.router, service))
         .await
         .map_err(|_| Failure::NoGateway)?;
     let mut packet = [0; 17];

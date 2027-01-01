@@ -231,6 +231,10 @@ fn action(app: &App, tx: &Sender, name: &str) {
         "preview" => Command::Channel(UpdateChannel::PreRelease),
         "check" => Command::Check,
         "install" if app.get_update_ready() && !app.get_updating() && !app.get_checking() => {
+            if app.get_waiting_documents() {
+                app.set_error_message("Сначала просмотрите торренты из Проводника.".into());
+                return;
+            }
             // Lock the button synchronously, including a possible second click.
             app.set_updating(true);
             app.set_update_progress(0.);
@@ -468,12 +472,15 @@ mod tray {
         });
         let weak = app.as_weak();
         app.window().on_close_requested(move || {
-            if weak
-                .upgrade()
-                .is_none_or(|app| !app.get_prefs().tray || app.get_updating())
-            {
-                let _ = slint::quit_event_loop();
+            if let Some(app) = weak.upgrade() {
+                if app.get_prefs().tray {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                if app.get_updating() {
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
             }
+            let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         });
         Ok(tray)

@@ -102,7 +102,15 @@ async fn unreachable_explicit_sources_never_fall_back_to_public_search() -> Resu
         for hint in [format!("x.pe={address}"), format!("tr=http://{address}/")] {
             let source = Source::Magnet(format!("magnet:?xt=urn:btih:{HASH}&{hint}"));
             assert!(engine.public_lookup(&source)?.is_none());
-            assert!(engine.preview(source).await.is_err());
+            let error = engine.preview(source).await.err().unwrap();
+            let (uri, approval) = engine.retry_lookup(&error).expect("offer a public retry");
+            assert!(approval.matches(&uri));
+            assert_eq!(approval.hash(), HASH);
+            assert!(!error.to_string().contains(&hint));
+            engine.lookups.set_enabled(false);
+            assert!(engine.retry_lookup(&error).is_none());
+            engine.lookups.set_enabled(true);
+            assert!(engine.preview_public(approval).await.is_err());
             quiet(&router);
         }
         engine.shutdown().await?;

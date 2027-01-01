@@ -407,6 +407,12 @@ fn desktop_views() -> Result<()> {
     app.set_available_version("1.0.0".into());
     app.set_update_text("Доступна версия 1.0.0 · Stable\nlibrqbit 9.1.0 → 9.1.1   ·   libtorrent 2.0.16 → 2.0.17\nПосле проверки SHA-256 клиент перезапустится и восстановит очередь.".into());
     capture(&app, "engine-update")?;
+    app.set_waiting_documents(true);
+    app.invoke_action("install".into());
+    assert!(!app.get_updating());
+    assert!(app.get_error_message().contains("Проводника"));
+    assert!(rx.try_recv().is_err());
+    app.set_waiting_documents(false);
     app.invoke_cancel();
     app.window().set_size(LogicalSize::new(930., 600.));
     capture(&app, "update-notice")?;

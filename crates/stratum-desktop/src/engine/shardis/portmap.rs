@@ -71,7 +71,9 @@ impl Report {
     }
 
     fn refresh(self) -> Duration {
-        self.tcp.refresh().min(self.udp.map_or(RETRY, State::refresh))
+        self.tcp
+            .refresh()
+            .min(self.udp.map_or(RETRY, State::refresh))
     }
 }
 
@@ -144,16 +146,25 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn map(&self, protocol: Protocol, tx: &watch::Sender<Report>, unused: &mut nat_pmp::UnusedGrants) -> State {
+    async fn map(
+        &self,
+        protocol: Protocol,
+        tx: &watch::Sender<Report>,
+        unused: &mut nat_pmp::UnusedGrants,
+    ) -> State {
         if tx.is_closed() {
             return State::Failed(Failure::NoWorker);
         }
         let result = if let Some(igd) = &self.igd {
             // A conflict or a refusal must never trigger a second attempt
             // via a protocol which cannot inspect the existing rule.
-            igd.renew(&self.binding, protocol, tx).await.map(State::Upnp)
+            igd.renew(&self.binding, protocol, tx)
+                .await
+                .map(State::Upnp)
         } else {
-            nat_pmp::renew(&self.binding, protocol, tx, unused).await.map(State::NatPmp)
+            nat_pmp::renew(&self.binding, protocol, tx, unused)
+                .await
+                .map(State::NatPmp)
         };
         result.unwrap_or_else(State::Failed)
     }
@@ -196,7 +207,11 @@ async fn refresh(
             return Err(Failure::NoGateway);
         }
         *gateway = Some(Gateway {
-            binding: Binding { route, port, tag: tag.to_owned() },
+            binding: Binding {
+                route,
+                port,
+                tag: tag.to_owned(),
+            },
             igd,
         });
     }

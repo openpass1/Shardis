@@ -66,7 +66,11 @@ fn connections(s: Sources) -> SharedString {
     if s.listen_port == 0 {
         return SharedString::default();
     }
-    let protocols = if s.utp_listening { "TCP и µTP" } else { "TCP" };
+    let protocols = if s.utp_listening {
+        "TCP и µTP"
+    } else {
+        "TCP"
+    };
     let mapping = match s.port_mapping {
         Some("pending") => "проброс запрошен",
         Some("mapped") => "порт проброшен",
