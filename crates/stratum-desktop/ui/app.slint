@@ -22,7 +22,7 @@ component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
 export component App inherits Window {
     title: root.modal == 3 ? root.choice-title + " — Shardis"
         : root.modal == 13 ? "Создать раздачу — Shardis"
-        : root.modal == 14 ? "Раздавать имеющиеся файлы — Shardis" : logo.product;
+        : root.modal == 14 ? "Раздавать имеющиеся файлы — Shardis" : logo.product + " " + root.version;
     icon: logo.mark;
     min-width: 930px; min-height: 600px;
     preferred-width: 1240px; preferred-height: 762px;
@@ -164,6 +164,7 @@ export component App inherits Window {
     in property <bool> origin-committing;
     in property <string> update-text;
     in property <bool> update-ready;
+    in property <string> available-version;
     in property <bool> updating;
     in property <bool> checking;
     in property <float> update-progress;
@@ -258,9 +259,14 @@ export component App inherits Window {
             spacing: 10px; vertical-stretch: 1;
             VerticalLayout {
                 width: 177px; spacing: 4px;
-                Sidebar { vertical-stretch: 1; compact: root.height < 670px; counts: root.counts; active: root.filter; down: root.down; up: root.up; space: root.space; chart: root.graph(root.history, Colors.ink, Colors.green); select(i) => { root.set-filter(i); } }
+                Sidebar { vertical-stretch: 1; compact: root.height < 670px; counts: root.counts; active: root.filter; down: root.down; up: root.up; space: root.space; chart: root.graph(root.history, Colors.ink, Colors.green);
+                    available-version: root.update-ready ? root.available-version : "";
+                    installing: root.updating || root.checking;
+                    install => { root.action("install"); }
+                    select(i) => { root.set-filter(i); }
+                }
                 Action { height: 33px; width: 177px; glyph: @image-url("icons/pulse.svg"); label: root.recording ? "Идёт запись" : "Мониторинг"; selected: root.recording; clicked => { root.modal = 11; } }
-                Action { height: 33px; width: 177px; glyph: @image-url("icons/refresh.svg"); label: root.update-ready ? "Есть обновление" : "Обновления"; selected: root.update-ready; clicked => { root.modal = 5; } }
+                if !root.update-ready: Action { height: 33px; width: 177px; glyph: @image-url("icons/refresh.svg"); label: "Обновления"; clicked => { root.modal = 5; } }
             }
             HorizontalLayout {
                 horizontal-stretch: 1;
@@ -664,7 +670,7 @@ export component App inherits Window {
                         }
                     }
                     Hint { text: root.prefs.preview ? "Включены предварительные сборки. В них возможны ошибки." : "Только стабильные выпуски. Смена канала не понизит версию."; }
-                    Toggle { text: "Проверять при запуске"; enabled: !root.updating; checked: root.prefs.automatic; toggled(_) => { root.action("auto"); } }
+                    Toggle { text: "Проверять при запуске и каждые 6 часов"; enabled: !root.updating; checked: root.prefs.automatic; toggled(_) => { root.action("auto"); } }
                     Rule {}
                     Label { text: root.installed-engines; font-weight: 600; }
                     Hint { text: "Оба движка обновляются вместе с Shardis. Отдельная установка не требуется."; }

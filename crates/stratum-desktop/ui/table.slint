@@ -22,6 +22,9 @@ export component Sidebar inherits Rectangle {
     in property <string> space;
     in property <image> chart;
     callback select(int);
+    in property <string> available-version;
+    in property <bool> installing;
+    callback install();
     property <[Filter]> filters: [
         {name:"Все", count:counts[0], glyph:@image-url("icons/all.svg")},
         {name:"Загрузка", count:counts[1], glyph:@image-url("icons/download.svg")},
@@ -33,7 +36,7 @@ export component Sidebar inherits Rectangle {
     VerticalLayout {
         spacing: 4px; padding-top: 5px;
         for f[i] in root.filters: Rectangle {
-            height: root.compact ? 34px : 39px;
+            height: root.available-version != "" ? (root.compact ? 29px : 36px) : (root.compact ? 34px : 39px);
             border-radius: 8px;
             property <bool> selected: root.active == i;
             background: selected ? Colors.selected : mouse.has-hover ? Colors.hover : transparent;
@@ -48,6 +51,18 @@ export component Sidebar inherits Rectangle {
             mouse := TouchArea { mouse-cursor: pointer; clicked => { root.select(i); } }
         }
         Rectangle { vertical-stretch: 1; }
+        if root.available-version != "": VerticalLayout {
+            height: 56px; spacing: 3px;
+            Label {
+                height: 20px; font-size: 12px; font-weight: 600; color: Colors.ink;
+                text: "Доступна " + root.available-version; horizontal-alignment: center; overflow: elide;
+            }
+            Action {
+                height: 33px; width: 177px; glyph: @image-url("icons/download.svg");
+                primary: true; label: "Обновить"; enabled: !root.installing;
+                clicked => { root.install(); }
+            }
+        }
         Panel {
             height: root.compact ? 133px : 163px;
             VerticalLayout {

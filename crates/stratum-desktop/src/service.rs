@@ -59,7 +59,7 @@ pub enum Command {
     Channel(UpdateChannel),
     Auto,
     Check,
-    Install,
+    Install(String),
     Monitor(bool),
     ShowLog,
     Quit,
@@ -94,6 +94,7 @@ struct Worker {
     replacement: Option<Plan>,
     previews: JoinSet<(i32, Result<Preview>)>,
     checks: JoinSet<Result<Option<Update>>>,
+    last_check: Instant,
     update: Option<Update>,
     downloads: JoinSet<Result<update::Package>>,
     log_dir: PathBuf,
@@ -146,6 +147,7 @@ impl Worker {
 
     fn check(&mut self) {
         let channel = self.engine.queue.settings().update_channel;
+        self.last_check = Instant::now();
         self.checks = JoinSet::new();
         self.update = None;
         let _ = self.ui.upgrade_in_event_loop(|app| {
@@ -175,10 +177,11 @@ impl Worker {
             Ok(None) => "Новых сборок для этого канала нет.".to_owned(),
             Err(e) => format!("Не удалось проверить обновления. {e}"),
         };
-        let ready = self.update.is_some();
+        let available = self.update.as_ref().map(|u| u.version.to_string());
         let _ = self.ui.upgrade_in_event_loop(move |app| {
             app.set_update_text(text.into());
-            app.set_update_ready(ready);
+            app.set_update_ready(available.is_some());
+            app.set_available_version(available.unwrap_or_default().into());
             app.set_checking(false);
         });
     }
@@ -462,6 +465,7 @@ impl Worker {
             }
             Command::Auto => {
                 settings.check_updates = !settings.check_updates;
+                recheck = settings.check_updates && self.downloads.is_empty();
                 save = true;
             }
             Command::Channel(channel) => {
@@ -475,20 +479,19 @@ impl Worker {
                     self.check();
                 }
             }
-            Command::Install => {
+            Command::Install(version) => {
                 let update = self
                     .update
                     .clone()
                     .context("Сначала проверьте обновления")?;
                 ensure!(self.downloads.is_empty(), "Загрузка уже запущена");
+                ensure!(update.version.to_string() == version, "Выпуск изменился");
                 ensure!(
                     !update.preview || settings.update_channel == UpdateChannel::PreRelease,
                     "Канал изменён"
                 );
                 let ui = self.ui.clone();
                 let _ = ui.upgrade_in_event_loop(|app| {
-                    app.set_updating(true);
-                    app.set_update_progress(0.);
                     app.set_update_text("Скачиваем и проверяем файл обновления…".into());
                 });
                 self.downloads.spawn(async move {
@@ -553,6 +556,14 @@ impl Worker {
                         _ = finished.notified() => false,
                     }
                 }=>{
+                    if periodic
+                        && self.engine.queue.settings().check_updates
+                        && self.last_check.elapsed() >= Duration::from_secs(6 * 3600)
+                        && self.checks.is_empty()
+                        && self.downloads.is_empty()
+                    {
+                        self.check();
+                    }
                     // Only the one-second clock advances the speed graph.
                     sample = periodic;
                     event = Some("tick");
@@ -608,9 +619,13 @@ impl Worker {
                 Ok(Some(reason)) => return Ok(reason),
                 Ok(None) => (),
                 Err(e) => {
-                    let _ = self
-                        .ui
-                        .upgrade_in_event_loop(|app| app.set_pending_action(false));
+                    let idle = self.downloads.is_empty();
+                    let _ = self.ui.upgrade_in_event_loop(move |app| {
+                        app.set_pending_action(false);
+                        if idle {
+                            app.set_updating(false);
+                        }
+                    });
                     error(&self.ui, e);
                 }
             }
@@ -646,6 +661,7 @@ pub async fn start(
         replacement: None,
         previews: JoinSet::new(),
         checks: JoinSet::new(),
+        last_check: Instant::now(),
         update: None,
         downloads: JoinSet::new(),
         log_dir: profile.join("diagnostics"),
