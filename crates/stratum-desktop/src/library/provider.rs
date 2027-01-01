@@ -1,5 +1,6 @@
 //! Network access for explicit movie lookups. Keep untrusted response data,
 //! request URLs, and credentials out of errors and diagnostic messages.
+mod artwork;
 mod data;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ use tokio::{
 };
 
 use super::{Movie, Provider, keys, scan};
+pub(super) use artwork::{allowed_poster, restore_poster};
 
 const TMDB: &str = "https://api.themoviedb.org/3";
 const KP: &str = "https://kinopoiskapiunofficial.tech/api/v2.2";
@@ -149,46 +151,46 @@ fn api_url(provider: Provider, operation: Operation<'_>) -> Result<Url, String> 
     Ok(url)
 }
 
-fn allowed_poster(provider: Provider, url: &str) -> bool {
-    let Some(stem) = url.strip_suffix(".jpg") else {
-        return false;
-    };
-    match provider {
-        Provider::Tmdb => stem.strip_prefix(TMDB_POSTERS).is_some_and(|name| {
-            (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric())
-        }),
-        Provider::Kinopoisk => stem
-            .strip_prefix(KP_PREVIEWS)
-            .or_else(|| stem.strip_prefix(KP_POSTERS))
-            .is_some_and(|id| {
-                (1..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
-            }),
-        Provider::Local => false,
-    }
+fn content_type(response: &reqwest::Response) -> &str {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map_or("", str::trim)
 }
 
 async fn bounded(request: RequestBuilder, limit: usize, mime: &str) -> Result<Vec<u8>, String> {
-    let mut response = request
+    let response = request
         .header(ACCEPT, mime)
         .send()
         .await
         .map_err(|_| unavailable())?;
     status(response.status())?;
-    let received = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.split(';').next());
-    if !received.is_some_and(|s| s.trim().eq_ignore_ascii_case(mime))
-        || response.content_length().is_some_and(|n| n > limit as u64)
+    if !content_type(&response).eq_ignore_ascii_case(mime) {
+        return Err(invalid_response());
+    }
+    let mut remaining = limit;
+    read_body(response, &mut remaining).await
+}
+
+async fn read_body(
+    mut response: reqwest::Response,
+    remaining: &mut usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|n| n > *remaining as u64)
     {
         return Err(invalid_response());
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-        if chunk.len() > limit - bytes.len() {
+        if chunk.len() > *remaining {
+            *remaining = 0;
             return Err(invalid_response());
         }
+        *remaining -= chunk.len();
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -295,12 +297,21 @@ impl Client {
     }
 
     pub(super) async fn poster(&self, provider: Provider, url: &str) -> Result<Vec<u8>, String> {
-        // Check the whole URL again, even if it came from our local cache.
-        // Unlike API calls, the image request must never carry a credential.
-        if !allowed_poster(provider, url) {
-            return Err(invalid_response());
-        }
-        bounded(self.http.get(url), POSTER_LIMIT, "image/jpeg").await
+        // Create a fresh, unauthenticated GET at each hop. API requests keep
+        // their separate redirect policy, which never follows a Location.
+        let http = self.http.clone();
+        timeout(
+            Duration::from_secs(12),
+            artwork::download(provider, url, POSTER_LIMIT, async move |target| {
+                http.get(target)
+                    .header(ACCEPT, "image/jpeg, image/png, image/webp")
+                    .send()
+                    .await
+                    .map_err(|_| unavailable())
+            }),
+        )
+        .await
+        .map_err(|_| unavailable())?
     }
 }
 

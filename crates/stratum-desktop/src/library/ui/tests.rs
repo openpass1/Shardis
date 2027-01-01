@@ -264,6 +264,98 @@ fn browsing_is_local_and_batch_excludes_newly_discovered_files() -> Result<()> {
 }
 
 #[test]
+fn missing_poster_requires_an_explicit_click_for_the_selected_movie() -> Result<()> {
+    let app = example_app()?;
+    let (tx, requests) = mpsc::channel();
+    let (events, rx) = mpsc::channel();
+    let _timer = bind(&app, tx, rx);
+    let mut data = snapshot();
+    let url = "https://image.tmdb.org/t/p/w342/example.jpg";
+    data.tmdb_key = false;
+    data.cards[0].movie.as_mut().unwrap().poster_url = url.into();
+    let show = |snapshot: Snapshot| {
+        events.send(Event::Snapshot(snapshot)).unwrap();
+        tick();
+    };
+    show(data.clone());
+    app.invoke_library_action("select".into(), "8".into(), "".into(), "".into());
+    app.set_library_details(true);
+    assert_eq!(app.get_library_current().source.as_str(), "TMDB");
+    assert!(app.get_library_current().can_retry_poster);
+    for provider in [Provider::Local, Provider::Kinopoisk] {
+        show(Snapshot {
+            provider,
+            ..data.clone()
+        });
+        assert!(!app.get_library_current().can_retry_poster);
+    }
+    let mut private = data.clone();
+    private.cards[0].private = true;
+    show(private);
+    assert!(!app.get_library_current().can_retry_poster);
+    let mut offline = data.clone();
+    for copy in &mut offline.cards[0].files {
+        copy.available = false;
+    }
+    show(offline);
+    assert!(!app.get_library_current().can_retry_poster);
+    show(data);
+    // Keep a valid PNG header, but truncate the first image data chunk. Such a
+    // cache entry has valid dimensions, yet Slint cannot decode a poster.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("poster.png");
+    image::RgbImage::new(12, 18).save(&path)?;
+    let valid = std::fs::read(&path)?;
+    let data_start = valid.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+    std::fs::write(&path, &valid[..data_start + 1])?;
+    let modified = path.metadata()?.modified()?;
+    assert_eq!(image::image_dimensions(&path)?, (12, 18));
+    events.send(Event::Poster(url.into(), path.clone()))?;
+    tick();
+    assert_eq!(app.get_library_current().poster.size().width, 0);
+    assert!(app.get_library_current().can_retry_poster);
+    capture(&app, "library-retry-poster")?;
+    events.send(Event::Busy(true))?;
+    tick();
+    click(&app, 1076., 282.);
+    assert!(requests.try_recv().is_err());
+    events.send(Event::Busy(false))?;
+    tick();
+    click(&app, 1076., 282.);
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(Request::RetryPoster {
+            card: 8,
+            revision: 3
+        })
+    ));
+    assert!(app.get_library_busy());
+    // Force the same path and modification time to exercise Slint's cache key.
+    std::fs::write(&path, valid)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    events.send(Event::Poster(url.into(), path))?;
+    events.send(Event::Busy(false))?;
+    tick();
+    assert_eq!(app.get_library_current().poster.size().width, 12);
+    assert_eq!(
+        app.get_library_cards()
+            .row_data(0)
+            .unwrap()
+            .poster
+            .size()
+            .height,
+        18
+    );
+    assert!(!app.get_library_current().can_retry_poster);
+    assert!(requests.try_recv().is_err());
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
 fn comparison_keeps_each_language_and_rejects_stale_results() -> Result<()> {
     let app = example_app()?;
     let mut state = Library::default();

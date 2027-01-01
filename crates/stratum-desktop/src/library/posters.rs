@@ -1,4 +1,4 @@
-//! Decode only bounded JPEG responses off the UI thread. The UI gets local,
+//! Decode only bounded image responses off the UI thread. The UI gets local,
 //! re-encoded thumbnails and never interprets a remote path as a filename.
 use std::{
     fs,
@@ -36,8 +36,18 @@ impl Cache {
         (w <= 300 && h <= 450).then_some(path)
     }
 
-    pub(super) fn put(&self, url: &str, jpeg: &[u8]) -> Result<PathBuf> {
-        let mut reader = ImageReader::with_format(Cursor::new(jpeg), ImageFormat::Jpeg);
+    pub(super) fn put(&self, url: &str, bytes: &[u8]) -> Result<PathBuf> {
+        // A poster URL ending in .jpg can point to a PNG or WebP on the CDN.
+        // No other formats (e.g. SVG) are allowed, even if enabled by Slint.
+        let format = image::guess_format(bytes)?;
+        ensure!(
+            matches!(
+                format,
+                ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+            ),
+            "Invalid poster format"
+        );
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
         let mut limits = Limits::default();
         limits.max_image_width = Some(2048);
         limits.max_image_height = Some(2048);
@@ -79,6 +89,27 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posters_use_image_bytes_instead_of_url_suffix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path());
+        let url = "https://example.invalid/1.jpg";
+        for format in [ImageFormat::Png, ImageFormat::WebP] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::RgbaImage::new(480, 720).write_to(&mut bytes, format)?;
+            let path = cache.put(url, bytes.get_ref())?;
+            assert_eq!(image::image_dimensions(&path)?, (300, 450));
+            assert_eq!(image::guess_format(&fs::read(path)?)?, ImageFormat::Png);
+            cache.clear()?;
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbImage::new(2049, 1).write_to(&mut bytes, ImageFormat::Png)?;
+        assert!(cache.put(url, bytes.get_ref()).is_err());
+        assert!(cache.put(url, b"<svg></svg>").is_err());
+        assert!(cache.get(url).is_none());
+        Ok(())
+    }
 
     #[test]
     fn thumbnails_are_bounded_and_clear_leaves_other_files() -> Result<()> {

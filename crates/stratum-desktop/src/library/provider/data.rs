@@ -1,8 +1,8 @@
 //! Convert the two providers' JSON envelopes to film records. Missing text
 //! stays empty so that the UI can distinguish a fallback from a translation.
 use super::{
-    KP_POSTERS, KP_PREVIEWS, Movie, Provider, TMDB_POSTERS, Value, allowed_poster, confident,
-    invalid_response, title_matches,
+    Movie, Provider, TMDB_POSTERS, Value, allowed_poster, artwork, confident, invalid_response,
+    title_matches,
 };
 
 fn text(value: &Value) -> &str {
@@ -56,6 +56,12 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
         return None;
     }
     movie.id = id.to_string();
+    if provider == Provider::Kinopoisk {
+        movie.poster_url = ["posterUrlPreview", "posterUrl"]
+            .into_iter()
+            .find_map(|field| artwork::kinopoisk_url(&movie.id, text(&item[field])))
+            .unwrap_or_default();
+    }
     Some(movie)
 }
 
@@ -145,13 +151,6 @@ fn kinopoisk(movie: &mut Movie, item: &Value) {
     {
         movie.overview_ru = description.chars().take(16_384).collect();
     }
-    for (field, prefix) in [("posterUrlPreview", KP_PREVIEWS), ("posterUrl", KP_POSTERS)] {
-        let url = format!("{prefix}{}.jpg", movie.id);
-        if text(&item[field]) == url {
-            movie.poster_url = url;
-            break;
-        }
-    }
 }
 
 pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
@@ -178,6 +177,10 @@ pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
             )
         }
         Provider::Kinopoisk => {
+            if !updated.poster_url.is_empty() {
+                movie.poster_url = updated.poster_url;
+            }
+            artwork::restore_poster(&mut movie);
             if !updated.title_ru.is_empty() {
                 movie.title_ru = updated.title_ru;
             }

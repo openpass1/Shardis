@@ -108,43 +108,46 @@ async fn invalid_input_fails_without_network_or_echoing_sensitive_data() {
     assert!(status(StatusCode::FOUND).is_err());
 }
 
-#[tokio::test]
-async fn bounded_response_checks_chunked_bodies_and_drops_server_messages() {
+// No real key or external network access. The production client is HTTPS-only.
+async fn loopback<T>(response: &[u8], run: impl AsyncFnOnce(RequestBuilder) -> T) -> T {
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
 
-    // Test only the generic body reader. The production client is HTTPS-only,
-    // and no credential is needed or sent to this loopback server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        while lines
+            .next_line()
+            .await
+            .unwrap()
+            .is_some_and(|s| !s.is_empty())
+        {}
+        socket.write_all(response).await.unwrap();
+        socket.shutdown().await.unwrap();
+    };
+    let reader = run(client.get(format!("http://{address}")));
+    let (completed, result) = tokio::join!(timeout(Duration::from_secs(5), server), reader);
+    completed.unwrap();
+    result
+}
+
+#[tokio::test]
+async fn bounded_response_checks_chunked_bodies_and_drops_server_messages() {
     async fn read(response: &str, limit: usize) -> Result<Vec<u8>, String> {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
-        let server = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut lines = BufReader::new(&mut socket).lines();
-            while lines
-                .next_line()
-                .await
-                .unwrap()
-                .is_some_and(|s| !s.is_empty())
-            {}
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-        };
-        let reader = bounded(
-            client.get(format!("http://{address}")),
-            limit,
-            "application/json",
-        );
-        let (completed, result) = tokio::join!(timeout(Duration::from_secs(5), server), reader);
-        completed.unwrap();
-        result
+        loopback(response.as_bytes(), async |request| {
+            bounded(request, limit, "application/json").await
+        })
+        .await
     }
 
     let chunked = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n";
@@ -154,6 +157,203 @@ async fn bounded_response_checks_chunked_bodies_and_drops_server_messages() {
     assert_eq!(read(bad_type, 2).await.unwrap_err(), invalid_response());
     let error = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\n\r\nsecret";
     assert_eq!(read(error, 8).await.unwrap_err(), invalid_key());
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: https://st.kp.yandex.net/images/film_big/301.jpg\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(read(redirect, 8).await.unwrap_err(), unavailable());
+}
+
+const PREVIEW: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp_small/301.jpg";
+const FULL: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp/301.jpg";
+const IPHONE: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_301.jpg";
+const AVATAR: &str = "https://avatars.mds.yandex.net/get-kinopoisk-image/1773646/a12b-34cd/300x450";
+
+async fn poster_response(headers: &str, bytes: &[u8]) -> Result<reqwest::Response, String> {
+    let mut raw = format!(
+        "HTTP/1.1 {headers}\r\nContent-Length: {}\r\n\r\n",
+        bytes.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(bytes);
+    loopback(&raw, async |request| {
+        request.send().await.map_err(|_| unavailable())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn poster_follows_checked_kinopoisk_redirects_and_accepts_only_matching_image_types() {
+    for (mime, bytes) in [
+        ("image/jpeg", b"\xff\xd8\xff".as_slice()),
+        ("image/png", b"\x89PNG\r\n\x1a\n"),
+        ("image/webp", b"RIFF\x04\0\0\0WEBP"),
+    ] {
+        let mut visited = Vec::new();
+        let result =
+            artwork::download(Provider::Kinopoisk, PREVIEW, POSTER_LIMIT, async |target| {
+                visited.push(target.to_string());
+                match target.as_str() {
+                    PREVIEW => {
+                        poster_response(&format!("301 Moved\r\nLocation: {IPHONE}"), &[]).await
+                    }
+                    IPHONE => {
+                        poster_response(&format!("302 Found\r\nLocation: {AVATAR}"), &[]).await
+                    }
+                    AVATAR => {
+                        poster_response(&format!("200 OK\r\nContent-Type: {mime}"), bytes).await
+                    }
+                    _ => panic!("unexpected poster destination"),
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(visited, [PREVIEW, IPHONE, AVATAR]);
+        assert_eq!(result, bytes);
+    }
+    let result = artwork::download(Provider::Kinopoisk, FULL, POSTER_LIMIT, async |_| {
+        poster_response("200 OK\r\nContent-Type: image/png", b"<html>").await
+    })
+    .await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn missing_preview_retries_the_full_poster_for_the_same_film() {
+    let mut visited = Vec::new();
+    let bytes = artwork::download(Provider::Kinopoisk, PREVIEW, POSTER_LIMIT, async |url| {
+        visited.push(url.to_string());
+        match url.as_str() {
+            PREVIEW => poster_response("404 Not Found", &[]).await,
+            FULL => poster_response("200 OK\r\nContent-Type: image/jpeg", b"\xff\xd8\xff").await,
+            _ => panic!("unexpected fallback"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(visited, [PREVIEW, FULL]);
+    assert_eq!(bytes, b"\xff\xd8\xff");
+}
+
+#[tokio::test]
+async fn preview_and_full_image_share_the_byte_limit() {
+    let mut count = 0;
+    let result = artwork::download(Provider::Kinopoisk, PREVIEW, 7, async |url| {
+        count += 1;
+        if url.as_str() == PREVIEW {
+            // Invalid image data leaves only two bytes for the second response.
+            poster_response("200 OK\r\nContent-Type: image/jpeg", b"bogus").await
+        } else {
+            poster_response("200 OK\r\nContent-Type: image/jpeg", b"\xff\xd8\xff").await
+        }
+    })
+    .await;
+    assert_eq!(count, 2);
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn poster_quota_is_not_retried() {
+    for code in [StatusCode::TOO_MANY_REQUESTS, StatusCode::PAYMENT_REQUIRED] {
+        let mut count = 0;
+        let result = artwork::download(Provider::Kinopoisk, PREVIEW, POSTER_LIMIT, async |_| {
+            count += 1;
+            poster_response(&code.to_string(), &[]).await
+        })
+        .await;
+        assert_eq!(count, 1);
+        assert_eq!(result.unwrap_err(), status(code).unwrap_err());
+    }
+}
+
+#[tokio::test]
+async fn redirects_refuse_unknown_paths_hosts_and_other_ids_before_sending() {
+    for location in [
+        "https://st.kp.yandex.net.example/images/film_big/301.jpg",
+        "https://st.kp.yandex.net@external.example/images/film_big/301.jpg",
+        "https://st.kp.yandex.net/images/film_big/302.jpg",
+        "https://st.kp.yandex.net/images/film_big/301.jpg?next=https://example.com/",
+        "https://avatars.mds.yandex.net:444/get-kinopoisk-image/1/abc/360",
+        "https://avatars.mds.yandex.net/get-kinopoisk-image/1/%2e%2e/360",
+        "https://kinopoiskapiunofficial.tech/api/v2.2/films/301",
+        "http://st.kp.yandex.net/images/film_big/301.jpg",
+        "https://image.tmdb.org/t/p/w342/image.jpg",
+        PREVIEW,
+    ] {
+        let mut count = 0;
+        let result = artwork::download(Provider::Kinopoisk, PREVIEW, POSTER_LIMIT, async |_| {
+            count += 1;
+            poster_response(&format!("302 Found\r\nLocation: {location}"), &[]).await
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(count, 1);
+    }
+    let mut count = 0;
+    let result = artwork::download(Provider::Kinopoisk, PREVIEW, POSTER_LIMIT, async |_| {
+        count += 1;
+        let target = format!("https://avatars.mds.yandex.net/get-kinopoisk-image/{count}/abc/360");
+        poster_response(&format!("307 Moved\r\nLocation: {target}"), &[]).await
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(count, 4);
+    let result = artwork::download(
+        Provider::Tmdb,
+        &format!("{TMDB_POSTERS}abc.jpg"),
+        POSTER_LIMIT,
+        async |_| poster_response(&format!("302 Found\r\nLocation: {AVATAR}"), &[]).await,
+    )
+    .await;
+    assert!(result.is_err());
+}
+
+#[test]
+fn restore_only_empty_posters_of_identified_kp_movies() {
+    let mut movie = Movie {
+        provider: Provider::Kinopoisk,
+        ..Default::default()
+    };
+    for id in ["", "0", "012", "+12", "1.0", "1234567890123", "../301"] {
+        movie.id = id.to_owned();
+        restore_poster(&mut movie);
+        assert!(movie.poster_url.is_empty());
+    }
+    movie.id = "301".to_owned();
+    movie.provider = Provider::Tmdb;
+    restore_poster(&mut movie);
+    assert!(movie.poster_url.is_empty());
+    movie.provider = Provider::Kinopoisk;
+    restore_poster(&mut movie);
+    assert_eq!(movie.poster_url, PREVIEW);
+    movie.poster_url = FULL.to_owned();
+    restore_poster(&mut movie);
+    assert_eq!(movie.poster_url, FULL);
+}
+
+#[test]
+fn kinopoisk_checks_both_api_fields_and_preserves_a_valid_search_poster() {
+    let mut details = json!({
+        "kinopoiskId": 301, "type":"FILM", "year":1999, "nameRu":"Матрица",
+        "posterUrlPreview": PREVIEW, "posterUrl": FULL,
+    });
+    let page = json!({"total":1,"totalPages":1,"items":[details]});
+    let candidates = data::candidates(Provider::Kinopoisk, &page, "Матрица", Some(1999)).unwrap();
+    let url = |v: &Value| data::details(candidates[0].clone(), v).unwrap().poster_url;
+    assert_eq!(url(&details), PREVIEW);
+    details["posterUrlPreview"] =
+        json!("https://kinopoiskapiunofficial.tech/images/posters/kp_small/999.jpg");
+    details["posterUrl"] = json!("http://kinopoiskapiunofficial.tech/images/posters/kp/301.jpg");
+    assert_eq!(url(&details), FULL);
+    details["posterUrl"] = json!("https://example.com/301.jpg");
+    assert_eq!(url(&details), PREVIEW);
+    details["posterUrl"] = json!(AVATAR);
+    assert_eq!(url(&details), AVATAR);
+    details["posterUrl"] = Value::Null;
+    details["posterUrlPreview"] = Value::Null;
+    let mut candidate = candidates[0].clone();
+    candidate.poster_url.clear();
+    assert_eq!(
+        data::details(candidate, &details).unwrap().poster_url,
+        PREVIEW
+    );
 }
 
 #[test]

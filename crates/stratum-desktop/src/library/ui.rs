@@ -185,7 +185,12 @@ impl Row {
         }) && words.iter().all(|word| self.search.contains(word))
     }
 
-    fn selected(&self, en: bool, posters: &HashMap<String, PathBuf>) -> LibraryCard {
+    fn selected(
+        &self,
+        en: bool,
+        provider: Provider,
+        posters: &HashMap<String, PathBuf>,
+    ) -> LibraryCard {
         let mut item = self.item.clone();
         if let Some(m) = &self.card.movie {
             let localized = title(m, en);
@@ -206,6 +211,8 @@ impl Row {
             item.detail = detail(m).into();
             item.source = source(m.provider).into();
             item.poster = poster(posters.get(&m.poster_url));
+            item.can_retry_poster =
+                item.poster.size().width == 0 && self.card.can_retry_poster(provider);
         } else {
             item.source = source(Provider::Local).into();
         }
@@ -305,7 +312,7 @@ impl Library {
             app.set_library_files(Default::default());
             return;
         };
-        app.set_library_current(row.selected(app.get_library_en(), &self.posters));
+        app.set_library_current(row.selected(app.get_library_en(), self.provider, &self.posters));
         app.set_library_files(view::model(row.card.files.iter().map(file_row).collect()));
     }
 
@@ -599,6 +606,22 @@ impl Library {
                 self.show_card(app);
                 self.show_candidates(app);
                 return Ok(None);
+            }
+            "retry-poster" => {
+                let Some(row) = self.current() else {
+                    return Ok(None);
+                };
+                if app.get_library_busy()
+                    || !app.get_library_current().can_retry_poster
+                    || a.parse::<i64>().ok() != Some(row.card.id)
+                {
+                    return Ok(None);
+                }
+                app.set_library_busy(true);
+                Request::RetryPoster {
+                    card: row.card.id,
+                    revision: row.card.revision,
+                }
             }
             "reveal" => {
                 let path = std::path::Path::new(a);

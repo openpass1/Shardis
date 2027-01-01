@@ -5,6 +5,7 @@ export struct LibraryCard {
     id: string, title: string, original: string, year: string, detail: string,
     description: string, source: string, poster: image, copies: int, available: bool,
     unresolved: bool, has-en: bool, has-ru: bool, query: string, restricted: bool,
+    can-retry-poster: bool,
 }
 export struct LibraryFolder { id: string, path: string, count: int, available: bool, recursive: bool }
 export struct LibraryFile { path: string, name: string, folder: string, detail: string, available: bool }

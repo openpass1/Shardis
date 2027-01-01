@@ -23,7 +23,7 @@ arboard = { version = "3", default-features = false }
 dirs = "6"
 encoding_rs = "0.8"
 fs2 = "0.4"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 notify = { version = "8.2", default-features = false }
 librqbit-sha1-wrapper = { version = "=9.1.0", default-features = false, features = ["sha1-ring"] }
 librqbit-tracker-comms = "=9.1.0"

@@ -957,6 +957,9 @@ msgstr "Отключить"
 msgid "Disconnect folder?"
 msgstr "Отключить папку?"
 
+msgid "Download poster"
+msgstr "Загрузить постер"
+
 msgid "Edit search"
 msgstr "Уточнить поиск"
 

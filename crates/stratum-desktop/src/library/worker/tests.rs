@@ -1,6 +1,7 @@
 use std::{fs, sync::mpsc};
 
 use super::*;
+use crate::library::Card;
 
 fn setup(profile: &Path) -> Result<(Worker, mpsc::Receiver<Event>)> {
     let (input, requests) = mpsc::channel();
@@ -24,6 +25,108 @@ fn download(profile: &Path, name: &str, private: bool) -> Result<QueueFile> {
         ready: true,
         original: false,
     })
+}
+
+fn saved_kp_movie(worker: &mut Worker, profile: &Path, private: bool) -> Result<Card> {
+    worker
+        .queue
+        .push(download(profile, "The.Matrix.1999.mkv", private)?);
+    worker.request(Request::Downloads(true))?;
+    let card = &worker.data.cards[0];
+    worker.request(Request::Apply {
+        card: card.id,
+        revision: card.revision,
+        movie: Box::new(Movie {
+            provider: Provider::Kinopoisk,
+            id: "301".into(),
+            title_ru: "Матрица".into(),
+            overview_ru: "Сохранённое описание".into(),
+            ..Movie::default()
+        }),
+    })?;
+    Ok(worker.data.cards[0].clone())
+}
+
+#[tokio::test]
+async fn retry_only_downloads_the_saved_poster_and_preserves_the_manual_choice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut worker, rx) = setup(dir.path())?;
+    let card = saved_kp_movie(&mut worker, dir.path(), false)?;
+    let url = "https://kinopoiskapiunofficial.tech/images/posters/kp_small/301.jpg";
+    assert_eq!(card.movie.as_ref().unwrap().poster_url, url);
+    let retry = || Request::RetryPoster {
+        card: card.id,
+        revision: card.revision,
+    };
+    assert!(worker.request(retry()).is_err());
+    worker.request(Request::Source(Provider::Tmdb))?;
+    assert!(worker.request(retry()).is_err());
+    worker.request(Request::Source(Provider::Kinopoisk))?;
+    worker.sync()?;
+    assert!(worker.jobs.is_empty() && worker.client.is_none() && !worker.data.kp_key);
+    worker.request(retry())?;
+    let Some(Job::Poster(poster)) = worker.jobs.pop_front() else {
+        panic!("missing poster job");
+    };
+    assert!(worker.jobs.is_empty());
+    assert_eq!(poster.provider, Provider::Kinopoisk);
+    assert_eq!(poster.url, url);
+    assert_eq!(poster.retry, Some((card.id, card.revision)));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(30, 40).write_to(&mut bytes, image::ImageFormat::Jpeg)?;
+    worker.receive(Response::Poster(poster, Ok(bytes.into_inner())))?;
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e, Event::Poster(u, path) if u == url && path.is_file()))
+    );
+    assert!(worker.posters.get(url).is_some());
+    worker.sync()?;
+    assert_eq!(worker.data.cards[0], card);
+    assert!(card.manual && worker.jobs.is_empty() && worker.client.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_reports_errors_and_ignores_removed_private_or_stale_movies() -> Result<()> {
+    for private in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let (mut worker, rx) = setup(dir.path())?;
+        let card = saved_kp_movie(&mut worker, dir.path(), private)?;
+        worker.request(Request::Source(Provider::Kinopoisk))?;
+        let retry = |revision| Request::RetryPoster {
+            card: card.id,
+            revision,
+        };
+        assert!(worker.request(retry(card.revision + 1)).is_err());
+        if private {
+            assert!(worker.request(retry(card.revision)).is_err());
+            assert!(worker.jobs.is_empty());
+            continue;
+        }
+        worker.request(retry(card.revision))?;
+        let Some(Job::Poster(poster)) = worker.jobs.pop_front() else {
+            panic!("missing poster job");
+        };
+        worker.receive(Response::Poster(poster, Err("offline".into())))?;
+        assert!(
+            rx.try_iter()
+                .any(|e| matches!(e, Event::Status(s) if s == "offline"))
+        );
+        assert_eq!(worker.data.cards[0], card);
+        worker.request(retry(card.revision))?;
+        let Some(Job::Poster(poster)) = worker.jobs.pop_front() else {
+            panic!("missing second poster job");
+        };
+        fs::remove_file(&card.files[0].path)?;
+        assert!(
+            worker
+                .receive(Response::Poster(poster, Ok(vec![0])))
+                .is_err()
+        );
+        assert!(worker.request(retry(card.revision)).is_err());
+        assert!(worker.jobs.is_empty());
+    }
+    Ok(())
 }
 
 #[tokio::test]

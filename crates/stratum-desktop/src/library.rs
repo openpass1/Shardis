@@ -60,6 +60,15 @@ struct Card {
 }
 
 impl Card {
+    fn can_retry_poster(&self, source: Provider) -> bool {
+        source != Provider::Local
+            && !self.private
+            && self.files.iter().any(|file| file.available)
+            && self.movie.as_ref().is_some_and(|movie| {
+                movie.provider == source && provider::allowed_poster(source, &movie.poster_url)
+            })
+    }
+
     fn eligible(&self, single: bool) -> bool {
         self.files.iter().any(|f| f.available)
             && (single
@@ -114,6 +123,10 @@ enum Request {
     SaveKey(Provider, String),
     CheckKey(Provider, String),
     RemoveKey(Provider),
+    RetryPoster {
+        card: i64,
+        revision: i64,
+    },
     Metadata {
         provider: Provider,
         targets: Vec<(i64, i64)>,

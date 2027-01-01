@@ -166,6 +166,7 @@ component MovieGrid inherits Rectangle {
 component LibraryDetails inherits Panel {
     in property <LibraryCard> movie;
     in property <bool> active;
+    in property <bool> busy;
     in property <string> status;
     in property <[LibraryFile]> files;
     in property <bool> english;
@@ -221,6 +222,13 @@ component LibraryDetails inherits Panel {
                         if root.movie.year != "": Hint { text: root.movie.year; }
                         if root.movie.restricted: Hint { text: @tr("Private torrent"); color: Colors.ink; }
                     }
+                }
+                if root.movie.can-retry-poster: ModeTab {
+                    width: 228px; has-icon: true; glyph: @image-url("icons/download.svg");
+                    label: @tr("Download poster");
+                    accessible-description: @tr("Source") + " · " + root.movie.source;
+                    enabled: root.active && !root.busy;
+                    clicked => { root.request("retry-poster", root.movie.id, "", ""); }
                 }
                 if root.movie.detail != "": Hint { text: root.movie.detail; wrap: word-wrap; min-width: 0px; }
                 if root.movie.description != "": Label { text: root.movie.description; min-width: 0px; wrap: word-wrap; }
@@ -370,7 +378,7 @@ export component LibraryView inherits Rectangle {
     if root.showing: LibraryDetails {
         x: root.width - root.inspector-width; width: root.inspector-width; height: root.height;
         movie: root.current; files: root.files; english: root.english; expanded: root.expanded;
-        status: root.status; active: root.active;
+        status: root.status; active: root.active; busy: root.busy;
         back => { root.details = false; }
         lookup(compare) => { root.lookup(compare); }
         request(action, a, b, c) => { root.request(action, a, b, c); }

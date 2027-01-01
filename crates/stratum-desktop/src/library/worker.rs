@@ -39,13 +39,20 @@ pub(super) struct Query {
 enum Job {
     Check(Provider, String),
     Search(Query),
-    Poster(Provider, String),
+    Poster(Poster),
+}
+
+pub(super) struct Poster {
+    provider: Provider,
+    url: String,
+    // Explicit retries are tied to the saved card, including its revision.
+    retry: Option<(i64, i64)>,
 }
 
 pub(super) enum Response {
     Check(Result<(), String>),
     Search(Query, Result<Vec<Movie>, String>),
-    Poster(String, Vec<u8>),
+    Poster(Poster, Result<Vec<u8>, String>),
 }
 
 struct Worker {
@@ -170,6 +177,11 @@ impl Worker {
 
     fn publish(&mut self) -> Result<()> {
         let mut data = self.store.snapshot()?;
+        // Older versions could save the description without a poster URL.
+        // Restoring the public URL locally does not make an HTTP request.
+        for movie in data.cards.iter_mut().filter_map(|c| c.movie.as_mut()) {
+            provider::restore_poster(movie);
+        }
         data.tmdb_key = self.keys.load(Provider::Tmdb).ok().flatten().is_some();
         data.kp_key = self.keys.load(Provider::Kinopoisk).ok().flatten().is_some();
         if self.published && self.data == data {
@@ -282,12 +294,12 @@ impl Worker {
                         Some(c) => c.check(p, &key).await,
                         None => Err(unavailable()),
                     }),
-                    Job::Poster(p, url) => {
+                    Job::Poster(poster) => {
                         let bytes = match client {
-                            Some(c) => c.poster(p, &url).await.unwrap_or_default(),
-                            None => Vec::new(),
+                            Some(c) => c.poster(poster.provider, &poster.url).await,
+                            None => Err(unavailable()),
                         };
-                        Response::Poster(url, bytes)
+                        Response::Poster(poster, bytes)
                     }
                 };
                 let _ = input.send(Request::Finished(generation, response));
@@ -304,13 +316,53 @@ impl Worker {
             self.shown.insert(url.clone());
             self.send(Event::Poster(url.clone(), path));
         } else {
-            let job = Job::Poster(movie.provider, url.clone());
+            let job = Job::Poster(Poster {
+                provider: movie.provider,
+                url: url.clone(),
+                retry: None,
+            });
             if self.lookup.is_some() {
                 self.jobs.push_back(job);
             } else {
                 self.jobs.push_front(job);
             }
         }
+    }
+
+    fn saved_poster(&self, id: i64, revision: i64) -> Result<&str> {
+        let card = self
+            .data
+            .cards
+            .iter()
+            .find(|c| c.id == id && c.revision == revision);
+        let Some(card) = card.filter(|c| c.can_retry_poster(self.data.provider)) else {
+            anyhow::bail!(changed());
+        };
+        ensure!(self.store.still_present(id)?, changed());
+        card.movie
+            .as_ref()
+            .map(|m| m.poster_url.as_str())
+            .ok_or_else(|| anyhow::anyhow!(changed()))
+    }
+
+    fn retry_poster(&mut self, card: i64, revision: i64) -> Result<()> {
+        ensure!(
+            self.active.is_none() && self.jobs.is_empty(),
+            text(
+                "Дождитесь окончания загрузки",
+                "Wait for the current download to finish"
+            )
+        );
+        let url = self.saved_poster(card, revision)?.to_owned();
+        // The UI only offers this after the local thumbnail was missing
+        // or could not be decoded. A bad PNG can still have a valid header.
+        self.jobs.push_back(Job::Poster(Poster {
+            provider: self.data.provider,
+            url,
+            retry: Some((card, revision)),
+        }));
+        self.status(text("Загружаем постер…", "Loading poster…"));
+        Ok(())
     }
 
     fn receive(&mut self, response: Response) -> Result<()> {
@@ -320,12 +372,31 @@ impl Worker {
                     text("Подключение работает", "Connection successful").into()
                 }))
             }
-            Response::Poster(url, bytes) => {
-                if !bytes.is_empty()
-                    && let Ok(path) = self.posters.put(&url, &bytes)
-                {
-                    self.shown.insert(url.clone());
-                    self.send(Event::Poster(url, path));
+            Response::Poster(poster, result) => {
+                if let Some((id, revision)) = poster.retry {
+                    ensure!(self.saved_poster(id, revision)? == poster.url, changed());
+                }
+                let saved = result.and_then(|bytes| {
+                    self.posters.put(&poster.url, &bytes).map_err(|_| {
+                        text(
+                            "Не удалось прочитать или сохранить постер",
+                            "Could not read or save the poster",
+                        )
+                        .to_owned()
+                    })
+                });
+                match saved {
+                    Ok(path) => {
+                        self.shown.insert(poster.url.clone());
+                        self.send(Event::Poster(poster.url, path));
+                        if poster.retry.is_some() {
+                            self.status(text("Постер загружен", "Poster loaded"));
+                        }
+                    }
+                    Err(message) if poster.retry.is_some() => self.status(message),
+                    // A missing candidate thumbnail must not hide search
+                    // results or overwrite the status of a batch.
+                    Err(_) => (),
                 }
             }
             Response::Search(query, result) => {
@@ -482,6 +553,7 @@ impl Worker {
                     text("Поиск описаний…", "Looking up descriptions…")
                 });
             }
+            Request::RetryPoster { card, revision } => self.retry_poster(card, revision)?,
             Request::Lookup {
                 card,
                 revision,
