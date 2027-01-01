@@ -515,3 +515,32 @@ fn stop_or_revocation_after_a_token_prevents_publication() {
         });
     }
 }
+
+#[test]
+fn tokenless_seed_refresh_retains_peers_and_reports_no_publication() {
+    let root = socket();
+    let nodes = [root.local_addr().unwrap()];
+    let file = v1(false);
+    let stop = AtomicBool::new(false);
+    let enabled = AtomicBool::new(true);
+    let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 6801));
+    thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            shardis_engine::dht::discover_with_status(
+                Scope::Loopback,
+                &file,
+                &nodes,
+                Some(6811),
+                LIMIT,
+                &stop,
+                &enabled,
+            )
+        });
+        let req = read_for(&root, file.hash);
+        respond(&root, &req, 1, &values(&[peer]));
+        let result = task.join().unwrap().unwrap();
+        assert_eq!(result.peers, [peer]);
+        assert!(!result.announced);
+        assert_quiet(&root);
+    });
+}
