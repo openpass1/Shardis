@@ -538,3 +538,83 @@ fn public_super_seed_sends_one_have_and_withholds_other_pieces() -> io::Result<(
     assert_eq!(frames, expected);
     Ok(())
 }
+
+#[test]
+fn interleaved_small_pieces_share_one_read_and_recheck_private_hits() -> io::Result<()> {
+    const COUNT: usize = 64;
+    const LEN: usize = COUNT * BLOCK;
+
+    struct Host {
+        protected: AtomicBool,
+        replaced: AtomicBool,
+        reads: AtomicUsize,
+    }
+
+    impl FileIo for Host {
+        fn can_reuse_upload(&self, _: u32) -> bool {
+            self.protected.load(Ordering::Acquire)
+        }
+        fn validate_upload(&self, id: u32) -> io::Result<()> {
+            assert_eq!(id, 0);
+            if self.replaced.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok(())
+        }
+        fn read(&self, _: u32, _: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            buf.fill(42);
+            Ok(())
+        }
+        fn write(&self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    let mut raw = format!(
+        "d4:infod6:lengthi{LEN}e4:name1:x12:piece lengthi{BLOCK}e6:pieces{}:",
+        COUNT * 20
+    )
+    .into_bytes();
+    let hash = digest(&SHA1_FOR_LEGACY_USE_ONLY, &[42; BLOCK]);
+    raw.extend(hash.as_ref().repeat(COUNT));
+    raw.extend(b"ee");
+    let file = TorrentFile::parse(&raw)?;
+    let meta = file.info.torrent()?;
+    let layout = Layout::new(&file.info, &[(0, LEN as u64)], &[])?;
+    let options = SwarmOptions::default();
+    let host = Host {
+        protected: true.into(),
+        replaced: false.into(),
+        reads: 0.into(),
+    };
+    let live = LiveStorage::new(meta, &layout, &host, &options, TIMEOUT)?;
+    live.download(&[], |_| {})?;
+    host.reads.store(0, Ordering::Relaxed);
+    let load = |cache: &mut memory::PieceCache, index| {
+        live.upload.verified_piece(
+            cache,
+            Some(&live),
+            &|| Ok(()),
+            index,
+            &mut |at, buf| host.read(0, at, buf),
+            |piece| piece[0],
+        )
+    };
+    for _ in 0..2 {
+        let mut cache = MemoryBudget::default().cache();
+        for index in 0..COUNT as u32 {
+            assert_eq!(load(&mut cache, index)?, 42);
+        }
+    }
+    assert_eq!(host.reads.load(Ordering::Relaxed), COUNT);
+    host.protected.store(false, Ordering::Release);
+    let mut cache = MemoryBudget::default().cache();
+    assert_eq!(load(&mut cache, 0)?, 42);
+    host.replaced.store(true, Ordering::Release);
+    let err = load(&mut cache, 0).unwrap_err();
+    assert!(DiskVerified::is_source_error(&err));
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(host.reads.load(Ordering::Relaxed), COUNT + 1);
+    Ok(())
+}

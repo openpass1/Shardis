@@ -133,6 +133,7 @@ pub(super) struct Limits {
     rotation: network::UploadSlots,
     handshakes: Slots<16>,
     seed_sockets: Slots<40>,
+    standby: Slots<1>,
     next_dial: Mutex<Option<Instant>>,
 }
 impl Limits {
@@ -211,6 +212,7 @@ struct Latest {
     unrecovered: HashSet<u32>,
     outgoing: Vec<network::Peer>,
     reverse_uploads: HashMap<SocketAddr, u64>,
+    useful: Vec<SocketAddr>,
     uploads: HashMap<SocketAddr, u64>,
     error: Option<Failure>,
     since: Instant,
@@ -279,17 +281,21 @@ impl Pool {
             if !scope.allows(addr) {
                 continue;
             }
-            if let Some(previous) = self
-                .addresses
-                .iter_mut()
-                .find(|old| scope.same_peer(**old, addr))
-            {
-                // A tracker or DHT can report a restarted peer's new port.
-                // A late handshake from an earlier group must not undo it.
-                if refresh {
-                    *previous = addr;
+            if let Some(index) = self.addresses.iter().position(|old| scope.same_peer(*old, addr)) {
+                if !refresh || self.addresses[index] == addr {
+                    continue;
                 }
-                continue;
+                // During retry, only a new endpoint may interrupt backoff.
+                // A stale handshake must never replace a newer discovery.
+                if self.retry_at.is_none() || index >= self.fresh_from {
+                    self.addresses[index] = addr;
+                    continue;
+                }
+                self.addresses.remove(index);
+                if index < self.cursor {
+                    self.cursor -= 1;
+                }
+                self.fresh_from -= 1;
             }
             if self.addresses.len() == 256 {
                 self.addresses.remove(0);
@@ -300,11 +306,19 @@ impl Pool {
         }
     }
 
+    fn blocked(&self, addr: SocketAddr, now: Instant) -> bool {
+        if self.quarantine.is_empty() {
+            return false;
+        }
+        let current = |a| self.quarantine.get(&a).is_some_and(|until| *until > now);
+        current(addr) || current(SocketAddr::new(addr.ip(), 0))
+    }
+
     fn snapshot(&self, now: Instant) -> Sources {
         let quarantined = self
             .addresses
             .iter()
-            .filter(|&addr| self.quarantine.get(addr).is_some_and(|until| *until > now))
+            .filter(|&&addr| self.blocked(addr, now))
             .count() as u32;
         let retry_in = self.retry_at.map(|due| {
             let left = due.saturating_duration_since(now);
@@ -360,6 +374,7 @@ pub(super) struct State {
     received: Mutex<HashMap<u32, [u64; BLOCK_WORDS]>>,
     limits: Arc<Limits>,
     workers: Slots<{ seed::MAX_UPLOADS }>,
+    handlers: Slots<{ seed::MAX_HANDLERS }>,
     handshakes: Slots<{ seed::MAX_UPLOADS }>,
     upload_service: Arc<AtomicU64>,
     read_service: Arc<AtomicU64>,
@@ -417,6 +432,7 @@ impl State {
             received: Mutex::default(),
             limits,
             workers: Slots::default(),
+            handlers: Slots::default(),
             handshakes: Slots::default(),
             upload_service: Arc::default(),
             read_service: Arc::default(),
@@ -443,6 +459,7 @@ impl State {
                 unrecovered: HashSet::new(),
                 outgoing: vec![],
                 reverse_uploads: HashMap::new(),
+                useful: Vec::new(),
                 uploads: HashMap::new(),
                 error: None,
                 since: Instant::now(),
@@ -578,22 +595,23 @@ impl State {
     pub fn connected(&self) -> Vec<Peer> {
         self.latest.lock().unwrap().connected()
     }
-    // Never cache the ephemeral source port of an incoming connection.
     pub(super) fn useful(&self) -> Vec<SocketAddr> {
-        let last = self.latest.lock().unwrap();
-        last.outgoing
-            .iter()
-            .filter(|p| {
-                p.connected
-                    && (p.received > 0
-                        || last
-                            .reverse_uploads
-                            .get(&p.address)
-                            .is_some_and(|&bytes| bytes > 0))
-            })
-            .map(|p| p.address)
-            .collect()
+        let mut useful = std::mem::take(&mut self.latest.lock().unwrap().useful);
+        useful.retain(|a| self.allows_candidate(*a));
+        useful
     }
+
+    fn note_useful(&self, last: &mut Latest, address: SocketAddr) {
+        if self.private || !self.rules.remember || self.scope != Scope::Public {
+            return;
+        }
+        last.useful.retain(|a| a.ip() != address.ip());
+        if last.useful.len() == 32 {
+            last.useful.remove(0);
+        }
+        last.useful.push(address);
+    }
+
     pub fn totals(&self, totals: Totals) {
         self.rare_swarm.store(matches!((totals.seeds, totals.peers), (Some(n), Some(m)) if m > 0 && (n <= 2 || n.saturating_mul(4) < m)), Ordering::Relaxed);
         self.latest.lock().unwrap().stats.totals = totals;
@@ -709,7 +727,7 @@ impl State {
             if pool
                 .addresses
                 .iter()
-                .any(|a| !pool.quarantine.contains_key(a))
+                .any(|&a| !pool.blocked(a, Instant::now()))
             {
                 break;
             }
@@ -726,7 +744,10 @@ impl State {
         self.latest.lock().unwrap().uploads.remove(&addr);
     }
     pub(super) fn try_handler(&self) -> Option<Box<dyn Send>> {
-        Some(Box::new(self.limits.handlers.acquire()?))
+        Some(Box::new((
+            self.handlers.acquire()?,
+            self.limits.handlers.acquire()?,
+        )))
     }
 
     pub(super) fn try_handshake(&self) -> Option<Box<dyn Send>> {
@@ -800,9 +821,9 @@ impl Monitor for State {
     }
 
     fn allow_connection_cache(&self) -> bool {
-        // Original files stay open without write/delete sharing on Windows.
-        // On other platforms each request must recheck the source and bytes.
-        !self.original || cfg!(windows)
+        // Originals may use only the shared, continuously protected path.
+        // A failed identity check must never fall back to a private copy.
+        !self.original
     }
 
     fn ready_to_seed(&self) {
@@ -817,7 +838,13 @@ impl Monitor for State {
         {
             return None;
         }
-        let slot = self.limits.seed_sockets.acquire()?;
+        let slot = self.limits.seed_sockets.acquire().or_else(|| {
+            if dial && self.uploads_full() {
+                self.limits.standby.acquire()
+            } else {
+                None
+            }
+        })?;
         if dial {
             if !self.seed_ready.load(Ordering::Acquire)
                 || self
@@ -876,6 +903,10 @@ impl Monitor for State {
         self.workers.is_full() || self.limits.workers.is_full()
     }
 
+    fn incoming_full(&self) -> bool {
+        self.uploads_full() || self.limits.handlers.is_full() || self.handlers.is_full()
+    }
+
     fn before_upload_read(&self, bytes: u32, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         self.reserve_read(bytes, check)
     }
@@ -887,6 +918,11 @@ impl Monitor for State {
     fn uploaded(&self, address: SocketAddr, bytes: u32) {
         let mut last = self.latest.lock().unwrap();
         self.account_upload(&mut last, bytes);
+        // Only outbound sockets use Monitor::uploaded. Inbound writes
+        // are credited by the listener, without recording the remote port.
+        if bytes != 0 && !last.reverse_uploads.contains_key(&address) {
+            self.note_useful(&mut last, address);
+        }
         *last.reverse_uploads.entry(address).or_default() += u64::from(bytes);
     }
 
@@ -927,7 +963,7 @@ impl Monitor for State {
             }
             let addr = pool.addresses[pool.cursor];
             pool.cursor += 1;
-            if pool.quarantine.contains_key(&addr)
+            if pool.blocked(addr, Instant::now())
                 || attempted.iter().any(|old| self.scope.same_peer(*old, addr))
             {
                 continue;
@@ -950,7 +986,7 @@ impl Monitor for State {
             while pool.fresh_from < pool.addresses.len() && result.len() < 8 {
                 let addr = pool.addresses[pool.fresh_from];
                 pool.fresh_from += 1;
-                if pool.quarantine.get(&addr).is_none_or(|until| *until <= now) {
+                if !pool.blocked(addr, now) {
                     result.push(addr);
                 }
             }
@@ -961,17 +997,19 @@ impl Monitor for State {
         let pool = self.pool.lock().unwrap();
         // A shared public IP does not authorize another source port.
         (!self.private || pool.addresses.contains(&addr))
-            && pool
-                .quarantine
-                .get(&addr)
-                .is_none_or(|until| *until <= Instant::now())
+            && !pool.blocked(addr, Instant::now())
     }
     fn hash_failed(&self, index: u32) {
         let mut last = self.latest.lock().unwrap();
         last.hash_failures = last.hash_failures.saturating_add(1);
         last.unrecovered.insert(index);
     }
-    fn corrupt(&self, source: SocketAddr) {
+    fn corrupt(&self, mut source: SocketAddr) {
+        // Public discovery identifies a peer by IP. Keep the same scope
+        // for its quarantine even when a tracker advertises a new port.
+        if self.scope == Scope::Public && !self.private {
+            source.set_port(0);
+        }
         let mut pool = self.pool.lock().unwrap();
         let bad = &mut pool.quarantine;
         if bad.len() >= 256
@@ -989,6 +1027,12 @@ impl Monitor for State {
         pool.retry_at = Some(Instant::now() + delay);
         Some(delay)
     }
+    fn useful_peer(&self, address: SocketAddr) {
+        if self.rules.remember && !self.private {
+            self.note_useful(&mut self.latest.lock().unwrap(), address);
+        }
+    }
+
     fn peer_connected(&self, address: SocketAddr) {
         if self.private {
             return;
@@ -1516,6 +1560,35 @@ fn retrying_corrupt_blocks_cannot_hold_an_idle_slot() {
 }
 
 #[test]
+fn only_successful_outbound_transfers_supply_cache_hints() {
+    let mut state = State::new(Scope::Public, Arc::default(), 64);
+    let first = SocketAddr::from(([1, 1, 1, 1], 8080));
+    let other = SocketAddr::from(([8, 8, 8, 8], 8080));
+    state.useful_peer(first);
+    assert!(state.useful().is_empty());
+    state.rules.remember = true;
+    state.connect(first);
+    state.disconnect(first);
+    state.peer_connected(first);
+    assert!(state.useful().is_empty());
+    state.useful_peer(first);
+    state.uploaded(other, 1024);
+    state.peers(&[]);
+    assert_eq!(state.useful(), [first, other]);
+    assert!(state.useful().is_empty());
+    state.useful_peer(first);
+    state.corrupt(first);
+    assert!(state.useful().is_empty());
+    let changed = SocketAddr::new(first.ip(), 8181);
+    state.retry_delay(1);
+    state.extend(&[changed]);
+    assert!(!state.allows_candidate(changed));
+    assert!(state.candidates().is_empty());
+    assert!(state.fresh_candidates().is_empty());
+    assert_eq!(state.snapshot().unwrap().sources.unwrap().quarantined, 1);
+}
+
+#[test]
 fn refreshed_ports_and_connected_pex_peers_survive_group_rotation() {
     // No sockets or DNS are opened here.
     let state = State::new(Scope::Public, Arc::default(), 64);
@@ -1526,12 +1599,14 @@ fn refreshed_ports_and_connected_pex_peers_survive_group_rotation() {
     state.peer_connected(pex);
     state.retry_delay(5);
     state.extend(&[changed]);
+    assert_eq!(state.fresh_candidates(), [changed]);
+    state.extend(&[changed]);
     assert!(state.fresh_candidates().is_empty());
     state.group_started();
     state.peer_connected(first);
     state.peer_connected(SocketAddr::from(([127, 0, 0, 1], 22)));
     state.peers(&[]);
-    assert_eq!(state.candidates(), [changed, pex]);
+    assert_eq!(state.candidates(), [pex, changed]);
     state.corrupt(pex);
     state.peer_connected(pex);
     assert_eq!(state.candidates(), [changed]);

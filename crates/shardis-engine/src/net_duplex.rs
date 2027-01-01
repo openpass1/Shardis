@@ -392,7 +392,8 @@ pub(super) async fn serve(
         match input {
             Input::Interest(yes) => {
                 if yes && !interested {
-                    ticket = crate::network::Ticket::new(monitor, monitor.seed_uploaded(policy.addr));
+                    ticket =
+                        crate::network::Ticket::new(monitor, monitor.seed_uploaded(policy.addr));
                 } else if !yes {
                     ticket = None;
                 }
@@ -466,7 +467,7 @@ pub(super) async fn serve(
                 };
                 // Exactly one outstanding job per socket. Dropping this
                 // future cancels even a worker waiting for host credit.
-                let (reply, result) = oneshot::channel();
+                let (reply, mut result) = oneshot::channel();
                 source
                     .work
                     .send(Work {
@@ -479,8 +480,24 @@ pub(super) async fn serve(
                     })
                     .await
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
-                let (returned, response) =
-                    result.await.map_err(|_| io::ErrorKind::BrokenPipe)??;
+                let (returned, response) = loop {
+                    tokio::select! {
+                        response = &mut result => {
+                            break response.map_err(|_| io::ErrorKind::BrokenPipe)??;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)),
+                            if ticket.is_some() && slot.is_some() && matches!(query, Query::Piece(_)) => {
+                            if !ticket.as_mut().unwrap().eligible(true, || monitor.seed_uploaded(policy.addr)) {
+                                // A quota wait can outlast the entire review period.
+                                // Revoke the active range and settle its receipt below.
+                                requests.rotate();
+                                drop(slot.take());
+                                served = false;
+                                send(&ready, Packet::control(vec![0, 0, 0, 1, 0])).await?;
+                            }
+                        }
+                    }
+                };
                 cache = returned;
                 if let Query::Piece(b) = query
                     && cancelled.load(Ordering::Acquire)

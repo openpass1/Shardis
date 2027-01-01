@@ -289,7 +289,7 @@ fn desktop_views() -> Result<()> {
     );
     right(&app, 353., 198.);
     assert!(matches!(rx.try_recv(),Ok(Command::Select(k)) if k=="1"));
-    click(&app, 460., 646.);
+    click(&app, 460., 681.);
     assert_eq!(app.get_modal(), 6);
     assert_eq!(app.get_remove_row().key.as_str(), "1");
     assert!(!app.get_with_files());

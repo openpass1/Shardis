@@ -156,9 +156,8 @@ pub(super) async fn preview(
                     .map_err(|_| anyhow::anyhow!("Некорректная magnet-ссылка, BTIH или BTMH"))?;
                 let only = metainfo::shardis_magnet_files(&uri)?;
                 let timeout = Duration::from_secs(60);
-                let used_dht = search.is_some();
-                let resolved = if let Some(search) = search {
-                    magnet
+                let (resolved, direct) = if let Some(search) = search {
+                    let data = magnet
                         .resolve_after_consent(
                             &search.nodes,
                             timeout,
@@ -166,12 +165,13 @@ pub(super) async fn preview(
                             &search.enabled,
                             progress,
                         )
-                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?
+                        .context("Нет проверенных метаданных из DHT. Откройте .torrent")?;
+                    (data, Vec::new())
                 } else {
                     ensure!(magnet.has_sources(), "Нужен трекер (tr) или пир (x.pe)");
                     let listener = listen(scope)?;
                     let port = listener.local_addr()?.port();
-                    match magnet.resolve_with_progress(port, timeout, &stop, progress) {
+                    match magnet.resolve_with_hints(port, timeout, &stop, progress) {
                         Ok(data) => data,
                         Err(e) if shardis_engine::magnet::can_retry_public(&e) => {
                             return Err(
@@ -185,36 +185,14 @@ pub(super) async fn preview(
                 let mut preview = metainfo::shardis_preview(bytes, resolved.peers, only)?;
                 if !preview.meta.private && !stop.load(Ordering::Acquire) {
                     let parsed = reqwest::Url::parse(&uri)?;
-                    let mut only_direct = !used_dht;
-                    let mut has_direct = false;
+                    preview.direct = direct;
                     for (key, value) in parsed.query_pairs() {
-                        if key.eq_ignore_ascii_case("x.pe") {
-                            has_direct = true;
-                            if let Ok(addr) = value.parse::<SocketAddr>()
-                                && scope.allows(addr)
-                                && !preview.direct.contains(&addr)
-                            {
-                                preview.direct.push(addr);
-                            }
-                        } else if key.eq_ignore_ascii_case("ws")
+                        if key.eq_ignore_ascii_case("ws")
                             && preview.web_seeds.len() < 8
                             && let Ok(url) = validate_web_seed(scope, &value)
                             && !preview.web_seeds.iter().any(|u| u == url.as_str())
                         {
                             preview.web_seeds.push(url.to_string());
-                        } else if key.eq_ignore_ascii_case("tr")
-                            || key.to_ascii_lowercase().starts_with("tr.")
-                        {
-                            only_direct = false;
-                        }
-                    }
-                    // DNS-resolved, explicit-only magnets contain no tracker
-                    // or DHT addresses. Keep those literal endpoints too.
-                    if only_direct && has_direct {
-                        for addr in &preview.peers {
-                            if !preview.direct.contains(addr) {
-                                preview.direct.push(*addr);
-                            }
                         }
                     }
                 }

@@ -98,10 +98,17 @@ async fn mixed(engine: &mut Engine, folder: &Path) -> Result<()> {
         extra.push(receiver(first.address, first.hash, 0xff).await?);
     }
     assert_eq!(first.state.connected().len(), 8);
+    // The ninth connection can wait for rotation, without a ninth unchoke.
+    let mut standby = TcpStream::connect(first.address).await?;
+    handshake(&mut standby, first.hash, 55).await?;
+    assert_eq!(frame(&mut standby).await?, [5, 0xff]);
+    standby.write_all(&[0, 0, 0, 1, 2]).await?;
+    let wait = timeout(Duration::from_millis(150), standby.read_u8()).await;
+    assert!(wait.is_err());
     // A prompt close can be reported on connect itself by Winsock.
     // Idle TCP would otherwise wait for a full handshake (10 seconds).
-    let ninth = async { TcpStream::connect(first.address).await?.read_u8().await };
-    match timeout(Duration::from_secs(2), ninth).await? {
+    let tenth = async { TcpStream::connect(first.address).await?.read_u8().await };
+    match timeout(Duration::from_secs(2), tenth).await? {
         Err(e)
             if matches!(
                 e.kind(),
@@ -109,7 +116,7 @@ async fn mixed(engine: &mut Engine, folder: &Path) -> Result<()> {
                     | ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted
             ) => {}
-        other => bail!("unexpected ninth peer outcome {other:?}"),
+        other => bail!("unexpected tenth peer outcome {other:?}"),
     }
     let key = engine.queue.entries()[0].torrent().key.clone();
     timeout(Duration::from_secs(3), engine.apply(Input::Stop(key))).await??;
@@ -123,7 +130,7 @@ async fn mixed(engine: &mut Engine, folder: &Path) -> Result<()> {
         expect_piece(tcp, 1, &seed.data[BLOCK..2 * BLOCK]).await?;
         expect_piece(utp, 0, &seed.data[..BLOCK]).await?;
     }
-    drop((extra, partial));
+    drop((extra, partial, standby));
     Ok(())
 }
 

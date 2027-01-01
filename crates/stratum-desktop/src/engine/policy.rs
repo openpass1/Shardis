@@ -44,6 +44,15 @@ fn location(dir: &Path, key: &str) -> PathBuf {
 }
 
 impl Policy {
+    fn expire(&mut self, now: u64) -> bool {
+        let before = self.direct.len() + self.recent.len();
+        for (peers, ttl) in [(&mut self.direct, WEEK), (&mut self.recent, CACHE_TTL)] {
+            peers.retain(|&(addr, at)| Scope::Public.allows(addr) && at <= now && now - at < ttl);
+            peers.truncate(MAX_HINTS);
+        }
+        before != self.direct.len() + self.recent.len()
+    }
+
     fn prune(&mut self, now: u64, private: bool) {
         if private {
             self.rules.remember = false;
@@ -54,11 +63,8 @@ impl Policy {
         if !self.rules.remember {
             self.recent.clear();
         }
-        for (peers, ttl) in [(&mut self.direct, WEEK), (&mut self.recent, CACHE_TTL)] {
-            peers.retain(|&(addr, at)| Scope::Public.allows(addr) && at <= now && now - at < ttl);
-            peers.truncate(MAX_HINTS);
-        }
-        self.web_seeds.retain(|url| url.len() <= 4096);
+        self.expire(now);
+        self.web_seeds.retain(|url| url.len() <= 2048);
         self.web_seeds.truncate(8);
         self.rules.high.sort_unstable();
         self.rules.high.dedup();
@@ -130,20 +136,41 @@ impl SeedClock {
 
 impl Engine {
     pub(super) fn load_policies(&mut self) {
+        let mut failed = false;
         for (key, meta) in &self.meta {
             let path = location(&self.cache, key);
             if let Some(mut policy) = Policy::read(&path) {
+                let before = (policy.direct.len(), policy.recent.len(), policy.web_seeds.len());
                 policy.prune(now(), meta.private);
                 if policy.direct.is_empty()
                     && policy.recent.is_empty()
                     && policy.web_seeds.is_empty()
                     && policy.rules == Rules::default()
                 {
-                    let _ = std::fs::remove_file(path);
+                    failed |= std::fs::remove_file(path).is_err();
                 } else {
+                    if before != (policy.direct.len(), policy.recent.len(), policy.web_seeds.len()) {
+                        failed |= policy.save(&self.cache, key).is_err();
+                    }
                     self.policies.insert(key.clone(), policy);
                 }
             }
+        }
+        if failed {
+            self.record("Не удалось удалить устаревшие адреса пиров".into());
+        }
+    }
+
+    pub(super) fn expire_hints(&mut self) {
+        let now = now();
+        let mut failed = false;
+        for (key, policy) in &mut self.policies {
+            if policy.expire(now) {
+                failed |= policy.save(&self.cache, key).is_err();
+            }
+        }
+        if failed {
+            self.record("Не удалось удалить устаревшие адреса пиров".into());
         }
     }
 
@@ -217,7 +244,7 @@ impl Engine {
         }
         let previous = policy.recent.clone();
         let now = now();
-        policy.prune(now, false);
+        let expired = policy.expire(now);
         for address in task.useful() {
             if Scope::Public.allows(address) {
                 policy
@@ -227,7 +254,7 @@ impl Engine {
                 policy.recent.truncate(MAX_HINTS);
             }
         }
-        if previous != policy.recent && policy.save(&self.cache, key).is_err() {
+        if (expired || previous != policy.recent) && policy.save(&self.cache, key).is_err() {
             self.record("Не удалось сохранить адреса пиров".into());
         }
     }

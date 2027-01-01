@@ -96,7 +96,11 @@ impl Schedule {
                     .min_by_key(|p| {
                         let elapsed = now.saturating_duration_since(p.since).min(PERIOD);
                         let bytes = u128::from(p.total.saturating_sub(p.baseline));
-                        (bytes * 1_000_000 / elapsed.as_micros().max(1), p.since, p.id)
+                        (
+                            bytes * 1_000_000 / elapsed.as_micros().max(1),
+                            p.since,
+                            p.id,
+                        )
                     })
             {
                 self.handoff = Some(Handoff {

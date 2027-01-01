@@ -64,6 +64,7 @@ struct Peer {
     // generation that produced a queued event, including after abort().
     token: usize,
     incoming: bool,
+    useful: bool,
     protocol: Protocol,
     commands: mpsc::Sender<Command>,
     task: JoinHandle<()>,
@@ -92,6 +93,7 @@ impl Peer {
     ) -> Self {
         Self {
             incoming,
+            useful: false,
             token,
             protocol: Protocol::default(),
             commands,
@@ -793,7 +795,7 @@ impl<'a> Session<'a> {
                                 }
                                 self.peers[id].connected=true;
                                 self.changed=true;
-                                if let Some(m)=&self.network.monitor {
+                                if !self.peers[id].incoming && let Some(m)=&self.network.monitor {
                                     m.peer_connected(self.stats.addresses[id]);
                                 }
                             }
@@ -1129,6 +1131,11 @@ impl<'a> Session<'a> {
                     disk.write(ticket, data)?;
                     self.last_block = Instant::now();
                     if let Some(m) = &self.network.monitor {
+                        let peer = &mut self.peers[id];
+                        if !peer.incoming && !peer.useful {
+                            peer.useful = true;
+                            m.useful_peer(self.stats.addresses[id]);
+                        }
                         m.downloaded(b);
                     }
                 }

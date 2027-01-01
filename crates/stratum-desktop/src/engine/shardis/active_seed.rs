@@ -212,7 +212,7 @@ async fn seed_uses_pex_and_publishes_only_after_the_second_handshake() -> Result
         assert!(
             frame(&mut first)
                 .await?
-                .starts_with(b"\x14\0d1:md6:ut_pexi3e")
+                .starts_with(b"\x14\0d1:md11:ut_metadatai1e6:ut_pexi3e")
         );
         extension(&mut first, 0, b"d1:md6:ut_pexi7eee").await?;
 

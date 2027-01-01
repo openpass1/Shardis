@@ -723,6 +723,7 @@ impl Connection {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn advertise(&mut self, have: &[bool], duplex: bool) -> io::Result<()> {
         self.advertise_limited(have, duplex, false)
     }

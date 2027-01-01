@@ -375,7 +375,7 @@ impl Magnet {
                 dht::lookup_magnet(self.scope, self.info_hash(), bootstrap, budget, guard, tx);
             })?;
             let search = discovery::Search::public(self, deadline, peer_id, rx);
-            search.resolve(guard, progress)
+            search.resolve(guard, progress).map(|(result, _)| result)
         })
     }
 
@@ -406,6 +406,20 @@ impl Magnet {
         stop: &AtomicBool,
         progress: impl FnMut(DiscoveryProgress) + Send,
     ) -> io::Result<Resolved> {
+        self.resolve_with_hints(port, timeout, stop, progress)
+            .map(|(result, _)| result)
+    }
+
+    /// Also return up to 32 numeric endpoints from the original x.pe hints.
+    /// Include DNS answers already available when the winner is authenticated.
+    /// Never substitute addresses learned only from trackers or DHT.
+    pub fn resolve_with_hints(
+        &self,
+        port: u16,
+        timeout: Duration,
+        stop: &AtomicBool,
+        progress: impl FnMut(DiscoveryProgress) + Send,
+    ) -> io::Result<(Resolved, Vec<SocketAddr>)> {
         let guard = cancel::Guard::new(stop);
         guard.check()?;
         let deadline = discovery_deadline(timeout)?;

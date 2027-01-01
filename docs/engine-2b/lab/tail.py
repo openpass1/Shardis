@@ -45,7 +45,10 @@ async def one(binary, n):
             hello = await reader.readexactly(68)
             assert hello[:20] == b"\x13BitTorrent protocol" and hello[28:48] == b"1" * 20
             assert hello[25] & 16
-            writer.write(hello[:48] + bytes([idx + 1]) * 20 + HANDSHAKE + BITFIELD)
+            # The fixture supports BEP 10 only. Echoing the client's Fast
+            # bit would also negotiate HAVE_NONE and ALLOWED_FAST.
+            prefix = hello[:20] + b"\0\0\0\0\0\x10\0\0" + hello[28:48]
+            writer.write(prefix + bytes([idx + 1]) * 20 + HANDSHAKE + BITFIELD)
             if idx == 1:
                 try:
                     await asyncio.wait_for(backup_ready.wait(), timeout=6)

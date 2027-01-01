@@ -983,6 +983,7 @@ impl Engine {
             for run in self.active.keys().copied().collect::<Vec<_>>() {
                 self.cache_useful(run);
             }
+            self.expire_hints();
             self.queue.flush_uploads()?;
             self.last_upload_save = Instant::now();
         }

@@ -99,7 +99,10 @@ class Seed:
             if (hello[:20] != b"\x13BitTorrent protocol" or hello[28:48] != b"1" * 20
                     or not hello[25] & 0x10):
                 raise ValueError("invalid extended handshake")
-            writer.write(hello[:48] + bytes([self.number + 1]) * 20)
+            # The fixture supports BEP 10 only. Echoing the client's Fast
+            # bit would also negotiate HAVE_NONE and ALLOWED_FAST.
+            prefix = hello[:20] + b"\0\0\0\0\0\x10\0\0" + hello[28:48]
+            writer.write(prefix + bytes([self.number + 1]) * 20)
             if self.reqq:
                 writer.write(frame(b"\x14\x00d4:reqqi" + str(self.reqq).encode() + b"ee"))
             writer.write(frame(b"\x05" + b"\xff" * (self.mib // 8)) + frame(b"\x01"))

@@ -211,6 +211,8 @@ jobs:
           python -B $driver --adapter Shardis --desktop-pair "$env:RUNNER_TEMP/before.exe" "$env:RUNNER_TEMP/after.exe" `
             --output $out --mib 32 --repeats 20 --storage github-hosted-windows
           Get-Content "$out/raw.csv"
+          python -B $driver --finish-probe "$env:RUNNER_TEMP/after.exe" --output "$out/finish" --mib 32 --repeats 20 --storage github-hosted-windows
+          Get-Content "$out/finish/raw.csv"
           $env:BASE_SHA | Set-Content "$out/base.txt"
           "measured=true" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v6

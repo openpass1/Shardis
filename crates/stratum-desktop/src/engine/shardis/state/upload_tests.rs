@@ -160,3 +160,30 @@ fn cold_read_budget_does_not_spend_network_credit_or_hold_its_lock_across_checks
         io::ErrorKind::Interrupted,
     );
 }
+
+#[test]
+fn waiting_incoming_sockets_do_not_spend_active_upload_slots() {
+    let limits = Arc::new(Limits::default());
+    let jobs: Vec<_> = (0..5)
+        .map(|_| State::new(Scope::Loopback, limits.clone(), 32))
+        .collect();
+    let mut handlers = Vec::new();
+    for job in &jobs[..4] {
+        handlers.extend((0..seed::MAX_HANDLERS).map(|_| job.try_handler().unwrap()));
+        assert!(job.incoming_full());
+        assert!(job.try_handler().is_none());
+        assert!(!job.uploads_full());
+    }
+    while let Some(handler) = jobs[4].try_handler() {
+        handlers.push(handler);
+    }
+    assert_eq!(handlers.len(), 41);
+    assert!(jobs[4].incoming_full());
+    assert!(!jobs[4].uploads_full());
+    let active: Vec<_> = (0..8).map(|_| jobs[0].try_upload().unwrap()).collect();
+    assert!(jobs[0].try_upload().is_none());
+    drop(handlers);
+    assert!(jobs[0].incoming_full());
+    drop(active);
+    assert!(!jobs[0].incoming_full());
+}

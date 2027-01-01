@@ -5,7 +5,9 @@ use super::{Arc, Condvar, Content, Duration, MemoryBudget, PieceCache, PieceLog,
 
 // Bound metadata even if a torrent contains many tiny pieces. The pool's
 // byte limit and normal eviction order still apply across all sessions.
-const MAX_IDLE: usize = 32;
+// Accommodate interleaved small pieces (up to 2 MiB at 16 KiB each).
+// The 16 MiB pool remains the hard limit, including all larger pieces.
+const MAX_IDLE: usize = 128;
 
 pub(in crate::wire) struct SharedReads {
     memory: MemoryBudget,

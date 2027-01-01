@@ -482,3 +482,30 @@ fn tracker_peers_are_tried_while_stopped_reply_is_outstanding() -> io::Result<()
         Ok(())
     })
 }
+
+#[test]
+fn a_tracker_winner_does_not_replace_the_original_direct_hints() -> io::Result<()> {
+    let local = (Ipv4Addr::LOCALHOST, 0);
+    let tracker = TcpListener::bind(local)?;
+    let silent = TcpListener::bind(local)?;
+    let seed = TcpListener::bind(local)?;
+    let direct = silent.local_addr()?;
+    let winner = seed.local_addr()?;
+    let link = Magnet::parse(&format!(
+        "{}&x.pe={direct}&tr=http://{}/a",
+        uri(INFO),
+        tracker.local_addr()?
+    ))?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| link.resolve_with_hints(6881, TIMEOUT, &stop, |_| {}));
+        let _silent = accept(&silent)?;
+        tracker_reply(tracker_request(&tracker, "started")?, &[winner])?;
+        tracker_reply(tracker_request(&tracker, "stopped")?, &[])?;
+        metadata::serve_one(accept(&seed)?, link.info_hash(), INFO, LIMIT)?;
+        let (resolved, hints) = worker.join().unwrap()?;
+        assert_eq!(resolved.peers, [winner, direct]);
+        assert_eq!(hints, [direct]);
+        Ok(())
+    })
+}

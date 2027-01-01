@@ -11,6 +11,7 @@ use std::{
 };
 
 use shardis_engine::{
+    magnet::Magnet,
     metainfo::TorrentFile,
     network::Scope,
     storage::{FileIo, Layout},
@@ -103,8 +104,23 @@ fn exchange(hybrid: bool) -> Result<(), Box<dyn std::error::Error>> {
         u16::from_be_bytes(ready[..2].try_into()?),
     ));
     let start = if hybrid { 54 } else { 34 };
-    let torrent = TorrentFile::parse_for_session(&ready[start..], Scope::Loopback)?;
+    // Resolve from only the advertised identifiers and the peer endpoint.
+    // The independently created .torrent is a reference, never a layer source.
+    let v2 = data_encoding::HEXLOWER.encode(&ready[2..34]);
+    let mut link = format!("magnet:?xt=urn:btmh:1220{v2}&x.pe={addr}");
+    if hybrid {
+        let v1 = data_encoding::HEXLOWER.encode(&ready[34..54]);
+        link.push_str(&format!("&xt=urn:btih:{v1}"));
+    }
+    let port = listener.local_addr()?.port();
+    let resolved = Magnet::parse(&link)?.resolve(port, Duration::from_secs(8))?;
+    assert_eq!(resolved.peers, [addr]);
+    let cache = TorrentFile::from_magnet(&resolved)?;
+    let torrent = TorrentFile::parse_for_session(&cache, Scope::Loopback)?;
+    let reference = TorrentFile::parse_for_session(&ready[start..], Scope::Loopback)?;
     let info = &torrent.info;
+    assert_eq!(info.full_hash(), reference.info.full_hash());
+    assert_eq!(info.files(), reference.info.files());
     assert!(info.is_v2() && info.is_multi());
     assert_eq!(info.full_hash(), &ready[2..34]);
     assert_eq!(info.is_hybrid(), hybrid);

@@ -116,9 +116,8 @@ impl Source {
     }
 }
 
-// Keep the successful endpoint at the front for every event. Waiting for
-// its interval is not a failure. Only advance after an actual error, skipping
-// endpoints whose retry delay has not elapsed.
+// Stick to the selected endpoint between refreshes. An error, an empty
+// public response or a sustained stall can select another eligible source.
 fn next_tracker(
     sources: &mut [Source],
     now: Instant,
@@ -544,6 +543,22 @@ mod tests {
     }
 
     #[test]
+    fn empty_public_reply_can_try_another_tracker_without_skipping_its_deadline() {
+        let now = Instant::now();
+        let mut sources = [Source::new(0, now), Source::new(1, now), Source::new(2, now)];
+        sources[0].success(now, Scope::Public, &report(300, None, None));
+        sources[1].failure(now);
+        try_alternative(&mut sources, now);
+        let (active, event) = next_tracker(&mut sources, now, false).unwrap();
+        assert_eq!((active.index, event), (2, Event::Started));
+        active.success(now, Scope::Public, &report(300, None, None));
+        try_alternative(&mut sources, now);
+        assert!(next_tracker(&mut sources, now, false).is_none());
+        try_alternative(&mut sources, now + Duration::from_secs(60));
+        assert_eq!(sources[0].index, 1);
+    }
+
+    #[test]
     fn loopback_tracker_fails_over_and_stops_only_contacted_endpoints() {
         let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         server.set_nonblocking(true).unwrap();
@@ -584,7 +599,7 @@ mod tests {
             if path == "/second" && event == Some("started") {
                 // The fallback is in flight after a failed primary announce.
                 let info = state.snapshot().unwrap().sources.unwrap();
-                assert_eq!(info.tracker, Some(0));
+                assert_eq!(info.tracker, Some(1));
                 assert!(info.tracker_failed);
             }
             let body = match count {
@@ -592,7 +607,8 @@ mod tests {
                     // Only the primary needs a short interval. Completion
                     // must reach the fallback without waiting five minutes.
                     let interval = if path == "/first" { 1 } else { 300 };
-                    format!("d8:completei{n}e8:intervali{interval}e5:peers0:e")
+                    // A nonempty response keeps the working endpoint selected.
+                    format!("d8:completei{n}e8:intervali{interval}e5:peers6:\x7f\0\0\x01\x12\x34e")
                 }
                 None => "d14:failure reason4:busye".to_owned(),
             };
@@ -620,7 +636,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             let info = state.snapshot().unwrap().sources.unwrap();
-            assert_eq!(info.tracker, Some(0));
+            assert_eq!(info.tracker, Some(1));
             assert!(!info.tracker_failed);
             assert_eq!(info.dht, None);
             drop(stop);

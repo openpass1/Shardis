@@ -8,8 +8,6 @@ mod uploads;
 pub use http::validate_web_seed;
 pub use pacing::RequestQueue;
 pub(crate) use pacing::Turn;
-pub use uploads::UploadSlots;
-pub(crate) use uploads::Ticket;
 use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
@@ -21,6 +19,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(crate) use uploads::Ticket;
+pub use uploads::UploadSlots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
@@ -261,9 +261,14 @@ pub trait Monitor: Send + Sync {
     fn seed_uploaded(&self, _address: SocketAddr) -> u64 {
         0
     }
-    /// True if an idle incoming connection is taking the last handler.
+    /// True if no more active upload slots remain.
     fn uploads_full(&self) -> bool {
         false
+    }
+    /// Pending inbound connections also have a bounded pool. Let the
+    /// listener retire idle sockets even when none has asked for payload.
+    fn incoming_full(&self) -> bool {
+        self.uploads_full()
     }
     /// Share a 30-second rotation schedule across torrents. Opting in
     /// moves incoming upload admission from accept time to INTERESTED.
@@ -363,6 +368,9 @@ pub trait Monitor: Send + Sync {
     }
     /// A valid handshake makes a PEX candidate eligible for later retries.
     fn peer_connected(&self, _address: SocketAddr) {}
+    /// The first accepted block from a dialled BitTorrent peer. Neither
+    /// incoming source ports nor web seed addresses are dial targets.
+    fn useful_peer(&self, _address: SocketAddr) {}
     fn peers(&self, _peers: &[Peer]) {}
     /// Read-only scheduling hint, also used to distinguish rate limiting
     /// from a stalled swarm. A positive result reserves no bandwidth.

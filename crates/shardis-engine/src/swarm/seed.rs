@@ -255,6 +255,13 @@ impl<'a> Uploader<'a> {
                 .as_ref()
                 .is_none_or(|monitor| monitor.allow_connection_cache());
             let hit = allowed && cache.is_cached(index);
+            if hit && let Some(source) = live {
+                source
+                    .layout
+                    .validate_upload(source.io, offset, size)
+                    .map_err(source_error)?;
+                check()?;
+            }
             (cache, hit, false)
         };
         if !hit {
