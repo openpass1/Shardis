@@ -235,7 +235,10 @@ async fn busy_udp(engine: &mut Engine, folder: &Path) -> Result<()> {
     assert_eq!(occupied.local_addr()?, address);
     let sources = state.snapshot()?.sources.context("no listener state")?;
     assert!(!sources.utp_listening);
-    assert!(matches!(sources.utp_error, Some("in_use" | "denied" | "bind")));
+    assert!(matches!(
+        sources.utp_error,
+        Some("in_use" | "denied" | "bind")
+    ));
     assert_eq!(sources.upload_interested, 1);
     assert_eq!(sources.upload_requests, 1);
     assert_eq!(sources.upload_refused, 0);

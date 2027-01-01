@@ -266,6 +266,7 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         tick_us: None,
         final_passes: 0,
         finish_failures: 0,
+        invalidated_sources: 0,
         error: false,
         missed: 1,
         process: process::read(),

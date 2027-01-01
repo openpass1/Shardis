@@ -285,7 +285,10 @@ fn bind_failures_keep_only_a_category() {
         let wrapped = io::Error::other(io::Error::new(kind, "sensitive endpoint"));
         assert_eq!(bind_failure(&wrapped), expected);
     }
-    assert_eq!(bind_failure(&io::Error::other("sensitive endpoint")), "bind");
+    assert_eq!(
+        bind_failure(&io::Error::other("sensitive endpoint")),
+        "bind"
+    );
 }
 
 #[test]
