@@ -8,6 +8,10 @@ use rusqlite::{Connection, Transaction, params};
 use super::Store;
 use crate::library::{AttemptReason, Movie, Provider};
 
+// Bump only when the set of title/year queries changes. A client upgrade
+// alone must not trigger another lookup for a known movie.
+const TITLE_SEARCH_VERSION: i64 = 1;
+
 pub(super) fn initialize(db: &mut Connection, new_catalog: bool) -> Result<()> {
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -29,6 +33,10 @@ pub(super) fn initialize(db: &mut Connection, new_catalog: bool) -> Result<()> {
              provider TEXT PRIMARY KEY,
              wait_until INTEGER NOT NULL
          ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS title_search_version (
+             id INTEGER PRIMARY KEY CHECK(id=1),
+             version INTEGER NOT NULL
+         ) STRICT;
          CREATE TABLE IF NOT EXISTS automatic_attempts (
              card INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
              provider TEXT NOT NULL,
@@ -99,6 +107,25 @@ pub(super) fn initialize(db: &mut Connection, new_catalog: bool) -> Result<()> {
             ],
         )?;
     }
+    let queries_changed = tx.execute(
+        "INSERT INTO title_search_version(id,version) VALUES(1,?1)
+         ON CONFLICT(id) DO UPDATE SET version=excluded.version WHERE version<excluded.version",
+        [TITLE_SEARCH_VERSION],
+    )?;
+    if queries_changed != 0 && !new_catalog {
+        tx.execute(
+            "DELETE FROM automatic_attempts
+             WHERE poster_only=0 AND wait_until IS NULL AND reason IN (?1,?2)
+               AND EXISTS (SELECT 1 FROM movies WHERE id=automatic_attempts.card AND manual=0
+                           AND details IS NULL AND external_id IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM files
+                               WHERE files.card=automatic_attempts.card AND private<>0)",
+            params![
+                serde_json::to_string(&AttemptReason::Empty)?,
+                serde_json::to_string(&AttemptReason::Uncertain)?,
+            ],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -152,7 +179,8 @@ pub(super) fn clear_misses(
     tx.execute(
         "DELETE FROM automatic_attempts WHERE card=?1 AND (?2 IS NULL OR provider=?2)
          AND poster_only=0 AND wait_until IS NULL AND reason IN (?3,?4)
-         AND EXISTS (SELECT 1 FROM movies WHERE id=?1 AND manual=0)
+         AND EXISTS (SELECT 1 FROM movies WHERE id=?1 AND manual=0
+                     AND (?2 IS NOT NULL OR (details IS NULL AND external_id IS NULL)))
          AND NOT EXISTS (SELECT 1 FROM files WHERE card=?1 AND private<>0)",
         params![
             card,

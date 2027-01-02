@@ -1395,3 +1395,27 @@ msgstr "Файлы, раздачи и ключи API сохранятся."
 
 msgid "Clearing takes effect immediately and cannot be undone."
 msgstr "Медиатека очистится сразу. Отменить это действие нельзя."
+
+msgid "Ratings"
+msgstr "Рейтинги"
+
+msgid "Diagnostic ID"
+msgstr "Диагностика №"
+
+msgid "Only these services receive the title. TMDB and Kinopoisk also receive the year if connected. Pick one result to save it."
+msgstr "Название получат только эти сервисы. Подключённым TMDB и Кинопоиску передадим и год. Сохранится выбранный вариант."
+
+msgid "Send this title to PoiskKino? Shardis checks the year locally. File paths and torrent details stay on your computer."
+msgstr "Отправить название в ПоискКино? Shardis проверит год на вашем компьютере. Пути к файлам и сведения о раздачах останутся на нём."
+
+msgid "Private torrent. This search discloses the title to the selected services."
+msgstr "Приватная раздача. При поиске выбранные сервисы получат название фильма."
+
+msgid "Allow this search once"
+msgstr "Разрешить поиск один раз"
+
+msgid "Choose this movie"
+msgstr "Выбрать этот фильм"
+
+msgid "Other or unknown years"
+msgstr "Другой год или год неизвестен"

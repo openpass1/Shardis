@@ -127,6 +127,73 @@ fn check_poster_edges(app: &App) -> Result<()> {
     Ok(())
 }
 
+fn demo_ratings(english: bool) -> slint::ModelRc<LibraryRating> {
+    let rows = if english {
+        [
+            ("Kinopoisk", "7.9", "1,059,149 votes"),
+            ("IMDb", "7.8", "444,745 votes"),
+            ("TMDB", "8.4", "8,084 votes"),
+        ]
+    } else {
+        [
+            ("Кинопоиск", "7,9", "1 059 149 голосов"),
+            ("IMDb", "7,8", "444 745 голосов"),
+            ("TMDB", "8,4", "8 084 голоса"),
+        ]
+    };
+    view::model(
+        rows.map(|(source, value, votes)| LibraryRating {
+            source: source.into(),
+            value: value.into(),
+            votes: votes.into(),
+        })
+        .into(),
+    )
+}
+
+fn check_recording_badge(app: &App) -> Result<()> {
+    // A cached diagnostic number must disappear immediately on stop, even
+    // before the next library snapshot. Ignore the sidebar recording button.
+    let badge = || -> Result<_> {
+        slint::platform::update_timers_and_animations();
+        let screen = app.window().take_snapshot()?;
+        Ok(screen
+            .as_slice()
+            .chunks_exact(screen.width() as usize)
+            .skip(135)
+            .take(215)
+            .flat_map(|line| line[520..1140].iter().copied())
+            .collect::<Vec<_>>())
+    };
+    let off = badge()?;
+    app.set_recording(true);
+    assert!(badge()? != off, "diagnostic number did not appear");
+    capture(app, "library-ratings-full-ru")?;
+    app.set_recording(false);
+    assert!(badge()? == off, "diagnostic number remained on the card");
+    Ok(())
+}
+
+fn english_card(app: &App, filename: &str) -> Result<()> {
+    let original = app.get_library_current();
+    slint::select_bundled_translation("en").unwrap();
+    app.set_library_en(true);
+    app.set_library_current(LibraryCard {
+        title: original.original.clone(),
+        detail: "Documentary · 52 min\nCanada, United States, Norway".into(),
+        description: "As polar night falls on a northern island, the keepers prepare the lighthouse for winter and wait for the last ship of the season.".into(),
+        has_en: true,
+        ratings: demo_ratings(true),
+        poster_note: "The poster service is unavailable. Retrying in 15 minutes.".into(),
+        ..original.clone()
+    });
+    capture(app, filename)?;
+    app.set_library_current(original);
+    app.set_library_en(false);
+    slint::select_bundled_translation("ru").unwrap();
+    Ok(())
+}
+
 #[test]
 fn library_detail_layout() -> Result<()> {
     let profile = tempfile::tempdir()?;
@@ -189,7 +256,10 @@ fn library_detail_layout() -> Result<()> {
                 source: "NFO".into(),
                 can_retry_poster: true,
                 poster_service: "Fanart.tv".into(),
-                detail: "Документальный · 52 мин".into(),
+                detail: "Документальный · 52 мин\nКанада, США, Норвегия".into(),
+                ratings: demo_ratings(false),
+                diagnostic: "4821".into(),
+                poster_note: "Сервис постеров недоступен. Повтор через 15 мин.".into(),
                 has_ru: true,
                 description: "На северном острове наступает полярная ночь. Смотрителям предстоит подготовить маяк к зиме и встретить последний корабль до весны.".into(),
                 ..card
@@ -238,6 +308,8 @@ fn library_detail_layout() -> Result<()> {
     let selected = app.get_library_current().id;
     assert!(!selected.is_empty() && selected != "1");
     capture(&app, "library-full")?;
+    check_recording_badge(&app)?;
+    english_card(&app, "library-ratings-full-en")?;
     check_poster_edges(&app)?;
     app.window().dispatch_event(WindowEvent::PointerMoved {
         position: slint::LogicalPosition::new(270., 120.),
@@ -283,6 +355,7 @@ fn library_detail_layout() -> Result<()> {
     assert!(app.get_library_details());
     assert_eq!(app.get_library_current().id, selected);
     capture(&app, "library-panel")?;
+    english_card(&app, "library-ratings-panel-en")?;
     app.window().set_size(LogicalSize::new(930., 600.));
     app.set_library_source(4);
     capture(&app, "library-full-compact")?;

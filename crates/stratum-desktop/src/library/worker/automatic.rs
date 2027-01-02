@@ -22,6 +22,18 @@ pub(super) fn now() -> i64 {
     UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() as i64
 }
 
+// Round the absolute deadline up. Rounding just the duration can wake
+// the database queue before the provider's sub-second monotonic gate.
+pub(super) fn deadline(delay: std::time::Duration) -> i64 {
+    let end = UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .saturating_add(delay);
+    end.as_secs()
+        .saturating_add(u64::from(end.subsec_nanos() != 0))
+        .min(i64::MAX as u64) as i64
+}
+
 impl Query {
     pub(super) fn catalog(card: &Card, provider: Provider, single: bool) -> Self {
         // Only pass validated names to the client. A broad alias used to
@@ -107,6 +119,7 @@ impl Snapshot {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) dirty: bool,
+    new_searches: bool,
     pub(super) rescan: bool,
     pub(super) running: bool,
     failed_posters: HashSet<(i64, Provider)>,
@@ -116,6 +129,11 @@ pub(super) struct State {
     // The title is used only in memory to resume a second-language lookup.
     interrupted: HashMap<(i64, Provider), (u8, String)>,
     pauses: HashMap<Provider, i64>,
+    pub(super) reasons: HashMap<Provider, String>,
+    transient: HashMap<(i64, Provider), u8>,
+    partial: HashSet<(i64, Provider)>,
+    failures: HashMap<Provider, u8>,
+    retry_at: HashMap<(i64, Provider, bool), i64>,
     pub(super) reviewed: HashSet<i64>,
 }
 
@@ -196,18 +214,27 @@ impl Worker {
                 }
             }
         }
+        self.auto.reasons.retain(|p, _| pauses.contains_key(p));
+        self.auto.retry_at.retain(|_, until| *until > time);
         self.auto.pauses = pauses;
         self.auto.blocked = blocked;
         self.auto.attempts = attempts;
         self.auto.failed_posters = failed_posters;
         self.auto.dirty = true;
+        self.auto.new_searches = true;
         Ok(())
     }
 
     pub(super) fn resume_due(&mut self, time: i64) -> Result<()> {
-        if self.auto.pauses.values().any(|&until| until <= time) {
+        if self
+            .auto
+            .pauses
+            .values()
+            .chain(self.auto.retry_at.values())
+            .any(|&until| until <= time)
+        {
             self.refresh_at(time)?;
-            if self.lookup.is_none() && self.active.is_none() && self.jobs.is_empty() {
+            if self.lookup.is_none() && self.idle() && self.jobs.is_empty() {
                 self.status(self.wait_status().unwrap_or_default());
             }
             media::operation(self.data.provider.tag(), "queue", "pause_ended");
@@ -222,8 +249,7 @@ impl Worker {
         provider: Provider,
         duration: std::time::Duration,
     ) -> Result<()> {
-        let seconds = duration.as_secs().saturating_add(1).min(i64::MAX as u64) as i64;
-        let until = now().saturating_add(seconds);
+        let until = deadline(duration);
         self.store.pause_search(provider, until)?;
         let expiry = self.auto.pauses.entry(provider).or_default();
         *expiry = (*expiry).max(until);
@@ -234,9 +260,16 @@ impl Worker {
     pub(super) fn pause_message(&self, source: Provider) -> Option<String> {
         let until = *self.auto.pauses.get(&source)?;
         let seconds = until.saturating_sub(now()).max(1);
+        let reason = self
+            .auto
+            .reasons
+            .get(&source)
+            .map(String::as_str)
+            .unwrap_or_else(|| text("Источник на паузе", "Provider paused"));
         Some(crate::tr_format!(
-            "Источник на паузе. Повторите через {} с.",
-            "Provider paused. Retry in {} s.",
+            "{}. Повторите через {} с.",
+            "{}. Retry in {} s.",
+            reason.trim_end_matches('.'),
             seconds
         ))
     }
@@ -256,6 +289,12 @@ impl Worker {
             Provider::Fanart => "Fanart.tv",
             Provider::Local | Provider::Mixed => return None,
         };
+        let label = self
+            .auto
+            .reasons
+            .get(&source)
+            .map(|s| s.trim_end_matches('.'))
+            .unwrap_or(label);
         let seconds = until.saturating_sub(now()).max(1);
         Some(if self.data.automatic {
             crate::tr_format!(
@@ -304,7 +343,68 @@ impl Worker {
         Ok(())
     }
 
+    // A timeout belongs to the individual movie. Only repeated transport
+    // failures across requests justify briefly yielding a whole service.
+    pub(super) fn transient(&mut self, query: &Query) -> Result<()> {
+        let key = (query.id, query.provider);
+        let count = self.auto.transient.entry(key).or_default();
+        *count = count.saturating_add(1);
+        let wait = match *count {
+            1 => 30,
+            2 => 120,
+            _ => 900,
+        };
+        let until = deadline(std::time::Duration::from_secs(wait));
+        self.store.remember_attempt(
+            query.id,
+            query.provider,
+            false,
+            Some(until),
+            AttemptReason::ItemError,
+        )?;
+        self.auto.attempts.insert(key, AttemptReason::ItemError);
+        self.auto
+            .retry_at
+            .insert((query.id, query.provider, false), until);
+        let failures = self.auto.failures.entry(query.provider).or_default();
+        *failures += 1;
+        if *failures >= 3 {
+            *failures = 0;
+            self.pause(query.provider, std::time::Duration::from_secs(30))?;
+        }
+        Ok(())
+    }
+
+    // A partial article/image timeout affects just this card. Keep its
+    // confirmed fields visible while the client holds the remaining work.
+    pub(super) fn defer_partial(&mut self, query: &Query) -> Result<bool> {
+        let key = (query.id, query.provider);
+        if !self.auto.partial.insert(key) {
+            return Ok(false);
+        }
+        let until = deadline(std::time::Duration::from_secs(30));
+        self.store.remember_attempt(
+            query.id,
+            query.provider,
+            false,
+            Some(until),
+            AttemptReason::ItemError,
+        )?;
+        self.auto.attempts.insert(key, AttemptReason::ItemError);
+        self.auto
+            .retry_at
+            .insert((query.id, query.provider, false), until);
+        media::lookup(query.provider.tag(), "continuation", "deferred", None);
+        Ok(true)
+    }
+
     pub(super) fn completed_lookup(&mut self, query: &Query) {
+        self.auto.partial.remove(&(query.id, query.provider));
+        self.auto.failures.remove(&query.provider);
+        self.auto.transient.remove(&(query.id, query.provider));
+        self.auto
+            .retry_at
+            .remove(&(query.id, query.provider, false));
         self.auto.interrupted.remove(&(query.id, query.provider));
     }
 
@@ -328,6 +428,20 @@ impl Worker {
         }
     }
 
+    pub(super) fn defer_poster(
+        &mut self,
+        id: i64,
+        source: Provider,
+        delay: std::time::Duration,
+    ) -> Result<()> {
+        let until = deadline(delay.max(std::time::Duration::from_secs(5)));
+        self.store
+            .remember_attempt(id, source, true, Some(until), AttemptReason::Unavailable)?;
+        self.auto.failed_posters.insert((id, source));
+        self.auto.retry_at.insert((id, source, true), until);
+        Ok(())
+    }
+
     pub(super) fn remember(
         &mut self,
         id: i64,
@@ -343,6 +457,7 @@ impl Worker {
         self.store
             .remember_attempt(id, source, poster, deadline, reason)?;
         if poster {
+            self.auto.retry_at.remove(&(id, source, true));
             if reason == AttemptReason::Unavailable {
                 self.auto.failed_posters.insert((id, source));
             } else {
@@ -371,6 +486,11 @@ impl Worker {
         }
     }
 
+    pub(super) fn failed_cover(&self, card: &Card) -> bool {
+        card.poster_provider()
+            .is_some_and(|p| self.auto.failed_posters.contains(&(card.id, p)))
+    }
+
     pub(super) fn recovery_allowed(&self, card: &Card, source: Provider) -> bool {
         source == Provider::Fanart
             && self.data.provider == Provider::Mixed
@@ -390,12 +510,10 @@ impl Worker {
 
     pub(super) fn recover_missing(&mut self, id: i64) {
         if self.auto.running
-            && !self
-                .jobs
-                .iter()
-                .any(|job| matches!(job, Job::Search(q) if q.id==id))
+            && !self.searching(id)
             && let Some(card) = self.data.cards.iter().find(|c| c.id == id)
-            && self.recovery_allowed(card, Provider::Fanart)
+            && (self.known_replacement(card).is_some()
+                || self.recovery_allowed(card, Provider::Fanart))
         {
             self.next_source(id);
         }
@@ -429,7 +547,8 @@ impl Worker {
                 self.data.includes(source)
                     && (self.data.connected(source) || (confirmed && source == mode))
                     && !self.blocked(source)
-                    && (source != Provider::Fanart || !self.posters_paused(source))
+                    && (source != Provider::Fanart
+                        || (!self.posters_paused(source) && !self.replacing(card.id)))
                     && !self.auto.attempts.contains_key(&(card.id, source))
                     && (self.continuing(card, source)
                         || self.recovery_allowed(card, source)
@@ -497,18 +616,47 @@ impl Worker {
 
     pub(super) fn next_source(&mut self, id: i64) {
         if self.data.provider == Provider::Mixed
+            && !self.searching(id)
             && let Some(card) = self.data.cards.iter().find(|c| c.id == id)
-            && let Some(query) = self.plan(card, false)
         {
-            self.jobs.push_front(Job::Search(query));
+            if !self.replacing(id)
+                && let Some(poster) = self.known_replacement(card)
+            {
+                self.jobs.push_front(Job::Poster(poster));
+            }
+            if let Some(query) = self.plan(card, false) {
+                self.jobs.push_front(Job::Search(query));
+            }
         }
     }
 
     // Called only by the catalog loop after the current command. No network
     // on the scheduler or UI thread and no automatic changes to a review.
     pub(super) fn prepare_auto(&mut self) -> bool {
+        // A filesystem notification or expired deadline can introduce
+        // new work while a slow CDN is still serving an older image.
+        if self.auto.running
+            && self.auto.new_searches
+            && self.active.is_none()
+            && self.picture.is_some()
+            && self.lookup.is_none()
+            && self.retries.is_none()
+            && !self.jobs.iter().any(|job| matches!(job, Job::Search(_)))
+        {
+            self.auto.new_searches = false;
+            let mut added = false;
+            for card in &self.data.cards {
+                if !self.auto.stopped.contains(&card.id)
+                    && let Some(query) = self.plan(card, false)
+                {
+                    self.jobs.push_back(Job::Search(query));
+                    added = true;
+                }
+            }
+            return added;
+        }
         if !self.auto.dirty
-            || self.active.is_some()
+            || !self.idle()
             || !self.jobs.is_empty()
             || self.lookup.is_some()
             || self.retries.is_some()
@@ -516,6 +664,7 @@ impl Worker {
             return false;
         }
         self.auto.dirty = false;
+        self.auto.new_searches = false;
         let rescan = std::mem::take(&mut self.auto.rescan);
         let source = self.data.provider;
         if source == Provider::Local || !self.data.automatic {
@@ -526,7 +675,9 @@ impl Worker {
         let mut queued = HashSet::new();
         for card in &self.data.cards {
             if !self.auto.stopped.contains(&card.id)
-                && let Some(poster) = self.next_cover(card, rescan)
+                && let Some(poster) = self
+                    .next_cover(card, rescan)
+                    .or_else(|| self.known_replacement(card))
                 && queued.insert(poster.url.clone())
             {
                 self.jobs.push_back(Job::Poster(poster));
@@ -561,6 +712,7 @@ impl Worker {
         self.skipped = 0;
         self.matched = 0;
         media::operation(source.tag(), "automatic", "started");
+        self.report("queued");
         self.send(Event::Busy(true));
         self.send(Event::BatchStarted);
         self.status(text(
@@ -577,6 +729,7 @@ impl Worker {
         let source = card.poster_provider()?;
         let url = &card.movie.as_ref()?.poster_url;
         if self.posters_paused(source)
+            || (self.auto.running && self.downloading(url))
             || (self.shown.contains(url) && !(rescan && self.posters.legacy(url)))
             || (!rescan && self.auto.failed_posters.contains(&(card.id, source)))
         {
@@ -586,12 +739,13 @@ impl Worker {
             provider: source,
             url: url.clone(),
             replacement: None,
+            trace: None,
             retry: Some((card.id, card.revision)),
         })
     }
 
     pub(super) fn finish_auto(&mut self) {
-        if self.auto.running && self.active.is_none() && self.jobs.is_empty() {
+        if self.auto.running && self.idle() && self.jobs.is_empty() {
             self.auto.running = false;
             media::operation(self.data.provider.tag(), "automatic", "finished");
             self.report("automatic");

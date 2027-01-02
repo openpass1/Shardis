@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Colors, Label, Hint, Action, ModeTab, Rule, Panel, Toggle, VRule } from "controls.slint";
-import { LibraryCard, LibraryFolder, LibraryCandidate, LibraryEdit, LanguageSwitch, Poster, WikipediaCredit } from "library-common.slint";
+import { LibraryCard, LibraryFolder, LibraryCandidate, LibraryEdit, LanguageSwitch, Poster, WikipediaCredit, Ratings } from "library-common.slint";
 
 component SourceTabs inherits HorizontalLayout {
     in-out property <int> value;
@@ -10,7 +10,7 @@ component SourceTabs inherits HorizontalLayout {
         width: 117px; selected: root.value == 0;
         label: @tr("Local only"); clicked => { root.value = 0; }
     }
-    if root.local: ModeTab {
+    ModeTab {
         width: 61px; selected: root.value == 6;
         label: @tr("Auto"); clicked => { root.value = 6; }
     }
@@ -20,17 +20,17 @@ component SourceTabs inherits HorizontalLayout {
         clicked => { root.value = 3; }
     }
     ModeTab {
-        width: root.local ? 58px : 81px; selected: root.value == 1;
+        width: root.local ? 58px : 68px; selected: root.value == 1;
         label: "TMDB"; clicked => { root.value = 1; }
     }
     ModeTab {
-        width: root.local ? 106px : 158px; selected: root.value == 2;
+        width: root.local ? 106px : 141px; selected: root.value == 2;
         label: root.local ? @tr("KP · unofficial") : @tr("Kinopoisk (unoff.)");
         accessible-description: "Kinopoisk API Unofficial";
         clicked => { root.value = 2; }
     }
     ModeTab {
-        width: root.local ? 96px : 117px; selected: root.value == 4;
+        width: root.local ? 96px : 104px; selected: root.value == 4;
         label: @tr("PoiskKino"); clicked => { root.value = 4; }
     }
 }
@@ -338,6 +338,8 @@ component KeySettings inherits VerticalLayout {
 component SearchForm inherits VerticalLayout {
     in property <LibraryCard> movie;
     in property <bool> compare;
+    in property <string> services;
+    in-out property <bool> allow-private;
     in-out property <int> choice;
     in-out property <string> name;
     in-out property <string> year;
@@ -361,25 +363,44 @@ component SearchForm inherits VerticalLayout {
     }
     HorizontalLayout {
         spacing: 6px; height: 32px;
-        ModeTab { label: @tr("From file"); width: 150px; clicked => { root.name = root.movie.query; } }
-        if root.movie.title != root.movie.query: ModeTab {
-            label: @tr("Current title"); width: 171px; clicked => { root.name = root.movie.title; }
+        ModeTab {
+            label: @tr("From file"); width: 150px;
+            clicked => { root.name = root.movie.query; root.year = root.movie.query-year; }
+        }
+        if root.movie.title != root.movie.query || root.movie.year != root.movie.query-year: ModeTab {
+            label: @tr("Current title"); width: 171px;
+            clicked => { root.name = root.movie.title; root.year = root.movie.year; }
         }
         if root.movie.original != "" && root.movie.original != root.movie.title && root.movie.original != root.movie.query: ModeTab {
-            label: @tr("Original title"); width: 154px; clicked => { root.name = root.movie.original; }
+            label: @tr("Original title"); width: 154px;
+            clicked => { root.name = root.movie.original; root.year = root.movie.year; }
         }
         Rectangle { horizontal-stretch: 1; }
     }
     Rule {}
+    if !root.compare && root.choice == 6: Label {
+        text: root.services; color: Colors.ink; font-weight: 600; min-width: 0px; wrap: word-wrap;
+    }
     Label {
-        text: !root.compare && root.choice == 3
+        text: !root.compare && root.choice == 6
+            ? @tr("Only these services receive the title. TMDB and Kinopoisk also receive the year if connected. Pick one result to save it.")
+            : !root.compare && root.choice == 3
             ? @tr("Send this title to Wikidata? Shardis checks the year locally. File paths and torrent details stay on your computer.")
+            : !root.compare && root.choice == 4
+            ? @tr("Send this title to PoiskKino? Shardis checks the year locally. File paths and torrent details stay on your computer.")
             : @tr("Only the title and year shown above and the movie type will be sent. File paths and torrent details stay on your computer.");
         min-width: 0px; wrap: word-wrap;
     }
-    if root.movie.restricted: Label {
-        text: @tr("This video came from a private torrent. Searching will disclose its title to the selected service.");
-        color: Colors.red; font-weight: 600; min-width: 0px; wrap: word-wrap;
+    if root.movie.restricted: VerticalLayout {
+        spacing: 5px;
+        Label {
+            text: @tr("Private torrent. This search discloses the title to the selected services.");
+            color: Colors.red; font-weight: 600; min-width: 0px; wrap: word-wrap;
+        }
+        Toggle {
+            text: @tr("Allow this search once"); checked: root.allow-private;
+            toggled(value) => { root.allow-private = value; }
+        }
     }
     Rectangle { vertical-stretch: 1; }
 }
@@ -389,11 +410,12 @@ component SearchColumn inherits VerticalLayout {
     in property <[LibraryCandidate]> candidates;
     in property <int> provider;
     in property <bool> english;
+    in property <bool> other-years;
     callback apply(string, bool);
     callback article(string, string);
     spacing: 7px;
     Label {
-        text: root.provider == 3 ? @tr("Wikipedia") : root.provider == 1 ? "TMDB" : root.provider == 4 ? @tr("PoiskKino") : "Kinopoisk API Unofficial";
+        text: root.provider == 6 ? @tr("Auto") : root.provider == 3 ? @tr("Wikipedia") : root.provider == 1 ? "TMDB" : root.provider == 4 ? @tr("PoiskKino") : "Kinopoisk API Unofficial";
         font-weight: 650; color: Colors.ink;
     }
     list := ScrollView {
@@ -403,7 +425,8 @@ component SearchColumn inherits VerticalLayout {
         results := VerticalLayout {
             height: self.preferred-height; width: max(0px, list.visible-width - 16px);
             for item in root.candidates: Rectangle {
-                visible: root.provider == item.source;
+                visible: (root.provider == 6 || root.provider == item.source)
+                    && (root.other-years ? item.year-group > 0 : item.year-group == 0);
                 height: self.visible ? row.preferred-height : 0px;
                 row := VerticalLayout {
                     spacing: 7px; padding-bottom: 14px;
@@ -417,16 +440,19 @@ component SearchColumn inherits VerticalLayout {
                             horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 4px;
                             Label { text: item.title; font-weight: 600; wrap: word-wrap; min-width: 0px; }
                             if item.selectable: Hint {
-                                text: item.year + (item.has-ru ? "   RU" : "") + (item.has-en ? "   EN" : "");
-                                min-width: 0px;
+                                text: (item.year == "" ? @tr("Year unknown") : item.year)
+                                    + (item.has-ru ? "   RU" : "") + (item.has-en ? "   EN" : "");
+                                min-width: 0px; color: item.year-group > 0 ? Colors.ink : Colors.muted;
                             }
+                            if root.provider == 6: Hint { text: item.services; color: Colors.ink; wrap: word-wrap; min-width: 0px; }
                             if item.detail != "": Hint { text: item.detail; min-width: 0px; wrap: word-wrap; }
                         }
                     }
+                    if item.ratings.length > 0: Ratings { items: item.ratings; }
                     if item.selectable: HorizontalLayout {
                         spacing: 6px; height: 35px;
                         ModeTab {
-                            label: root.provider == 3 ? @tr("Use Wikipedia") : root.provider == 1 ? @tr("Use TMDB") : root.provider == 4 ? @tr("Use PoiskKino") : @tr("Use Kinopoisk");
+                            label: root.provider == 6 ? @tr("Choose this movie") : root.provider == 3 ? @tr("Use Wikipedia") : root.provider == 1 ? @tr("Use TMDB") : root.provider == 4 ? @tr("Use PoiskKino") : @tr("Use Kinopoisk");
                             selected: true; horizontal-stretch: 1;
                             clicked => { root.apply(item.id, false); }
                         }
@@ -442,7 +468,7 @@ component SearchColumn inherits VerticalLayout {
                         color: item.description == "" ? Colors.muted : Colors.text;
                         min-width: 0px; wrap: word-wrap;
                     }
-                    if item.selectable && root.provider == 3: WikipediaCredit {
+                    if item.selectable && item.wikimedia: WikipediaCredit {
                         ru: item.article-ru; en: item.article-en;
                         excerpt: item.description != "";
                         copy-link(kind) => { root.article(item.id, kind); }
@@ -469,6 +495,7 @@ export component LibraryDialog inherits Rectangle {
     in property <bool> english;
     in property <bool> downloads;
     in property <bool> compare;
+    in property <bool> more-years;
     in property <bool> busy;
     in property <string> status;
     in property <LibraryCard> movie;
@@ -479,21 +506,28 @@ export component LibraryDialog inherits Rectangle {
     private property <LibraryFolder> removing;
     private property <int> provider: source;
     private property <int> key-source: provider == 2 || provider == 4 ? provider : 1;
-    private property <string> services: @tr("Wikipedia") + (tmdb ? " · TMDB" : "")
+    private property <string> search-services: @tr("Wikipedia") + (tmdb ? " · TMDB" : "")
         + (kp ? " · " + @tr("Kinopoisk (unoff.)") : "")
-        + (poiskkino ? " · " + @tr("PoiskKino") : "") + (fanart ? " · Fanart.tv" : "");
+        + (poiskkino ? " · " + @tr("PoiskKino") : "");
+    private property <string> services: search-services + (fanart ? " · Fanart.tv" : "");
     private property <bool> auto-choice: automatic;
     private property <bool> wiki-poster-choice: wiki-posters;
     // Local mode remains local. Preselect a keyless option for explicit searches.
-    private property <int> lookup-source: source == 0 || source == 6 ? 3 : source;
+    private property <int> lookup-source: source == 0 ? 3 : source;
     private property <bool> pair: compare;
     private property <string> name: movie.query;
-    private property <string> year: movie.year;
+    private property <string> year: movie.query-year != "" ? movie.query-year : movie.year;
+    private property <bool> other-years;
+    private property <bool> allow-private;
+    changed lookup-source => { root.allow-private = false; }
+    changed name => { root.allow-private = false; }
+    changed year => { root.allow-private = false; }
+    changed search-services => { root.allow-private = false; }
     pure function has-key(id: int) -> bool {
         return id == 1 ? root.tmdb : id == 2 ? root.kp : id == 4 ? root.poiskkino : id == 5 && root.fanart;
     }
     private property <bool> configured: provider == 0 || provider == 3 || provider == 6 || root.has-key(provider);
-    private property <bool> ready: pair ? tmdb || kp : lookup-source == 3 || root.has-key(lookup-source);
+    private property <bool> ready: pair ? tmdb || kp : lookup-source == 3 || lookup-source == 6 || root.has-key(lookup-source);
     private property <bool> missing-key: !ready || (pair && (!tmdb || !kp));
     private property <bool> settings: page == 1 || page == 2 || page == 9;
     private property <bool> return-to-search;
@@ -519,7 +553,7 @@ export component LibraryDialog inherits Rectangle {
         height: root.page == 2 || root.page == 9 ? 566px
             : root.page == 6 ? (root.missing == 0 ? 324px : root.source == 6 ? 524px : root.poster-count > 0 ? 416px : 368px)
             : root.page >= 5 ? 338px
-            : root.page == 3 ? 396px + (root.movie.restricted ? 47px : 0px) + (root.missing-key ? 47px : 0px)
+            : root.page == 3 ? 396px + (root.movie.restricted ? 77px : 0px) + (root.missing-key ? 47px : 0px)
             : 520px;
         TouchArea {}
         VerticalLayout {
@@ -570,6 +604,19 @@ export component LibraryDialog inherits Rectangle {
             if root.page == 3: SearchForm {
                 movie: root.movie; compare: root.pair; choice <=> root.lookup-source;
                 name <=> root.name; year <=> root.year;
+                services: root.search-services; allow-private <=> root.allow-private;
+            }
+            if root.page == 4 && root.more-years: HorizontalLayout {
+                height: 32px; spacing: 6px;
+                ModeTab {
+                    width: 100px; label: root.year;
+                    selected: !root.other-years; clicked => { root.other-years = false; }
+                }
+                ModeTab {
+                    width: 245px; label: @tr("Other or unknown years");
+                    selected: root.other-years; clicked => { root.other-years = true; }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
             if root.page == 4: HorizontalLayout {
                 vertical-stretch: 1; spacing: root.pair ? 14px : 0px;
@@ -578,6 +625,7 @@ export component LibraryDialog inherits Rectangle {
                     clip: true;
                     SearchColumn {
                         candidates: root.candidates; provider: root.pair ? i + 1 : root.lookup-source; english: root.english;
+                        other-years: root.more-years && root.other-years;
                         article(id, kind) => { root.request("article", id, kind, "candidate"); }
                         apply(id, cover-only) => {
                             root.request(cover-only ? "apply-poster" : "apply", id, "", "");
@@ -711,10 +759,13 @@ export component LibraryDialog inherits Rectangle {
                 }
                 if root.page == 3: ModeTab {
                     width: 152px; label: @tr("Search"); primary: true;
-                    enabled: root.name != "" && root.movie.id != "" && root.ready && !root.busy;
+                    enabled: root.name != "" && root.movie.id != "" && root.ready && !root.busy
+                        && (!root.movie.restricted || root.allow-private);
                     clicked => {
+                        root.other-years = false;
                         root.page = 4;
-                        root.request("lookup", root.name, root.year, root.pair ? "compare" : "" + root.lookup-source);
+                        root.request(root.movie.restricted ? "lookup-private" : "lookup", root.name, root.year, root.pair ? "compare" : "" + root.lookup-source);
+                        root.allow-private = false;
                     }
                 }
                 if root.page == 5: ModeTab {

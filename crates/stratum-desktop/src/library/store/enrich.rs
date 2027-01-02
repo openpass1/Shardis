@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{Store, automatic, identities, read_poster};
+use super::{Store, automatic, covers, identities, read_poster};
 use crate::library::{Movie, Provider, RatingSource, provider};
 
 fn fill(field: &mut String, candidate: &str) {
@@ -25,17 +25,10 @@ fn labels(values: &mut Vec<String>, extra: &[String]) {
     }
 }
 
-fn poster(movie: &mut Movie, extra: &Movie) {
-    let source = extra.poster_provider.unwrap_or(extra.provider);
-    if movie.poster_url.is_empty() && provider::allowed_poster(source, &extra.poster_url) {
-        movie.poster_url.clone_from(&extra.poster_url);
-        movie.poster_provider = (source != movie.provider).then_some(source);
-    }
-}
-
 fn supplement(movie: &mut Movie, extra: &Movie) {
-    poster(movie, extra);
+    covers::supplement(movie, extra);
     if extra.provider == Provider::Fanart {
+        covers::clean(movie);
         return;
     }
     if movie.provider != Provider::Kinopoisk {
@@ -77,6 +70,7 @@ fn supplement(movie: &mut Movie, extra: &Movie) {
         movie.source_en = Some(extra.source_en.unwrap_or(extra.provider));
     }
     ratings(movie, extra, false);
+    covers::clean(movie);
 }
 
 fn ratings(movie: &mut Movie, extra: &Movie, refresh: bool) {
@@ -152,7 +146,31 @@ fn move_files(tx: &Transaction<'_>, keep: i64, drop: i64, poster: Option<&str>) 
     Ok(())
 }
 
+enum Save<'a> {
+    Automatic,
+    Enrich,
+    Selection(Option<&'a str>),
+}
+
 impl Store {
+    // Candidate lists can contain multiple films with the same title and
+    // year. Joining two results requires a real shared external identifier.
+    pub(in crate::library) fn same_movie(a: &Movie, b: &Movie) -> bool {
+        !matches!(a.provider, Provider::Local | Provider::Mixed)
+            && !matches!(b.provider, Provider::Local | Provider::Mixed)
+            && a.year.zip(b.year).is_none_or(|(left, right)| left == right)
+            && identities::compatible(a, b, false)
+    }
+
+    pub(in crate::library) fn compose(primary: &Movie, extra: &Movie) -> Option<Movie> {
+        if primary.provider == Provider::Fanart || !Self::same_movie(primary, extra) {
+            return None;
+        }
+        let mut movie = primary.clone();
+        supplement(&mut movie, extra);
+        Some(movie)
+    }
+
     // Called immediately after saving, on the same worker connection. An
     // automatic match may have transferred all files to an existing card.
     pub(in crate::library) fn merged_id(&self, id: i64, incoming: &Movie) -> Result<i64> {
@@ -186,7 +204,7 @@ impl Store {
         ) {
             return Ok(false);
         }
-        self.update_verified(id, revision, incoming, |movie, _| {
+        self.update_verified(id, revision, incoming, false, |movie, _| {
             let previous = movie.ratings.clone();
             ratings(movie, incoming, true);
             movie.ratings != previous
@@ -202,28 +220,8 @@ impl Store {
         incoming: &Movie,
         failed_url: &str,
     ) -> Result<bool> {
-        if incoming.provider != Provider::Fanart
-            || failed_url.is_empty()
-            || failed_url == incoming.poster_url
-            || !provider::allowed_poster(Provider::Fanart, &incoming.poster_url)
-        {
-            return Ok(false);
-        }
-        self.update_verified(id, revision, incoming, |movie, custom| {
-            if custom {
-                return false;
-            }
-            provider::restore_poster(movie);
-            if movie.poster_url.is_empty() {
-                movie.poster_url = provider::linked_kp_url(movie).unwrap_or_default();
-            }
-            if movie.poster_url != failed_url || provider::poster_source(failed_url).is_none() {
-                return false;
-            }
-            movie.cached_poster =
-                std::mem::replace(&mut movie.poster_url, incoming.poster_url.clone());
-            movie.poster_provider = Some(Provider::Fanart);
-            true
+        self.update_verified(id, revision, incoming, true, |movie, custom| {
+            !custom && covers::replace(movie, incoming, failed_url)
         })
     }
 
@@ -232,6 +230,7 @@ impl Store {
         id: i64,
         revision: i64,
         incoming: &Movie,
+        cover: bool,
         update: impl FnOnce(&mut Movie, bool) -> bool,
     ) -> Result<bool> {
         if self.settings()?.1 != Provider::Mixed || !self.automatic_settings()?.0 {
@@ -243,11 +242,18 @@ impl Store {
         let Some(mut movie) = current.movie else {
             return Ok(false);
         };
-        if current.revision != revision
+        // A parallel text or ratings result may advance the same film while
+        // its image is decoding. Only posters may rebase, with unchanged URL
+        // and a confirmed ID. All other updates require the exact revision.
+        let matches = if cover {
+            revision >= 0 && current.revision >= revision && Self::same_movie(&movie, incoming)
+        } else {
+            current.revision == revision && identities::direct(&movie, incoming)
+        };
+        if !matches
             || current.manual
             || current.private
             || movie.provider == Provider::Local
-            || !identities::direct(&movie, incoming)
             || !self.still_present(id)?
         {
             return Ok(false);
@@ -259,7 +265,7 @@ impl Store {
         if tx.execute(
             "UPDATE movies SET details=?1,revision=revision+1,updated=unixepoch()
              WHERE id=?2 AND revision=?3 AND manual=0",
-            params![identities::encode(&movie)?, id, revision],
+            params![identities::encode(&movie)?, id, current.revision],
         )? == 0
         {
             return Ok(false);
@@ -275,7 +281,7 @@ impl Store {
         revision: i64,
         incoming: &Movie,
     ) -> Result<bool> {
-        self.save_movie(id, revision, incoming, false, true)
+        self.save_movie(id, revision, incoming, Save::Enrich)
     }
 
     pub(in crate::library) fn apply(
@@ -285,7 +291,21 @@ impl Store {
         incoming: &Movie,
         manual: bool,
     ) -> Result<bool> {
-        self.save_movie(id, revision, incoming, manual, false)
+        if manual {
+            self.apply_selected(id, revision, incoming, None)
+        } else {
+            self.save_movie(id, revision, incoming, Save::Automatic)
+        }
+    }
+
+    pub(in crate::library) fn apply_selected(
+        &mut self,
+        id: i64,
+        revision: i64,
+        incoming: &Movie,
+        decoded: Option<&str>,
+    ) -> Result<bool> {
+        self.save_movie(id, revision, incoming, Save::Selection(decoded))
     }
 
     fn save_movie(
@@ -293,9 +313,10 @@ impl Store {
         id: i64,
         revision: i64,
         incoming: &Movie,
-        manual: bool,
-        enrich: bool,
+        action: Save<'_>,
     ) -> Result<bool> {
+        let manual = matches!(action, Save::Selection(_));
+        let enrich = matches!(action, Save::Enrich);
         let source = incoming.provider;
         if matches!(source, Provider::Local | Provider::Mixed)
             || !identities::consistent(incoming)
@@ -334,8 +355,8 @@ impl Store {
                 if &movie == old {
                     return Ok(false);
                 }
-            } else if identities::compatible(old, incoming, false) {
-                supplement(&mut movie, old);
+            } else if let Some(combined) = Self::compose(incoming, old) {
+                movie = combined;
                 if old.provider != source && incoming.poster_url.is_empty() {
                     // This is a replacement, not a request to contact the
                     // previously selected service for a missing image.
@@ -345,10 +366,18 @@ impl Store {
                         provider::linked_kp_url(old).unwrap_or_else(|| old.cached_poster.clone())
                     };
                     movie.poster_provider = None;
+                } else {
+                    covers::preserve_primary(&mut movie, old);
                 }
             } else if !manual {
                 return Ok(false);
             }
+        }
+
+        if let Save::Selection(Some(decoded)) = action
+            && current.poster.is_none()
+        {
+            covers::prefer_decoded(&mut movie, incoming, previous, decoded);
         }
 
         let tx = self.db.transaction()?;
@@ -406,6 +435,7 @@ impl Store {
                 }
             }
         }
+        covers::clean(&mut movie);
         let external_id = serde_json::to_string(&(movie.provider, &movie.id))?;
         tx.execute(
             "UPDATE movies SET revision=revision+1, external_id=?1, details=?2, manual=?3,

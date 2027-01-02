@@ -116,6 +116,8 @@ struct Movie {
     #[serde(default)]
     age_rating: String,
     poster_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    poster_alternatives: Vec<(Provider, String)>,
     // A prior source's thumbnail is for local display only. Never fetch
     // this field, even when the new source did not return a poster.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -153,6 +155,7 @@ struct Card {
     private: bool,
     manual: bool,
     lookup_note: String,
+    poster_note: String,
     // View-only. Recomputed after local cover selection and consent checks.
     linked_poster: bool,
 }
@@ -421,6 +424,8 @@ enum Request {
         posters: Vec<(i64, i64)>,
     },
     Lookup {
+        mixed: bool,
+        private_consent: bool,
         card: i64,
         revision: i64,
         title: String,
@@ -443,6 +448,8 @@ enum Event {
     BatchStarted,
     Busy(bool),
     Snapshot(Snapshot),
+    // In-place updates only. A change to membership or ordering needs a snapshot.
+    Cards(Vec<Card>),
     Status(String),
     Results {
         ticket: u64,
@@ -451,7 +458,7 @@ enum Event {
         provider: Provider,
         result: Result<Vec<Movie>, String>,
     },
-    Poster(String, PathBuf),
+    Poster(String, PathBuf, crate::monitor::media::Trace),
 }
 
 use std::sync::mpsc::{self, Receiver, Sender};

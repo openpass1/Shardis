@@ -42,6 +42,37 @@ fn release_names_keep_numeric_titles_and_use_matching_folder_hints() {
 }
 
 #[test]
+fn dates_after_video_quality_tags_are_not_ids_or_audio_bitrates() {
+    for (name, title, year) in [
+        ("The.Lantern.1080p.2026.x264.mkv", "The Lantern", Some(2026)),
+        ("Север.WEB.DL.1080p.(2026).mkv", "Север", Some(2026)),
+        ("1917.Blu.Ray.2019.HEVC.mkv", "1917", Some(2019)),
+        ("North.2.BDRip.x264.[2026].mkv", "North 2", Some(2026)),
+        (
+            "North.2001.Future.720p.2026.mkv",
+            "North 2001 Future",
+            Some(2026),
+        ),
+        ("North.2011.720p.2026.mkv", "North", Some(2011)),
+        ("North.1080p.x2026.mkv", "North", None),
+        ("North.1080p.DTS.2000.mkv", "North", None),
+        ("North.1080p.2000.kbps.mkv", "North", None),
+        ("North.WEB-DL.1920.x.1080.mkv", "North", None),
+        ("North.WEB-DL.1920x1080.mkv", "North", None),
+        ("North.1080p.TMDB.2026.mkv", "North", None),
+        ("North.[tmdb-2026].mkv", "North", None),
+        ("North.imdb.2026.mkv", "North", None),
+        ("North.tt1232026.mkv", "North", None),
+    ] {
+        assert_eq!(
+            names::title_year(Path::new(name)),
+            (title.to_owned(), year),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn comparison_is_conservative_for_short_or_ambiguous_names() {
     assert!(same_title("Всё.о_ней", "ВСЕ О НЕЙ"));
     assert!(same_title("Boytsovskiy klub", "Бойцовский клуб"));

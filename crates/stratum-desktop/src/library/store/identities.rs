@@ -24,17 +24,26 @@ pub(super) fn initialize(db: &mut Connection) -> Result<()> {
     )?;
     // Populate missing links once, including cards edited by an older build.
     // Do not merge any cards merely because the database was opened.
-    let missing = tx
-        .prepare(
-            "SELECT id,details FROM movies WHERE details IS NOT NULL AND NOT EXISTS
-         (SELECT 1 FROM movie_ids WHERE card=movies.id)",
-        )?
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, details) in missing {
-        index(&tx, id, &decode(&details)?)?;
+    // Avoid keeping a second copy of every plot in memory when upgrading
+    // a large catalog. Only a bounded page is held while its IDs are indexed.
+    let mut after = 0;
+    loop {
+        let missing = tx
+            .prepare_cached(
+                "SELECT id,details FROM movies WHERE id>?1 AND details IS NOT NULL AND NOT EXISTS
+                 (SELECT 1 FROM movie_ids WHERE card=movies.id) ORDER BY id LIMIT 128",
+            )?
+            .query_map([after], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if missing.is_empty() {
+            break;
+        }
+        for (id, details) in missing {
+            index(&tx, id, &decode(&details)?)?;
+            after = id;
+        }
     }
     tx.commit()?;
     Ok(())
@@ -60,6 +69,9 @@ pub(super) fn decode(details: &str) -> Result<Movie> {
         if value["catalog_provider"] == serde_json::to_value(Provider::Poiskkino)? {
             movie.provider = Provider::Poiskkino;
         }
+    }
+    if !movie.poster_alternatives.is_empty() {
+        super::covers::clean(&mut movie);
     }
     Ok(movie)
 }

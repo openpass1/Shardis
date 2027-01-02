@@ -104,13 +104,20 @@ impl Worker {
                 && self.posters.get(&movie.poster_url).is_some(),
             changed()
         );
-        self.select_cover(card, revision, &movie.poster_url)
+        let trace = self.manual.choice(card, movie);
+        self.select_cover(card, revision, &movie.poster_url)?;
+        trace.run(|| {
+            crate::monitor::media::lookup(movie.provider.tag(), "selection", "poster_only", None)
+        });
+        Ok(())
     }
 
     fn select_cover(&mut self, card: i64, revision: i64, key: &str) -> Result<()> {
         self.cancel();
         ensure!(self.store.set_poster(card, revision, key)?, changed());
-        self.publish()?;
+        self.poster_notes.remove(&card);
+        self.publish_card(card)?;
+        self.report("selection");
         self.status(text("Обложка сохранена", "Cover saved"));
         Ok(())
     }
@@ -121,8 +128,12 @@ impl Worker {
         let Some(card) = self.data.cards.iter().find(|c| c.id == id) else {
             return;
         };
+        if card.private || self.data.provider == Provider::Local {
+            return;
+        }
         if self.auto.running || card.linked_poster || self.data.provider == Provider::Mixed {
-            if let Some(poster) = self.next_cover(card, false) {
+            if let Some(mut poster) = self.next_cover(card, false) {
+                poster.trace = Some(crate::monitor::media::Trace::current());
                 if card.linked_poster {
                     crate::monitor::media::poster(poster.provider.tag(), "linked", "queued", None);
                 }

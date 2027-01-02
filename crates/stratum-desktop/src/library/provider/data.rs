@@ -7,7 +7,7 @@ mod tests;
 use super::confident;
 use super::{
     Movie, Provider, TMDB_POSTERS, Value, allowed_poster, artwork, invalid_response,
-    matching::{any_title, confident_titles},
+    matching::{DETAIL_LIMIT, any_title, competing, confident_titles, matching_parts, shortlist},
 };
 use crate::library::{Rating, RatingSource};
 use crate::monitor::media;
@@ -146,7 +146,6 @@ pub(super) fn candidates_for(
         .collect();
     // Decide uniqueness before limiting detail requests. Truncated, malformed
     // or ambiguous pages must never become certain just by dropping entries.
-    const DETAIL_LIMIT: usize = 3;
     let complete = page[pages] == 1
         && page[total].as_u64() == Some(movies.len() as u64)
         && items.len() == movies.len()
@@ -161,12 +160,14 @@ pub(super) fn candidates_for(
     // A translated or original title may only appear in the details. Let
     // confident() re-evaluate the *whole* result after enrichment, but never
     // resolve an existing tie just because one title changes in the details.
-    let ambiguous = movies
-        .iter()
-        .filter(|m| (m.year.is_none() || m.year == year) && any_title(m, titles))
-        .count()
-        > 1;
-    let recheck = complete && movies.len() <= DETAIL_LIMIT && year.is_some() && !ambiguous;
+    let ambiguous = competing(&movies, titles, year);
+    let part_conflict = movies.iter().any(|m| {
+        (m.year.is_none() || m.year == year)
+            && any_title(m, titles)
+            && matching_parts(m, titles) == Some(false)
+    });
+    let recheck =
+        complete && movies.len() <= DETAIL_LIMIT && year.is_some() && !ambiguous && !part_conflict;
     report(if items.is_empty() {
         "raw_empty"
     } else if movies.is_empty() {
@@ -177,13 +178,14 @@ pub(super) fn candidates_for(
         "incomplete"
     } else if ambiguous {
         "ambiguous"
+    } else if part_conflict {
+        "part_conflict"
     } else if movies.len() > DETAIL_LIMIT {
         "too_many"
     } else {
         "recheck"
     });
-    movies.sort_by_key(|m| (!any_title(m, titles), m.year != year));
-    movies.truncate(DETAIL_LIMIT);
+    shortlist(&mut movies, titles, year, |m| m);
     if !recheck {
         for candidate in &mut movies {
             candidate.incomplete_search = true;
@@ -301,7 +303,13 @@ pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
             tmdb(&mut movie, item)?;
             movie.tmdb_id = updated.tmdb_id;
             let imdb = text(&item["imdb_id"]);
-            let external = text(&item["external_ids"]["imdb_id"]);
+            let ids = &item["external_ids"];
+            let external = text(&ids["imdb_id"]);
+            if ids.get("id").is_some_and(|id| id != &item["id"])
+                || !external.is_empty() && !imdb.is_empty() && external != imdb
+            {
+                return Err(invalid_response());
+            }
             (
                 "runtime",
                 "name",

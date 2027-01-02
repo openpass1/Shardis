@@ -86,7 +86,7 @@ pub(super) fn skip_folder(path: &Path) -> bool {
     ) || excluded(&name)
 }
 
-pub(super) fn release_mark(word: &str, next: &str) -> bool {
+fn quality_words(word: &str, next: &str) -> usize {
     const TAGS: &[&str] = &[
         "480p",
         "576p",
@@ -120,27 +120,54 @@ pub(super) fn release_mark(word: &str, next: &str) -> bool {
         "h265",
         "hevc",
         "av1",
-        "dts",
-        "ac3",
-        "aac",
-        "truehd",
-        "rus",
-        "eng",
-        "dual",
-        "multi",
-        "repack",
-        "tmdb",
-        "imdb",
-        "kinopoisk",
     ];
-    TAGS.contains(&word)
+    if TAGS.contains(&word) {
+        1
+    } else if matches!(
+        (word, next),
+        ("web", "dl" | "rip") | ("blu", "ray") | ("h", "264" | "265")
+    ) {
+        2
+    } else {
+        0
+    }
+}
+
+pub(super) fn release_mark(word: &str, next: &str) -> bool {
+    quality_words(word, next) != 0
         || matches!(
-            (word, next),
-            ("web", "dl" | "rip") | ("blu", "ray") | ("h", "264" | "265")
+            word,
+            "dts" | "ac3" | "aac" | "truehd" | "rus" | "eng" | "dual" | "multi" | "repack"
+        )
+        || matches!(
+            word.split(['-', ':', '=']).next(),
+            Some("tmdb" | "imdb" | "kinopoisk")
         )
         || word
             .strip_prefix("tt")
             .is_some_and(|n| n.len() >= 7 && digits(n, 10))
+}
+
+// A date can follow a block of quality tags. Do not search arbitrary release
+// metadata for four digits: IDs, bitrates and dimensions can all look like years.
+fn year_after_quality(mut words: &[&str]) -> Option<i32> {
+    while let Some(word) = words.first() {
+        let token = |i: usize| {
+            words
+                .get(i)
+                .map_or_else(String::new, |s| s.to_ascii_lowercase())
+        };
+        let next = token(1);
+        let count = quality_words(&word.to_ascii_lowercase(), &next);
+        if count == 0 {
+            if !digits(word, 4) || !next.is_empty() && !release_mark(&next, &token(2)) {
+                return None;
+            }
+            return word.parse().ok().filter(|n| (1888..=2099).contains(n));
+        }
+        words = &words[count..];
+    }
+    None
 }
 
 // Keep years at the beginning of a title: 1917.2019 and 2001.A.Space.Odyssey.1968.
@@ -162,6 +189,14 @@ fn parse(name: &str) -> (String, Option<i32>) {
         let next = words.get(index + 1).copied().unwrap_or_default();
         if index > 0 && release_mark(&word.to_ascii_lowercase(), &next.to_ascii_lowercase()) {
             end = end.min(index);
+            if (year.is_none() || end + 1 < index)
+                && let Some(value) = year_after_quality(&words[index..])
+            {
+                // Numeric words within the title stay in the title.
+                year = Some(value);
+                end = index;
+                prefix = "";
+            }
             break;
         }
         let Some((before, tail)) = word.split_at_checked(word.len().saturating_sub(4)) else {
@@ -263,7 +298,7 @@ pub(in super::super) fn part_numbers(title: &str) -> impl Iterator<Item = u32> {
     words(title).filter_map(|(_, number)| number)
 }
 
-fn normalize(title: &str) -> String {
+pub(in super::super) fn normalize(title: &str) -> String {
     let mut out = String::new();
     let lower = title.to_lowercase().replace('ё', "е");
     for (word, number) in words(&lower) {

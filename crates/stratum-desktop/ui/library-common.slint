@@ -1,8 +1,10 @@
 import { LineEdit } from "std-widgets.slint";
 import { Colors, Glyph, Hint, Label, ModeTab } from "controls.slint";
 
+export struct LibraryRating { source: string, value: string, votes: string }
 export struct LibraryCard {
     id: string, title: string, original: string, year: string, detail: string,
+    query-year: string, ratings: [LibraryRating], poster-note: string, diagnostic: string,
     description: string, source: string, poster: image, poster-service: string, copies: int, available: bool,
     unresolved: bool, lookup-note: string, has-en: bool, has-ru: bool, query: string, restricted: bool,
     can-retry-poster: bool, custom-poster: bool, wikimedia: bool, article-ru: bool, article-en: bool,
@@ -11,8 +13,52 @@ export struct LibraryFolder { id: string, path: string, count: int, available: b
 export struct LibraryFile { path: string, name: string, folder: string, detail: string, available: bool }
 export struct LibraryCandidate {
     id: string, source: int, title: string, year: string, description: string, detail: string,
+    services: string, year-group: int, wikimedia: bool, ratings: [LibraryRating],
     poster: image, selectable: bool, has-en: bool, has-ru: bool, article-ru: bool, article-en: bool,
     can-use-poster: bool,
+}
+
+// Keep the score and its source together even in a two-provider comparison.
+export component Ratings inherits Rectangle {
+    in property <[LibraryRating]> items;
+    in property <bool> expanded;
+    height: root.expanded ? 82px : 8px + root.items.length * 28px;
+    background: Colors.hover; border-radius: 8px;
+    accessible-role: groupbox; accessible-label: @tr("Ratings");
+    for score[i] in root.items: Rectangle {
+        width: root.expanded ? root.width / max(1, root.items.length) : root.width;
+        height: root.expanded ? root.height : 28px;
+        x: root.expanded ? i * self.width : 0px;
+        y: root.expanded ? 0px : 4px + i * self.height;
+        if root.expanded && i > 0: Rectangle {
+            x: 0px; width: 1px; height: parent.height - 24px; background: Colors.line;
+        }
+        if root.expanded: VerticalLayout {
+            alignment: center; spacing: 2px; padding-left: 4px; padding-right: 4px;
+            Label { text: score.source; font-weight: 650; horizontal-alignment: center; }
+            HorizontalLayout {
+                alignment: center; spacing: 4px;
+                Label { text: score.value; font-size: 19px; font-weight: 700; color: Colors.ink; }
+                Hint { text: "/ 10"; }
+            }
+            if score.votes != "": Hint {
+                text: score.votes; min-width: 0px; wrap: word-wrap; horizontal-alignment: center;
+            }
+        }
+        if !root.expanded: HorizontalLayout {
+            padding-left: 8px; padding-right: 8px; spacing: 3px;
+            Label { width: 73px; text: score.source; font-size: 12px; font-weight: 650; }
+            Label {
+                width: 32px; text: score.value; font-size: 14px; font-weight: 700;
+                horizontal-alignment: right; color: Colors.ink;
+            }
+            Hint { text: "/ 10"; font-size: 11px; }
+            Hint {
+                horizontal-stretch: 1; min-width: 0px; text: score.votes; font-size: 11px;
+                wrap: word-wrap; horizontal-alignment: right;
+            }
+        }
+    }
 }
 
 // Keep article attribution alongside the text, including uncommitted results.

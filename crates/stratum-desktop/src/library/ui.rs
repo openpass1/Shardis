@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{Receiver, Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -14,9 +14,12 @@ use shardis::{i18n, tr_format};
 use slint::{ComponentHandle, Image, Model, ModelExt, ModelRc, Timer, TimerMode, VecModel};
 
 use super::{
-    Card, CopyFile, Event, Movie, Provider, Rating, RatingSource, Request, Snapshot, text,
+    Card, CopyFile, Event, Movie, Provider, Request, Snapshot, provider::matching::rank,
+    store::Store, text,
 };
-use crate::{App, LibraryCandidate, LibraryCard, LibraryFile, LibraryFolder, view};
+use crate::{App, LibraryCandidate, LibraryCard, LibraryFile, LibraryFolder, monitor::media, view};
+
+mod ratings;
 
 fn key_provider(value: &str) -> Option<Provider> {
     match value {
@@ -141,37 +144,6 @@ fn description(movie: &Movie, english: bool) -> slint::SharedString {
     }
 }
 
-fn rating_line(rating: &Rating, english: bool) -> String {
-    let name = match rating.source {
-        RatingSource::Kinopoisk if english => "Kinopoisk",
-        RatingSource::Kinopoisk => "Кинопоиск",
-        RatingSource::Imdb => "IMDb",
-        RatingSource::Tmdb => "TMDB",
-        RatingSource::Nfo => "NFO",
-    };
-    let decimal = if english { '.' } else { ',' };
-    let score = rating.tenths;
-    let value = format!("{name} {}{decimal}{}/10", score / 10, score % 10);
-    let Some(votes) = rating.votes else {
-        return value;
-    };
-    let mut count = votes.to_string();
-    let mut pos = count.len();
-    while pos > 3 {
-        pos -= 3;
-        count.insert(pos, if english { ',' } else { '\u{202f}' });
-    }
-    let unit = match (english, votes % 100, votes % 10) {
-        (true, _, _) if votes == 1 => "vote",
-        (true, _, _) => "votes",
-        (_, 11..=14, _) => "голосов",
-        (_, _, 1) => "голос",
-        (_, _, 2..=4) => "голоса",
-        _ => "голосов",
-    };
-    format!("{value} · {count} {unit}")
-}
-
 fn detail(movie: &Movie) -> String {
     let mut parts = movie.genres.clone();
     if let Some(minutes) = movie.runtime.filter(|m| *m > 0) {
@@ -182,7 +154,7 @@ fn detail(movie: &Movie) -> String {
         lines.push(parts.join(" · "));
     }
     if !movie.countries.is_empty() {
-        lines.push(movie.countries.join(", "));
+        lines.push(ratings::countries(movie, i18n::english()));
     }
     if !movie.age_rating.is_empty() {
         lines.push(format!(
@@ -191,13 +163,6 @@ fn detail(movie: &Movie) -> String {
             movie.age_rating
         ));
     }
-    // Keep each source and its vote count together in the narrow inspector.
-    lines.extend(
-        movie
-            .ratings
-            .iter()
-            .map(|r| rating_line(r, i18n::english())),
-    );
     lines.join("\n")
 }
 
@@ -274,8 +239,22 @@ struct Row {
 // in every row would pin roughly 500 MiB per thousand 300x450 thumbnails.
 struct Thumbnail {
     path: PathBuf,
+    trace: media::Trace,
     failed: Cell<bool>,
     decoded: Cell<bool>,
+}
+
+impl Thumbnail {
+    fn display(&self, code: &'static str) {
+        self.trace
+            .run(|| media::poster("local", "display", code, None));
+    }
+
+    fn decoded(&self) {
+        if !self.decoded.replace(true) {
+            self.display("decoded");
+        }
+    }
 }
 
 fn poster(thumbnail: Option<&Rc<Thumbnail>>) -> Image {
@@ -284,15 +263,13 @@ fn poster(thumbnail: Option<&Rc<Thumbnail>>) -> Image {
     };
     match Image::load_from_path(&thumbnail.path) {
         Ok(image) if image.size().width > 0 => {
-            if !thumbnail.decoded.replace(true) {
-                crate::monitor::media::poster("local", "display", "decoded", None);
-            }
+            thumbnail.decoded();
             image
         }
         _ => {
             // A corrupt cache entry may have a valid header. Mark it for the next scan.
             thumbnail.failed.set(true);
-            crate::monitor::media::poster("local", "display", "decode_error", None);
+            thumbnail.display("decode_error");
             Image::default()
         }
     }
@@ -306,9 +283,7 @@ fn detail_poster(thumbnail: Option<&Rc<Thumbnail>>) -> Image {
         && let Ok(image) = Image::load_from_path(&path)
         && image.size().width > 0
     {
-        if !thumbnail.decoded.replace(true) {
-            crate::monitor::media::poster("local", "display", "decoded", None);
-        }
+        thumbnail.decoded();
         return image;
     }
     poster(thumbnail)
@@ -339,6 +314,11 @@ impl Row {
             id: card.id.to_string().into(),
             title: display.into(),
             query: card.title.as_str().into(),
+            query_year: card
+                .year
+                .map(|year| year.to_string())
+                .unwrap_or_default()
+                .into(),
             year: year.map(|y| y.to_string()).unwrap_or_default().into(),
             detail: movie
                 .and_then(|m| m.genres.first())
@@ -349,6 +329,7 @@ impl Row {
             restricted: card.private,
             unresolved: movie.is_none_or(|m| !m.has_description()),
             lookup_note: card.lookup_note.as_str().into(),
+            poster_note: card.poster_note.as_str().into(),
             custom_poster: card.custom_poster.is_some(),
             ..Default::default()
         };
@@ -364,6 +345,12 @@ impl Row {
                 &m.overview_ru,
                 &m.overview_en,
             ];
+            if !m.countries.is_empty() {
+                for english in [false, true] {
+                    search.push(' ');
+                    search.push_str(&ratings::countries(m, english));
+                }
+            }
             for value in fields.into_iter().chain(&m.genres).chain(&m.countries) {
                 search.push(' ');
                 search.push_str(value);
@@ -381,6 +368,14 @@ impl Row {
             sort_title,
             search: fold(&search),
         }
+    }
+
+    fn poster_key(&self) -> Option<&str> {
+        self.card
+            .movie
+            .as_ref()
+            .map(|movie| movie.poster_url.as_str())
+            .filter(|url| !url.is_empty())
     }
 
     fn matches(&self, filter: i32, words: &[&str]) -> bool {
@@ -408,6 +403,7 @@ impl Row {
             item.has_ru = !m.overview_ru.trim().is_empty();
             let english = if en { item.has_en } else { !item.has_ru };
             item.description = description(m, english);
+            item.ratings = ratings::ratings(m, i18n::english());
             let text_provider =
                 if english { m.source_en } else { m.source_ru }.unwrap_or(m.provider);
             item.source = source(text_provider).into();
@@ -444,26 +440,146 @@ struct Reply {
     result: Option<Result<Vec<Movie>, String>>,
 }
 
+struct Choice {
+    id: String,
+    movie: Movie,
+    providers: Vec<Provider>,
+    year_group: u8,
+}
+
 struct Lookup {
     ticket: u64,
     card: i64,
     revision: i64,
+    private: bool,
     replies: Vec<Reply>,
+    mixed: bool,
+    titles: Vec<String>,
+    year: Option<i32>,
+    choices: Vec<Choice>,
+    version: u64,
 }
 
 impl Lookup {
-    fn candidate_id(&self, service: Provider, index: usize) -> String {
-        format!("{}-{}-{index}", self.ticket, service as i32)
+    // Keep source order stable even if the responses arrive out of order.
+    // Joining entries always needs a verified common ID, never just a title.
+    fn rebuild(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.choices.clear();
+        for reply in &self.replies {
+            let Some(Ok(movies)) = &reply.result else {
+                continue;
+            };
+            for movie in movies {
+                if movie.provider != reply.provider {
+                    continue;
+                }
+                self.choices.push(Choice {
+                    id: String::new(),
+                    movie: movie.clone(),
+                    providers: vec![reply.provider],
+                    year_group: 0,
+                });
+            }
+        }
+        if self.mixed {
+            // A third service may bridge two earlier results by providing both
+            // IDs. Repeat the checks against the accumulated set of identities.
+            let mut i = 0;
+            while i < self.choices.len() {
+                let mut j = i + 1;
+                while j < self.choices.len() {
+                    if let Some(movie) =
+                        Store::compose(&self.choices[i].movie, &self.choices[j].movie)
+                    {
+                        let linked = self.choices.remove(j);
+                        let primary = &mut self.choices[i];
+                        primary.movie = movie;
+                        for p in linked.providers {
+                            if !primary.providers.contains(&p) {
+                                primary.providers.push(p);
+                            }
+                        }
+                        j = i + 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+        self.choices
+            .sort_by_key(|row| rank(&row.movie, &self.titles, self.year));
+        for (i, row) in self.choices.iter_mut().enumerate() {
+            row.year_group = rank(&row.movie, &self.titles, self.year).0;
+            // A late reply can change the order or the fields being reviewed.
+            // Never interpret a click on an obsolete row as a new selection.
+            row.id = format!("{}-{}-{i}", self.ticket, self.version);
+        }
     }
 
     fn find(&self, id: &str) -> Option<&Movie> {
-        self.replies.iter().find_map(|r| {
-            let movies = r.result.as_ref()?.as_ref().ok()?;
-            movies
-                .iter()
-                .enumerate()
-                .find_map(|(i, m)| (self.candidate_id(r.provider, i) == id).then_some(m))
-        })
+        self.choices
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| &row.movie)
+    }
+
+    // Either service's thumbnail can arrive before or after their results
+    // were joined. Keep the first working cover on the reviewed candidate
+    // so Apply and Poster only use exactly the image the user can see.
+    fn loaded_posters(
+        &mut self,
+        posters: &HashMap<String, Rc<Thumbnail>>,
+        received: Option<&str>,
+    ) -> bool {
+        let mut affected = false;
+        for choice in &mut self.choices {
+            let m = &mut choice.movie;
+            if received.is_some_and(|url| {
+                url != m.poster_url && !m.poster_alternatives.iter().any(|(_, u)| u == url)
+            }) {
+                continue;
+            }
+            affected = true;
+            if m.poster_alternatives.is_empty()
+                || poster(posters.get(&m.poster_url)).size().width > 0
+            {
+                continue;
+            }
+            let Some(index) = m.poster_alternatives.iter().position(|(service, url)| {
+                super::provider::allowed_poster(*service, url)
+                    && poster(posters.get(url)).size().width > 0
+            }) else {
+                continue;
+            };
+            let (service, url) = m.poster_alternatives.remove(index);
+            let previous = m.poster_provider.unwrap_or(m.provider);
+            let previous_url = std::mem::replace(&mut m.poster_url, url);
+            m.poster_provider = (service != m.provider).then_some(service);
+            if super::provider::allowed_poster(previous, &previous_url) {
+                m.poster_alternatives.push((previous, previous_url));
+            }
+        }
+        affected
+    }
+
+    fn poster_movie<'a>(&'a self, movie: &'a Movie) -> &'a Movie {
+        let Some(provider) = movie.poster_provider.filter(|&p| p != movie.provider) else {
+            return movie;
+        };
+        // Poster-only selection keeps the original response's identity and
+        // host allowlist, even when the displayed text came from elsewhere.
+        self.replies
+            .iter()
+            .find(|reply| reply.provider == provider)
+            .and_then(|reply| reply.result.as_ref()?.as_ref().ok())
+            .and_then(|movies| {
+                movies.iter().find(|candidate| {
+                    candidate.poster_url == movie.poster_url && Store::same_movie(movie, candidate)
+                })
+            })
+            .unwrap_or(movie)
     }
 
     fn candidates(
@@ -473,51 +589,83 @@ impl Lookup {
         missing_poster: Option<&Card>,
     ) -> Vec<LibraryCandidate> {
         let mut rows = Vec::new();
+        // Auto shows one ranked list followed by the status of each missing
+        // source. In side-by-side comparison keep every source independent.
         for reply in &self.replies {
-            let source = reply.provider as i32;
             let status = match &reply.result {
                 None => text("Поиск…", "Searching…"),
                 Some(Err(error)) => error,
                 Some(Ok(movies)) if movies.is_empty() => text("Нет совпадения", "No matches"),
-                Some(Ok(movies)) => {
-                    for (i, m) in movies.iter().enumerate() {
-                        // Keep missing translations visible during comparison.
-                        // Only the normal card may fall back to another language.
-                        let poster = poster(posters.get(&m.poster_url));
-                        rows.push(LibraryCandidate {
-                            id: self.candidate_id(reply.provider, i).into(),
-                            source,
-                            title: title(m, en).into(),
-                            year: m.year.map(|y| y.to_string()).unwrap_or_default().into(),
-                            description: description(m, en),
-                            detail: detail(m).into(),
-                            can_use_poster: poster.size().width > 0
-                                && missing_poster.is_some_and(|card| card.can_use_poster(m)),
-                            poster,
-                            selectable: true,
-                            has_en: !m.overview_en.trim().is_empty(),
-                            has_ru: !m.overview_ru.trim().is_empty(),
-                            article_ru: article(m, "ru").is_some(),
-                            article_en: article(m, "en").is_some(),
-                        });
-                    }
-                    continue;
-                }
+                Some(Ok(_)) => continue,
             };
             rows.push(LibraryCandidate {
-                id: self.candidate_id(reply.provider, 0).into(),
-                source,
+                source: reply.provider as i32,
+                services: source(reply.provider).into(),
                 title: status.into(),
                 ..Default::default()
             });
+        }
+        for choice in &self.choices {
+            let m = &choice.movie;
+            let image = poster(posters.get(&m.poster_url));
+            let text_provider = if en { m.source_en } else { m.source_ru }.unwrap_or(m.provider);
+            let services = choice
+                .providers
+                .iter()
+                .map(|&p| source(p))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            rows.push(LibraryCandidate {
+                id: choice.id.as_str().into(),
+                source: m.provider as i32,
+                services: services.into(),
+                title: title(m, en).into(),
+                year: m.year.map(|y| y.to_string()).unwrap_or_default().into(),
+                year_group: i32::from(choice.year_group),
+                description: description(m, en),
+                detail: detail(m).into(),
+                ratings: ratings::ratings(m, i18n::english()),
+                can_use_poster: image.size().width > 0
+                    && missing_poster.is_some_and(|card| card.can_use_poster(self.poster_movie(m))),
+                poster: image,
+                selectable: true,
+                has_en: !m.overview_en.trim().is_empty(),
+                has_ru: !m.overview_ru.trim().is_empty(),
+                wikimedia: text_provider == Provider::Wikimedia,
+                article_ru: article(m, "ru").is_some(),
+                article_en: article(m, "en").is_some(),
+            });
+        }
+        if !self.choices.is_empty() && self.choices.iter().all(|row| row.year_group != 0) {
+            rows.push(LibraryCandidate {
+                source: self.choices[0].movie.provider as i32,
+                title: text(
+                    "Для указанного года совпадений нет. Проверьте другие годы.",
+                    "No matches for this year. Check the other years.",
+                )
+                .into(),
+                ..Default::default()
+            });
+        }
+        if self.mixed {
+            rows.sort_by_key(|row| !row.selectable);
+        } else {
+            rows.sort_by_key(|row| row.source);
         }
         rows
     }
 }
 
+struct Position {
+    row: usize,
+    tile: Option<usize>,
+}
+
 #[derive(Default)]
 struct Library {
     rows: Vec<Row>,
+    indices: HashMap<i64, Position>,
+    recording: bool,
     selected: Option<i64>,
     posters: HashMap<String, Rc<Thumbnail>>,
     tiles: Rc<VecModel<Tile>>,
@@ -531,7 +679,7 @@ struct Library {
 impl Library {
     fn current(&self) -> Option<&Row> {
         let id = self.selected?;
-        self.rows.iter().find(|row| row.card.id == id)
+        self.rows.get(self.indices.get(&id)?.row)
     }
 
     fn show_card(&self, app: &App) {
@@ -540,7 +688,13 @@ impl Library {
             app.set_library_files(Default::default());
             return;
         };
-        app.set_library_current(row.selected(app.get_library_en(), self.provider, &self.posters));
+        let mut item = row.selected(app.get_library_en(), self.provider, &self.posters);
+        if app.get_recording()
+            && let Some(number) = media::card_number(row.card.id)
+        {
+            item.diagnostic = number.to_string().into();
+        }
+        app.set_library_current(item);
         app.set_library_files(view::model(row.card.files.iter().map(file_row).collect()));
     }
 
@@ -550,18 +704,18 @@ impl Library {
                 .current()
                 .filter(|_| app.get_library_current().poster.size().width == 0)
                 .map(|r| &r.card);
-            app.set_library_candidates(view::model(lookup.candidates(
-                app.get_library_en(),
-                &self.posters,
-                missing_poster,
-            )));
+            let rows = lookup.candidates(app.get_library_en(), &self.posters, missing_poster);
+            app.set_library_more_years(rows.iter().any(|row| row.year_group != 0));
+            app.set_library_candidates(view::model(rows));
         } else {
+            app.set_library_more_years(false);
             app.set_library_candidates(Default::default());
         }
     }
 
     fn clear_candidates(&mut self, app: &App) {
         self.lookup = None;
+        app.set_library_more_years(false);
         app.set_library_candidates(Default::default());
     }
 
@@ -640,7 +794,13 @@ impl Library {
             .selected
             .is_some_and(|id| !visible.iter().any(|r| r.card.id == id));
         self.positions.clear();
+        for position in self.indices.values_mut() {
+            position.tile = None;
+        }
         let tiles = visible.into_iter().enumerate().map(|(i, row)| {
+            if let Some(position) = self.indices.get_mut(&row.card.id) {
+                position.tile = Some(i);
+            }
             let path = row.card.movie.as_ref().and_then(|movie| {
                 let url = &movie.poster_url;
                 if !url.is_empty() {
@@ -701,10 +861,27 @@ impl Library {
         ));
         app.set_library_total(data.cards.len() as i32);
         self.rows = data.cards.into_iter().map(Row::new).collect();
+        self.indices = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.card.id, Position { row: i, tile: None }))
+            .collect();
+        self.validate_lookup(app);
+        self.grid(app);
+        self.show_card(app);
+        if self.lookup.is_some() {
+            self.show_candidates(app);
+        }
+    }
+
+    fn validate_lookup(&mut self, app: &App) {
         if let Some(lookup) = &self.lookup
-            && self
-                .current()
-                .is_none_or(|r| r.card.id != lookup.card || r.card.revision != lookup.revision)
+            && self.current().is_none_or(|r| {
+                r.card.id != lookup.card
+                    || r.card.revision != lookup.revision
+                    || r.card.private != lookup.private
+            })
         {
             self.clear_candidates(app);
             app.set_library_status(
@@ -715,20 +892,89 @@ impl Library {
                 .into(),
             );
         }
-        self.grid(app);
-        self.show_card(app);
-        if self.lookup.is_some() {
-            self.show_candidates(app);
+    }
+
+    // Incremental worker replies only update existing cards in store order.
+    // Avoid re-indexing every title or decoding any images for an unchanged tile.
+    fn update_cards(&mut self, app: &App, cards: Vec<Card>) {
+        let order = app.get_library_order();
+        let filter = app.get_library_filter();
+        let query = fold(&app.get_library_query());
+        let words = query.split_whitespace().collect::<Vec<_>>();
+        let mut rebuild = false;
+        let mut selected = false;
+        for card in cards {
+            let Some(position) = self.indices.get(&card.id) else {
+                continue;
+            };
+            let current = &mut self.rows[position.row];
+            if current.card.revision > card.revision || current.card == card {
+                continue;
+            }
+            selected |= self.selected == Some(card.id);
+            let old = std::mem::replace(current, Row::new(card));
+            // User sorting or a search filter can move the changed card.
+            // In-place updates also work for filtered, sorted lists as long
+            // as neither the position nor the visibility of the card changed.
+            rebuild |= current.matches(filter, &words) != position.tile.is_some()
+                || position.tile.is_some()
+                    && match order {
+                        1 => current.sort_title != old.sort_title,
+                        2 => current.item.year != old.item.year,
+                        _ => false,
+                    };
+            if rebuild {
+                continue;
+            }
+            let Some(tile) = position.tile else {
+                continue;
+            };
+            let previous = old.poster_key();
+            let next = current.poster_key();
+            if previous != next {
+                if let Some(previous) = previous
+                    && let Some(positions) = self.positions.get_mut(previous)
+                {
+                    positions.retain(|&position| position != tile);
+                    if positions.is_empty() {
+                        self.positions.remove(previous);
+                    }
+                }
+                if let Some(next) = next {
+                    self.positions
+                        .entry(next.to_owned())
+                        .or_default()
+                        .push(tile);
+                }
+            }
+            self.tiles.set_row_data(
+                tile,
+                Tile {
+                    card: current.item.clone(),
+                    path: next.and_then(|key| self.posters.get(key)).cloned(),
+                },
+            );
+        }
+        if rebuild {
+            self.grid(app);
+        }
+        if selected {
+            self.validate_lookup(app);
+            self.show_card(app);
+            if self.lookup.is_some() {
+                self.show_candidates(app);
+            }
         }
     }
 
-    fn poster(&mut self, app: &App, url: String, path: PathBuf) {
-        crate::monitor::media::poster("local", "display", "received", None);
+    fn poster(&mut self, app: &App, url: String, path: PathBuf, trace: media::Trace) {
         let path = Rc::new(Thumbnail {
             path,
+            trace,
             failed: Cell::new(false),
             decoded: Cell::new(false),
         });
+        path.display("received");
         self.posters.insert(url.clone(), path.clone());
         for &i in self.positions.get(&url).into_iter().flatten() {
             if let Some(mut tile) = self.tiles.row_data(i) {
@@ -743,8 +989,29 @@ impl Library {
         {
             self.show_card(app);
         }
-        if self.lookup.is_some() {
+        if self
+            .lookup
+            .as_mut()
+            .is_some_and(|lookup| lookup.loaded_posters(&self.posters, Some(&url)))
+        {
             self.show_candidates(app);
+        }
+    }
+
+    // Warm libraries can publish thousands of cache paths in a burst. Bound
+    // both elapsed work and event count, checking time only after dispatch
+    // so the next event is still in the channel when this frame yields.
+    fn drain_events(
+        &mut self,
+        app: &App,
+        rx: &Receiver<Event>,
+        mut elapsed: impl FnMut() -> Duration,
+    ) {
+        for event in rx.try_iter().take(512) {
+            self.event(app, event);
+            if elapsed() >= Duration::from_millis(4) {
+                break;
+            }
         }
     }
 
@@ -759,6 +1026,7 @@ impl Library {
             }
             Event::Status(status) => app.set_library_status(status.into()),
             Event::Snapshot(data) => self.snapshot(app, data),
+            Event::Cards(cards) => self.update_cards(app, cards),
             Event::Scanned { lookups } => {
                 if app.get_library_open()
                     && app.get_modal() == 0
@@ -772,7 +1040,7 @@ impl Library {
                     }
                 }
             }
-            Event::Poster(url, path) => self.poster(app, url, path),
+            Event::Poster(url, path, trace) => self.poster(app, url, path, trace),
             Event::Results {
                 ticket,
                 card,
@@ -786,13 +1054,22 @@ impl Library {
                     && let Some(slot) = lookup.replies.iter_mut().find(|r| r.provider == provider)
                 {
                     slot.result = Some(result);
+                    lookup.rebuild();
+                    lookup.loaded_posters(&self.posters, None);
                     self.show_candidates(app);
                 }
             }
         }
     }
 
-    fn search(&mut self, app: &App, title: &str, year: &str, service: &str) -> Result<Request> {
+    fn search(
+        &mut self,
+        app: &App,
+        title: &str,
+        year: &str,
+        service: &str,
+        private_consent: bool,
+    ) -> Result<Request> {
         self.clear_candidates(app);
         let title = title.trim();
         ensure!(
@@ -818,6 +1095,15 @@ impl Library {
         };
         let services = match service {
             "compare" => vec![Provider::Tmdb, Provider::Kinopoisk],
+            "6" => [
+                Provider::Kinopoisk,
+                Provider::Tmdb,
+                Provider::Poiskkino,
+                Provider::Wikimedia,
+            ]
+            .into_iter()
+            .filter(|&p| ready(app, p))
+            .collect(),
             _ => vec![provider(service).context(text("Выберите источник", "Select a provider"))?],
         };
         // A comparison with one configured service still has two columns.
@@ -839,6 +1125,13 @@ impl Library {
         let row = self
             .current()
             .context(text("Выберите фильм", "Select a movie"))?;
+        ensure!(
+            row.card.private == private_consent,
+            text(
+                "Подтвердите поиск приватной раздачи",
+                "Confirm the private torrent search"
+            )
+        );
         let (card, revision) = (row.card.id, row.card.revision);
         self.ticket = self.ticket.wrapping_add(1);
         self.lookup = Some(Lookup {
@@ -846,6 +1139,12 @@ impl Library {
             card,
             revision,
             replies,
+            mixed: service == "6",
+            titles: super::scan::lookup_titles(title),
+            year,
+            private: private_consent,
+            choices: Vec::new(),
+            version: 0,
         });
         self.show_candidates(app);
         Ok(Request::Lookup {
@@ -854,6 +1153,8 @@ impl Library {
             title: title.into(),
             year,
             providers,
+            private_consent,
+            mixed: service == "6",
             ticket: self.ticket,
         })
     }
@@ -868,6 +1169,7 @@ impl Library {
         );
         let movie = lookup.find(id).context(changed)?;
         let request = if poster_only {
+            let movie = lookup.poster_movie(movie);
             ensure!(
                 app.get_library_current().poster.size().width == 0
                     && row.card.can_use_poster(movie)
@@ -1094,7 +1396,7 @@ impl Library {
                     posters: Vec::new(),
                 }
             }
-            "lookup" => self.search(app, a, b, c)?,
+            "lookup" | "lookup-private" => self.search(app, a, b, c, action == "lookup-private")?,
             "apply" | "apply-poster" => self.apply(app, a, action == "apply-poster")?,
             "clear" => {
                 if app.get_library_busy() {
@@ -1120,6 +1422,7 @@ pub(super) fn bind(app: &App, tx: Sender<Request>, rx: Receiver<Event>) -> Timer
     let state = Rc::new(RefCell::new(Library::default()));
     app.set_library_en(i18n::english());
     let dialog = state.clone();
+    let cancel = tx.clone();
     let ui = app.as_weak();
     app.on_library_action(move |action, a, b, c| {
         let Some(app) = ui.upgrade() else { return };
@@ -1149,10 +1452,21 @@ pub(super) fn bind(app: &App, tx: Sender<Request>, rx: Receiver<Event>) -> Timer
         let Ok(mut library) = state.try_borrow_mut() else {
             return;
         };
-        // A large cache can deliver many thumbnails at once. Yield to Slint
-        // regularly, even while the worker is still filling the channel.
-        for event in rx.try_iter().take(16) {
-            library.event(&app, event);
+        let ticket = library.lookup.as_ref().map(|lookup| lookup.ticket);
+        let started = Instant::now();
+        library.drain_events(&app, &rx, || started.elapsed());
+        // A rescan may invalidate the dialog before the user closes it.
+        // Release the worker's manual session so automatic work can resume.
+        if let Some(ticket) = ticket
+            && library.lookup.is_none()
+        {
+            let _ = cancel.send(Request::CancelLookup(ticket));
+        }
+        if library.recording != app.get_recording() {
+            library.recording = app.get_recording();
+            if library.selected.is_some() {
+                library.show_card(&app);
+            }
         }
     });
     timer

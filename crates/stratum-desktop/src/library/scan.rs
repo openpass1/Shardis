@@ -11,7 +11,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-pub(super) use names::{part_numbers, same_title};
+pub(super) use names::{normalize, part_numbers, same_title};
 pub(super) use titles::{lookup_queries, lookup_titles};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -43,6 +43,61 @@ fn results(entities: Value, complete: bool) -> Vec<Candidate> {
 }
 
 #[test]
+fn manual_results_prioritize_requested_year_before_limiting_the_list() {
+    let mut unknown = entity("Q2", 1972);
+    unknown["claims"]["P577"] = json!([]);
+    let mut other = entity("Q3", 1972);
+    other["claims"]["P1476"] = json!([]);
+    other["labels"]["ru"]["value"] = json!("Другая картина");
+    other["labels"]["en"]["value"] = json!("Other film");
+    let items = results(
+        json!({
+            "Q1":entity("Q1", 2001),
+            "Q2":unknown,
+            "Q3":other,
+            "Q4":entity("Q4", 1972)
+        }),
+        false,
+    );
+    let ids = items
+        .iter()
+        .map(|c| c.movie.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["Q4", "Q3", "Q2"]);
+    assert!(items.iter().all(|c| c.movie.incomplete_search));
+}
+
+#[test]
+fn a_noisy_page_allows_punctuation_only_with_full_title_verified_id_and_year() {
+    let mut film = entity("Q1", 1972);
+    film["claims"]["P2603"] = json!([]);
+    film["claims"]["P345"] = json!([]);
+    film["claims"]["P4947"] = json!([statement(json!("123456"))]);
+    film["labels"]["en"]["value"] = json!("Solaris: A Return");
+    let mut items = results(json!({"Q1":film}), true);
+    let coverage = data::Coverage::Relevant;
+    let query = "Solaris A Return";
+    assert_eq!(
+        data::confirmed(&items, coverage, query, Some(1972)),
+        Some(0)
+    );
+    for (title, year) in [
+        (query, None),
+        (query, Some(2001)),
+        ("Solyaris", Some(1972)),
+        ("A Return", Some(1972)),
+    ] {
+        assert_eq!(data::confirmed(&items, coverage, title, year), None);
+    }
+    assert_eq!(
+        data::confirmed(&items, data::Coverage::Partial, query, Some(1972)),
+        None
+    );
+    items[0].movie.tmdb_id.clear();
+    assert_eq!(data::confirmed(&items, coverage, query, Some(1972)), None);
+}
+
+#[test]
 fn noisy_search_checks_all_contenders_before_auto_selection() {
     let mut rows = (1..=18)
         .map(|id| {
@@ -780,6 +835,137 @@ async fn paused_requests_resume_each_stage_once_through_commons() {
 }
 
 #[tokio::test]
+async fn timeout_after_busy_keeps_the_verified_batch_and_budget_for_retry() {
+    let client = Client::new().unwrap();
+    let year = Some(1972);
+    for step in [0, 1] {
+        client.next_wiki.lock().await.pace = pace::Pace::default();
+        let result = search_with(&client, "Solaris", year, |url, budget| {
+            interrupted(&client, url, budget, step, false)
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Paused { .. })));
+    }
+    client.next_wiki.lock().await.pace = pace::Pace::default();
+    let result = search_with(&client, "Solaris", year, |url, budget| async move {
+        let params: BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(params["ids"], "Q7");
+        assert!(budget < ENTITIES_LIMIT);
+        Err(wiki_timeout())
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Transient(_))));
+    assert!(paused(&client).await.is_none());
+    assert!(has_resume(&client, "Solaris", year).await);
+    let result = search_with(&client, "Solaris", year, |url, budget| {
+        interrupted(&client, url, budget, 2, false)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].id, "Q1");
+    assert!(!result[0].incomplete_search);
+}
+
+#[tokio::test]
+async fn partial_timeout_retains_text_and_retries_only_the_failed_stage_once() {
+    let preferred = if crate::i18n::english() {
+        "wiki_en"
+    } else {
+        "wiki_ru"
+    };
+    let other = if preferred == "wiki_en" {
+        "wiki_ru"
+    } else {
+        "wiki_en"
+    };
+    for failed in [other, "commons"] {
+        for recover in [true, false] {
+            let client = Client::new().unwrap();
+            let year = Some(1972);
+            let progress = resume::Progress {
+                items: results(json!({"Q1":entity("Q1",1972)}), true),
+                ..resume::Progress::default()
+            };
+            client
+                .next_wiki
+                .lock()
+                .await
+                .resume
+                .save("Solaris", year, Instant::now(), progress);
+            for retry in [false, true] {
+                let mut calls = Vec::new();
+                let movies = search_with(&client,"Solaris",year,|url,_| {
+                    let (stage,_) = Attempt::classify(&url).unwrap();
+                    calls.push(stage);
+                    if stage == failed && (!retry || !recover) {
+                        return std::future::ready(Err(wiki_timeout()));
+                    }
+                    let page = if stage == "commons" {
+                        json!({"ns":6,"title":"File:Example.jpg","imageinfo":[commons_info(THUMB)]})
+                    } else {
+                        let params: BTreeMap<_,_> = url.query_pairs().collect();
+                        json!({"ns":0,"title":params["titles"],"pagelanguage":language(stage=="wiki_en"),
+                            "pageprops":{"wikibase_item":"Q1"},"extract":stage})
+                    };
+                    std::future::ready(Ok(Reply{query:json!({"pages":[page]}),..Reply::default()}))
+                }).await.unwrap();
+                if retry {
+                    assert_eq!(calls, [failed]);
+                } else {
+                    assert_eq!(calls, [preferred, other, "commons"]);
+                }
+                assert!(paused(&client).await.is_none());
+                assert_eq!(has_resume(&client, "Solaris", year).await, !retry);
+                let film = &movies[0];
+                let (first, second) = if preferred == "wiki_en" {
+                    (&film.overview_en, &film.overview_ru)
+                } else {
+                    (&film.overview_ru, &film.overview_en)
+                };
+                assert_eq!(first, preferred);
+                assert_eq!(
+                    second,
+                    if failed != other || retry && recover {
+                        other
+                    } else {
+                        ""
+                    }
+                );
+                assert_eq!(
+                    film.poster_url,
+                    if failed != "commons" || retry && recover {
+                        THUMB
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_lookup_deadline_does_not_start_optional_requests_or_lose_their_progress() {
+    let client = Client::new().unwrap();
+    let mut progress = resume::Progress {
+        items: results(json!({"Q1":entity("Q1",1972)}), true),
+        ..resume::Progress::default()
+    };
+    progress.articles[0] = resume::Step::Done;
+    progress.items[0].movie.overview_ru = "Вступление".into();
+    enrich(&client, &mut progress, Instant::now(), |_| async {
+        panic!("expired deadline must not start another request")
+    })
+    .await
+    .unwrap();
+    assert!(progress.articles[1] == resume::Step::Retry);
+    assert!(progress.commons == resume::Step::Retry);
+    assert!(progress.retry_pending());
+    assert_eq!(progress.items[0].movie.overview_ru, "Вступление");
+}
+
+#[tokio::test]
 async fn no_commons_retry_without_candidates_or_after_a_restricted_result() {
     let client = Client::new().unwrap();
     for restricted in [false, true] {
@@ -790,13 +976,13 @@ async fn no_commons_retry_without_candidates_or_after_a_restricted_result() {
         }
         let mut progress = resume::Progress {
             items: results(json!({"Q1":film}), true),
-            articles_done: [true; 2],
+            articles: [resume::Step::Done; 2],
             ..resume::Progress::default()
         };
         let step = if restricted {
             6 // One Commons reply excludes this file, even with Retry-After.
         } else {
-            progress.articles_done[usize::from(!crate::i18n::english())] = false;
+            progress.articles[usize::from(!crate::i18n::english())] = resume::Step::Pending;
             4 // Final article adds no image. There is no work left.
         };
         {

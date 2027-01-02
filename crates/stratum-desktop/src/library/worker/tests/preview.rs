@@ -45,7 +45,7 @@ async fn real_gallery_survives_restart() -> Result<()> {
     assert!(worker.client.is_none() && worker.jobs.is_empty());
     let mut first = vec![];
     for event in rx.try_iter() {
-        if let Event::Poster(key, path) = event {
+        if let Event::Poster(key, path, _) = event {
             first.push((key, path.metadata()?.modified()?, path));
         }
     }

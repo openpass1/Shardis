@@ -1,7 +1,9 @@
 //! Serial owner of the catalog database. External I/O never runs in the Slint
 //! event loop or in the scheduler. Manual and automatic lookups share a queue.
 mod automatic;
+mod lanes;
 mod local;
+mod manual;
 mod posters;
 mod recovery;
 mod results;
@@ -17,7 +19,7 @@ use std::{
 
 use crate::monitor::media;
 use anyhow::{Result, ensure};
-use tokio::{runtime::Handle, task::JoinHandle};
+use tokio::runtime::Handle;
 
 use super::{
     AttemptReason, Event, Movie, Port, Provider, QueueFile, Request, Snapshot,
@@ -59,13 +61,16 @@ pub(super) struct Poster {
     // Explicit retries are tied to the saved card, including its revision.
     retry: Option<(i64, i64)>,
     replacement: Option<Box<Movie>>,
+    trace: Option<media::Trace>,
 }
 
 pub(super) enum Response {
-    Check(Result<(), String>),
+    Check(Result<Option<String>, String>),
     Search(Query, Result<Vec<Movie>, provider::SearchError>),
     SearchThenPause(Query, Vec<Movie>, Duration, bool),
+    Partial(Query, Vec<Movie>),
     Poster(Poster, Result<Vec<u8>, provider::PosterError>),
+    Prepared(Poster, Result<super::posters::Prepared>),
 }
 
 struct Worker {
@@ -88,7 +93,11 @@ struct Worker {
     jobs: VecDeque<Job>,
     generation: u64,
     lookup: Option<u64>,
-    active: Option<JoinHandle<()>>,
+    active: Option<lanes::Flight>,
+    picture: Option<lanes::Flight>,
+    manual: manual::History,
+    poster_notes: HashMap<i64, String>,
+    tried_images: HashSet<(i64, String)>,
     next_scan: Instant,
     matched: usize,
     reviewed: usize,
@@ -139,7 +148,7 @@ pub(super) fn run(profile: PathBuf, port: Port, runtime: Handle) {
         }
         if worker.prepare_auto() {
             worker.schedule();
-            if worker.active.is_none() {
+            if worker.idle() {
                 worker.send(Event::Busy(false));
             }
         }
@@ -186,6 +195,10 @@ impl Worker {
             jobs: VecDeque::new(),
             generation: 0,
             active: None,
+            picture: None,
+            manual: Default::default(),
+            poster_notes: HashMap::new(),
+            tried_images: HashSet::new(),
             lookup: None,
             next_scan: Instant::now(),
             matched: 0,
@@ -265,6 +278,44 @@ impl Worker {
         self.publish_snapshot(self.store.snapshot()?)
     }
 
+    // A provider reply changes one card, not the configured folders,
+    // copy list or provider keys. Only merges require another full snapshot.
+    fn publish_card(&mut self, id: i64) -> Result<()> {
+        let Some(index) = self.data.cards.iter().position(|c| c.id == id) else {
+            return self.publish();
+        };
+        let Some(mut card) = self.store.card(id)? else {
+            return self.publish();
+        };
+        self.attach_local_data(&mut card, self.data.allow_linked_posters());
+        card.lookup_note = self.auto.note(&card, self.data.provider).into();
+        card.poster_note = self.poster_notes.get(&id).cloned().unwrap_or_default();
+        let old = &self.data.cards[index];
+        if &card == old {
+            return Ok(());
+        }
+        let before = old.revision;
+        if card.revision != before {
+            self.advanced(id, before, card.revision);
+            self.manual.advance(id, before, card.revision);
+        }
+        let cached = card.movie.as_ref().and_then(|m| {
+            if m.poster_url.is_empty() || self.shown.contains(&m.poster_url) {
+                return None;
+            }
+            self.posters
+                .get(&m.poster_url)
+                .map(|p| (m.poster_url.clone(), p))
+        });
+        self.data.cards[index] = card.clone();
+        self.send(Event::Cards(vec![card]));
+        if let Some((url, path)) = cached {
+            self.shown.insert(url.clone());
+            self.send(Event::Poster(url, path, media::Trace::new(id)));
+        }
+        Ok(())
+    }
+
     fn publish_snapshot(&mut self, mut data: Snapshot) -> Result<()> {
         let saved_key = |p| self.keys.load(p).ok().flatten().is_some();
         data.tmdb_key = saved_key(Provider::Tmdb);
@@ -275,6 +326,18 @@ impl Worker {
         for card in &mut data.cards {
             self.attach_local_data(card, linked);
             card.lookup_note = self.auto.note(card, data.provider).into();
+            card.poster_note = self.poster_notes.get(&card.id).cloned().unwrap_or_default();
+        }
+        if let Some((id, revision, private)) = self.manual.target
+            && !data.cards.iter().any(|c| {
+                c.id == id
+                    && c.revision == revision
+                    && c.private == private
+                    && c.files.iter().any(|f| f.available)
+            })
+        {
+            self.cancel();
+            self.send(Event::Busy(false));
         }
         if self.published && self.data == data {
             return Ok(());
@@ -282,14 +345,15 @@ impl Worker {
         self.published = true;
         self.watch.update(&data);
         self.send(Event::Snapshot(data.clone()));
-        for movie in data.cards.iter().filter_map(|c| c.movie.as_ref()) {
+        for card in &data.cards {
+            let Some(movie) = &card.movie else { continue };
             let url = &movie.poster_url;
             if !url.is_empty()
                 && !self.shown.contains(url)
                 && let Some(path) = self.posters.get(url)
             {
                 self.shown.insert(url.clone());
-                self.send(Event::Poster(url.clone(), path));
+                self.send(Event::Poster(url.clone(), path, media::Trace::new(card.id)));
             }
         }
         self.data = data;
@@ -297,8 +361,9 @@ impl Worker {
     }
 
     fn cancel(&mut self) {
-        if self.active.is_some() || !self.jobs.is_empty() {
+        if !self.idle() || !self.jobs.is_empty() {
             media::operation(self.data.provider.tag(), "queue", "cancelled");
+            self.report("cancelled");
         }
         self.retries = None;
         if self.auto.running {
@@ -308,9 +373,10 @@ impl Worker {
         self.generation = self.generation.wrapping_add(1);
         self.jobs.clear();
         self.lookup = None;
-        if let Some(task) = self.active.take() {
-            task.abort();
-        }
+        self.cancel_lanes();
+        self.manual.target = None;
+        self.manual.traces.clear();
+        self.manual.pending.clear();
         self.auto.reviewed.clear();
         self.reviewed = 0;
         self.skipped = 0;
@@ -341,154 +407,21 @@ impl Worker {
             );
         }
         self.schedule();
-        if self.active.is_none() {
+        if self.idle() {
             self.send(Event::Busy(false));
         }
-    }
-
-    fn schedule(&mut self) {
-        while self.active.is_none() {
-            let Some(job) = self.jobs.pop_front() else {
-                break;
-            };
-            if let Job::Poster(poster) = &job
-                && let Some((id, revision)) = poster.retry
-                && !self.current_poster(id, revision, poster)
-            {
-                media::poster(poster.provider.tag(), "retry", "stale", None);
-                self.poster_finished(Some(changed()));
-                continue;
-            }
-            if let Job::Search(query) = &job
-                && !self.current_query(query)
-            {
-                if let Some(ticket) = query.ticket {
-                    self.send(Event::Results {
-                        ticket,
-                        card: query.id,
-                        revision: query.revision,
-                        provider: query.provider,
-                        result: Err(changed().into()),
-                    });
-                }
-                continue;
-            }
-            let known = match &job {
-                Job::Search(q) if q.by_id => {
-                    let Some(movie) = self
-                        .data
-                        .cards
-                        .iter()
-                        .find(|c| c.id == q.id)
-                        .and_then(|c| c.movie.as_ref())
-                        .filter(|m| m.direct_lookup(q.provider))
-                    else {
-                        continue;
-                    };
-                    Some(movie.clone())
-                }
-                _ => None,
-            };
-            if self.client.is_none() {
-                let _guard = self.runtime.enter();
-                self.client = Client::new().ok().map(Arc::new);
-            }
-            let client = self.client.clone();
-            let key = match &job {
-                Job::Check(_, s) if !s.is_empty() => s.clone(),
-                Job::Check(p, _) | Job::Search(Query { provider: p, .. }) => {
-                    self.keys.load(*p).ok().flatten().unwrap_or_default()
-                }
-                Job::Poster(..) => String::new(),
-            };
-            let input = self.port.input.clone();
-            let generation = self.generation;
-            let automatic = self.auto.running;
-            self.active = Some(self.runtime.spawn(async move {
-                let unavailable =
-                    || text("Сетевой клиент недоступен", "Network client unavailable").to_owned();
-                let response = match job {
-                    Job::Search(query) => {
-                        media::lookup(
-                            query.provider.tag(),
-                            if automatic {
-                                "automatic"
-                            } else if query.ticket.is_some() {
-                                "manual"
-                            } else {
-                                "batch"
-                            },
-                            "started",
-                            None,
-                        );
-                        if query.by_id {
-                            media::lookup(query.provider.tag(), "external_id", "started", None);
-                        }
-                        let result = match &client {
-                            Some(c) => {
-                                c.search_for(
-                                    query.provider,
-                                    &key,
-                                    &query.title,
-                                    query.year,
-                                    &query.titles,
-                                    known.as_ref(),
-                                )
-                                .await
-                            }
-                            None => Err(unavailable().into()),
-                        };
-                        let pause = match &client {
-                            Some(c) if query.provider == Provider::Wikimedia && result.is_ok() => {
-                                c.wiki_pause().await
-                            }
-                            _ => None,
-                        };
-                        match (result, pause) {
-                            (Ok(movies), Some(delay)) => {
-                                let resume = match &client {
-                                    Some(c) => c.has_resume(&query.title, query.year).await,
-                                    None => false,
-                                };
-                                Response::SearchThenPause(query, movies, delay, resume)
-                            }
-                            (result, _) => Response::Search(query, result),
-                        }
-                    }
-                    Job::Check(p, _) => Response::Check(match client {
-                        Some(c) => c.check(p, &key).await,
-                        None => Err(unavailable()),
-                    }),
-                    Job::Poster(poster) => {
-                        media::poster(
-                            poster.provider.tag(),
-                            if automatic {
-                                "automatic"
-                            } else if poster.retry.is_some() {
-                                "retry"
-                            } else {
-                                "download"
-                            },
-                            "started",
-                            None,
-                        );
-                        let bytes = match client {
-                            Some(c) => c.poster(poster.provider, &poster.url).await,
-                            None => Err(unavailable().into()),
-                        };
-                        Response::Poster(poster, bytes)
-                    }
-                };
-                let _ = input.send(Request::Finished(generation, response));
-            }));
-        }
-        self.finish_auto();
     }
 
     fn current_query(&self, query: &Query) -> bool {
         self.data.cards.iter().any(|c| {
             c.id == query.id
                 && c.revision == query.revision
+                && (if let Some(ticket) = query.ticket {
+                    self.lookup == Some(ticket)
+                        && self.manual.target == Some((c.id, c.revision, c.private))
+                } else {
+                    !c.private
+                })
                 && (if query.ratings_only {
                     self.rating_source(c) == Some(query.provider)
                 } else {
@@ -528,6 +461,10 @@ impl Worker {
             );
             return;
         }
+        if self.downloading(url) {
+            media::poster(movie.provider.tag(), "queue", "in_flight", None);
+            return;
+        }
         if self.shown.contains(url) {
             media::poster(movie.provider.tag(), "cache", "already_shown", None);
             return;
@@ -535,12 +472,13 @@ impl Worker {
         if let Some(path) = self.posters.get(url) {
             media::poster(movie.provider.tag(), "cache", "hit", None);
             self.shown.insert(url.clone());
-            self.send(Event::Poster(url.clone(), path));
+            self.send(Event::Poster(url.clone(), path, media::Trace::current()));
         } else if !self.posters_paused(movie.provider) {
             let job = Job::Poster(Poster {
                 provider: movie.provider,
                 url: url.clone(),
                 replacement: None,
+                trace: Some(media::Trace::current()),
                 retry: None,
             });
             if self.lookup.is_some() {
@@ -574,7 +512,7 @@ impl Worker {
 
     fn retry_poster(&mut self, card: i64, revision: i64) -> Result<()> {
         ensure!(
-            self.active.is_none() && self.jobs.is_empty(),
+            self.idle() && self.jobs.is_empty(),
             text(
                 "Дождитесь окончания загрузки",
                 "Wait for the current download to finish"
@@ -595,6 +533,7 @@ impl Worker {
             provider,
             url,
             replacement: None,
+            trace: None,
             retry: Some((card, revision)),
         }));
         self.status(text("Загружаем постер…", "Loading poster…"));
@@ -603,13 +542,16 @@ impl Worker {
 
     fn receive(&mut self, response: Response) -> Result<()> {
         match response {
-            Response::Check(result) => {
-                self.status(result.err().unwrap_or_else(|| {
-                    text("Подключение работает", "Connection successful").into()
-                }))
+            Response::Check(result) => self.status(match result {
+                Ok(None) => text("Подключение работает", "Connection successful").into(),
+                Ok(Some(note)) | Err(note) => note,
+            }),
+            Response::Poster(poster, result) => {
+                self.receive_poster(poster, result.map(|bytes| Cache::prepare(&bytes)))?
             }
-            Response::Poster(poster, result) => self.receive_poster(poster, result)?,
+            Response::Prepared(poster, result) => self.receive_poster(poster, Ok(result))?,
             Response::Search(query, result) => self.search_result(query, result, false)?,
+            Response::Partial(query, movies) => self.search_result(query, Ok(movies), true)?,
             Response::SearchThenPause(query, movies, delay, resume) => {
                 self.pause(query.provider, delay)?;
                 self.search_result(query, Ok(movies), resume)?;
@@ -673,6 +615,7 @@ impl Worker {
                     for key in failed_posters {
                         self.shown.remove(&key);
                     }
+                    self.tried_images.clear();
                     self.auto.rescan = true;
                     self.auto.stopped.clear();
                 }
@@ -724,7 +667,9 @@ impl Worker {
             } => {
                 self.cancel();
                 self.store.configure(provider, automatic, wiki_posters)?;
+                self.manual = Default::default();
                 self.auto = Default::default();
+                self.tried_images.clear();
                 let data = self.store.snapshot()?;
                 self.refresh_attempts()?;
                 media::operation(provider.tag(), "source", "selected");
@@ -737,6 +682,7 @@ impl Worker {
             Request::SaveKey(provider, key) => {
                 self.cancel();
                 self.keys.save(provider, &key)?;
+                self.manual = Default::default();
                 self.store.reset_search_failures(provider)?;
                 let data = self.store.snapshot()?;
                 if provider == data.provider || data.provider == Provider::Mixed {
@@ -748,12 +694,16 @@ impl Worker {
             Request::RemoveKey(provider) => {
                 self.cancel();
                 self.keys.remove(provider)?;
+                self.manual = Default::default();
                 self.refresh_attempts()?;
                 self.publish()?;
                 self.status(text("Ключ удалён", "Key removed"));
             }
             Request::Clear => {
                 self.cancel();
+                self.poster_notes.clear();
+                self.tried_images.clear();
+                self.manual = Default::default();
                 self.store.clear()?;
                 self.auto = Default::default();
                 self.shown.clear();
@@ -845,6 +795,8 @@ impl Worker {
                 movie,
             } => self.use_candidate_cover(ticket, card, revision, &movie)?,
             Request::Lookup {
+                mixed,
+                private_consent,
                 card,
                 revision,
                 title,
@@ -853,23 +805,48 @@ impl Worker {
                 ticket,
             } => {
                 self.cancel();
-                self.lookup = Some(ticket);
-                for provider in providers {
-                    if let Some(message) = self.pause_message(provider) {
+                let Some(row) = self.data.cards.iter().find(|c| {
+                    c.id == card
+                        && c.revision == revision
+                        && (!c.private || private_consent)
+                        && c.files.iter().any(|f| f.available)
+                }) else {
+                    for provider in providers {
                         self.send(Event::Results {
                             ticket,
                             card,
                             revision,
                             provider,
-                            result: Err(message),
+                            result: Err(changed().into()),
                         });
+                    }
+                    return Ok(());
+                };
+                self.manual.target = Some((card, revision, row.private));
+                self.lookup = Some(ticket);
+                let mut unique = HashSet::new();
+                for provider in providers {
+                    if !unique.insert(provider)
+                        || matches!(
+                            provider,
+                            Provider::Mixed | Provider::Local | Provider::Fanart
+                        )
+                    {
                         continue;
                     }
-                    self.jobs.push_back(Job::Search(Query {
+                    self.manual_search(Query {
                         id: card,
                         revision,
                         title: title.clone(),
-                        alternatives: VecDeque::new(),
+                        alternatives: if mixed {
+                            super::scan::lookup_queries(&title, year)
+                                .into_iter()
+                                .filter(|s| s != &title && provider::valid_title(s))
+                                .take(2)
+                                .collect()
+                        } else {
+                            VecDeque::new()
+                        },
                         titles: Vec::new(),
                         by_id: false,
                         ratings_only: false,
@@ -878,7 +855,7 @@ impl Worker {
                         provider,
                         ticket: Some(ticket),
                         single: true,
-                    }));
+                    })?;
                 }
                 self.status("");
             }
@@ -887,18 +864,26 @@ impl Worker {
                 revision,
                 movie,
             } => {
+                let trace = self.manual.choice(card, &movie);
                 self.cancel();
-                ensure!(self.store.apply(card, revision, &movie, true)?, changed());
+                let decoded = self.selected_cover(card, &movie);
+                ensure!(
+                    self.store
+                        .apply_selected(card, revision, &movie, decoded.as_deref())?,
+                    changed()
+                );
+                trace.run(|| media::lookup(movie.provider.tag(), "selection", "applied", None));
+                self.poster_notes.remove(&card);
                 self.publish()?;
-                self.saved_artwork(card, &movie);
+                self.report("selection");
+                trace.run(|| self.saved_artwork(card, &movie));
                 self.status(text(
                     "Выбор сохранён для этого фильма",
                     "Selection saved for this movie",
                 ));
             }
             Request::Finished(epoch, reply) if epoch == self.generation => {
-                self.active = None;
-                self.receive(reply)?;
+                self.finished(reply)?;
             }
             Request::CancelBatch if self.lookup.is_none() => {
                 self.cancel();

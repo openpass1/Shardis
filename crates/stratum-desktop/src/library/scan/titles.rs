@@ -5,27 +5,50 @@ pub(in super::super) fn lookup_titles(title: &str) -> Vec<String> {
     bilingual(title).unwrap_or_else(|| vec![title.to_owned()])
 }
 
-// Only the two complete names can establish a match. Allow at most one
-// extra discovery request, with a year, for a long series name or subtitle.
+// Only lookup_titles can establish a match. The worker consumes these
+// discovery requests in order, stopping at the first confident result.
 pub(in super::super) fn lookup_queries(title: &str, year: Option<i32>) -> Vec<String> {
+    const LIMIT: usize = 3;
     let mut queries = lookup_titles(title);
     if year.is_some()
-        && let Some(prefix) = queries.iter().find_map(|s| series_query(s))
+        && let Some(extra) = queries.iter().find_map(|s| discovery(s))
     {
-        queries.push(prefix);
+        queries.extend(extra.into_iter().take(LIMIT - queries.len()));
     }
     queries
 }
 
-fn series_query(title: &str) -> Option<String> {
+fn article(word: &str) -> bool {
+    matches!(word.to_ascii_lowercase().as_str(), "a" | "an" | "the")
+}
+
+fn discovery(title: &str) -> Option<Vec<String>> {
     if title.contains(['/', '\\']) || title.chars().any(char::is_control) {
         return None;
     }
     let words = title.split_whitespace().collect::<Vec<_>>();
-    let article = usize::from(matches!(
-        words.first()?.to_ascii_lowercase().as_str(),
-        "a" | "an" | "the"
-    ));
+    if let [lead, name] = words.as_slice()
+        && article(lead)
+        && name.len() >= 4
+        && name.chars().all(|c| c.is_ascii_alphabetic())
+        && !part(name)
+    {
+        return Some(vec![(*name).to_owned()]);
+    }
+    // A single series name followed by an article often marks a lost
+    // colon. Try the full alternate spelling before a distinct subtitle.
+    if let [series, lead, _, _, ..] = words.as_slice()
+        && article(lead)
+        && let stem = series.trim_end_matches(':')
+        && stem.len() >= 4
+        && stem.chars().all(|c| c.is_ascii_alphabetic())
+        && !part(stem)
+    {
+        let subtitle = words[1..].join(" ");
+        let colon = if series.ends_with(':') { "" } else { ":" };
+        return Some(vec![format!("{stem}{colon} {subtitle}"), subtitle]);
+    }
+    let start = usize::from(article(words.first()?));
     let end = if let Some(i) = words.iter().position(|word| word.ends_with(':')) {
         i + 1
     } else {
@@ -35,18 +58,19 @@ fn series_query(title: &str) -> Option<String> {
             .windows(2)
             .position(|w| part(w[0]) && number(w[1]).is_some())
             .unwrap_or(words.len());
-        let lead = words.get(article)?;
+        let lead = words.get(start)?;
         let single =
             lead.contains('-') && lead.chars().filter(|ch| ch.is_alphabetic()).count() >= 6;
-        part_at.min(article + if single { 1 } else { 2 })
+        part_at.min(start + if single { 1 } else { 2 })
     };
-    if end <= article || end >= words.len() {
+    if end <= start || end >= words.len() {
         return None;
     }
     let prefix = words[..end].join(" ");
     let prefix = prefix.trim_end_matches([' ', ':', '-', '–', '—']);
     let letters = prefix.chars().filter(|ch| ch.is_alphabetic()).count();
-    (letters >= 5 && !part(words[end - 1])).then(|| prefix.to_owned())
+    (letters >= 5 && !part(words[end - 1]) && !article(words[end - 1]))
+        .then(|| vec![prefix.to_owned()])
 }
 
 fn bilingual(title: &str) -> Option<Vec<String>> {
@@ -245,6 +269,37 @@ mod tests {
         ] {
             assert_eq!(lookup_queries(title, Some(2018)), [title]);
         }
+    }
+
+    #[test]
+    fn article_and_subtitle_queries_are_dated_and_never_used_as_proof() {
+        let title = "Spirits The Possession of Winter Manor";
+        let punctuated = "Spirits: The Possession of Winter Manor";
+        let subtitle = "The Possession of Winter Manor";
+        assert_eq!(
+            lookup_queries(title, Some(2026)),
+            [title, punctuated, subtitle]
+        );
+        assert_eq!(
+            lookup_queries(punctuated, Some(2026)),
+            [punctuated, title, subtitle]
+        );
+        assert_eq!(
+            lookup_queries("The Lantern", Some(2026)),
+            ["The Lantern", "Lantern"]
+        );
+        for name in [title, punctuated, "The Lantern"] {
+            assert_eq!(lookup_titles(name), [name]);
+            assert_eq!(lookup_queries(name, None), [name]);
+        }
+        for name in ["The 1917", "The II", "Spirits The End"] {
+            assert_eq!(lookup_queries(name, Some(2026)), [name]);
+        }
+        let bilingual = format!("Зимний дом {title}");
+        assert_eq!(
+            lookup_queries(&bilingual, Some(2026)),
+            [title, "Зимний дом", punctuated]
+        );
     }
 
     #[test]

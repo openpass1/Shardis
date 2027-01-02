@@ -16,7 +16,7 @@ impl Worker {
     pub(super) fn retry_posters(&mut self, targets: Vec<(i64, i64)>) -> Result<()> {
         ensure!(self.data.provider != Provider::Local, super::changed());
         ensure!(
-            self.active.is_none() && self.jobs.is_empty(),
+            self.idle() && self.jobs.is_empty(),
             text(
                 "Дождитесь окончания загрузки",
                 "Wait for the current download to finish"
@@ -54,7 +54,7 @@ impl Worker {
                 && image::open(&path).is_ok()
             {
                 self.shown.insert(url.clone());
-                self.send(Event::Poster(url.clone(), path));
+                self.send(Event::Poster(url.clone(), path, media::Trace::new(card.id)));
                 media::poster(provider.tag(), "retry", "cache_hit", None);
                 continue;
             }
@@ -62,6 +62,7 @@ impl Worker {
                 provider,
                 url: url.clone(),
                 replacement: None,
+                trace: None,
                 retry: Some(key),
             }));
         }
@@ -95,7 +96,7 @@ impl Worker {
             progress.failed,
             progress.last_error
         );
-        if !matches!(self.jobs.front(), Some(Job::Poster(_))) {
+        if !self.jobs.iter().any(|job| matches!(job, Job::Poster(_))) {
             self.retries = None;
             self.report("posters");
         }
@@ -105,8 +106,9 @@ impl Worker {
     pub(super) fn receive_poster(
         &mut self,
         poster: Poster,
-        result: Result<Vec<u8>, provider::PosterError>,
+        result: Result<Result<crate::library::posters::Prepared>, provider::PosterError>,
     ) -> Result<()> {
+        let pause = result.as_ref().err().and_then(|e| e.pause.or(e.host_pause));
         let result = result.map_err(|error| {
             if let Some(delay) = error.pause {
                 // A CDN quota concerns that service's images only.
@@ -136,22 +138,24 @@ impl Worker {
         }
         let saved = result
             .inspect_err(|_| media::poster(poster.provider.tag(), "download", "failed", None))
-            .and_then(|bytes| {
-                self.posters.put(&poster.url, &bytes).map_err(|err| {
-                    let code = match err.downcast_ref::<image::ImageError>() {
-                        Some(image::ImageError::Limits(_)) => "image_too_large",
-                        Some(
-                            image::ImageError::Decoding(_) | image::ImageError::Unsupported(_),
-                        ) => "decode_error",
-                        _ => "write_failed",
-                    };
-                    media::poster(poster.provider.tag(), "cache", code, None);
-                    text(
-                        "Не удалось прочитать или сохранить постер",
-                        "Could not read or save the poster",
-                    )
-                    .to_owned()
-                })
+            .and_then(|prepared| {
+                prepared
+                    .and_then(|image| self.posters.put_prepared(&poster.url, image))
+                    .map_err(|err| {
+                        let code = match err.downcast_ref::<image::ImageError>() {
+                            Some(image::ImageError::Limits(_)) => "image_too_large",
+                            Some(
+                                image::ImageError::Decoding(_) | image::ImageError::Unsupported(_),
+                            ) => "decode_error",
+                            _ => "write_failed",
+                        };
+                        media::poster(poster.provider.tag(), "cache", code, None);
+                        text(
+                            "Не удалось прочитать или сохранить постер",
+                            "Could not read or save the poster",
+                        )
+                        .to_owned()
+                    })
             });
         if let Some((id, _)) = poster.retry {
             let reason = if saved.is_ok() {
@@ -159,8 +163,36 @@ impl Worker {
             } else {
                 AttemptReason::Unavailable
             };
-            self.remember(id, poster.provider, true, reason)?;
+            if let Some(delay) = pause {
+                self.defer_poster(id, poster.provider, delay)?;
+            } else {
+                self.remember(id, poster.provider, true, reason)?;
+            }
+            let changed_note = if let Err(message) = &saved {
+                let note = if let Some(delay) = pause {
+                    crate::tr_format!(
+                        "{} Повтор через {} с.",
+                        "{} Retry in {} s.",
+                        message,
+                        delay.as_secs().max(1)
+                    )
+                } else {
+                    message.clone()
+                };
+                self.poster_notes.insert(id, note);
+                true
+            } else {
+                self.poster_notes.remove(&id).is_some()
+            };
+            if changed_note && let Some(card) = self.data.cards.iter_mut().find(|c| c.id == id) {
+                card.poster_note = self.poster_notes.get(&id).cloned().unwrap_or_default();
+                let update = card.clone();
+                self.send(Event::Cards(vec![update]));
+            }
             if let Some(replacement) = poster.replacement.as_ref() {
+                if saved.is_err() && pause.is_none() && self.next_image(&poster) {
+                    return Ok(());
+                }
                 self.finish_replacement(id, replacement, saved.is_ok())?;
                 return Ok(());
             }
@@ -172,7 +204,7 @@ impl Worker {
             Ok(path) => {
                 media::poster(poster.provider.tag(), "cache", "saved", None);
                 self.shown.insert(poster.url.clone());
-                self.send(Event::Poster(poster.url, path));
+                self.send(Event::Poster(poster.url, path, media::Trace::current()));
                 if poster.retry.is_some() {
                     self.poster_finished(None);
                 }

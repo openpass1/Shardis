@@ -1,5 +1,6 @@
 //! The library worker owns this connection. The queue database is never opened here.
 mod automatic;
+mod covers;
 mod enrich;
 mod identities;
 mod reconcile;
@@ -30,6 +31,32 @@ fn read_poster(row: &Row<'_>) -> rusqlite::Result<Option<String>> {
     Ok(row
         .get::<_, Option<String>>("custom_poster")?
         .filter(|s| valid_poster_key(s)))
+}
+
+fn read_card(row: &Row<'_>) -> Result<Card> {
+    let details: Option<String> = row.get("details")?;
+    Ok(Card {
+        id: row.get("id")?,
+        revision: row.get("revision")?,
+        movie: details.as_deref().map(identities::decode).transpose()?,
+        manual: row.get("manual")?,
+        custom_poster: read_poster(row)?,
+        ..Card::default()
+    })
+}
+
+fn attach_file(card: &mut Card, row: &Row<'_>) -> Result<()> {
+    if card.files.is_empty() {
+        card.title = row.get("title")?;
+        card.year = row.get("year")?;
+    }
+    card.private |= row.get::<_, bool>("private")?;
+    card.files.push(CopyFile {
+        path: PathBuf::from(row.get::<_, String>("path")?),
+        size: read_size(row)?,
+        available: row.get("available")?,
+    });
+    Ok(())
 }
 
 pub(super) struct Store {
@@ -300,6 +327,28 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    // Both lookups use indexed equality predicates. Metadata commits do not
+    // need to decode every other film or recount the folders in the library.
+    pub(super) fn card(&self, id: i64) -> Result<Option<Card>> {
+        let mut movies = self.db.prepare_cached(
+            "SELECT id, revision, details, manual, custom_poster FROM movies WHERE id=?1",
+        )?;
+        let mut rows = movies.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let mut card = read_card(row)?;
+        let mut files = self.db.prepare_cached(
+            "SELECT path, title, year, size, available, private
+             FROM files WHERE card=?1 ORDER BY available DESC, name",
+        )?;
+        let mut rows = files.query([id])?;
+        while let Some(row) = rows.next()? {
+            attach_file(&mut card, row)?;
+        }
+        Ok(Some(card))
+    }
+
     pub(super) fn snapshot(&self) -> Result<Snapshot> {
         let (downloads, provider) = self.settings()?;
         let (automatic, wiki_posters) = self.automatic_settings()?;
@@ -311,19 +360,8 @@ impl Store {
             .prepare("SELECT id, revision, details, manual, custom_poster FROM movies")?;
         let mut rows = movies.query([])?;
         while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            let details: Option<String> = row.get(2)?;
-            cards.insert(
-                id,
-                Card {
-                    id,
-                    revision: row.get(1)?,
-                    movie: details.as_deref().map(identities::decode).transpose()?,
-                    manual: row.get(3)?,
-                    custom_poster: read_poster(row)?,
-                    ..Card::default()
-                },
-            );
+            let card = read_card(row)?;
+            cards.insert(card.id, card);
         }
         let mut files = self.db.prepare(
             "SELECT name, path, card, title, year, size, available, private
@@ -335,16 +373,7 @@ impl Store {
             let Some(card) = cards.get_mut(&id) else {
                 continue;
             };
-            if card.files.is_empty() {
-                card.title = row.get(3)?;
-                card.year = row.get(4)?;
-            }
-            card.private |= row.get::<_, bool>(7)?;
-            card.files.push(CopyFile {
-                path: PathBuf::from(row.get::<_, String>(1)?),
-                size: read_size(row)?,
-                available: row.get(6)?,
-            });
+            attach_file(card, row)?;
             let name: String = row.get(0)?;
             for (root, folder) in roots.iter().zip(&mut folders) {
                 if root.covers(&name) {

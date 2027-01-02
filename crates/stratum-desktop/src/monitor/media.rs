@@ -1,11 +1,18 @@
 //! Bounded, opt-in telemetry shared by the catalog, UI and HTTP workers.
 //! Never queue paths, titles, IDs, provider responses or formatted errors.
+mod summary;
+mod trace;
+
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
 
 use serde::Serialize;
+use summary::Session;
+use trace::Numbers;
+pub(crate) use trace::{LookupRequest, Trace, card_number};
 
 const LIMIT: usize = 1024;
 static ACTIVE: Mutex<Weak<Sink>> = Mutex::new(Weak::new());
@@ -31,7 +38,7 @@ pub(crate) struct FileStats {
     pub size_mismatch: usize,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Copy, Default, Serialize)]
 pub(crate) struct Counts {
     pub downloads: bool,
     pub automatic: bool,
@@ -56,6 +63,8 @@ pub(crate) struct WikiRequest {
     pub request: &'static str,
     pub started_last_60s: usize,
     pub spacing_ms: u64,
+    pub duration_ms: u128,
+    pub bytes_read: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,16 +83,30 @@ pub(crate) struct WikiRequest {
     pub resumed_after: Option<&'static str>,
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct PosterRequest {
+    pub bytes_read: u64,
+    pub duration_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_ms: Option<u128>,
+}
+
 enum Detail {
     Counts(Counts),
     Wiki(WikiRequest),
+    Image(PosterRequest),
+    Request(u128),
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub(super) struct Observation {
     event: &'static str,
     elapsed_ms: u128,
     session: u64,
+    #[serde(flatten)]
+    numbers: Numbers,
     action: &'static str,
     provider: &'static str,
     stage: &'static str,
@@ -94,6 +117,12 @@ pub(super) struct Observation {
     counts: Option<Box<Counts>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wiki: Option<Box<WikiRequest>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<Box<PosterRequest>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<Box<Session>>,
 }
 
 #[derive(Default)]
@@ -101,6 +130,9 @@ struct Pending {
     rows: Vec<Observation>,
     missed: u64,
     closed: bool,
+    cards: HashMap<i64, u64>,
+    operations: u64,
+    totals: Session,
 }
 
 pub(super) struct Sink {
@@ -130,7 +162,26 @@ impl Sink {
         let Ok(mut p) = self.pending.lock() else {
             return (Vec::new(), 1);
         };
-        p.closed |= close;
+        if close && !p.closed {
+            p.closed = true;
+            p.cards.clear();
+            if p.totals.events != 0 {
+                // Reserve this one extra row even when the event buffer is full.
+                // The recorder already reserves a channel slot for its final sample.
+                let summary = std::mem::take(&mut p.totals);
+                p.rows.push(Observation {
+                    event: "library",
+                    elapsed_ms: self.started.elapsed().as_millis(),
+                    session: self.session,
+                    action: "summary",
+                    provider: "mixed",
+                    stage: "session",
+                    code: "complete",
+                    summary: Some(Box::new(summary)),
+                    ..Default::default()
+                });
+            }
+        }
         (std::mem::take(&mut p.rows), std::mem::take(&mut p.missed))
     }
 
@@ -149,24 +200,11 @@ impl Sink {
         if p.closed {
             return;
         }
-        if p.rows.len() >= LIMIT {
-            p.missed = p.missed.saturating_add(1);
-            return;
-        }
-        let (counts, wiki) = match detail {
-            Some(Detail::Counts(stats)) => (Some(Box::new(stats)), None),
-            Some(Detail::Wiki(mut stats)) => {
-                stats.request = tag(stats.request);
-                stats.pause_reason = stats.pause_reason.map(tag);
-                stats.resumed_after = stats.resumed_after.map(tag);
-                (None, Some(Box::new(stats)))
-            }
-            None => (None, None),
-        };
-        p.rows.push(Observation {
+        let mut row = Observation {
             event: "library",
             elapsed_ms: self.started.elapsed().as_millis(),
             session: self.session,
+            numbers: trace::numbers(),
             action,
             provider: match provider {
                 "local" | "tmdb" | "kinopoisk" | "wikimedia" | "mixed" | "fanart" | "poiskkino" => {
@@ -177,9 +215,27 @@ impl Sink {
             stage: tag(stage),
             code: tag(code),
             http_status: http_status.filter(|s| (100..=599).contains(s)),
-            counts,
-            wiki,
-        });
+            ..Default::default()
+        };
+        match detail {
+            Some(Detail::Counts(stats)) => row.counts = Some(Box::new(stats)),
+            Some(Detail::Wiki(mut stats)) => {
+                stats.request = tag(stats.request);
+                stats.pause_reason = stats.pause_reason.map(tag);
+                stats.resumed_after = stats.resumed_after.map(tag);
+                row.wiki = Some(Box::new(stats));
+            }
+            Some(Detail::Image(stats)) => row.image = Some(Box::new(stats)),
+            Some(Detail::Request(ms)) => row.duration_ms = Some(ms),
+            None => (),
+        }
+        p.totals.observe(&row);
+        if p.rows.len() >= LIMIT {
+            p.missed += 1;
+            p.totals.missed += 1;
+        } else {
+            p.rows.push(row);
+        }
     }
 }
 
@@ -193,7 +249,12 @@ fn tag(value: &'static str) -> &'static str {
 }
 
 fn active() -> Option<Arc<Sink>> {
-    ACTIVE.lock().ok()?.upgrade()
+    let active = ACTIVE.lock().ok()?;
+    if trace::matches_recording(&active) {
+        active.upgrade()
+    } else {
+        None
+    }
 }
 
 pub(crate) fn snapshot(
@@ -241,6 +302,25 @@ pub(crate) fn poster(
     }
 }
 
+pub(crate) fn poster_request(
+    provider: &'static str,
+    stage: &'static str,
+    code: &'static str,
+    http: Option<u16>,
+    request: PosterRequest,
+) {
+    if let Some(sink) = active() {
+        sink.push(
+            "poster",
+            provider,
+            stage,
+            code,
+            http,
+            Some(Detail::Image(request)),
+        );
+    }
+}
+
 pub(crate) fn wiki(stage: &'static str, code: &'static str, http: Option<u16>, stats: WikiRequest) {
     if let Some(sink) = active() {
         let action = if stage == "commons" {
@@ -274,6 +354,8 @@ mod tests {
             request: "https://SECRET",
             started_last_60s: 127,
             spacing_ms: 420,
+            duration_ms: 142,
+            bytes_read: 300,
             retry_after_s: Some(5),
             database_lag_s: Some(6.75),
             observed_limit: Some(200),
@@ -338,8 +420,155 @@ mod tests {
         assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET"));
         assert_eq!(rows[0].http_status, None);
         assert!(!sink.pending());
-        sink.take(true);
+        let summary = serde_json::to_value(sink.take(true).0).unwrap();
+        assert_eq!(summary[0]["summary"]["events"], LIMIT + 2);
+        assert_eq!(summary[0]["summary"]["missed"], 2);
+        assert!(!summary.to_string().contains("SECRET"));
+        assert!(sink.take(true).0.is_empty());
         sink.push("lookup", "tmdb", "details", "started", None, None);
         assert!(!sink.pending());
+    }
+
+    #[tokio::test]
+    async fn anonymous_numbers_follow_the_task_and_expire_with_recording() {
+        // The global subscription is also used by recorder integration tests.
+        const CHILD: &str = "SHARDIS_TEST_MEDIA_NUMBERS";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+
+        let id = 987654321;
+        let inactive = Trace::new(id);
+        assert!(card_number(id).is_none());
+        let sink = Sink::subscribe(4, Instant::now());
+        let card = card_number(id).unwrap();
+        let other = card_number(id + 1).unwrap();
+        assert_ne!(card, other);
+        let first = Trace::new(id);
+        let second = Trace::new(id + 1);
+        assert!(first.is_current());
+        assert!(!inactive.is_current());
+        inactive.run(|| lookup("tmdb", "manual", "stale", None));
+        tokio::join!(
+            first.scope(async {
+                let request = LookupRequest::new("tmdb", "search");
+                request.status(200);
+                tokio::task::yield_now().await;
+                request.report("body_failed", Some(200));
+                Trace::current()
+                    .candidate(0)
+                    .run(|| lookup("tmdb", "year", "match", None));
+            }),
+            second.scope(async {
+                let request = LookupRequest::new("tmdb", "details");
+                request.status(200);
+                // Drop on cancellation, before the body is available.
+            })
+        );
+        first.run(|| lookup("tmdb", "result", "empty", None));
+        let rows = serde_json::to_value(sink.take(false).0).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 4);
+        assert!(!rows.to_string().contains(&id.to_string()));
+        for row in rows.as_array().unwrap() {
+            if row["stage"] == "details" {
+                assert_eq!(row["code"], "cancelled");
+                assert_eq!(row["http_status"], 200);
+                assert_eq!(row["card"], other);
+                assert_eq!(row["operation"], 2);
+            } else {
+                assert_eq!(row["card"], card);
+                assert_eq!(row["operation"], 1);
+            }
+            if row["stage"] == "year" {
+                assert_eq!(row["candidate"], 1);
+            } else {
+                assert!(row.get("candidate").is_none());
+            }
+        }
+        let totals = serde_json::to_value(sink.take(true).0).unwrap();
+        let tmdb = &totals[0]["summary"]["providers"]["tmdb"];
+        assert_eq!(tmdb["requests"], 2);
+        assert_eq!(tmdb["errors"], 1);
+        assert_eq!(tmdb["cancelled"], 1);
+        assert_eq!(tmdb["empty"], 1);
+        assert!(card_number(id).is_none());
+        assert!(!first.is_current());
+        let next = Sink::subscribe(4, Instant::now());
+        assert!(!first.is_current());
+        first.run(|| lookup("tmdb", "search", "stale", None));
+        assert!(!next.pending());
+        Trace::new(id).run(|| lookup("tmdb", "result", "empty", None));
+        let rows = serde_json::to_value(next.take(true).0).unwrap();
+        assert_eq!(rows[0]["operation"], 1);
+        assert_eq!(rows[1]["summary"]["events"], 1);
+    }
+
+    #[test]
+    fn summary_counts_http_attempts_and_cache_outcomes_separately() {
+        let sink = Sink {
+            session: 8,
+            started: Instant::now(),
+            pending: Mutex::default(),
+        };
+        for (code, bytes) in [
+            ("redirect", 0),
+            ("body_interrupted", 19),
+            ("received", 220),
+            ("host_paused", 0),
+        ] {
+            sink.push(
+                "poster",
+                "kinopoisk",
+                "kp_preview",
+                code,
+                None,
+                Some(Detail::Image(PosterRequest {
+                    bytes_read: bytes,
+                    duration_ms: 12,
+                    ..Default::default()
+                })),
+            );
+        }
+        sink.push("poster", "kinopoisk", "cache", "saved", None, None);
+        sink.push("poster", "kinopoisk", "retry", "cache_hit", None, None);
+        sink.take(false);
+        sink.push(
+            "lookup",
+            "wikimedia",
+            "wikidata",
+            "api_busy",
+            Some(200),
+            Some(Detail::Wiki(WikiRequest {
+                started_last_60s: 3,
+                duration_ms: 32,
+                ..Default::default()
+            })),
+        );
+        let rows = serde_json::to_value(sink.take(true).0).unwrap();
+        let providers = &rows[1]["summary"]["providers"];
+        let kp = &providers["kinopoisk"];
+        assert_eq!(kp["requests"], 3);
+        assert_eq!(kp["request_ms"], 36);
+        assert_eq!(kp["image_ms"], 36);
+        assert_eq!(kp["image_errors"], 1);
+        assert_eq!(kp["successful"], 1);
+        assert_eq!(kp["errors"], 1);
+        assert_eq!(kp["redirects"], 1);
+        assert_eq!(kp["image_bytes"], 239);
+        assert_eq!(kp["posters_saved"], 1);
+        assert_eq!(kp["cache_hits"], 1);
+        assert_eq!(providers["wikimedia"]["errors"], 1);
+        assert_eq!(providers["wikimedia"]["longest_request_ms"], 32);
     }
 }

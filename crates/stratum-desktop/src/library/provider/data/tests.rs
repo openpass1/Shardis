@@ -34,6 +34,21 @@ fn original_title_from_kinopoisk_details_can_confirm_a_complete_search() {
 }
 
 #[test]
+fn tmdb_external_identity_must_belong_to_the_selected_movie() {
+    let mut row = json!({
+        "id": 123, "title": TITLE, "release_date": "2026-03-19",
+        "translations": {"id": 123, "translations": []},
+        "imdb_id": null, "external_ids": {"id": 456, "imdb_id": "tt1234567"}
+    });
+    let film = summary(Provider::Tmdb, &row).unwrap();
+    assert!(details(film.clone(), &row).is_err());
+    row["external_ids"]["id"] = json!(123);
+    assert_eq!(details(film.clone(), &row).unwrap().imdb, "tt1234567");
+    row["imdb_id"] = json!("tt7654321");
+    assert!(details(film, &row).is_err());
+}
+
+#[test]
 fn tmdb_translation_and_missing_release_date_can_be_confirmed_together() {
     let page = json!({"total_results": 2, "total_pages": 1, "results": [
         {"id": 1, "title": "Бумажная комета", "release_date": ""},

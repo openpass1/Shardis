@@ -1,7 +1,7 @@
-import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate } from "library-common.slint";
+import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate, LibraryRating } from "library-common.slint";
 import { LibraryToolbar, LibraryView, LibrarySettings, LibraryClearConfirmation } from "library.slint";
 import { LibraryDialog } from "library-dialog.slint";
-export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate }
+export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate, LibraryRating }
 
 import { Importer, ImportRow } from "importer.slint";
 import { Creator } from "creator.slint";
@@ -161,6 +161,7 @@ export component App inherits Window {
     callback library-action(string,string,string,string);
     in-out property <bool> library-details;
     in-out property <bool> library-compare;
+    in-out property <bool> library-more-years;
     // The transfer table stays mounted, only the library view is recreated.
     private property <length> library-scroll;
     private property <bool> library-active: library-open && library-dialog == 0 && modal == 0;
@@ -465,7 +466,7 @@ export component App inherits Window {
                 scroll <=> root.library-scroll;
                 cards: root.library-cards; current: root.library-current; files: root.library-files;
                 active: root.library-active; wide: root.wide; english: root.library-en;
-                full: root.prefs.library-full;
+                full: root.prefs.library-full; recording: root.recording;
                 details <=> root.library-details;
                 downloads: root.library-shardis;
                 order: root.library-order; filter: root.library-filter;
@@ -532,6 +533,7 @@ export component App inherits Window {
     }
     if root.library-open && root.library-dialog != 0: LibraryDialog {
         page <=> root.library-dialog; compare: root.library-compare;
+        more-years: root.library-more-years;
         folders: root.library-folders; downloads: root.library-shardis;
         automatic: root.library-automatic; wiki-posters: root.library-wiki-posters;
         tmdb: root.library-tmdb; kp: root.library-kp;

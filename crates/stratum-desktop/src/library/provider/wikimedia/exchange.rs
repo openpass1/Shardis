@@ -1,14 +1,19 @@
 //! Translate HTTP and API responses into a single sanitized observation.
 //! Store server pauses before reading the body, even if a deadline cancels it.
+use super::super::timed_out as network_timeout;
 use super::{
-    Error, Instant, Reply, StatusCode, SystemTime, Url, Value, invalid_response, media,
+    Error, Instant, Reply, StatusCode, SystemTime, Url, Value, invalid_response, media, message,
     pace::{Pace, Reason, denied},
-    unavailable,
+    unavailable, wiki_timeout,
 };
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use std::time::Duration;
 
 pub(super) struct Attempt {
+    trace: media::Trace,
+    sent: Instant,
+    budget: usize,
+    remaining: usize,
     stage: &'static str,
     code: &'static str,
     status: Option<StatusCode>,
@@ -17,12 +22,18 @@ pub(super) struct Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        media::wiki(
-            self.stage,
-            self.code,
-            self.status.map(|s| s.as_u16()),
-            std::mem::take(&mut self.stats),
-        );
+        // The attempt begins after the shared pace gate. Interrupted body
+        // reads count only chunks accepted within the response budget.
+        self.stats.duration_ms = self.sent.elapsed().as_millis();
+        self.stats.bytes_read = self.budget.saturating_sub(self.remaining) as u64;
+        self.trace.run(|| {
+            media::wiki(
+                self.stage,
+                self.code,
+                self.status.map(|s| s.as_u16()),
+                std::mem::take(&mut self.stats),
+            );
+        });
     }
 }
 
@@ -101,6 +112,10 @@ impl Attempt {
 
     pub fn start(stage: &'static str, stats: media::WikiRequest) -> Self {
         Self {
+            trace: media::Trace::current(),
+            sent: Instant::now(),
+            budget: 0,
+            remaining: 0,
             stage,
             stats,
             status: None,
@@ -108,9 +123,25 @@ impl Attempt {
         }
     }
 
-    pub fn failed(&mut self, timeout: bool) -> Error {
-        self.code = if timeout { "timeout" } else { "request_failed" };
-        Error::Service(unavailable())
+    pub fn body_budget(&mut self, budget: usize) -> &mut usize {
+        self.budget = budget;
+        self.remaining = budget;
+        &mut self.remaining
+    }
+
+    pub fn failed(&mut self, code: &'static str) -> Error {
+        self.code = code;
+        match code {
+            "timeout" | "body_timeout" => wiki_timeout(),
+            "connect_failed" => Error::Transient(message(
+                "Не удалось подключиться к Викимедиа",
+                "Could not connect to Wikimedia",
+            )),
+            _ => Error::Transient(message(
+                "Сбой сети при обращении к Викимедиа",
+                "Network error contacting Wikimedia",
+            )),
+        }
     }
 
     pub fn headers(
@@ -159,9 +190,16 @@ impl Attempt {
     pub fn finish(
         &mut self,
         pace: &mut Pace,
-        body: Result<Vec<u8>, String>,
+        body: Result<Vec<u8>, Error>,
         now: Instant,
     ) -> Result<Reply, Error> {
+        let invalid = if body.is_ok() {
+            "invalid_json"
+        } else if self.budget > 0 {
+            "size_limit"
+        } else {
+            "unexpected_type"
+        };
         let reply = body.and_then(|bytes| {
             let mut reply: Reply =
                 serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
@@ -179,34 +217,55 @@ impl Attempt {
             self.code = "http_denied";
             return Err(denied());
         }
-        let api_reason = api_error.and_then(Reason::from_api);
+        let api_reason = api_error
+            .and_then(|error| Reason::from_api(error, self.stage == "wikidata"))
+            .filter(|reason| {
+                self.status == Some(StatusCode::OK) || !matches!(reason, Reason::Busy { .. })
+            });
         if let Some(reason) = api_reason {
             pace.hold(now, reason, None, &mut self.stats);
         }
+        let retry = pace.retry_error(now, &mut self.stats);
         if self.status != Some(StatusCode::OK) {
+            if self.stats.pause_reason.is_none()
+                && matches!(
+                    self.status,
+                    Some(StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT)
+                )
+            {
+                return Err(self.failed("timeout"));
+            }
             self.code = self.stats.pause_reason.unwrap_or("http_error");
-            return Err(pace
-                .paused(now)
-                .unwrap_or_else(|| Error::Service(unavailable())));
+            return Err(retry.unwrap_or_else(|| Error::Service(unavailable())));
         }
-        let reply = reply.map_err(|message| {
-            self.code = "invalid_response";
-            pace.paused(now).unwrap_or(Error::Service(message))
-        })?;
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(err) => {
+                let err = match err {
+                    Error::Transient(msg) if msg == network_timeout() => {
+                        self.failed("body_timeout")
+                    }
+                    Error::Transient(_) => self.failed("body_failed"),
+                    err => {
+                        self.code = invalid;
+                        err
+                    }
+                };
+                return Err(retry.unwrap_or(err));
+            }
+        };
         let search = self.stats.request == "search";
         if let Some(error) = &reply.error {
             if let Some(reason) = api_reason {
                 self.code = reason.tag();
-                return Err(pace
-                    .paused(now)
-                    .unwrap_or_else(|| Error::Service(unavailable())));
+                return Err(retry.unwrap_or_else(|| Error::Transient(unavailable())));
             }
             let (code, err) = pace.api_failure(search, error);
             self.code = code;
             return Err(if code == "api_denied" {
                 err
             } else {
-                pace.paused(now).unwrap_or(err)
+                retry.unwrap_or(err)
             });
         }
         let valid = match self.stats.request {
@@ -216,9 +275,7 @@ impl Attempt {
         };
         if !valid {
             self.code = "invalid_response";
-            return Err(pace
-                .paused(now)
-                .unwrap_or_else(|| Error::Service(invalid_response())));
+            return Err(retry.unwrap_or_else(|| Error::Service(invalid_response())));
         }
         self.code = if self.stats.pause_reason.is_some() {
             "received_with_pause"
@@ -252,8 +309,8 @@ mod tests {
         attempt
     }
 
-    fn body(data: Value) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(&data).map_err(|_| invalid_response())
+    fn body(data: Value) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&data).map_err(|_| Error::Service(invalid_response()))
     }
 
     #[test]
@@ -290,7 +347,7 @@ mod tests {
             assert_eq!(attempt.stats.observed_window_s, Some(60));
             assert_eq!(attempt.stats.observed_remaining, Some(114));
             assert_eq!(attempt.stats.retry_after_s, Some(125));
-            assert_eq!(attempt.stats.pause_ms, Some(125000));
+            assert_eq!(attempt.stats.pause_ms, Some(123000));
             assert_eq!(attempt.stats.pause_reason, Some("retry_after"));
             assert!(
                 matches!(pace.due(finish), Err(Error::Paused{delay,..}) if delay == Duration::from_secs(123))
@@ -320,7 +377,7 @@ mod tests {
             assert_eq!(attempt.stats.pause_reason, Some("maxlag"));
             assert_eq!(attempt.stats.database_lag_s, Some(7.125));
             assert_eq!(attempt.stats.retry_after_s, Some(5));
-            assert_eq!(attempt.stats.pause_ms, Some(5000));
+            assert_eq!(attempt.stats.pause_ms, Some(4960));
             assert!(matches!(err, Error::Paused{delay,..} if delay == Duration::from_millis(4960)));
             assert!(!err.into_message().contains("PRIVATE"));
         }
@@ -332,8 +389,10 @@ mod tests {
         for (status, api, expected, base) in [
             (429, "", "rate_limited", 60),
             (503, "", "service_unavailable", 10),
+            (503, "busy", "service_unavailable", 10),
             (402, "", "quota_exhausted", 60),
             (200, "maxlag", "maxlag", 5),
+            (200, "cirrussearch-too-busy-error", "api_busy", 10),
             (200, "ratelimited", "rate_limited", 60),
             (200, "quotaexceeded", "quota_exhausted", 60),
             (403, "", "http_denied", 0),
@@ -350,7 +409,7 @@ mod tests {
                 &mut pace,
             );
             let response = if api.is_empty() {
-                Err(invalid_response())
+                Err(Error::Service(invalid_response()))
             } else {
                 body(json!({"error":{"code":api,"host":"PRIVATE"}}))
             };
@@ -365,6 +424,125 @@ mod tests {
             }
             assert!(!err.into_message().contains("PRIVATE"));
         }
+    }
+
+    #[test]
+    fn busy_search_uses_the_server_delay_and_reports_its_precise_remainder() {
+        let now = Instant::now();
+        let mut pace = Pace::default();
+        let mut attempt = begin(
+            "search",
+            StatusCode::OK,
+            &[("retry-after", "11")],
+            now,
+            &mut pace,
+        );
+        let data = json!({"error":{"code":"cirrussearch-too-busy-error","info":"PRIVATE"}});
+        let received = now + Duration::from_millis(207);
+        let err = attempt
+            .finish(&mut pace, body(data), received)
+            .err()
+            .unwrap();
+        let Error::Paused {
+            message: text,
+            delay,
+        } = err
+        else {
+            panic!("busy search must pause")
+        };
+        assert_eq!(text, message("Викиданные заняты", "Wikidata is busy"));
+        assert_eq!(delay, Duration::from_millis(10_793));
+        assert_eq!(attempt.code, "api_busy");
+        assert_eq!(attempt.stats.pause_reason, Some("api_busy"));
+        assert_eq!(attempt.stats.retry_after_s, Some(11));
+        assert_eq!(attempt.stats.pause_ms, Some(10_793));
+        // A worker waking at a truncated wall-clock second must not
+        // consume a permit or cause a second HTTP call before the deadline.
+        let early = received + Duration::from_millis(10_258);
+        assert!(
+            matches!(pace.due(early), Err(Error::Paused{delay,..}) if delay == Duration::from_millis(535))
+        );
+        let ready = received + delay;
+        assert_eq!(pace.due(ready).unwrap(), ready);
+        let stats = pace.started(ready, "entities");
+        assert_eq!(stats.resumed_after, Some("api_busy"));
+        assert_eq!(stats.started_last_60s, 2);
+    }
+
+    #[test]
+    fn connection_failure_timeout_and_incomplete_body_are_transient() {
+        let now = Instant::now();
+        let mut pace = Pace::default();
+        let mut attempt = Attempt::start("wikidata", pace.started(now, "search"));
+        let connection = attempt.failed("connect_failed");
+        assert!(matches!(connection, Error::Transient(_)));
+        let timeout = attempt.failed("timeout");
+        assert!(matches!(timeout, Error::Transient(_)));
+        assert_ne!(connection.into_message(), timeout.into_message());
+        for (status, error, expected) in [
+            (200, Error::Transient(network_timeout()), "body_timeout"),
+            (200, Error::Transient("PRIVATE".into()), "body_failed"),
+            (408, Error::Service(invalid_response()), "timeout"),
+            (504, Error::Service(invalid_response()), "timeout"),
+        ] {
+            let mut pace = Pace::default();
+            let mut attempt = begin(
+                "entities",
+                StatusCode::from_u16(status).unwrap(),
+                &[],
+                now,
+                &mut pace,
+            );
+            *attempt.body_budget(1024) -= 300;
+            let err = attempt.finish(&mut pace, Err(error), now).err().unwrap();
+            assert!(matches!(err, Error::Transient(_)));
+            assert_eq!(attempt.code, expected);
+            assert!(!err.into_message().contains("PRIVATE"));
+            assert!(pace.paused(now).is_none());
+        }
+    }
+
+    #[test]
+    fn api_timeouts_are_transient_but_response_limits_remain_hard_failures() {
+        let now = Instant::now();
+        let mut pace = Pace::default();
+        let mut attempt = begin("search", StatusCode::OK, &[], now, &mut pace);
+        let err = attempt.finish(
+            &mut pace,
+            body(json!({"error":{"code":"search-timeout"}})),
+            now,
+        );
+        assert!(matches!(err, Err(Error::Transient(_))));
+        assert_eq!(attempt.code, "api_timeout");
+        attempt.body_budget(1024);
+        let err = attempt.finish(&mut pace, Err(Error::Service(invalid_response())), now);
+        assert!(matches!(err, Err(Error::Service(_))));
+        assert_eq!(attempt.code, "size_limit");
+        assert!(
+            attempt
+                .finish(&mut pace, Ok(b"invalid".to_vec()), now)
+                .is_err()
+        );
+        assert_eq!(attempt.code, "invalid_json");
+    }
+
+    #[test]
+    fn a_server_pause_that_expired_while_reading_the_body_stays_transient() {
+        let now = Instant::now();
+        let mut pace = Pace::default();
+        let mut attempt = begin(
+            "search",
+            StatusCode::OK,
+            &[("retry-after", "1")],
+            now,
+            &mut pace,
+        );
+        let end = now + Duration::from_secs(2);
+        let err = attempt.finish(&mut pace, body(json!({"error":{"code":"busy"}})), end);
+        assert!(matches!(err, Err(Error::Transient(_))));
+        assert_eq!(attempt.code, "api_busy");
+        assert_eq!(attempt.stats.pause_ms, Some(0));
+        assert!(pace.paused(end).is_none());
     }
 
     #[test]
@@ -402,7 +580,7 @@ mod tests {
         );
         assert_eq!(attempt.stats.resumed_after, Some("rate_limited"));
         let err = attempt
-            .finish(&mut pace, Err(invalid_response()), next)
+            .finish(&mut pace, Err(Error::Service(invalid_response())), next)
             .err()
             .unwrap();
         assert!(matches!(err, Error::Paused{delay,..} if delay.as_secs() == 120));

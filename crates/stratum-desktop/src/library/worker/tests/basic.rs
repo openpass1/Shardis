@@ -68,7 +68,7 @@ async fn first_open_shows_ready_files_and_sidecars_without_requesting_a_key() ->
     assert!(movie.poster_url.starts_with("local:"));
     assert!(
         rx.try_iter().any(
-            |e| matches!(e, Event::Poster(key,path) if key==movie.poster_url && path.exists())
+            |e| matches!(e, Event::Poster(key,path,_) if key==movie.poster_url && path.exists())
         )
     );
     assert!(!card.eligible(false, Provider::Wikimedia));

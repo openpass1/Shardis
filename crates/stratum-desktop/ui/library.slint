@@ -1,6 +1,6 @@
 import { ComboBox, ListView, ScrollView } from "std-widgets.slint";
 import { Colors, Glyph, Panel, Label, Hint, Rule, VRule, Action, ModeTab } from "controls.slint";
-import { LibraryCard, LibraryFile, LibraryEdit, Poster, LanguageSwitch, WikipediaCredit } from "library-common.slint";
+import { LibraryCard, LibraryFile, LibraryEdit, Poster, LanguageSwitch, WikipediaCredit, Ratings } from "library-common.slint";
 
 export component LibrarySettings inherits VerticalLayout {
     in property <bool> full;
@@ -330,6 +330,9 @@ component PosterActions inherits VerticalLayout {
         label: @tr("Reset cover selection"); enabled: root.enabled;
         clicked => { root.request("reset-poster"); }
     }
+    if root.movie.poster-note != "": Hint {
+        text: root.movie.poster-note; wrap: word-wrap; min-width: 0px;
+    }
 }
 
 component LibraryDetails inherits Panel {
@@ -341,13 +344,14 @@ component LibraryDetails inherits Panel {
     in property <bool> english;
     in property <bool> expanded;
     in property <bool> from-keyboard;
+    in property <bool> recording;
     callback back();
     callback lookup(bool);
     callback find-plot();
     callback request(string,string,string,string);
     private property <string> key: movie.id;
     private property <bool> has-poster-actions: (movie.poster.width == 0 && (movie.can-retry-poster || movie.available))
-        || (movie.available && movie.custom-poster);
+        || (movie.available && movie.custom-poster) || movie.poster-note != "";
     changed key => { scroll.content-y = 0px; }
     VerticalLayout {
         padding: 14px; padding-right: 4px; spacing: 10px;
@@ -416,6 +420,10 @@ component LibraryDetails inherits Panel {
                             text: root.movie.original; font-size: root.expanded ? 14px : 12px; wrap: word-wrap; min-width: 0px;
                         }
                         if root.movie.year != "": Hint { text: root.movie.year; }
+                        if root.recording && root.movie.diagnostic != "": Hint {
+                            text: @tr("Diagnostic ID") + " " + root.movie.diagnostic;
+                            color: Colors.ink; min-width: 0px; wrap: word-wrap;
+                        }
                         if root.movie.restricted: Hint { text: @tr("Private torrent"); color: Colors.ink; }
                     }
                 }
@@ -426,6 +434,9 @@ component LibraryDetails inherits Panel {
                 if root.movie.detail != "": Hint {
                     text: root.movie.detail; wrap: word-wrap; min-width: 0px;
                     font-size: root.expanded ? 14px : 12px;
+                }
+                if root.movie.ratings.length > 0: Ratings {
+                    items: root.movie.ratings; expanded: root.expanded;
                 }
                 if root.movie.description != "": Label {
                     text: root.movie.description; min-width: 0px; wrap: word-wrap;
@@ -452,7 +463,7 @@ component LibraryDetails inherits Panel {
                     enabled: root.active && !root.busy;
                     clicked => { root.find-plot(); }
                 }
-                if root.movie.available && root.movie.poster.width == 0 && !root.movie.unresolved: Hint {
+                if root.movie.available && root.movie.poster.width == 0 && !root.movie.unresolved && root.movie.poster-note == "": Hint {
                     text: @tr("To find a poster online and keep this description, use Identify.");
                     min-width: 0px; wrap: word-wrap;
                 }
@@ -492,6 +503,7 @@ export component LibraryView inherits Rectangle {
     in property <bool> english;
     in property <bool> wide;
     in property <bool> full;
+    in property <bool> recording;
     in property <bool> busy;
     in property <bool> active;
     in property <bool> downloads;
@@ -591,7 +603,7 @@ export component LibraryView inherits Rectangle {
         x: root.width - root.inspector-width; width: root.inspector-width; height: root.height;
         movie: root.current; files: root.files; english: root.english; expanded: root.expanded;
         status: root.status; active: root.active; busy: root.busy;
-        from-keyboard: root.from-keyboard;
+        from-keyboard: root.from-keyboard; recording: root.recording;
         back => { root.details = false; grid.focus(); }
         lookup(compare) => { root.lookup(compare); }
         find-plot => { root.dialog(8); }

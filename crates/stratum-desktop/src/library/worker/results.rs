@@ -1,8 +1,6 @@
 //! Commit one verified response before choosing another provider. A secondary
 //! source cannot replace the primary movie or the user's explicit selection.
-use super::{
-    AttemptReason, Event, Job, Movie, Provider, Query, Result, Worker, changed, media, provider,
-};
+use super::{AttemptReason, Job, Movie, Provider, Query, Result, Worker, changed, media, provider};
 use provider::SearchError;
 
 impl Worker {
@@ -25,28 +23,23 @@ impl Worker {
             Ok(_) => "results",
         };
         media::lookup(source.tag(), "result", code, None);
-        if let Err(SearchError::Paused { delay, .. }) = &result {
+        if let Err(SearchError::Paused { delay, message }) = &result {
+            self.auto.reasons.insert(source, message.clone());
             self.pause(source, *delay)?;
         }
-        if let Some(ticket) = query.ticket {
+        if valid && let Ok(movies) = &result {
+            self.report_candidates(&query, movies, resume);
+        }
+        if query.ticket.is_some() {
             let result = if valid {
-                result.map_err(SearchError::into_message)
+                result.map_err(|err| {
+                    self.pause_message(source)
+                        .unwrap_or_else(|| err.into_message())
+                })
             } else {
                 Err(changed().into())
             };
-            self.send(Event::Results {
-                ticket,
-                card: id,
-                revision: query.revision,
-                provider: source,
-                result: result.clone(),
-            });
-            if let Ok(movies) = result {
-                for movie in movies.iter().rev() {
-                    self.artwork(movie);
-                }
-            }
-            return Ok(());
+            return self.manual_results(query, result);
         }
         if !valid {
             return Ok(());
@@ -60,11 +53,20 @@ impl Worker {
                 self.status(self.wait_status().unwrap_or(message));
                 return Ok(());
             }
+            Err(SearchError::Transient(message)) => {
+                self.skipped += 1;
+                self.count_review(id);
+                self.transient(&query)?;
+                self.next_source(id);
+                self.publish_card(id)?;
+                self.status(message);
+                return Ok(());
+            }
             Err(SearchError::Service(message)) => {
                 self.remember(id, source, false, AttemptReason::Unavailable)?;
                 self.replan_blocked(source);
                 self.next_source(id);
-                self.publish()?;
+                self.publish_card(id)?;
                 self.status(message);
                 return Ok(());
             }
@@ -76,7 +78,7 @@ impl Worker {
                 self.skipped += 1;
                 self.count_review(id);
                 self.remember(id, source, false, AttemptReason::ItemError)?;
-                self.publish()?;
+                self.publish_card(id)?;
                 self.next_source(id);
                 self.batch_status();
                 return Ok(());
@@ -86,7 +88,7 @@ impl Worker {
         let matched = if query.by_id {
             (movies.len() == 1 && !movies[0].incomplete_search).then_some(0)
         } else {
-            provider::confident_titles(&movies, &query.titles, query.year)
+            provider::matching::reported_match(&movies, &query.titles, query.year)
         };
         if query.ratings_only {
             let updated = if let Some(new) = matched
@@ -104,7 +106,7 @@ impl Worker {
                 None,
             );
             if updated {
-                self.publish()?;
+                self.publish_card(id)?;
             }
             self.count_review(id);
             self.batch_status();
@@ -113,7 +115,7 @@ impl Worker {
         // Retry-After can interrupt a successful Wikidata lookup before
         // all entities or articles have arrived. Keep a verified ID, but
         // do not cache the interrupted stage as a completed lookup.
-        let interrupted = resume;
+        let interrupted = resume && (self.blocked(source) || self.defer_partial(&query)?);
         if interrupted {
             self.interrupted_lookup(&query)?;
         } else {
@@ -124,7 +126,10 @@ impl Worker {
             self.batch_status();
             return Ok(());
         }
-        if matched.is_none() && !query.alternatives.is_empty() {
+        if matched.is_none()
+            && !query.alternatives.is_empty()
+            && !provider::matching::has_plausible_match(&movies, &query.titles, query.year)
+        {
             query.uncertain |= !movies.is_empty();
             if self.try_alternative(&mut query) {
                 self.jobs.push_front(Job::Search(query));
@@ -200,7 +205,11 @@ impl Worker {
         if !interrupted {
             self.remember(current_id, source, false, reason)?;
         }
-        self.publish()?;
+        if current_id == id {
+            self.publish_card(id)?;
+        } else {
+            self.publish()?;
+        }
         self.next_source(current_id);
         if let Some(movie) = saved {
             self.saved_artwork(current_id, movie);

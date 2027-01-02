@@ -1,5 +1,9 @@
 //! fanart.tv v3.2 movie artwork. A background or a logo is not a poster.
-use super::{Movie, Provider, Value, number, valid_imdb, valid_number};
+use super::{
+    Movie, Provider, TEST_MOVIE, Value, invalid_response, message, number, valid_imdb, valid_number,
+};
+use crate::monitor::media;
+use std::cmp::Reverse;
 
 const ASSETS: &str = "https://assets.fanart.tv/";
 
@@ -30,6 +34,19 @@ pub(super) fn allowed(url: &str) -> bool {
     asset(url).is_some()
 }
 
+// The v3.2 SDK names the full image and two previews by the leading
+// path segment. Only replace that segment on already validated assets.
+pub(super) fn fallback(url: &str) -> Option<String> {
+    let (path, _) = asset(url)?;
+    let (current, _) = url.strip_prefix(ASSETS)?.split_once('/')?;
+    let size = match current {
+        "fanart" => "bigpreview",
+        "bigpreview" => "preview",
+        _ => return None,
+    };
+    Some(format!("{ASSETS}{size}/{path}"))
+}
+
 fn integer(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
@@ -50,7 +67,7 @@ pub(super) fn poster(reply: &Value, known: &Movie, english: bool) -> Option<Movi
         return None;
     }
     let preferred = if english { "en" } else { "ru" };
-    let (_, path) = reply["movieposter"]
+    let mut candidates: Vec<_> = reply["movieposter"]
         .as_array()?
         .iter()
         .filter_map(|row| {
@@ -72,7 +89,20 @@ pub(super) fn poster(reply: &Value, known: &Movie, english: bool) -> Option<Movi
             let likes = integer(&row["likes"]).unwrap_or_default();
             Some(((lang, width, likes), path))
         })
-        .max_by_key(|(score, _)| *score)?;
+        .collect();
+    candidates.sort_by_key(|(score, _)| Reverse(*score));
+    let (_, path) = *candidates.first()?;
+    let primary = format!("{ASSETS}fanart/{path}");
+    let mut alternatives = Vec::new();
+    for (_, path) in candidates.into_iter().skip(1) {
+        let url = format!("{ASSETS}fanart/{path}");
+        if url != primary && !alternatives.iter().any(|(_, known)| known == &url) {
+            alternatives.push((Provider::Fanart, url));
+            if alternatives.len() == 2 {
+                break;
+            }
+        }
+    }
     // The CDN accepts the same asset path under preview, bigpreview, fanart.
     Some(Movie {
         provider: Provider::Fanart,
@@ -84,7 +114,54 @@ pub(super) fn poster(reply: &Value, known: &Movie, english: bool) -> Option<Movi
         tmdb_id: tmdb,
         imdb: imdb.to_owned(),
         poster_provider: Some(Provider::Fanart),
-        poster_url: format!("{ASSETS}fanart/{path}"),
+        poster_url: primary,
+        poster_alternatives: alternatives,
         ..Movie::default()
     })
+}
+
+/// Only used for an explicit connection test. A valid API reply and a
+/// working image host are separate outcomes, especially on filtered networks.
+pub(super) async fn check<F>(
+    reply: &Value,
+    fetch: impl FnOnce(String) -> F,
+) -> Result<Option<String>, String>
+where
+    F: Future<Output = Option<Vec<u8>>>,
+{
+    if number(&reply["tmdb_id"]).as_deref() != Some(TEST_MOVIE) {
+        return Err(invalid_response());
+    }
+    let sample = Movie {
+        provider: Provider::Tmdb,
+        id: TEST_MOVIE.into(),
+        ..Movie::default()
+    };
+    let report = |event| media::poster(Provider::Fanart.tag(), "check_image", event, None);
+    let Some(movie) = poster(reply, &sample, crate::i18n::english()) else {
+        report("no_poster");
+        return Ok(Some(message(
+            "Ключ Fanart.tv работает. В тестовом ответе нет подходящего постера для проверки.",
+            "The Fanart.tv key works. The test response contains no suitable poster to check.",
+        )));
+    };
+    let Some(bytes) = fetch(movie.poster_url).await else {
+        report("download_failed");
+        return Ok(Some(message(
+            "Ключ Fanart.tv работает. Не удалось загрузить тестовый постер. Проверьте доступ к assets.fanart.tv.",
+            "The Fanart.tv key works. Could not download the test poster. Check access to assets.fanart.tv.",
+        )));
+    };
+    if !tokio::task::spawn_blocking(move || crate::library::posters::validate(&bytes).is_ok())
+        .await
+        .unwrap_or(false)
+    {
+        report("decode_failed");
+        return Ok(Some(message(
+            "Ключ Fanart.tv работает. Не удалось прочитать изображение тестового постера. Повторите проверку позже.",
+            "The Fanart.tv key works. Could not decode the test poster. Try again later.",
+        )));
+    }
+    report("decoded");
+    Ok(None)
 }

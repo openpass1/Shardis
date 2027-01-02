@@ -148,8 +148,20 @@ pub(in super::super) fn allowed_poster(url: &str) -> bool {
     file_from_url(url).is_some()
 }
 
+// Use the original result position before filtering. The worker reports
+// the same candidate number for the year check and any manual selection.
+fn report(index: usize, code: &'static str) {
+    media::Trace::current()
+        .candidate(index)
+        .run(|| media::poster("wikimedia", "commons", code, None));
+}
+
 pub(super) fn query(items: &[Candidate]) -> Result<Option<Url>, String> {
-    for item in items.iter().filter(|item| item.images.is_empty()) {
+    for (index, item) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.images.is_empty())
+    {
         let code = if item.unverified_page_image {
             "unverified_page_image"
         } else if item.unsupported_file {
@@ -157,7 +169,7 @@ pub(super) fn query(items: &[Candidate]) -> Result<Option<Url>, String> {
         } else {
             "no_candidates"
         };
-        media::poster("wikimedia", "commons", code, None);
+        report(index, code);
     }
     let mut url = api(COMMONS, "query")?;
     url.query_pairs_mut().extend_pairs([
@@ -282,7 +294,11 @@ fn select<'a>(item: &Candidate, query: &'a Value) -> Result<&'a str, &'static st
 }
 
 pub(super) fn apply(items: &mut [Candidate], query: &Value) {
-    for item in items.iter_mut().filter(|item| !item.images.is_empty()) {
+    for (index, item) in items
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, item)| !item.images.is_empty())
+    {
         let code = match select(item, query) {
             Ok(url) => {
                 item.movie.poster_url = url.to_owned();
@@ -290,6 +306,6 @@ pub(super) fn apply(items: &mut [Candidate], query: &Value) {
             }
             Err(reason) => reason,
         };
-        media::poster("wikimedia", "commons", code, None);
+        report(index, code);
     }
 }

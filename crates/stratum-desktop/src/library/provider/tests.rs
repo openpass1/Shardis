@@ -3,6 +3,32 @@ use crate::library::{Rating, RatingSource};
 use serde_json::json;
 
 #[test]
+fn malformed_queries_do_not_disable_the_service_and_timeouts_respect_retry_headers() {
+    let failure = |code, retry| http_failure(code, status(code).unwrap_err(), retry).1;
+    for code in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+        assert!(matches!(failure(code, None), SearchError::Item(_)));
+    }
+    for code in [
+        StatusCode::REQUEST_TIMEOUT,
+        StatusCode::GATEWAY_TIMEOUT,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        assert!(matches!(failure(code, None), SearchError::Transient(_)));
+        let pause = Duration::from_secs(47);
+        assert!(
+            matches!(failure(code, Some(pause)), SearchError::Paused { delay, .. } if delay == pause)
+        );
+    }
+    assert!(matches!(
+        failure(StatusCode::UNAUTHORIZED, None),
+        SearchError::Service(_)
+    ));
+    assert!(matches!(failure(StatusCode::TOO_MANY_REQUESTS, None),
+        SearchError::Paused { delay, .. } if delay == Duration::from_secs(60)));
+}
+
+#[test]
 fn secrets_stay_on_their_own_api_request() {
     let client = Client::new().unwrap();
     let title = "Кино & Crime? + #1";
@@ -626,12 +652,94 @@ fn series_search_checks_all_aliases_before_requesting_details() {
     let both = search(vec![second.clone(), other]);
     assert_eq!(both.len(), 2);
     assert!(both.iter().all(|m| m.incomplete_search));
+    assert!(matching::competing(&both, &titles, year));
     assert_eq!(confident_titles(&both, &titles, year), None);
 
     let mut conflicting = second;
     conflicting["nameOriginal"] = json!("The Snow Trail: Part I");
+    let rows = search(vec![conflicting]);
+    assert!(rows[0].incomplete_search);
+    assert_eq!(confident_titles(&rows, &titles, year), None);
+
+    // An unnumbered translation alone cannot identify a sequel.
+    let names = scan::lookup_titles("Снежный путь Лавина The Snow Trail Part II Avalanche");
+    let mut item = row(14, "Снежный путь Лавина");
+    let page = json!({"total":1,"totalPages":1,"items":[item]});
+    let mut rows =
+        data::candidates_for(Provider::Kinopoisk, &page, &names[0], year, &names).unwrap();
+    assert_eq!(confident_titles(&rows, &names, year), None);
+    item["nameOriginal"] = json!("The Snow Trail: Part 2 Avalanche");
+    let target = data::details(rows.remove(0), &item).unwrap();
+    assert_eq!(confident_titles(&[target], &names, year), Some(0));
+}
+
+#[test]
+fn year_groups_are_ranked_before_limiting_details_not_used_as_proof() {
+    let titles = scan::lookup_titles("The Lantern");
+    let year = Some(2026);
+    let page = json!({"total_results":5, "total_pages":1, "results":[
+        {"id":1, "title":"The Lantern", "release_date":"1972-10-12"},
+        {"id":2, "title":"The Lantern", "release_date":"2011-06-14"},
+        {"id":3, "title":"The Lantern", "release_date":"2025-08-03"},
+        {"id":4, "title":"The Lantern", "release_date":""},
+        {"id":5, "title":"Lantern", "release_date":"2026-05-01"}
+    ]});
+    let movies = data::candidates(Provider::Tmdb, &page, &titles[0], year).unwrap();
     assert_eq!(
-        confident_titles(&search(vec![conflicting]), &titles, year),
-        None
+        movies.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["5", "4", "3"]
     );
+    for (index, movie) in movies.iter().enumerate() {
+        assert_eq!(matching::rank(movie, &titles, year).0, index as u8);
+        assert_eq!(matching::rank(movie, &titles, None).0, 0);
+        assert!(movie.incomplete_search);
+    }
+    assert_eq!(confident_titles(&movies, &titles, year), None);
+}
+
+#[test]
+fn an_undated_contender_is_not_lost_before_trying_an_alias() {
+    let titles = scan::lookup_titles("The Lantern");
+    let year = Some(2026);
+    let page = json!({"total_results":4, "total_pages":1, "results":[
+        {"id":1, "title":"One", "release_date":"2026-10-12"},
+        {"id":2, "title":"Two", "release_date":"2026-06-14"},
+        {"id":3, "title":"Three", "release_date":"2026-08-03"},
+        {"id":4, "title":"The Lantern", "release_date":""}
+    ]});
+    let movies = data::candidates_for(Provider::Tmdb, &page, &titles[0], year, &titles).unwrap();
+    assert_eq!(movies.len(), 3);
+    assert_eq!(movies[2].id, "4");
+    assert!(matching::has_plausible_match(&movies, &titles, year));
+    assert!(confident_titles(&movies, &titles, year).is_none());
+}
+
+#[test]
+fn shortened_search_needs_the_full_title_and_one_verified_year() {
+    let year = Some(2026);
+    for (original, equivalent, short) in [
+        ("The Lantern", "The Lantern", "Lantern"),
+        (
+            "Spirits The Possession of Winter Manor",
+            "Spirits: The Possession of Winter Manor",
+            "The Possession of Winter Manor",
+        ),
+    ] {
+        let names = scan::lookup_titles(original);
+        let film = |name: &str, year| Movie {
+            original: name.to_owned(),
+            year,
+            ..Movie::default()
+        };
+        let mut movies = vec![film(short, year), film(equivalent, Some(1967))];
+        assert!(!matching::has_plausible_match(&movies, &names, year));
+        assert_eq!(confident_titles(&movies, &names, year), None);
+        movies.push(film(equivalent, year));
+        assert!(matching::has_plausible_match(&movies, &names, year));
+        assert!(!matching::competing(&movies, &names, year));
+        assert_eq!(confident_titles(&movies, &names, year), Some(2));
+        movies.push(film(equivalent, None));
+        assert!(matching::competing(&movies, &names, year));
+        assert_eq!(confident_titles(&movies, &names, year), None);
+    }
 }

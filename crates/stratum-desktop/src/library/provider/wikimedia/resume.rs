@@ -1,7 +1,7 @@
 //! A pause may occur after a successful search but before verification.
 //! Keep only bounded, already parsed work for that exact input in this
 //! client. No raw body, URL, credentials or on-disk cache is needed.
-use super::{Candidate, Duration, Instant, data::Coverage};
+use super::{Candidate, Duration, Error, Instant, Reply, data::Coverage};
 use std::collections::VecDeque;
 
 const CAPACITY: usize = 4;
@@ -21,25 +21,49 @@ pub(super) struct Lookup {
     pub batch: Option<Batch>,
 }
 
+// A server pause consumes no local retries. For a failed transfer allow
+// one follow-up per stage while preserving successful sibling requests.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Step {
+    #[default]
+    Pending,
+    Retry,
+    Done,
+}
+
+impl Step {
+    pub fn record(&mut self, response: &Result<Reply, Error>) {
+        *self = match response {
+            Err(Error::Paused { .. }) => *self,
+            Err(Error::Transient(_)) if *self == Self::Pending => Self::Retry,
+            _ => Self::Done,
+        };
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Progress {
     pub lookup: Lookup,
     pub items: Vec<Candidate>,
-    pub articles_done: [bool; 2],
-    pub commons_done: bool,
+    pub articles: [Step; 2],
+    pub commons: Step,
 }
 
 impl Progress {
+    pub fn retry_pending(&self) -> bool {
+        self.articles.contains(&Step::Retry) || self.commons == Step::Retry
+    }
+
     pub fn unfinished(&self) -> bool {
         self.lookup.alternate
             || self.lookup.selected.is_some()
             || [false, true].into_iter().any(|english| {
-                !self.articles_done[usize::from(english)]
+                self.articles[usize::from(english)] != Step::Done
                     && self.items.iter().any(|c| !c.article(english).is_empty())
             })
             // Only validated filenames enter Candidate::images. A complete
             // Commons reply settles this stage even if no licence qualifies.
-            || (!self.commons_done && self.items.iter().any(|c| !c.images.is_empty()))
+            || (self.commons != Step::Done && self.items.iter().any(|c| !c.images.is_empty()))
     }
 }
 

@@ -1,5 +1,6 @@
 use super::super::tests::poster_response;
 use super::*;
+use image::ImageFormat;
 use std::io::Cursor;
 
 const PREVIEW: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp_small/301.jpg";
@@ -9,6 +10,9 @@ const AVATAR: &str = "https://avatars.mds.yandex.net/get-kinopoisk-image/1773646
 const KP_LARGE: &str = "https://st.kp.yandex.net/images/film_big/301.jpg";
 const TMDB_GRID: &str = "https://image.tmdb.org/t/p/w342/a12B.jpg";
 const TMDB_DETAIL: &str = "https://image.tmdb.org/t/p/w780/a12B.jpg";
+const FANART: &str = "https://assets.fanart.tv/fanart/movies/550/movieposter/poster.jpg";
+const FANART_BIG: &str = "https://assets.fanart.tv/bigpreview/movies/550/movieposter/poster.jpg";
+const FANART_SMALL: &str = "https://assets.fanart.tv/preview/movies/550/movieposter/poster.jpg";
 const COMMONS: &str =
     "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Example.jpg/330px-Example.jpg";
 
@@ -18,6 +22,218 @@ fn bitmap(format: ImageFormat) -> Vec<u8> {
         .write_to(&mut buffer, format)
         .unwrap();
     buffer.into_inner()
+}
+
+#[tokio::test]
+async fn transport_errors_skip_the_other_size_and_pause_only_the_unreachable_host() {
+    let hosts = Hosts::default();
+    let mut visited = Vec::new();
+    for (url, paused) in [
+        (TMDB_DETAIL, false),
+        ("https://image.tmdb.org/t/p/w780/different.jpg", true),
+        (TMDB_GRID, true),
+    ] {
+        let err = download_with_hosts(&hosts, Provider::Tmdb, url, 4096, async |target| {
+            visited.push(target.to_string());
+            Err("connect_failed")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.pause, None);
+        assert_eq!(err.host_pause.is_some(), paused);
+        assert!(!err.message.contains("image.tmdb.org"));
+    }
+    assert_eq!(
+        visited,
+        [TMDB_DETAIL, "https://image.tmdb.org/t/p/w780/different.jpg"]
+    );
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    let bytes = download_with_hosts(
+        &hosts,
+        Provider::Kinopoisk,
+        DIRECT,
+        jpeg.len(),
+        async |target| {
+            assert_eq!(target.as_str(), DIRECT);
+            poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg)
+                .await
+                .map_err(|_| "network")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes, jpeg);
+}
+
+#[tokio::test]
+async fn kp_does_not_repeat_a_failed_connection_on_a_different_path() {
+    let mut visited = Vec::new();
+    let result = download(Provider::Kinopoisk, FULL, 4096, async |target| {
+        visited.push(target.to_string());
+        match target.as_str() {
+            FULL => poster_response(&format!("301 Moved\r\nLocation: {KP_LARGE}"), &[]).await,
+            KP_LARGE => Err("offline".to_owned()),
+            _ => panic!("unexpected poster route"),
+        }
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(visited, [FULL, KP_LARGE]);
+}
+
+#[tokio::test]
+async fn rejected_kp_redirect_tries_only_a_known_thumbnail_for_the_original_id() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    for bad in [
+        "https://other.invalid/poster.jpg",
+        "https://st.kp.yandex.net/images/film_iphone/iphone360_302.jpg",
+        "//avatars.mds.yandex.net/get-kinopoisk-image/1/../abc/360",
+    ] {
+        let mut visited = Vec::new();
+        let bytes = download(Provider::Kinopoisk, FULL, jpeg.len(), async |target| {
+            visited.push(target.to_string());
+            match target.as_str() {
+                FULL => poster_response(&format!("301 Moved\r\nLocation: {KP_LARGE}"), &[]).await,
+                KP_LARGE => poster_response(&format!("302 Found\r\nLocation: {bad}"), &[]).await,
+                DIRECT => poster_response(&format!("302 Found\r\nLocation: {AVATAR}"), &[]).await,
+                AVATAR => poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await,
+                _ => panic!("unsafe poster route"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(visited, [FULL, KP_LARGE, DIRECT, AVATAR]);
+        assert_eq!(bytes, jpeg);
+    }
+}
+
+#[tokio::test]
+async fn fanart_prefers_the_largest_working_size_and_keeps_one_body_budget() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    for budget in [jpeg.len() + 5, jpeg.len() + 4] {
+        let mut visited = Vec::new();
+        let result = download(Provider::Fanart, FANART, budget, async |target| {
+            visited.push(target.to_string());
+            match target.as_str() {
+                FANART => poster_response("200 OK\r\nContent-Type: image/jpeg", b"bogus").await,
+                FANART_BIG => poster_response("404 Not Found", &[]).await,
+                FANART_SMALL => poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await,
+                _ => panic!("unknown Fanart size"),
+            }
+        })
+        .await;
+        assert_eq!(visited, [FANART, FANART_BIG, FANART_SMALL]);
+        if budget == jpeg.len() + 5 {
+            assert_eq!(result.unwrap(), jpeg);
+        } else {
+            assert_eq!(result.unwrap_err().message, Failure::Size.reason());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "ten-second delayed HTTP body on a local socket"]
+async fn slow_fanart_body_survives_the_metadata_deadline() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::sleep,
+    };
+
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(9))
+        .build()
+        .unwrap();
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            jpeg.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(&jpeg[..5]).await.unwrap();
+        sleep(Duration::from_secs(10)).await;
+        socket.write_all(&jpeg[5..]).await.unwrap();
+    };
+    let receive = download(Provider::Fanart, FANART, 4096, async |target| {
+        assert_eq!(target.as_str(), FANART);
+        super::super::poster_request(client.get(format!("http://{address}")))
+            .send()
+            .await
+            .map_err(|_| "failed".to_owned())
+    });
+    let ((), result) = tokio::join!(server, receive);
+    assert_eq!(result.unwrap(), jpeg);
+}
+
+#[tokio::test]
+async fn fanart_retries_one_smaller_size_after_interrupted_http_ok() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    for recover in [true, false] {
+        let mut visited = Vec::new();
+        let result = download(Provider::Fanart, FANART, 4096, async |target| {
+            visited.push(target.to_string());
+            if target.as_str() == FANART_BIG && recover {
+                return poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await;
+            }
+            let truncated =
+                b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 100\r\n\r\nshort";
+            super::super::tests::loopback(truncated, async |request| {
+                request
+                    .send()
+                    .await
+                    .map_err(|_| "request failed".to_owned())
+            })
+            .await
+        })
+        .await;
+        assert_eq!(visited, [FANART, FANART_BIG]);
+        if recover {
+            assert_eq!(result.unwrap(), jpeg);
+        } else {
+            assert_eq!(
+                result.unwrap_err().message,
+                Failure::BodyInterrupted.reason()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fanart_and_kp_rate_limits_and_denials_stop_all_size_fallbacks() {
+    for (provider, url) in [(Provider::Fanart, FANART), (Provider::Kinopoisk, FULL)] {
+        for header in [
+            "403 Forbidden",
+            "429 Busy\r\nRetry-After: 30",
+            "302 Found\r\nLocation: https://other.invalid/\r\nRetry-After: 30",
+        ] {
+            let mut calls = 0;
+            let error = download(provider, url, 4096, async |_| {
+                calls += 1;
+                poster_response(header, &[]).await
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            assert_eq!(error.host_pause, None);
+            assert_eq!(
+                error.pause,
+                header
+                    .contains("Retry-After")
+                    .then(|| Duration::from_secs(30))
+            );
+        }
+    }
 }
 
 #[tokio::test]

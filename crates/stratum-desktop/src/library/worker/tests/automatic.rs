@@ -167,7 +167,13 @@ async fn missing_saved_cover_is_the_only_request_even_without_a_metadata_key() -
     worker.finish_auto();
     worker.sync()?;
     assert!(!worker.prepare_auto());
-    assert_eq!(worker.data.cards[0], saved);
+    assert_eq!(
+        worker.data.cards[0],
+        Card {
+            poster_note: "Offline".into(),
+            ..saved
+        }
+    );
     // A confirmed retry remains available during the cooldown.
     worker.request(Request::RetryPoster {
         card: saved.id,

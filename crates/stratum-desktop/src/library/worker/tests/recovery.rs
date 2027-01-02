@@ -77,7 +77,7 @@ async fn broken_cover_uses_exact_fanart_id_and_publishes_only_a_cached_replaceme
         assert_eq!(movie.provider, Provider::Kinopoisk);
         assert!(
             rx.try_iter().any(
-                |e| matches!(e, Event::Poster(url,path) if url==REPLACEMENT && path.is_file())
+                |e| matches!(e, Event::Poster(url,path,_) if url==REPLACEMENT && path.is_file())
             )
         );
         worker.sync()?;
@@ -109,5 +109,81 @@ async fn failed_replacement_keeps_original_and_never_loops_or_changes_manual_mat
         worker.sync()?;
         assert!(!worker.prepare_auto() && worker.jobs.is_empty());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn broken_first_fanart_url_tries_the_next_image_without_repeating_the_api_request()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut worker, _) = configured(dir.path(), false)?;
+    assert!(worker.prepare_auto());
+    let first = poster(&mut worker);
+    worker.receive(Response::Poster(first, Err("404".to_owned().into())))?;
+    let lookup = next_search(&mut worker);
+    let mut image = fanart();
+    let fallback = REPLACEMENT.replace("-21.jpg", "-22.jpg");
+    for url in [REPLACEMENT.to_owned(), fallback.clone()] {
+        image.poster_alternatives.push((Provider::Fanart, url));
+    }
+    worker.receive(Response::Search(lookup, Ok(vec![image])))?;
+    let first = poster(&mut worker);
+    worker.receive(Response::Poster(first, Err("404".to_owned().into())))?;
+    let next = poster(&mut worker);
+    assert_eq!(next.url, fallback);
+    worker.receive(Response::Poster(next, Ok(png()?)))?;
+    assert_eq!(
+        worker.data.cards[0].movie.as_ref().unwrap().poster_url,
+        fallback
+    );
+    assert!(worker.jobs.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_translation_continues_while_the_new_fanart_image_is_in_flight() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut worker, _) = setup(dir.path())?;
+    worker
+        .queue
+        .push(download(dir.path(), "Arrival.2016.mkv", false)?);
+    worker.request(Request::Opened)?;
+    worker.request(Request::SaveKey(Provider::Fanart, "test".into()))?;
+    worker.request(source(Provider::Mixed))?;
+    let card = &worker.data.cards[0];
+    let mut movie = arrival(Provider::Tmdb);
+    movie.overview_en.clear();
+    assert!(worker.store.apply(card.id, card.revision, &movie, false)?);
+    worker.sync()?;
+    assert!(worker.prepare_auto());
+    let art = next_search(&mut worker);
+    assert_eq!(art.provider, Provider::Fanart);
+    worker.receive(Response::Search(art, Ok(vec![fanart()])))?;
+    let Some(Job::Search(translation)) = worker.stage_offline() else {
+        panic!("missing translation")
+    };
+    let Some(Job::Poster(cover)) = worker.stage_offline() else {
+        panic!("missing cover")
+    };
+    assert_eq!(translation.provider, Provider::Wikimedia);
+    assert!(worker.jobs.is_empty());
+    worker.finished(Response::Search(
+        translation,
+        Ok(vec![arrival(Provider::Wikimedia)]),
+    ))?;
+    assert!(
+        !worker.data.cards[0]
+            .movie
+            .as_ref()
+            .unwrap()
+            .overview_en
+            .is_empty()
+    );
+    worker.finished(Response::Poster(cover, Ok(png()?)))?;
+    assert_eq!(
+        worker.data.cards[0].movie.as_ref().unwrap().poster_url,
+        REPLACEMENT
+    );
+    assert!(worker.idle() && worker.jobs.is_empty());
     Ok(())
 }

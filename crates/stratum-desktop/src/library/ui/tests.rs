@@ -2,11 +2,15 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::{
-    library::Folder,
+    library::{Folder, Rating, RatingSource},
     ui_tests::{capture, click},
 };
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
 use slint::LogicalSize;
+
+fn poster_event(url: String, path: PathBuf) -> Event {
+    Event::Poster(url, path, media::Trace::default())
+}
 
 fn snapshot() -> Snapshot {
     let titles = [
@@ -150,28 +154,7 @@ fn local_plot_resolves_the_card_and_genres_and_countries_are_searchable() {
 }
 
 #[test]
-fn rating_labels_preserve_source_scale_and_optional_vote_counts() {
-    let score = |votes| Rating::new(RatingSource::Kinopoisk, 7.8, Some(votes)).unwrap();
-    assert_eq!(rating_line(&score(1), true), "Kinopoisk 7.8/10 · 1 vote");
-    assert_eq!(
-        rating_line(&score(1_234_567), true),
-        "Kinopoisk 7.8/10 · 1,234,567 votes"
-    );
-    assert_eq!(
-        rating_line(&score(12_343), false),
-        "Кинопоиск 7,8/10 · 12\u{202f}343 голоса"
-    );
-    for (count, label) in [
-        (1, "голос"),
-        (11, "голосов"),
-        (14, "голосов"),
-        (21, "голос"),
-        (102, "голоса"),
-    ] {
-        assert!(rating_line(&score(count), false).ends_with(label));
-    }
-    let nfo = Rating::new(RatingSource::Nfo, 10.0, None).unwrap();
-    assert_eq!(rating_line(&nfo, false), "NFO 10,0/10");
+fn short_summaries_and_cover_credits_keep_their_source() {
     let mut movie = Movie {
         provider: Provider::Kinopoisk,
         short_en: true,
@@ -240,12 +223,16 @@ fn movie_and_results_label_only_the_summary_actually_displayed() -> Result<()> {
         format!("{label}\n{}", example.overview_ru)
     );
     let lines: Vec<_> = card.detail.lines().collect();
-    assert_eq!(lines.len(), 5);
+    assert_eq!(lines.len(), 3);
     assert!(lines[0].contains("Драма · Триллер · 114"));
     assert_eq!(lines[1], "Канада, Норвегия");
     assert!(lines[2].ends_with("16+ · MPAA PG-13"));
-    assert!(lines[3].starts_with(text("Кинопоиск", "Kinopoisk")));
-    assert!(lines[4].starts_with("IMDb"));
+    assert_eq!(card.ratings.row_count(), 2);
+    let first = card.ratings.row_data(0).unwrap();
+    assert_eq!(first.source.as_str(), text("Кинопоиск", "Kinopoisk"));
+    assert!(first.value.contains(text("7,8", "7.8")));
+    assert!(first.votes.contains("345"));
+    assert_eq!(card.ratings.row_data(1).unwrap().source.as_str(), "IMDb");
     capture(&app, "library-ratings-example")?;
 
     // The card falls back to the available Russian text. In a comparison,
@@ -268,7 +255,7 @@ fn movie_and_results_label_only_the_summary_actually_displayed() -> Result<()> {
         card: id,
         revision,
         ..
-    } = state.search(&app, &example.original, "2024", "compare")?
+    } = state.search(&app, &example.original, "2024", "compare", false)?
     else {
         panic!("expected both services");
     };
@@ -294,7 +281,7 @@ fn movie_and_results_label_only_the_summary_actually_displayed() -> Result<()> {
     let rows = app.get_library_candidates();
     let tmdb = rows.row_data(0).unwrap();
     assert_eq!(tmdb.description.as_str(), full.overview_ru);
-    assert!(tmdb.detail.contains("TMDB"));
+    assert_eq!(tmdb.ratings.row_data(0).unwrap().source.as_str(), "TMDB");
     assert!(!tmdb.detail.contains("16+"));
     let kp = rows.row_data(1).unwrap();
     assert_eq!(kp.description, card.description);
@@ -412,7 +399,7 @@ fn browsing_is_local_and_batch_excludes_newly_discovered_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("poster.png");
     image::RgbImage::new(12, 18).save(&path)?;
-    events.send(Event::Poster(
+    events.send(poster_event(
         "https://example.invalid/solaris.jpg".into(),
         path,
     ))?;
@@ -543,7 +530,7 @@ fn one_batch_confirms_missing_descriptions_and_saved_links_across_sources() -> R
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("poster.png");
     image::RgbImage::new(12, 18).save(&path)?;
-    events.send(Event::Poster(
+    events.send(poster_event(
         data.cards[0].movie.as_ref().unwrap().poster_url.clone(),
         path,
     ))?;
@@ -684,7 +671,7 @@ fn missing_poster_requires_an_explicit_click_for_the_selected_movie() -> Result<
     std::fs::write(&path, &valid[..data_start + 1])?;
     let modified = path.metadata()?.modified()?;
     assert_eq!(image::image_dimensions(&path)?, (12, 18));
-    events.send(Event::Poster(url.into(), path.clone()))?;
+    events.send(poster_event(url.into(), path.clone()))?;
     tick();
     assert_eq!(app.get_library_current().poster.size().width, 0);
     assert!(app.get_library_current().can_retry_poster);
@@ -714,7 +701,7 @@ fn missing_poster_requires_an_explicit_click_for_the_selected_movie() -> Result<
         .write(true)
         .open(&path)?
         .set_modified(modified)?;
-    events.send(Event::Poster(url.into(), path))?;
+    events.send(poster_event(url.into(), path))?;
     events.send(Event::Busy(false))?;
     tick();
     assert_eq!(app.get_library_current().poster.size().width, 12);
@@ -840,7 +827,7 @@ fn wikipedia_has_keyless_search_and_fixed_attribution_links() -> Result<()> {
         revision,
         providers,
         ..
-    } = state.search(&app, "The Lighthouse", "2019", "3")?
+    } = state.search(&app, "The Lighthouse", "2019", "3", false)?
     else {
         panic!("expected Wikipedia search");
     };
@@ -1253,9 +1240,16 @@ fn only_configured_movie_providers_can_search_by_title() -> Result<()> {
     };
     state.snapshot(&app, data.clone());
     state.command(&app, "select", "8", "", "")?;
-    assert!(state.search(&app, "Solaris", "1972", "4").is_err());
-    assert!(state.search(&app, "Solaris", "1972", "5").is_err());
-    assert!(state.search(&app, "Solaris", "1972", "6").is_err());
+    assert!(state.search(&app, "Solaris", "1972", "4", false).is_err());
+    assert!(state.search(&app, "Solaris", "1972", "5", false).is_err());
+    let Request::Lookup { providers, .. } = state.search(&app, "Solaris", "1972", "6", false)?
+    else {
+        panic!("expected configured sources");
+    };
+    assert_eq!(
+        providers,
+        [Provider::Kinopoisk, Provider::Tmdb, Provider::Wikimedia]
+    );
     app.set_library_dialog(3);
     capture(&app, "library-poiskkino-no-key")?;
     click(&app, 665., 425.);
@@ -1267,9 +1261,22 @@ fn only_configured_movie_providers_can_search_by_title() -> Result<()> {
     data.poiskkino_key = true;
     data.fanart_key = true;
     state.snapshot(&app, data);
-    assert!(state.search(&app, "Solaris", "1972", "5").is_err());
-    assert!(state.search(&app, "Solaris", "1972", "6").is_err());
-    let Request::Lookup { providers, .. } = state.search(&app, "Solaris", "1972", "4")? else {
+    assert!(state.search(&app, "Solaris", "1972", "5", false).is_err());
+    let Request::Lookup { providers, .. } = state.search(&app, "Solaris", "1972", "6", false)?
+    else {
+        panic!("expected configured sources");
+    };
+    assert_eq!(
+        providers,
+        [
+            Provider::Kinopoisk,
+            Provider::Tmdb,
+            Provider::Poiskkino,
+            Provider::Wikimedia
+        ]
+    );
+    let Request::Lookup { providers, .. } = state.search(&app, "Solaris", "1972", "4", false)?
+    else {
         panic!("expected a manual title search");
     };
     assert_eq!(providers, [Provider::Poiskkino]);
@@ -1314,7 +1321,7 @@ fn selected_movie_uses_language_credit_and_large_cover_without_expanding_tiles()
     image::RgbImage::new(500, 750).write_to(&mut bytes, image::ImageFormat::Png)?;
     let path = cache.put(url, bytes.get_ref())?;
     let large = crate::library::posters::detail_path(&path).unwrap();
-    state.event(&app, Event::Poster(url.into(), path));
+    state.event(&app, poster_event(url.into(), path));
     state.command(&app, "select", "8", "", "")?;
     state.command(&app, "language", "ru", "", "")?;
     let card = app.get_library_current();
@@ -1373,7 +1380,7 @@ fn existing_kinopoisk_summary_can_keep_its_text_and_choose_a_cover() -> Result<(
     data.cards[5].custom_poster = Some(local.into());
     data.cards[5].movie.as_mut().unwrap().poster_url = local.into();
     state.snapshot(&app, data.clone());
-    state.event(&app, Event::Poster(local.into(), path.clone()));
+    state.event(&app, poster_event(local.into(), path.clone()));
     assert!(
         app.get_library_current()
             .detail
@@ -1404,7 +1411,7 @@ fn existing_kinopoisk_summary_can_keep_its_text_and_choose_a_cover() -> Result<(
         card,
         revision,
         ..
-    } = state.search(&app, "Solaris", "1972", "1")?
+    } = state.search(&app, "Solaris", "1972", "1", false)?
     else {
         panic!("expected TMDB search");
     };
@@ -1433,7 +1440,7 @@ fn existing_kinopoisk_summary_can_keep_its_text_and_choose_a_cover() -> Result<(
     let candidate = app.get_library_candidates().row_data(0).unwrap();
     assert!(!candidate.can_use_poster);
     assert!(state.apply(&app, &candidate.id, true).is_err());
-    state.event(&app, Event::Poster(movie.poster_url.clone(), path));
+    state.event(&app, poster_event(movie.poster_url.clone(), path));
     let candidates = app.get_library_candidates();
     assert!(candidates.row_data(0).unwrap().can_use_poster);
     let conflict = candidates.row_data(1).unwrap();
@@ -1478,11 +1485,11 @@ fn comparison_keeps_each_language_and_rejects_stale_results() -> Result<()> {
     app.set_library_dialog(4);
     assert!(
         state
-            .search(&app, "The Lighthouse", "invalid", "compare")
+            .search(&app, "The Lighthouse", "invalid", "compare", false)
             .is_err()
     );
     app.set_library_kp(false);
-    let restricted = state.search(&app, "The Lighthouse", "2019", "compare")?;
+    let restricted = state.search(&app, "The Lighthouse", "2019", "compare", false)?;
     assert!(
         matches!(restricted, Request::Lookup { providers, .. } if providers == [Provider::Tmdb])
     );
@@ -1490,7 +1497,7 @@ fn comparison_keeps_each_language_and_rejects_stale_results() -> Result<()> {
     assert!(!missing.selectable);
     assert_eq!(missing.title.as_str(), text("Нет ключа", "No API key"));
     app.set_library_kp(true);
-    let request = state.search(&app, "The Lighthouse", "2019", "compare")?;
+    let request = state.search(&app, "The Lighthouse", "2019", "compare", false)?;
     let Request::Lookup {
         ticket,
         card,
@@ -1542,18 +1549,18 @@ fn comparison_keeps_each_language_and_rejects_stale_results() -> Result<()> {
     assert!(
         matches!(request, Request::Apply { card: 8, revision: 3, movie: chosen } if *chosen == movie)
     );
-    state.search(&app, "Another", "", "1")?;
+    state.search(&app, "Another", "", "1", false)?;
     state.event(&app, response(Provider::Tmdb, Ok(vec![movie.clone()])));
     assert!(!app.get_library_candidates().row_data(0).unwrap().selectable);
     let cancel = state.command(&app, "clear-candidates", "", "", "")?;
     assert!(matches!(cancel, Some(Request::CancelLookup(t)) if t != ticket));
-    state.search(&app, "Another", "", "2")?;
+    state.search(&app, "Another", "", "2", false)?;
     state.command(&app, "remove-key", "2", "", "")?;
     assert_eq!(app.get_library_candidates().row_count(), 0);
-    state.search(&app, "Another", "", "1")?;
+    state.search(&app, "Another", "", "1", false)?;
     state.command(&app, "provider", "0", "", "")?;
     assert_eq!(app.get_library_candidates().row_count(), 0);
-    state.search(&app, "Another", "", "1")?;
+    state.search(&app, "Another", "", "1", false)?;
     data.cards.remove(0);
     state.snapshot(&app, data);
     state.event(&app, response(Provider::Kinopoisk, Ok(vec![movie])));
@@ -1562,6 +1569,546 @@ fn comparison_keeps_each_language_and_rejects_stale_results() -> Result<()> {
     assert_eq!(app.get_library_files().row_count(), 0);
     assert_eq!(app.get_library_candidates().row_count(), 0);
     assert!(state.apply(&app, &first.id, false).is_err());
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn manual_auto_preselects_the_source_and_restores_both_fields_from_the_file() -> Result<()> {
+    let app = example_app()?;
+    app.window().set_size(LogicalSize::new(930., 600.));
+    let mut state = Library::default();
+    let mut data = Snapshot {
+        provider: Provider::Mixed,
+        poiskkino_key: true,
+        fanart_key: true,
+        ..snapshot()
+    };
+    data.cards[0].movie.as_mut().unwrap().year = Some(1908);
+    state.snapshot(&app, data);
+    state.command(&app, "select", "8", "", "")?;
+    state.command(&app, "language", "ru", "", "")?;
+    assert_eq!(app.get_library_current().query_year.as_str(), "2019");
+    assert_eq!(app.get_library_current().year.as_str(), "1908");
+    let (tx, actions) = mpsc::channel();
+    app.on_library_action(move |name, title, year, choice| {
+        if name == "lookup" || name == "lookup-private" {
+            tx.send((name, title, year, choice)).unwrap();
+        }
+    });
+    app.set_library_dialog(3);
+    capture(&app, "library-identify-auto")?;
+    slint::select_bundled_translation("en").unwrap();
+    capture(&app, "library-identify-auto-en")?;
+    slint::select_bundled_translation("ru").unwrap();
+    click(&app, 426., 312.); // Saved title and its (wrong) year
+    click(&app, 660., 456.);
+    let (action, title, year, choice) = actions.try_recv()?;
+    assert_eq!(action.as_str(), "lookup");
+    assert_eq!(
+        (title.as_str(), year.as_str(), choice.as_str()),
+        ("Маяк", "1908", "6")
+    );
+    click(&app, 221., 520.); // Edit search
+    assert_eq!(app.get_library_dialog(), 3);
+    click(&app, 258., 312.); // Parsed title and year
+    click(&app, 660., 456.);
+    let (_, title, year, choice) = actions.try_recv()?;
+    assert_eq!(
+        (title.as_str(), year.as_str(), choice.as_str()),
+        ("The Lighthouse", "2019", "6")
+    );
+    assert_eq!(app.get_library_source(), Provider::Mixed as i32);
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn private_lookups_require_separate_consent_each_time() -> Result<()> {
+    let app = example_app()?;
+    app.window().set_size(LogicalSize::new(930., 600.));
+    let mut state = Library::default();
+    state.snapshot(
+        &app,
+        Snapshot {
+            provider: Provider::Mixed,
+            ..snapshot()
+        },
+    );
+    state.command(&app, "select", "6", "", "")?;
+    assert!(
+        state
+            .command(&app, "lookup", "Arrival", "2016", "6")
+            .is_err()
+    );
+    assert!(state.lookup.is_none());
+    let (tx, actions) = mpsc::channel();
+    app.on_library_action(move |name, title, year, choice| {
+        if name == "lookup" || name == "lookup-private" {
+            tx.send((name, title, year, choice)).unwrap();
+        }
+    });
+    app.set_library_dialog(3);
+    capture(&app, "library-private-auto")?;
+    click(&app, 660., 495.);
+    assert_eq!(app.get_library_dialog(), 3);
+    assert!(actions.try_recv().is_err());
+    click(&app, 207., 438.);
+    click(&app, 660., 495.);
+    let (action, title, year, choice) = actions.try_recv()?;
+    assert_eq!(
+        (
+            action.as_str(),
+            title.as_str(),
+            year.as_str(),
+            choice.as_str()
+        ),
+        ("lookup-private", "Arrival", "2016", "6")
+    );
+    click(&app, 221., 520.);
+    click(&app, 660., 495.);
+    assert_eq!(app.get_library_dialog(), 3);
+    assert!(actions.try_recv().is_err());
+    let Some(Request::Lookup {
+        card,
+        mixed,
+        private_consent: true,
+        providers,
+        ..
+    }) = state.command(&app, "lookup-private", "Arrival", "2016", "6")?
+    else {
+        panic!("expected an explicitly confirmed private movie");
+    };
+    assert_eq!(card, 6);
+    assert!(mixed);
+    assert_eq!(
+        providers,
+        [Provider::Kinopoisk, Provider::Tmdb, Provider::Wikimedia]
+    );
+    assert!(
+        state
+            .command(&app, "lookup", "Arrival", "2016", "1")
+            .is_err()
+    );
+    assert!(state.lookup.is_none());
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn manual_auto_merges_verified_ids_separates_years_and_survives_partial_failure() -> Result<()> {
+    let app = example_app()?;
+    app.window().set_size(LogicalSize::new(930., 600.));
+    let mut state = Library::default();
+    state.snapshot(
+        &app,
+        Snapshot {
+            provider: Provider::Mixed,
+            poiskkino_key: true,
+            fanart_key: true,
+            ..snapshot()
+        },
+    );
+    state.command(&app, "select", "8", "", "")?;
+    state.command(&app, "language", "ru", "", "")?;
+    app.set_library_dialog(4);
+    let Request::Lookup {
+        ticket,
+        card,
+        revision,
+        providers,
+        mixed,
+        private_consent: false,
+        ..
+    } = state.search(&app, "The Lighthouse", "2019", "6", false)?
+    else {
+        panic!("expected an automatic comparison");
+    };
+    assert!(mixed);
+    assert_eq!(
+        providers,
+        [
+            Provider::Kinopoisk,
+            Provider::Tmdb,
+            Provider::Poiskkino,
+            Provider::Wikimedia
+        ]
+    );
+    let response = |provider, result| Event::Results {
+        ticket,
+        card,
+        revision,
+        provider,
+        result,
+    };
+    let kp = Movie {
+        provider: Provider::Kinopoisk,
+        id: "9876".into(),
+        imdb: "tt1234567".into(),
+        title_ru: "Маяк".into(),
+        original: "The Lighthouse".into(),
+        year: Some(2019),
+        overview_ru: "Два смотрителя остаются на отдалённом острове.".into(),
+        ratings: vec![Rating::new(RatingSource::Kinopoisk, 7.8, Some(12_345)).unwrap()],
+        ..Default::default()
+    };
+    let tmdb = Movie {
+        provider: Provider::Tmdb,
+        id: "123".into(),
+        imdb: kp.imdb.clone(),
+        title_en: kp.original.clone(),
+        year: Some(2019),
+        overview_en: "Two keepers are stranded on an island.".into(),
+        ratings: vec![Rating::new(RatingSource::Tmdb, 7.4, Some(782)).unwrap()],
+        ..Default::default()
+    };
+    let same_title = Movie {
+        id: "124".into(),
+        imdb: "tt7654321".into(),
+        ..tmdb.clone()
+    };
+    let different_year = Movie {
+        year: Some(1908),
+        ..tmdb.clone()
+    };
+    let no_year = Movie {
+        year: None,
+        id: "125".into(),
+        imdb: String::new(),
+        ..tmdb.clone()
+    };
+    state.event(
+        &app,
+        response(
+            Provider::Tmdb,
+            Ok(vec![different_year, no_year, tmdb, same_title]),
+        ),
+    );
+    let first = app.get_library_candidates().row_data(0).unwrap();
+    assert_eq!(first.year.as_str(), "2019");
+    state.event(&app, response(Provider::Kinopoisk, Ok(vec![kp])));
+    assert!(state.apply(&app, &first.id, false).is_err());
+    state.event(&app, response(Provider::Poiskkino, Ok(Vec::new())));
+    state.event(
+        &app,
+        response(
+            Provider::Wikimedia,
+            Err("Викиданные заняты. Повтор через 10 с.".into()),
+        ),
+    );
+    let rows = app.get_library_candidates();
+    let entries: Vec<_> = rows.iter().filter(|row| row.selectable).collect();
+    assert_eq!(entries.len(), 4);
+    let chosen = &entries[0];
+    assert!(chosen.has_ru && chosen.has_en);
+    assert_eq!(chosen.ratings.row_count(), 2);
+    assert!(chosen.services.contains("TMDB"));
+    assert!(chosen.services.contains(source(Provider::Kinopoisk)));
+    assert_eq!(
+        entries.iter().map(|row| row.year_group).collect::<Vec<_>>(),
+        [0, 0, 1, 2]
+    );
+    assert_eq!(entries[3].year.as_str(), "1908");
+    assert!(app.get_library_more_years());
+    assert!(
+        rows.iter()
+            .any(|row| !row.selectable && row.title.contains("10 с"))
+    );
+    assert_eq!(
+        state
+            .current()
+            .unwrap()
+            .card
+            .movie
+            .as_ref()
+            .unwrap()
+            .provider,
+        Provider::Tmdb
+    );
+    capture(&app, "library-auto-results")?;
+    click(&app, 386., 134.);
+    capture(&app, "library-auto-other-years")?;
+    let Request::Apply {
+        card,
+        revision,
+        movie,
+    } = state.apply(&app, &chosen.id, false)?
+    else {
+        panic!("selecting one result must never start a global refresh");
+    };
+    assert_eq!((card, revision), (8, 3));
+    assert_eq!(movie.provider, Provider::Kinopoisk);
+    assert_eq!(movie.tmdb_id(), "123");
+    assert_eq!(movie.source_en, Some(Provider::Tmdb));
+    assert_eq!(movie.ratings.len(), 2);
+    assert_eq!(app.get_library_source(), Provider::Mixed as i32);
+    assert!(!app.get_library_more_years());
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn card_updates_keep_the_grid_and_only_rebuild_affected_rows() -> Result<()> {
+    let app = example_app()?;
+    let mut state = Library::default();
+    let mut data = snapshot();
+    let mut changed = data.cards[0].clone();
+    let previous = "https://image.tmdb.org/t/p/w342/old.jpg";
+    let next = "https://image.tmdb.org/t/p/w342/new.jpg";
+    changed.movie.as_mut().unwrap().poster_url = previous.into();
+    data.cards[0] = changed.clone();
+    state.snapshot(&app, data);
+    state.command(&app, "select", "8", "", "")?;
+    app.set_library_dialog(4);
+    state.search(&app, "The Lighthouse", "2019", "1", false)?;
+    let tiles = state.tiles.clone();
+    let stale = changed.clone();
+    changed.revision += 1;
+    changed.poster_note = "Не удалось подключиться".into();
+    changed.movie.as_mut().unwrap().poster_url = next.into();
+    state.event(
+        &app,
+        Event::Cards(vec![
+            changed.clone(),
+            stale,
+            Card {
+                id: 21,
+                ..Default::default()
+            },
+        ]),
+    );
+    assert!(Rc::ptr_eq(&tiles, &state.tiles));
+    assert_eq!(app.get_library_total(), 8);
+    assert!(!state.positions.contains_key(previous));
+    assert_eq!(state.positions[next], [0]);
+    assert_eq!(
+        app.get_library_current().poster_note.as_str(),
+        changed.poster_note
+    );
+    assert!(app.get_library_current().diagnostic.is_empty());
+    assert!(state.lookup.is_none());
+    assert_eq!(app.get_library_candidates().row_count(), 0);
+    app.set_library_dialog(0);
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("new.png");
+    image::RgbImage::new(28, 42).save(&file)?;
+    state.event(&app, poster_event(previous.into(), file.clone()));
+    assert_eq!(
+        app.get_library_cards()
+            .row_data(0)
+            .unwrap()
+            .poster
+            .size()
+            .width,
+        0
+    );
+    state.event(&app, poster_event(next.into(), file));
+    assert_eq!(
+        app.get_library_cards()
+            .row_data(0)
+            .unwrap()
+            .poster
+            .size()
+            .width,
+        28
+    );
+    changed.poster_note.clear();
+    state.event(&app, Event::Cards(vec![changed.clone()]));
+    assert!(app.get_library_current().poster_note.is_empty());
+    state.command(&app, "query", "keepers", "", "")?;
+    assert_eq!(app.get_library_cards().row_count(), 1);
+    state.command(&app, "order", "1", "", "")?;
+    let filtered = state.tiles.clone();
+    changed.poster_note = "Temporary error".into();
+    state.event(&app, Event::Cards(vec![changed.clone()]));
+    assert!(Rc::ptr_eq(&filtered, &state.tiles));
+    assert_eq!(
+        app.get_library_cards()
+            .row_data(0)
+            .unwrap()
+            .poster_note
+            .as_str(),
+        "Temporary error"
+    );
+    changed.movie.as_mut().unwrap().overview_en.clear();
+    state.event(&app, Event::Cards(vec![changed]));
+    assert_eq!(app.get_library_cards().row_count(), 0);
+    assert!(app.get_library_current().id.is_empty());
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn replacing_or_removing_the_movie_releases_the_manual_session() -> Result<()> {
+    let app = example_app()?;
+    let (tx, requests) = mpsc::channel();
+    let (events, rx) = mpsc::channel();
+    let _timer = bind(&app, tx, rx);
+    for remove in [false, true] {
+        let mut data = snapshot();
+        events.send(Event::Snapshot(data.clone()))?;
+        tick();
+        app.invoke_library_action("select".into(), "8".into(), "".into(), "".into());
+        app.set_library_dialog(4);
+        app.invoke_library_action(
+            "lookup".into(),
+            "The Lighthouse".into(),
+            "2019".into(),
+            "1".into(),
+        );
+        let Request::Lookup { ticket, .. } = requests.try_recv()? else {
+            panic!("expected a manual search");
+        };
+        if remove {
+            data.cards.remove(0);
+            events.send(Event::Snapshot(data))?;
+        } else {
+            data.cards[0].revision += 1;
+            events.send(Event::Cards(vec![data.cards.remove(0)]))?;
+        }
+        tick();
+        assert!(matches!(requests.try_recv(), Ok(Request::CancelLookup(t)) if t == ticket));
+        assert_eq!(app.get_library_candidates().row_count(), 0);
+        app.invoke_library_back();
+        tick();
+        assert!(requests.try_recv().is_err());
+    }
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn merged_manual_result_uses_a_decoded_secondary_cover_for_both_actions() -> Result<()> {
+    let app = example_app()?;
+    let dir = tempfile::tempdir()?;
+    let good = dir.path().join("valid.png");
+    let broken = dir.path().join("invalid.png");
+    image::RgbImage::new(16, 24).save(&good)?;
+    std::fs::write(&broken, b"broken")?;
+    let primary = "https://kinopoiskapiunofficial.tech/images/posters/kp_small/9876.jpg";
+    let backup = "https://image.tmdb.org/t/p/w342/TheLighthouse.jpg";
+    let kp = Movie {
+        provider: Provider::Kinopoisk,
+        id: "9876".into(),
+        imdb: "tt1234567".into(),
+        title_ru: "Маяк".into(),
+        year: Some(2019),
+        poster_url: primary.into(),
+        ..Movie::default()
+    };
+    let tmdb = Movie {
+        provider: Provider::Tmdb,
+        id: "123".into(),
+        imdb: kp.imdb.clone(),
+        title_en: "The Lighthouse".into(),
+        year: kp.year,
+        poster_url: backup.into(),
+        ..Movie::default()
+    };
+    for cover_only in [false, true] {
+        let mut state = Library::default();
+        state.snapshot(
+            &app,
+            Snapshot {
+                provider: Provider::Mixed,
+                ..snapshot()
+            },
+        );
+        state.command(&app, "select", "8", "", "")?;
+        app.set_library_dialog(4);
+        let Request::Lookup {
+            ticket,
+            card,
+            revision,
+            ..
+        } = state.search(&app, "The Lighthouse", "2019", "6", false)?
+        else {
+            panic!("expected a manual search");
+        };
+        state.event(&app, poster_event(primary.into(), broken.clone()));
+        if cover_only {
+            state.event(&app, poster_event(backup.into(), good.clone()));
+        }
+        for movie in [kp.clone(), tmdb.clone()] {
+            state.event(
+                &app,
+                Event::Results {
+                    ticket,
+                    card,
+                    revision,
+                    provider: movie.provider,
+                    result: Ok(vec![movie]),
+                },
+            );
+        }
+        if !cover_only {
+            assert_eq!(
+                app.get_library_candidates()
+                    .row_data(0)
+                    .unwrap()
+                    .poster
+                    .size()
+                    .width,
+                0
+            );
+            state.event(&app, poster_event(backup.into(), good.clone()));
+        }
+        let row = app.get_library_candidates().row_data(0).unwrap();
+        assert_eq!(row.poster.size().width, 16);
+        assert!(row.can_use_poster);
+        let request = state.apply(&app, &row.id, cover_only)?;
+        match request {
+            Request::UsePoster { movie, .. } if cover_only => assert_eq!(*movie, tmdb),
+            Request::Apply { movie, .. } if !cover_only => {
+                assert_eq!(movie.provider, Provider::Kinopoisk);
+                assert_eq!(movie.poster_url, backup);
+                assert_eq!(movie.poster_provider, Some(Provider::Tmdb));
+                assert_eq!(
+                    movie.poster_alternatives,
+                    [(Provider::Kinopoisk, primary.to_owned())]
+                );
+            }
+            _ => panic!("wrong selection action"),
+        }
+        app.set_library_dialog(0);
+    }
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn warm_cache_yields_on_count_or_elapsed_time_without_dropping_or_decoding_paths() -> Result<()> {
+    let app = example_app()?;
+    let mut state = Library::default();
+    let (events, rx) = mpsc::channel();
+    for index in 0..1000 {
+        events.send(poster_event(
+            format!("local:{index}"),
+            PathBuf::from("not-read.png"),
+        ))?;
+    }
+    events.send(Event::Status("Done".into()))?;
+    state.drain_events(&app, &rx, || Duration::ZERO);
+    assert_eq!(state.posters.len(), 512);
+    assert!(app.get_library_status().is_empty());
+
+    let mut clock = Duration::ZERO;
+    state.drain_events(&app, &rx, || {
+        clock += Duration::from_millis(2);
+        clock
+    });
+    assert_eq!(state.posters.len(), 514);
+    assert!(app.get_library_status().is_empty());
+    state.drain_events(&app, &rx, || Duration::ZERO);
+    assert_eq!(state.posters.len(), 1000);
+    assert!(
+        state
+            .posters
+            .values()
+            .all(|thumbnail| !thumbnail.decoded.get() && !thumbnail.failed.get())
+    );
+    assert_eq!(app.get_library_status().as_str(), "Done");
+    assert!(rx.try_recv().is_err());
     app.hide()?;
     Ok(())
 }

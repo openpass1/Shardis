@@ -181,7 +181,13 @@ async fn auto_resumes_saved_kp_links_in_wiki_mode_with_no_title_search_or_key() 
     assert!(!worker.prepare_auto());
     worker.request(source(Provider::Kinopoisk))?;
     assert!(!worker.prepare_auto());
-    assert_eq!(worker.data.cards[0], card);
+    assert_eq!(
+        worker.data.cards[0],
+        Card {
+            poster_note: "Offline".into(),
+            ..card
+        }
+    );
     Ok(())
 }
 

@@ -17,6 +17,35 @@ const GRID: (u32, u32) = (300, 450);
 const DETAIL: (u32, u32) = (780, 1170);
 const MIB: u64 = 1024 * 1024;
 
+fn decode(bytes: &[u8]) -> Result<DynamicImage> {
+    // A .jpg path can return PNG or WebP. Never enable other formats here
+    // just because another consumer of the image crate supports them.
+    ensure!(bytes.len() as u64 <= 5 * MIB, "Poster exceeds byte limit");
+    let format = image::guess_format(bytes)?;
+    ensure!(
+        matches!(
+            format,
+            ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+        ),
+        "Invalid poster format"
+    );
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * MIB);
+    reader.limits(limits);
+    let bitmap = reader.decode()?;
+    ensure!(bitmap.width() > 0 && bitmap.height() > 0, "Empty poster");
+    Ok(bitmap)
+}
+
+// An explicit provider check exercises the same decoder without caching
+// the sample or adding it to the user's library.
+pub(super) fn validate(bytes: &[u8]) -> Result<()> {
+    decode(bytes).map(drop)
+}
+
 fn hashed(stem: &str) -> bool {
     stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -47,6 +76,19 @@ pub(super) fn detail_path(preview: &Path) -> Option<PathBuf> {
 }
 
 pub(super) struct Cache(PathBuf);
+
+// Prepared on the CPU worker. Only the owner of the current card may
+// commit these bytes after checking that the operation is still relevant.
+pub(super) struct Prepared {
+    preview: Vec<u8>,
+    detail: Option<Vec<u8>>,
+}
+
+fn encode(image: &DynamicImage) -> Result<Vec<u8>> {
+    let mut buffer = Cursor::new(Vec::new());
+    image.write_to(&mut buffer, ImageFormat::Png)?;
+    Ok(buffer.into_inner())
+}
 
 impl Cache {
     pub(super) fn new(profile: &Path) -> Self {
@@ -87,63 +129,95 @@ impl Cache {
     // No .large.png is expected for genuinely small originals. Their v2
     // preview alone is enough to avoid repeated upgrades on manual scans.
     pub(super) fn legacy(&self, url: &str) -> bool {
-        url.starts_with("https://")
-            && self
-                .get(url)
-                .is_some_and(|path| path == self.original_path(url) && detail_path(&path).is_none())
+        if !url.starts_with("https://") || !ordinary_path(&self.0, true) {
+            return false;
+        }
+        // On a manual rescan most entries are already current. Check for
+        // an old file first, avoiding a PNG open for every current poster.
+        let old = self.original_path(url);
+        bounded_png(&old, MIB, GRID).is_some()
+            && bounded_png(&self.path(url), MIB, GRID).is_none()
+            && detail_path(&old).is_none()
     }
 
-    fn encode(&self, image: &DynamicImage) -> Result<NamedTempFile> {
+    fn stage(&self, bytes: &[u8]) -> Result<NamedTempFile> {
         let mut file = NamedTempFile::new_in(&self.0)?;
-        image.write_to(file.as_file_mut(), ImageFormat::Png)?;
+        file.write_all(bytes)?;
         file.flush()?;
         Ok(file)
     }
 
     pub(super) fn put(&self, url: &str, bytes: &[u8]) -> Result<PathBuf> {
-        // A poster URL ending in .jpg can point to a PNG or WebP on the CDN.
-        // No other formats (e.g. SVG) are allowed, even if enabled by Slint.
-        let format = image::guess_format(bytes)?;
-        ensure!(
-            matches!(
-                format,
-                ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
-            ),
-            "Invalid poster format"
-        );
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(2048);
-        limits.max_image_height = Some(2048);
-        limits.max_alloc = Some(32 * 1024 * 1024);
-        reader.limits(limits);
-        // Bound both PNGs to 8 bits per channel, including 16-bit inputs.
-        // Decode the original once and never enlarge a small source.
-        let bitmap = DynamicImage::ImageRgba8(reader.decode()?.into_rgba8());
+        self.put_prepared(url, Self::prepare(bytes)?)
+    }
+
+    pub(super) fn prepare(bytes: &[u8]) -> Result<Prepared> {
+        // Keep 8-bit RGB posters (including JPEG) in their native layout.
+        // This avoids allocating a full-size RGBA copy for each download.
+        let bitmap = decode(bytes)?;
+        let bitmap = if bitmap.color().has_alpha() {
+            DynamicImage::ImageRgba8(bitmap.into_rgba8())
+        } else {
+            DynamicImage::ImageRgb8(bitmap.into_rgb8())
+        };
         let bitmap = if bitmap.width() > DETAIL.0 || bitmap.height() > DETAIL.1 {
             bitmap.resize(DETAIL.0, DETAIL.1, FilterType::Lanczos3)
         } else {
             bitmap
         };
+        if bitmap.width() > GRID.0 || bitmap.height() > GRID.1 {
+            Ok(Prepared {
+                preview: encode(&bitmap.thumbnail(GRID.0, GRID.1))?,
+                detail: Some(encode(&bitmap)?),
+            })
+        } else {
+            Ok(Prepared {
+                preview: encode(&bitmap)?,
+                detail: None,
+            })
+        }
+    }
+
+    pub(super) fn put_prepared(&self, url: &str, prepared: Prepared) -> Result<PathBuf> {
         if !self.0.exists() {
             fs::create_dir(&self.0)?;
         }
         ensure!(ordinary_path(&self.0, true), "Invalid poster directory");
         let path = self.path(url);
         let large = path.with_extension("large.png");
-        let preview = if bitmap.width() > GRID.0 || bitmap.height() > GRID.1 {
-            let preview = self.encode(&bitmap.thumbnail(GRID.0, GRID.1))?;
-            self.encode(&bitmap)?.persist(large)?;
-            preview
+        let preview = self.stage(&prepared.preview)?;
+        let detail = prepared
+            .detail
+            .as_deref()
+            .map(|b| self.stage(b))
+            .transpose()?;
+        // A locked preview can make the final rename fail. Park the old
+        // detail in this directory until the new pair is visible, including
+        // refreshes from a smaller original that no longer needs a detail.
+        let previous = if ordinary_path(&large, false) {
+            let backup = NamedTempFile::new_in(&self.0)?.into_temp_path();
+            fs::rename(&large, &backup)?;
+            Some(backup)
         } else {
-            let preview = self.encode(&bitmap)?;
-            // The same URL can be refreshed with a lower-resolution image.
-            if ordinary_path(&large, false) {
-                fs::remove_file(large)?;
-            }
-            preview
+            None
         };
-        preview.persist(&path)?;
+        let mut installed = false;
+        let update = (|| -> Result<()> {
+            if let Some(detail) = detail {
+                detail.persist(&large)?;
+                installed = true;
+            }
+            preview.persist(&path)?;
+            Ok(())
+        })();
+        if let Err(error) = update {
+            if let Some(backup) = previous {
+                backup.persist(&large)?;
+            } else if installed && ordinary_path(&large, false) {
+                fs::remove_file(&large)?;
+            }
+            return Err(error);
+        }
         // Keep the older preview until the replacement is visible. A locked
         // file may remain on disk, but get() always prefers the new version.
         if url.starts_with("https://") {
@@ -191,6 +265,90 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_preview_installation_restores_the_original_detail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path());
+        let url = "https://example.invalid/blocked.jpg";
+        let path = cache.path(url);
+        fs::create_dir_all(&path)?;
+        let detail = path.with_extension("large.png");
+        let old = encode(&DynamicImage::new_rgb8(480, 720))?;
+        for width in [160, 360] {
+            let bytes = encode(&DynamicImage::new_rgb8(width, width * 3 / 2))?;
+            assert!(cache.put(url, &bytes).is_err());
+            assert!(!detail.exists());
+            fs::write(&detail, &old)?;
+            assert!(cache.put(url, &bytes).is_err());
+            assert_eq!(fs::read(&detail)?, old);
+            fs::remove_file(&detail)?;
+        }
+        assert!(path.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_can_be_discarded_without_writing_or_overwriting_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path());
+        let url = "https://example.invalid/deferred.jpg";
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbImage::new(360, 540).write_to(&mut bytes, ImageFormat::Jpeg)?;
+        let prepared = Cache::prepare(bytes.get_ref())?;
+        assert!(!cache.0.exists());
+        let path = cache.put_prepared(url, prepared)?;
+        let preview = fs::read(&path)?;
+        let large = detail_path(&path).unwrap();
+        let detail = fs::read(&large)?;
+        let mut smaller = Cursor::new(Vec::new());
+        image::RgbImage::new(160, 240).write_to(&mut smaller, ImageFormat::Png)?;
+        drop(Cache::prepare(smaller.get_ref())?);
+        assert!(Cache::prepare(b"broken").is_err());
+        assert_eq!(fs::read(path)?, preview);
+        assert_eq!(fs::read(large)?, detail);
+        Ok(())
+    }
+
+    #[test]
+    fn provider_probe_decodes_the_same_bounded_formats_as_the_cache() -> Result<()> {
+        for format in [ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Png] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::RgbImage::new(32, 48).write_to(&mut bytes, format)?;
+            validate(bytes.get_ref())?;
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbImage::new(2049, 1).write_to(&mut bytes, ImageFormat::Png)?;
+        assert!(validate(bytes.get_ref()).is_err());
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbImage::new(32, 48).write_to(&mut bytes, ImageFormat::Png)?;
+        let mut data = bytes.into_inner();
+        let idat = data.windows(4).position(|w| w == b"IDAT").unwrap();
+        assert!(validate(&data[..idat + 4]).is_err());
+        data.resize((5 * MIB + 1) as usize, 0);
+        assert!(validate(&data).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rgb_posters_stay_rgb_and_transparency_is_preserved_in_both_sizes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Cache::new(dir.path());
+        for (image, format) in [
+            (DynamicImage::new_rgb8(360, 540), ImageFormat::Jpeg),
+            (DynamicImage::new_rgba8(360, 540), ImageFormat::Png),
+        ] {
+            let mut bytes = Cursor::new(Vec::new());
+            image.write_to(&mut bytes, format)?;
+            let path = cache.put("local:1", bytes.get_ref())?;
+            assert_eq!(image::open(&path)?.color(), image.color());
+            assert_eq!(
+                image::open(detail_path(&path).unwrap())?.color(),
+                image.color()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn posters_use_image_bytes_instead_of_url_suffix() -> Result<()> {

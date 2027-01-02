@@ -20,7 +20,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::{
     Client, JSON_LIMIT, Movie, Provider, SearchError as Error, content_type, invalid_response,
-    message, read_body, unavailable, valid_title,
+    message, network_failure, read_body, unavailable, valid_title,
 };
 use crate::monitor::media;
 use data::{Candidate, Entity};
@@ -115,9 +115,16 @@ fn search_url(title: &str, english: bool) -> Result<Url, String> {
 
 fn limited() -> String {
     message(
-        "Слишком много запросов. Повторите позже",
-        "Too many requests. Try again later",
+        "Слишком много запросов к Викимедиа",
+        "Too many requests to Wikimedia",
     )
+}
+
+fn wiki_timeout() -> Error {
+    Error::Transient(message(
+        "Превышено время ожидания ответа Викимедиа",
+        "Wikimedia request timed out",
+    ))
 }
 
 pub(super) async fn paused(client: &Client) -> Option<Error> {
@@ -154,7 +161,7 @@ async fn get(client: &Client, url: Url, limit: usize) -> Result<Reply, Error> {
         .header(ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|e| attempt.failed(e.is_timeout()))?;
+        .map_err(|e| attempt.failed(network_failure(&e)))?;
     let status = response.status();
     attempt.headers(
         &mut state.pace,
@@ -166,14 +173,14 @@ async fn get(client: &Client, url: Url, limit: usize) -> Result<Reply, Error> {
     let body = if content_type(&response).eq_ignore_ascii_case("application/json") {
         // Error envelopes are tiny. Do not fetch a large HTML/JSON error
         // page against the more generous wbgetentities payload budget.
-        let mut remaining = if status == StatusCode::OK {
+        let budget = if status == StatusCode::OK {
             limit
         } else {
             limit.min(64 * 1024)
         };
-        read_body(response, &mut remaining).await
+        read_body(response, attempt.body_budget(budget)).await
     } else {
-        Err(invalid_response())
+        Err(Error::Service(invalid_response()))
     };
     attempt.finish(&mut state.pace, body, Instant::now())
 }
@@ -215,19 +222,23 @@ async fn check_candidates<F: Future<Output = Result<Reply, Error>>>(
     if !extra.is_empty() {
         if remaining > 0 && data::confirmed(&items, coverage, title, year).is_some() {
             media::lookup("wikimedia", "wikidata", "checking_contenders", None);
+            // Save before awaiting: the outer deadline may cancel this
+            // future without giving it a chance to handle the error.
+            *batch = Some(resume::Batch {
+                candidates: items,
+                coverage,
+                remaining,
+            });
             let checked = fetch(entity_query(extra)?, remaining).await.and_then(|r| {
                 data::collect_candidates(r, extra, &mut coverage).map_err(Error::from)
             });
+            let checked = match checked {
+                Err(err @ (Error::Paused { .. } | Error::Transient(_))) => return Err(err),
+                result => result,
+            };
+            items = batch.take().ok_or_else(invalid_response)?.candidates;
             match checked {
                 Ok(others) => items.extend(others),
-                Err(err @ Error::Paused { .. }) => {
-                    *batch = Some(resume::Batch {
-                        candidates: items,
-                        coverage,
-                        remaining,
-                    });
-                    return Err(err);
-                }
                 Err(_) => coverage = data::Coverage::Partial,
             }
             if coverage == data::Coverage::Partial {
@@ -345,9 +356,7 @@ async fn search_with<F: Future<Output = Result<Reply, Error>>>(
                 Ok(result) => result?,
                 Err(_) => {
                     media::lookup("wikimedia", "wikidata", "timeout", None);
-                    return Err(paused(client)
-                        .await
-                        .unwrap_or_else(|| Error::Service(unavailable())));
+                    return Err(paused(client).await.unwrap_or_else(wiki_timeout));
                 }
             };
             progress.lookup = resume::Lookup::default();
@@ -361,7 +370,11 @@ async fn search_with<F: Future<Output = Result<Reply, Error>>>(
         .await
     }
     .await;
-    if progress.unfinished() && paused(client).await.is_some() {
+    if progress.unfinished()
+        && (matches!(result, Err(Error::Transient(_) | Error::Paused { .. }))
+            || result.is_ok() && progress.retry_pending()
+            || paused(client).await.is_some())
+    {
         // Only verified candidates can reach the UI. Retain the current
         // batch and byte budget across pauses, never approve a subset.
         let movies = result.map(|()| progress.items.iter().map(|c| c.movie.clone()).collect());
@@ -378,6 +391,24 @@ async fn search_with<F: Future<Output = Result<Reply, Error>>>(
     Ok(progress.items.into_iter().map(|c| c.movie).collect())
 }
 
+async fn optional<F: Future<Output = Result<Reply, Error>>>(
+    deadline: Instant,
+    stage: &'static str,
+    request: impl FnOnce() -> F,
+) -> Result<Reply, Error> {
+    if Instant::now() < deadline
+        && let Ok(result) = timeout_at(deadline, request()).await
+    {
+        return result;
+    }
+    if stage == "commons" {
+        media::poster("wikimedia", stage, "timeout", None);
+    } else {
+        media::lookup("wikimedia", stage, "timeout", None);
+    }
+    Err(wiki_timeout())
+}
+
 async fn enrich<F: Future<Output = Result<Reply, Error>>>(
     client: &Client,
     progress: &mut resume::Progress,
@@ -388,25 +419,20 @@ async fn enrich<F: Future<Output = Result<Reply, Error>>>(
     let mut failure = None;
     let preferred = crate::i18n::english();
     for english in [preferred, !preferred] {
-        let done = &mut progress.articles_done[usize::from(english)];
-        if *done {
+        let step = &mut progress.articles[usize::from(english)];
+        if *step == resume::Step::Done {
             continue;
         }
-        if Instant::now() >= deadline || paused(client).await.is_some() {
+        if paused(client).await.is_some() {
             break;
         }
         if let Some(url) = article_query(items, english)? {
             let stage = if english { "wiki_en" } else { "wiki_ru" };
-            match timeout_at(deadline, fetch(url)).await {
-                Ok(Ok(reply)) => {
-                    data::apply_excerpts(items, &reply.query, english);
-                    *done = true;
-                }
-                Ok(Err(err)) => failure = Some(err),
-                Err(_) => {
-                    media::lookup("wikimedia", stage, "timeout", None);
-                    failure = Some(Error::Service(unavailable()));
-                }
+            let reply = optional(deadline, stage, || fetch(url)).await;
+            step.record(&reply);
+            match reply {
+                Ok(reply) => data::apply_excerpts(items, &reply.query, english),
+                Err(err) => failure = Some(err),
             }
         }
     }
@@ -422,17 +448,13 @@ async fn enrich<F: Future<Output = Result<Reply, Error>>>(
         return Err(err);
     }
     if !on_hold
-        && !progress.commons_done
-        && Instant::now() < deadline
+        && progress.commons != resume::Step::Done
         && let Some(url) = images::query(items)?
     {
-        match timeout_at(deadline, fetch(url)).await {
-            Ok(Ok(reply)) => {
-                images::apply(items, &reply.query);
-                progress.commons_done = true;
-            }
-            Ok(Err(_)) => (), // get already recorded the failure.
-            Err(_) => media::poster("wikimedia", "commons", "timeout", None),
+        let reply = optional(deadline, "commons", || fetch(url)).await;
+        progress.commons.record(&reply);
+        if let Ok(reply) = reply {
+            images::apply(items, &reply.query);
         }
     }
     // Retain cached labels even when the previous call required a pause.

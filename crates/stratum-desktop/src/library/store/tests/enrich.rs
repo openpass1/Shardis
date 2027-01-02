@@ -291,6 +291,276 @@ fn newly_guessed_id_cannot_bridge_two_previously_unrelated_movies() -> Result<()
 }
 
 #[test]
+fn manual_candidates_keep_distinct_ids_and_only_offer_verified_poster_links() {
+    let (a, b) = posters();
+    assert!(Store::same_movie(&a, &b));
+    let both = Store::compose(&a, &b).unwrap();
+    assert_eq!(both.provider, Tmdb);
+    assert_eq!(both.kinopoisk_id(), "361");
+    assert_eq!(both.overview_en, "Original");
+    assert_eq!(both.overview_ru, "Сюжет");
+    assert_eq!(both.source_ru, Some(Kinopoisk));
+    assert_eq!(both.poster_url, a.poster_url);
+    assert_eq!(
+        both.poster_alternatives,
+        [
+            (Kinopoisk, b.poster_url.clone()),
+            (Kinopoisk, KP_PREVIEW.into()),
+        ]
+    );
+    assert_eq!(Store::compose(&both, &b), Some(both));
+    assert!(Store::same_movie(
+        &a,
+        &Movie {
+            year: None,
+            ..b.clone()
+        }
+    ));
+    for candidate in [
+        Movie {
+            imdb: String::new(),
+            ..b.clone()
+        },
+        Movie {
+            imdb: "tt9999999".into(),
+            ..b.clone()
+        },
+        Movie {
+            year: Some(2000),
+            ..b.clone()
+        },
+        Movie {
+            tmdb_id: "551".into(),
+            ..b.clone()
+        },
+    ] {
+        assert!(Store::compose(&a, &candidate).is_none());
+    }
+}
+
+const KP_PREVIEW: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp_small/361.jpg";
+
+fn posters() -> (Movie, Movie) {
+    let a = Movie {
+        poster_url: "https://image.tmdb.org/t/p/w342/Fight.jpg".into(),
+        overview_en: "Original".into(),
+        imdb: "tt0137523".into(),
+        ..movie()
+    };
+    let mut b = kp();
+    b.overview_en.clear();
+    b.poster_url = "https://kinopoiskapiunofficial.tech/images/posters/kp/361.jpg".into();
+    b.poster_alternatives = vec![
+        (Kinopoisk, b.poster_url.clone()),
+        (Kinopoisk, KP_PREVIEW.into()),
+        (Kinopoisk, KP_PREVIEW.into()),
+        (Kinopoisk, KP_PREVIEW.replace("361", "999")),
+        (Tmdb, KP_PREVIEW.into()),
+        (Kinopoisk, "https://unknown.example/361.jpg".into()),
+    ];
+    (a, b)
+}
+
+#[test]
+fn late_poster_can_follow_an_enrichment_but_not_another_cover_or_movie() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = catalog(home.path())?;
+    let (a, b) = posters();
+    let initial = &store.snapshot()?.cards[0];
+    assert!(store.enrich(initial.id, initial.revision, &a)?);
+    let original = store.card(initial.id)?.unwrap();
+    assert!(store.enrich(initial.id, original.revision, &b)?);
+    drop(store);
+    let mut store = Store::open(home.path())?;
+    let current = store.card(initial.id)?.unwrap();
+    assert!(current.revision > original.revision);
+    let mut chosen = current.movie.clone().unwrap();
+    assert_eq!(chosen.poster_url, a.poster_url);
+    assert_eq!(chosen.poster_alternatives.len(), 2);
+    chosen.poster_provider = Some(Kinopoisk);
+    chosen.poster_url = b.poster_url.clone();
+    let mut changed = chosen.clone();
+    changed.imdb = "tt0000001".into();
+    assert!(!store.replace_failed_cover(initial.id, original.revision, &changed, &a.poster_url)?);
+    assert!(!store.replace_failed_cover(
+        initial.id,
+        current.revision + 1,
+        &chosen,
+        &a.poster_url
+    )?);
+    assert!(store.replace_failed_cover(initial.id, original.revision, &chosen, &a.poster_url)?);
+    let saved = store.card(initial.id)?.unwrap().movie.unwrap();
+    assert_eq!(saved.poster_url, b.poster_url);
+    assert_eq!(saved.cached_poster, a.poster_url);
+    assert_eq!(
+        saved.poster_alternatives,
+        [(Kinopoisk, KP_PREVIEW.to_owned())]
+    );
+    assert_eq!(saved.overview_ru, "Сюжет");
+    assert_eq!(saved.overview_en, "Original");
+    let mut next = chosen;
+    next.poster_url = KP_PREVIEW.into();
+    assert!(!store.replace_failed_cover(initial.id, original.revision, &next, &a.poster_url)?);
+    Ok(())
+}
+
+#[test]
+fn same_film_manual_selection_preserves_the_original_cover_and_prior_language() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = catalog(home.path())?;
+    let (a, b) = posters();
+    let first = &store.snapshot()?.cards[0];
+    assert!(store.enrich(first.id, first.revision, &a)?);
+    let before = store.card(first.id)?.unwrap();
+    assert!(store.apply(first.id, before.revision, &b, true)?);
+    let card = store.card(first.id)?.unwrap();
+    assert!(card.manual);
+    let saved = card.movie.unwrap();
+    assert_eq!(saved.provider, Kinopoisk);
+    assert_eq!(saved.poster_url, a.poster_url);
+    assert_eq!(saved.poster_provider, Some(Tmdb));
+    assert_eq!(saved.overview_en, "Original");
+    assert_eq!(saved.source_en, Some(Tmdb));
+    assert!(
+        saved
+            .poster_alternatives
+            .contains(&(Kinopoisk, b.poster_url.clone()))
+    );
+    assert!(!store.replace_failed_cover(first.id, card.revision, &b, &a.poster_url)?);
+    Ok(())
+}
+
+#[test]
+fn initial_decoded_fanart_fills_only_an_empty_unchanged_url() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = catalog(home.path())?;
+    let first = &store.snapshot()?.cards[0];
+    let mut known = movie();
+    known.cached_poster = KP_PREVIEW.into();
+    assert!(store.enrich(first.id, first.revision, &known)?);
+    let card = store.card(first.id)?.unwrap();
+    let image = Movie {
+        provider: Fanart,
+        tmdb_id: "550".into(),
+        poster_url: "https://assets.fanart.tv/fanart/movies/550/movieposter/fight-club.jpg".into(),
+        ..Movie::default()
+    };
+    assert!(store.replace_failed_cover(card.id, card.revision, &image, "")?);
+    let saved = store.card(card.id)?.unwrap().movie.unwrap();
+    assert_eq!(saved.poster_url, image.poster_url);
+    assert_eq!(saved.cached_poster, KP_PREVIEW);
+    assert!(!store.replace_failed_cover(card.id, card.revision, &image, "")?);
+    Ok(())
+}
+
+#[test]
+fn manual_selection_uses_a_decoded_alternative_in_either_provider_order() -> Result<()> {
+    let (tmdb, kp) = posters();
+    for (old, chosen) in [(&tmdb, &kp), (&kp, &tmdb)] {
+        let home = tempfile::tempdir()?;
+        let mut store = catalog(home.path())?;
+        let first = &store.snapshot()?.cards[0];
+        assert!(store.enrich(first.id, first.revision, old)?);
+        let previous = store.card(first.id)?.unwrap();
+        assert!(store.apply_selected(
+            first.id,
+            previous.revision,
+            chosen,
+            Some(&chosen.poster_url)
+        )?);
+        drop(store);
+        let store = Store::open(home.path())?;
+        let selected = store.card(first.id)?.unwrap();
+        assert!(selected.manual);
+        assert_eq!(selected.poster_provider(), Some(chosen.provider));
+        let saved = selected.movie.unwrap();
+        assert_eq!(saved.poster_url, chosen.poster_url);
+        assert!(
+            saved
+                .poster_alternatives
+                .contains(&(old.provider, old.poster_url.clone()))
+        );
+        assert_eq!(saved.overview_en, "Original");
+        assert_eq!(saved.overview_ru, "Сюжет");
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_preserves_a_decoded_legacy_preview_without_granting_new_network_access() -> Result<()>
+{
+    for mut old in [wiki(), kp()] {
+        let home = tempfile::tempdir()?;
+        let mut store = catalog(home.path())?;
+        let first = &store.snapshot()?.cards[0];
+        let (chosen, _) = posters();
+        old.imdb.clone_from(&chosen.imdb);
+        assert!(store.enrich(first.id, first.revision, &old)?);
+        let previous = store.card(first.id)?.unwrap();
+        assert!(store.apply_selected(first.id, previous.revision, &chosen, Some(KP_PREVIEW))?);
+        let saved = store.card(first.id)?.unwrap().movie.unwrap();
+        if old.provider == Wikimedia {
+            assert!(saved.poster_url.is_empty());
+            assert_eq!(saved.cached_poster, KP_PREVIEW);
+        } else {
+            assert_eq!(saved.poster_url, KP_PREVIEW);
+            assert_eq!(saved.poster_provider, Some(Kinopoisk));
+        }
+        assert!(
+            saved
+                .poster_alternatives
+                .contains(&(Tmdb, chosen.poster_url))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_selection_can_promote_a_verified_secondary_without_replacing_custom_art() -> Result<()> {
+    let (tmdb, kp) = posters();
+    let chosen = Store::compose(&kp, &tmdb).unwrap();
+    let home = tempfile::tempdir()?;
+    let mut store = catalog(home.path())?;
+    let first = &store.snapshot()?.cards[0];
+    assert!(store.apply_selected(first.id, first.revision, &chosen, Some(&tmdb.poster_url))?);
+    let selected = store.card(first.id)?.unwrap();
+    assert_eq!(selected.poster_provider(), Some(Tmdb));
+    let saved = selected.movie.unwrap();
+    assert_eq!(saved.provider, Kinopoisk);
+    assert_eq!(saved.poster_url, tmdb.poster_url);
+    let custom = format!("user:{}", "ab".repeat(32));
+    assert!(store.set_poster(selected.id, selected.revision, &custom)?);
+    let local = store.card(first.id)?.unwrap();
+    assert!(store.apply_selected(first.id, local.revision, &kp, Some(&kp.poster_url))?);
+    let updated = store.card(first.id)?.unwrap();
+    assert_eq!(updated.custom_poster, Some(custom));
+    assert_eq!(updated.movie.unwrap().poster_url, tmdb.poster_url);
+    Ok(())
+}
+
+#[test]
+fn decoded_keys_from_unrelated_movies_or_unlisted_urls_do_not_override_the_selection() -> Result<()>
+{
+    let (old, mut chosen) = posters();
+    chosen.imdb = "tt0000123".into();
+    let home = tempfile::tempdir()?;
+    let mut store = catalog(home.path())?;
+    let first = &store.snapshot()?.cards[0];
+    assert!(store.enrich(first.id, first.revision, &old)?);
+    for url in [
+        old.poster_url.as_str(),
+        "https://image.tmdb.org/t/p/w342/Other.jpg",
+    ] {
+        let before = store.card(first.id)?.unwrap();
+        assert!(store.apply_selected(before.id, before.revision, &chosen, Some(url))?);
+        let after = store.card(first.id)?.unwrap().movie.unwrap();
+        assert_eq!(after.poster_url, chosen.poster_url);
+        assert_eq!(after.imdb, chosen.imdb);
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_ratings_update_accepts_only_verified_ids_and_keeps_all_other_fields() -> Result<()> {
     let home = tempfile::tempdir()?;
     let mut store = catalog(home.path())?;

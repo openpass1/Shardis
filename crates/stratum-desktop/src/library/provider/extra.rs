@@ -25,6 +25,10 @@ pub(super) fn allowed_poster(provider: Provider, url: &str) -> bool {
     }
 }
 
+pub(super) fn fanart_fallback(url: &str) -> Option<String> {
+    fanart::fallback(url)
+}
+
 // Services sometimes encode the same numeric identifier as a JSON string.
 fn number(value: &Value) -> Option<String> {
     let n = match value {
@@ -87,15 +91,20 @@ impl<'a> Target<'a> {
             _ => return Err(invalid_response()),
         };
         let mut url = Url::parse(&path).map_err(|_| unavailable())?;
-        let filter = match self {
-            Self::Title(title) => Some(("query", title)),
-            Self::Imdb(id) => Some(("externalId.imdb", id)),
-            Self::Tmdb(id) => Some(("externalId.tmdb", id)),
-            _ => None,
-        };
-        if let Some((name, value)) = filter {
-            url.query_pairs_mut()
-                .extend_pairs([("page", "1"), ("limit", "20"), (name, value)]);
+        // v1.5 /movie now uses cursors. Leave the first cursor unset and
+        // never apply a free-text query to a known external ID.
+        match self {
+            Self::Title(title) => {
+                url.query_pairs_mut()
+                    .extend_pairs([("limit", "20"), ("query", title)]);
+            }
+            Self::Imdb(id) => {
+                url.query_pairs_mut().append_pair("externalId.imdb", id);
+            }
+            Self::Tmdb(id) => {
+                url.query_pairs_mut().append_pair("externalId.tmdb", id);
+            }
+            _ => {}
         }
         Ok(url)
     }
@@ -137,7 +146,11 @@ impl Client {
         fetch_json(request, JSON_LIMIT, target.provider(), stage).await
     }
 
-    pub(super) async fn extra_check(&self, provider: Provider, key: &str) -> Result<(), String> {
+    pub(super) async fn extra_check(
+        &self,
+        provider: Provider,
+        key: &str,
+    ) -> Result<Option<String>, String> {
         let target = match provider {
             Provider::Poiskkino => Target::Token,
             Provider::Fanart => Target::Fanart(TEST_MOVIE),
@@ -147,15 +160,17 @@ impl Client {
             .extra_get(target, key, "check")
             .await
             .map_err(SearchError::into_message)?;
-        let valid = match provider {
-            Provider::Poiskkino => poiskkino::token_status(&result),
-            Provider::Fanart => number(&result["tmdb_id"]).as_deref() == Some(TEST_MOVIE),
-            _ => false,
-        };
-        if valid {
-            Ok(())
-        } else {
-            Err(invalid_response())
+        match provider {
+            Provider::Poiskkino if poiskkino::token_status(&result) => Ok(None),
+            Provider::Fanart => {
+                fanart::check(&result, |url| async move {
+                    // Unauthenticated CDN request. Never pass the project key
+                    // to the asset host or cache this sample in the library.
+                    self.poster(Provider::Fanart, &url).await.ok()
+                })
+                .await
+            }
+            _ => Err(invalid_response()),
         }
     }
 
@@ -192,6 +207,12 @@ impl Client {
                 .into_iter()
                 .collect());
         }
-        poiskkino::results(&reply, target, year, titles, known).map_err(SearchError::Item)
+        if let Some(movie) = known {
+            return poiskkino::by_id(&reply, target, movie, |id| async move {
+                self.extra_get(Target::Poiskkino(&id), key, "details").await
+            })
+            .await;
+        }
+        poiskkino::by_title(&reply, title, year, titles).map_err(SearchError::Item)
     }
 }

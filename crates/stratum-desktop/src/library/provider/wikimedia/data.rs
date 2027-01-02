@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::{confident, scan, title_matches};
+use super::super::{confident, matching::shortlist, scan};
 use super::{
     Deserialize, Movie, Provider, Reply, Url, Value, WIKIDATA, api, invalid_response, language,
     valid_page,
@@ -470,16 +470,18 @@ pub(super) fn confirmed(
     let movies = items.iter().map(|c| c.movie.clone()).collect::<Vec<_>>();
     let index = confident(&movies, title, year)?;
     let m = &movies[index];
-    // On a noisy page require a literal title (not a transliteration)
-    // plus a verified external film identifier, as well as the year.
+    // On a noisy page require the full title in its original alphabet,
+    // plus one unambiguous external film identifier and the release year.
     if coverage == Coverage::Relevant {
-        if m.imdb.is_empty() && m.kp_id.is_empty() {
+        if m.imdb.is_empty() && m.kp_id.is_empty() && m.tmdb_id.is_empty() {
             super::media::lookup("wikimedia", "wikidata", "missing_external_id", None);
             return None;
         }
-        if ![&m.original, &m.title_ru, &m.title_en]
-            .into_iter()
-            .any(|s| s.to_lowercase() == title.to_lowercase())
+        let normalized = scan::normalize(title);
+        if normalized.is_empty()
+            || ![&m.original, &m.title_ru, &m.title_en]
+                .into_iter()
+                .any(|s| scan::normalize(s) == normalized)
         {
             super::media::lookup("wikimedia", "wikidata", "literal_title_required", None);
             return None;
@@ -497,8 +499,8 @@ pub(super) fn finish(
     if let Some(index) = confirmed(&items, coverage, title, year) {
         return vec![items.swap_remove(index)];
     }
-    items.sort_by_key(|c| (!title_matches(&c.movie, title), c.movie.year != year));
-    items.truncate(3);
+    let names = [title.to_owned()];
+    shortlist(&mut items, &names, year, |c| &c.movie);
     for item in &mut items {
         item.movie.incomplete_search = true;
     }

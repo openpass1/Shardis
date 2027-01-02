@@ -7,8 +7,10 @@ mod basic;
 mod fill;
 mod mixed;
 mod monitoring;
+mod parallel;
 mod preview;
 mod recovery;
+mod scale;
 
 fn source(provider: Provider) -> Request {
     Request::Configure {
@@ -93,7 +95,7 @@ async fn retry_only_downloads_the_saved_poster_and_preserves_the_manual_choice()
     worker.receive(Response::Poster(poster, Ok(bytes.into_inner())))?;
     assert!(
         rx.try_iter()
-            .any(|e| matches!(e, Event::Poster(u, path) if u == url && path.is_file()))
+            .any(|e| matches!(e, Event::Poster(u,path,_) if u == url && path.is_file()))
     );
     assert!(worker.posters.get(url).is_some());
     worker.sync()?;
@@ -129,7 +131,7 @@ async fn confirm_missing_covers_uses_saved_provider_after_source_change_without_
     assert!(worker.retries.is_none());
     assert!(
         rx.try_iter()
-            .any(|e| matches!(e,Event::Poster(_,path) if path.is_file()))
+            .any(|e| matches!(e,Event::Poster(_,path,_) if path.is_file()))
     );
     assert_eq!(worker.data.cards[0], card);
     assert_eq!(worker.data.provider, Provider::Wikimedia);
@@ -166,7 +168,13 @@ async fn poster_batch_excludes_private_or_removed_copies_and_reports_download_fa
         fs::remove_file(&card.files[0].path)?;
         worker.schedule();
         assert!(worker.jobs.is_empty() && worker.client.is_none() && worker.retries.is_none());
-        assert_eq!(worker.data.cards[0], card);
+        assert_eq!(
+            worker.data.cards[0],
+            Card {
+                poster_note: "offline".into(),
+                ..card.clone()
+            }
+        );
     }
     Ok(())
 }
@@ -197,7 +205,13 @@ async fn retry_reports_errors_and_ignores_removed_private_or_stale_movies() -> R
             rx.try_iter()
                 .any(|e| matches!(e, Event::Status(s) if s == "offline"))
         );
-        assert_eq!(worker.data.cards[0], card);
+        assert_eq!(
+            worker.data.cards[0],
+            Card {
+                poster_note: "offline".into(),
+                ..card.clone()
+            }
+        );
         worker.request(retry(card.revision))?;
         let Some(Job::Poster(poster)) = worker.jobs.pop_front() else {
             panic!("missing second poster job");
@@ -347,6 +361,8 @@ async fn choosing_a_result_stops_comparison_and_never_switches_the_default_provi
     worker.request(source(Provider::Kinopoisk))?;
     let card = worker.data.cards[0].clone();
     worker.request(Request::Lookup {
+        mixed: false,
+        private_consent: true,
         card: card.id,
         revision: card.revision,
         title: card.title.clone(),

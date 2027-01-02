@@ -16,6 +16,7 @@ const MAX_SPACING_MS: u64 = 2_500;
 pub(super) enum Reason {
     Rate,
     Maxlag,
+    Busy { wikidata: bool },
     Unavailable,
     Quota,
     RetryAfter,
@@ -26,6 +27,7 @@ impl Reason {
         match self {
             Self::Rate => "rate_limited",
             Self::Maxlag => "maxlag",
+            Self::Busy { .. } => "api_busy",
             Self::Unavailable => "service_unavailable",
             Self::Quota => "quota_exhausted",
             Self::RetryAfter => "retry_after",
@@ -35,11 +37,13 @@ impl Reason {
     fn message(self) -> String {
         match self {
             Self::Rate => limited(),
-            Self::Maxlag => message(
-                "Викимедиа обновляет данные. Повторите позже",
-                "Wikimedia is catching up. Try again later",
+            Self::Maxlag => message("Викимедиа обновляет данные", "Wikimedia is catching up"),
+            Self::Busy { wikidata: true } => message("Викиданные заняты", "Wikidata is busy"),
+            Self::Busy { wikidata: false } => message("Викимедиа занята", "Wikimedia is busy"),
+            Self::Unavailable => message(
+                "Викимедиа временно недоступна",
+                "Wikimedia is temporarily unavailable",
             ),
-            Self::Unavailable => unavailable(),
             Self::Quota => message(
                 "Лимит запросов Викимедиа исчерпан",
                 "Wikimedia request quota exhausted",
@@ -50,7 +54,7 @@ impl Reason {
         }
     }
 
-    pub fn from_api(error: &Value) -> Option<Self> {
+    pub fn from_api(error: &Value, wikidata: bool) -> Option<Self> {
         let code = error["code"]
             .as_str()
             .filter(|s| s.len() <= 128)?
@@ -63,7 +67,7 @@ impl Reason {
         } else if contains(&["ratelimit", "rate-limit", "throttl", "too-many"]) {
             Some(Self::Rate)
         } else if contains(&["busy"]) {
-            Some(Self::Unavailable)
+            Some(Self::Busy { wikidata })
         } else {
             None
         }
@@ -72,7 +76,7 @@ impl Reason {
     fn fallback(self, failures: u32) -> Duration {
         let base = match self {
             Self::Maxlag => 5,
-            Self::Unavailable => 10,
+            Self::Busy { .. } | Self::Unavailable => 10,
             Self::Rate | Self::Quota | Self::RetryAfter => 60,
         };
         // Add up to one second of jitter only to our own estimates.
@@ -132,6 +136,18 @@ impl Pace {
             message: pause.reason.message(),
             delay,
         })
+    }
+
+    // The response body may take longer than Retry-After. Report what is
+    // actually left at response time. An expired pause still describes a
+    // temporary failure and must not escalate to a service-wide block.
+    pub fn retry_error(&self, now: Instant, stats: &mut WikiRequest) -> Option<Error> {
+        let pause = self.pause.as_ref()?;
+        stats.pause_ms = Some(pause.remaining(now).as_millis());
+        Some(
+            self.paused(now)
+                .unwrap_or_else(|| Error::Transient(pause.reason.message())),
+        )
     }
 
     pub fn due(&mut self, now: Instant) -> Result<Instant, Error> {
@@ -252,6 +268,12 @@ impl Pace {
         ]) {
             return ("api_denied", denied());
         }
+        if contains(&["timeout", "timedout", "timed-out"]) {
+            return ("api_timeout", super::wiki_timeout());
+        }
+        if contains(&["network"]) {
+            return ("api_network", Error::Transient(unavailable()));
+        }
         if !search
             || contains(&[
                 "internal",
@@ -260,9 +282,7 @@ impl Pace {
                 "database",
                 "dbquery",
                 "exception",
-                "timeout",
                 "unavailable",
-                "network",
                 "limit",
                 "missingparam",
                 "language",

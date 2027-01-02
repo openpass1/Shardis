@@ -140,6 +140,103 @@ fn upgrading_title_matching_only_invalidates_permanent_unresolved_misses() -> Re
 }
 
 #[test]
+fn new_query_rules_expire_unresolved_title_misses_once_and_preserve_backoff() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    store.db.execute_batch(
+        "INSERT INTO movies(id,manual) VALUES (1,0),(2,0),(3,1),(4,0),(5,0),(6,0),(7,0),(8,0);
+         INSERT INTO files(name,path,card,title,size,modified,private,available)
+             VALUES ('private.mkv','private.mkv',4,'Private',5,0,1,1);
+         DROP TABLE title_search_version;",
+    )?;
+    store.db.execute(
+        "UPDATE movies SET details=?1 WHERE id=5",
+        [serde_json::to_string(&movie())?],
+    )?;
+    for (id, reason) in [
+        (1, Empty),
+        (2, Uncertain),
+        (3, Empty),
+        (4, Uncertain),
+        (5, Empty),
+        (6, ItemError),
+        (7, Unavailable),
+        (8, Saved),
+    ] {
+        store.remember_attempt(id, Tmdb, false, Some(99), reason)?;
+    }
+    store.remember_attempt(1, Tmdb, true, Some(99), Empty)?;
+    store.pause_search(Tmdb, 88)?;
+    drop(store);
+    let mut store = Store::open(home.path())?;
+    assert_eq!(
+        store.completed_attempts(Tmdb, 42)?,
+        [
+            ((1, true), Empty),
+            ((3, false), Empty),
+            ((4, false), Uncertain),
+            ((5, false), Empty),
+            ((6, false), ItemError),
+            ((7, false), Unavailable),
+            ((8, false), Saved),
+        ]
+        .into()
+    );
+    assert_eq!(store.search_pauses(42)?, [(Tmdb, 88)].into());
+    store.remember_attempt(1, Tmdb, false, Some(100), Empty)?;
+    drop(store);
+    let store = Store::open(home.path())?;
+    assert_eq!(
+        store.completed_attempts(Tmdb, 99)?,
+        [((1, false), Empty)].into()
+    );
+    Ok(())
+}
+
+#[test]
+fn selective_card_matches_snapshot_and_skips_unrelated_details() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    store.opened()?;
+    let first = ready(&video(home.path(), "Fight.Club.1999.1080p.mkv")?);
+    let mut second = ready(&video(home.path(), "Fight.Club.1999.2160p.mp4")?);
+    second.private = true;
+    store.sync(&[first, second])?;
+    let initial = &store.snapshot()?.cards[0];
+    assert!(store.apply(initial.id, initial.revision, &movie(), true)?);
+    let card = store.card(initial.id)?.unwrap();
+    assert!(card.private && card.manual && card.files.len() == 2);
+    assert_eq!(store.snapshot()?.cards[0], card);
+    store
+        .db
+        .execute_batch("INSERT INTO movies(details) VALUES('not JSON');")?;
+    assert_eq!(store.card(initial.id)?, Some(card));
+    assert!(store.card(i64::MAX)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn index_upgrades_multiple_pages_of_existing_movies() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    store.db.execute(
+        "WITH RECURSIVE seq(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM seq WHERE id<257)
+         INSERT INTO movies(id,details) SELECT id,json_set(?1,'$.id',CAST(id AS TEXT)) FROM seq",
+        [serde_json::to_string(&movie())?],
+    )?;
+    drop(store);
+    let store = Store::open(home.path())?;
+    let count: i64 = store.db.query_row(
+        "SELECT count(*) FROM movie_ids WHERE source='tmdb'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 257);
+    assert_eq!(store.card(257)?.unwrap().movie.unwrap().id, "257");
+    Ok(())
+}
+
+#[test]
 fn correcting_a_filename_forgets_title_misses_but_not_server_backoff() -> Result<()> {
     let home = tempfile::tempdir()?;
     let path = video(home.path(), "Arrivall.2016.mkv")?;

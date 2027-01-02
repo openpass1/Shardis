@@ -144,6 +144,7 @@ async fn rate_limit_stops_other_poster_requests_in_the_batch() -> Result<()> {
         provider: Provider::Kinopoisk,
         url: "https://kinopoiskapiunofficial.tech/images/posters/kp_small/302.jpg".into(),
         replacement: None,
+        trace: None,
         retry: None,
     }));
     worker.receive(Response::Poster(
@@ -151,6 +152,7 @@ async fn rate_limit_stops_other_poster_requests_in_the_batch() -> Result<()> {
         Err(provider::PosterError {
             message: "retry later".into(),
             pause: Some(Duration::from_secs(60)),
+            host_pause: None,
         }),
     ))?;
     assert!(worker.jobs.is_empty() && worker.retries.is_none());

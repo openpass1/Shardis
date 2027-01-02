@@ -1,18 +1,21 @@
 //! Poster URLs may come from the API, a previous installation, or a redirect.
 //! Only Kinopoisk images can redirect, and only along known image routes.
+mod hosts;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
-use image::ImageFormat;
 use reqwest::{
     Response, StatusCode, Url,
     header::{LOCATION, RETRY_AFTER},
 };
+use std::time::{Duration, Instant};
+use tokio::time::{Instant as Timer, timeout_at};
 
-use super::{
-    KP_POSTERS, KP_PREVIEWS, Movie, Provider, TMDB_POSTERS, content_type, message, read_body,
-};
+use super::{KP_POSTERS, KP_PREVIEWS, Movie, PosterError, Provider, TMDB_POSTERS, message};
 use crate::monitor::media;
+pub(super) use hosts::Hosts;
+use transfer::Request;
 
 const IPHONE: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_";
 const LARGE: &str = "https://st.kp.yandex.net/images/film_big/";
@@ -58,9 +61,12 @@ pub(super) fn avatar(url: &str) -> bool {
 // Never pass a destination, file name, film ID or response text to the monitor.
 fn route(provider: Provider, url: &str) -> &'static str {
     match provider {
+        Provider::Tmdb if url.starts_with(TMDB_PREVIEWS) => "tmdb_preview",
         Provider::Tmdb => "tmdb",
         Provider::Wikimedia => "commons",
         Provider::Poiskkino => "poiskkino",
+        Provider::Fanart if url.contains("/bigpreview/") => "fanart_bigpreview",
+        Provider::Fanart if url.contains("/preview/") => "fanart_preview",
         Provider::Fanart => "fanart",
         Provider::Kinopoisk if url.starts_with(KP_PREVIEWS) => "kp_preview",
         Provider::Kinopoisk if url.starts_with(KP_POSTERS) => "kp_full",
@@ -143,7 +149,7 @@ pub(in super::super) fn linked_kp_url(movie: &Movie) -> Option<String> {
         .then(|| format!("{KP_PREVIEWS}{}.jpg", movie.kp_id))
 }
 
-pub(super) fn kinopoisk_url(id: &str, url: &str) -> Option<String> {
+pub(in super::super) fn kinopoisk_url(id: &str, url: &str) -> Option<String> {
     // Some API examples still use http for the full-size variant. Construct
     // the HTTPS URL locally, without ever making an insecure request.
     let url = if let Some(path) = url.strip_prefix("http://kinopoiskapiunofficial.tech/") {
@@ -157,6 +163,8 @@ pub(super) fn kinopoisk_url(id: &str, url: &str) -> Option<String> {
 // Keep request URLs, server-provided messages, and raw network errors out of UI.
 enum Failure {
     Connection,
+    BodyTimeout,
+    BodyInterrupted,
     Http(u16),
     Size,
     Dimensions,
@@ -167,6 +175,8 @@ impl Failure {
     fn code(&self) -> &'static str {
         match self {
             Self::Connection => "network",
+            Self::BodyTimeout => "body_timeout",
+            Self::BodyInterrupted => "body_interrupted",
             Self::Http(_) => "http_error",
             Self::Size => "too_large",
             Self::Dimensions => "image_too_large",
@@ -179,6 +189,14 @@ impl Failure {
             Self::Connection => message(
                 "Нет связи с сервером постеров",
                 "Cannot reach the poster server",
+            ),
+            Self::BodyTimeout => message(
+                "Истекло время загрузки постера",
+                "Poster download timed out",
+            ),
+            Self::BodyInterrupted => message(
+                "Загрузка постера прервалась",
+                "Poster download was interrupted",
             ),
             Self::Http(code) => format!(
                 "{} (HTTP {code})",
@@ -200,184 +218,288 @@ fn invalid_address() -> String {
     message("Адрес постера отклонён", "Poster address rejected")
 }
 
-async fn image(response: Response, remaining: &mut usize) -> Result<Vec<u8>, Failure> {
-    if response.status() != StatusCode::OK {
-        return Err(Failure::Http(response.status().as_u16()));
-    }
-    let format = match content_type(&response).to_ascii_lowercase().as_str() {
-        "image/jpeg" | "image/jpg" => Some(ImageFormat::Jpeg),
-        "image/png" => Some(ImageFormat::Png),
-        "image/webp" => Some(ImageFormat::WebP),
-        "application/octet-stream" => None,
-        _ => return Err(Failure::Format),
+// An explicit rate limit pauses the service, not just this image host.
+fn service_pause(reply: &Response, request: &mut Request) -> Option<PosterError> {
+    let status = reply.status();
+    let (code, message) = if matches!(status.as_u16(), 402 | 429) {
+        ("http_error", super::status(status).err()?)
+    } else if status != StatusCode::OK && reply.headers().contains_key(RETRY_AFTER) {
+        ("retry_after", Failure::Http(status.as_u16()).reason())
+    } else {
+        return None;
     };
-    if response
-        .content_length()
-        .is_some_and(|n| n > *remaining as u64)
-    {
-        return Err(Failure::Size);
-    }
-    let bytes = read_body(response, remaining).await.map_err(|_| {
-        if *remaining == 0 {
-            Failure::Size
-        } else {
-            Failure::Connection
-        }
-    })?;
-    // Reject a truncated header or ineligible dimensions while a smaller
-    // alternative still exists. The cache performs the full bounded decode.
-    let detected = image::guess_format(&bytes).map_err(|_| Failure::Format)?;
-    if !matches!(
-        detected,
-        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
-    ) || format.is_some_and(|expected| expected != detected)
-    {
-        return Err(Failure::Format);
-    }
-    let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), detected)
-        .into_dimensions()
-        .map_err(|_| Failure::Format)?;
-    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
-        return Err(Failure::Dimensions);
-    }
-    Ok(bytes)
+    let pause = Some(
+        super::retry_delay(
+            std::time::SystemTime::now(),
+            reply
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        )
+        .unwrap_or(Duration::from_secs(3600))
+        .max(Duration::from_secs(2)),
+    );
+    request.finish(code, pause);
+    Some(PosterError {
+        message,
+        pause,
+        host_pause: None,
+    })
 }
 
+fn unavailable(host_pause: Option<Duration>) -> PosterError {
+    if host_pause.is_none() {
+        return Failure::Connection.reason().into();
+    }
+    PosterError {
+        message: message(
+            "Сервер постеров временно недоступен.",
+            "Poster server temporarily unavailable.",
+        ),
+        pause: None,
+        host_pause,
+    }
+}
+
+// Alternates are derived from the validated original URL, never from a
+// rejected Location. They keep the same film ID or image filename.
+struct Versions {
+    backup: Option<String>,
+    thumbnail: Option<String>,
+    started_large: bool,
+    body_retried: bool,
+}
+
+impl Versions {
+    fn new(provider: Provider, url: &str, id: Option<&str>) -> Self {
+        let backup = match id {
+            Some(id) if url.starts_with(KP_PREVIEWS) => Some(format!("{KP_POSTERS}{id}.jpg")),
+            Some(id) if url.starts_with(KP_POSTERS) => Some(format!("{KP_PREVIEWS}{id}.jpg")),
+            _ => None,
+        };
+        let thumbnail = match provider {
+            Provider::Kinopoisk => id
+                .filter(|_| !url.starts_with(IPHONE))
+                .map(|id| format!("{IPHONE}{id}.jpg")),
+            Provider::Tmdb => url
+                .strip_prefix(TMDB_POSTERS)
+                .map(|file| format!("{TMDB_PREVIEWS}{file}")),
+            _ => None,
+        };
+        let started_large =
+            url.starts_with(KP_POSTERS) || url.starts_with(LARGE) || url.starts_with(TMDB_POSTERS);
+        Self {
+            backup,
+            thumbnail,
+            started_large,
+            body_retried: false,
+        }
+    }
+
+    fn direct(&mut self, visited: &[String]) -> Option<String> {
+        self.backup = None;
+        self.thumbnail.take().filter(|url| !visited.contains(url))
+    }
+
+    fn after_response(
+        &mut self,
+        provider: Provider,
+        failure: &Failure,
+        visited: &[String],
+        redirects: usize,
+        budget_untouched: bool,
+    ) -> Option<String> {
+        match failure {
+            // A partial body can use the remaining budget for one smaller
+            // rendition. A size rejection must happen before any data.
+            Failure::BodyTimeout | Failure::BodyInterrupted if !self.body_retried => {
+                self.body_retried = true;
+            }
+            Failure::Size if budget_untouched => {}
+            Failure::Dimensions | Failure::Format | Failure::Http(404 | 410 | 500..=599) => {}
+            _ => return None,
+        }
+        if provider == Provider::Fanart {
+            return super::extra::fanart_fallback(visited.last()?);
+        }
+        match failure {
+            Failure::Size if !self.started_large => None,
+            Failure::Size
+            | Failure::Dimensions
+            | Failure::BodyTimeout
+            | Failure::BodyInterrupted => self.direct(visited),
+            // A second two-hop chain would exceed the shared redirect limit.
+            _ if self.started_large && redirects >= 2 => self.direct(visited),
+            _ => self
+                .backup
+                .take()
+                .filter(|url| !visited.contains(url))
+                .or_else(|| self.direct(visited)),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn download(
     provider: Provider,
     url: &str,
-    mut remaining: usize,
+    remaining: usize,
     mut send: impl AsyncFnMut(Url) -> Result<Response, String>,
-) -> Result<Vec<u8>, super::PosterError> {
-    if !allowed_poster(provider, url) {
-        media::poster(provider.tag(), "unknown", "rejected_address", None);
-        return Err(invalid_address().into());
-    }
+) -> Result<Vec<u8>, PosterError> {
+    download_with_hosts(
+        &Hosts::default(),
+        provider,
+        url,
+        remaining,
+        async |target| send(target).await.map_err(|_| "network"),
+    )
+    .await
+}
+
+pub(super) async fn download_with_hosts(
+    hosts: &Hosts,
+    provider: Provider,
+    url: &str,
+    mut remaining: usize,
+    mut send: impl AsyncFnMut(Url) -> Result<Response, &'static str>,
+) -> Result<Vec<u8>, PosterError> {
+    // Finish transport accounting before the client's 25 s cancellation
+    // guard, even if a slow first transfer leaves a shorter retry window.
+    let deadline = Timer::now() + Duration::from_secs(24);
     let initial_budget = remaining;
-    let id = if provider == Provider::Kinopoisk {
-        film_id(url)
-    } else {
-        None
-    };
-    let mut backup = match id {
-        Some(id) if url.starts_with(KP_PREVIEWS) => Some(format!("{KP_POSTERS}{id}.jpg")),
-        Some(id) if url.starts_with(KP_POSTERS) => Some(format!("{KP_PREVIEWS}{id}.jpg")),
-        _ => None,
-    };
-    let mut thumbnail = id
-        .filter(|_| !url.starts_with(IPHONE))
-        .map(|id| format!("{IPHONE}{id}.jpg"));
-    if provider == Provider::Tmdb
-        && let Some(file) = url.strip_prefix(TMDB_POSTERS)
-    {
-        thumbnail = Some(format!("{TMDB_PREVIEWS}{file}"));
-    }
-    let started_large =
-        url.starts_with(KP_POSTERS) || url.starts_with(LARGE) || url.starts_with(TMDB_POSTERS);
+    let id = (provider == Provider::Kinopoisk)
+        .then(|| film_id(url))
+        .flatten();
+    let mut versions = Versions::new(provider, url, id);
     let mut current = url.to_owned();
     let mut redirects = 0;
     let mut visited = Vec::new();
+    let mut failed_host = None;
     loop {
-        let stage = route(provider, &current);
-        let Ok(target) = Url::parse(&current) else {
-            media::poster(provider.tag(), stage, "rejected_address", None);
+        if !allowed_poster(provider, &current) {
+            media::poster(provider.tag(), "unknown", "rejected_address", None);
             return Err(invalid_address().into());
+        }
+        let stage = route(provider, &current);
+        let target = Url::parse(&current).map_err(|_| invalid_address())?;
+        let host = target.host_str().ok_or_else(invalid_address)?.to_owned();
+        if failed_host.as_ref() == Some(&host) {
+            return Err(unavailable(hosts.delay(&host, Instant::now())));
+        }
+        visited.push(current.clone());
+        let mut request = Request::new(provider, stage);
+        let response = if let Some(pause) = hosts.delay(&host, Instant::now()) {
+            Err(("host_paused", Some(pause)))
+        } else {
+            timeout_at(deadline, send(target))
+                .await
+                .unwrap_or(Err("timeout"))
+                .map_err(|tag| (tag, hosts.failed(&host, Instant::now())))
         };
-        let response = send(target).await;
-        let http = response.as_ref().ok().map(|r| r.status().as_u16());
-        let report = |code| media::poster(provider.tag(), stage, code, http);
-        if let Ok(reply) = &response {
-            let pause = || {
-                Some(
-                    super::retry_delay(
-                        std::time::SystemTime::now(),
-                        reply
-                            .headers()
-                            .get(RETRY_AFTER)
-                            .and_then(|value| value.to_str().ok()),
-                    )
-                    .unwrap_or(std::time::Duration::from_secs(3600))
-                    .max(std::time::Duration::from_secs(2)),
-                )
+        let response = match response {
+            Ok(reply) => reply,
+            Err((code, pause)) => {
+                request.finish(code, pause);
+                // Changing the size on a disconnected host cannot help. KP
+                // has an independent image origin for the same film ID.
+                if provider == Provider::Kinopoisk
+                    && Timer::now() < deadline
+                    && let Some(next) = versions.direct(&visited)
+                    && Url::parse(&next).is_ok_and(|url| url.host_str() != Some(&host))
+                {
+                    failed_host = Some(host);
+                    current = next;
+                    continue;
+                }
+                return Err(unavailable(pause));
+            }
+        };
+        request.headers(&response);
+        if response.status() != StatusCode::OK {
+            hosts.healthy(&host);
+        }
+        if let Some(error) = service_pause(&response, &mut request) {
+            return Err(error);
+        }
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if redirects >= 3 {
+                request.finish("redirect_limit", None);
+                return Err(invalid_address().into());
+            }
+            let next = response
+                .headers()
+                .get(LOCATION)
+                .filter(|_| provider == Provider::Kinopoisk)
+                .and_then(|s| s.to_str().ok())
+                .and_then(|value| redirect(&current, value, id));
+            let Some(next) = next else {
+                request.finish("rejected_redirect", None);
+                if status == 302
+                    && provider == Provider::Kinopoisk
+                    && versions.started_large
+                    && let Some(direct) = versions.direct(&visited)
+                {
+                    current = direct;
+                    continue;
+                }
+                return Err(invalid_address().into());
             };
-            if matches!(reply.status().as_u16(), 402 | 429)
-                && let Err(message) = super::status(reply.status())
-            {
-                report("http_error");
-                return Err(super::PosterError {
-                    message,
-                    pause: pause(),
-                });
+            if visited.contains(&next) {
+                request.finish("redirect_loop", None);
+                return Err(invalid_address().into());
             }
-            if reply.status() != StatusCode::OK && reply.headers().contains_key(RETRY_AFTER) {
-                report("retry_after");
-                return Err(super::PosterError {
-                    message: Failure::Http(reply.status().as_u16()).reason(),
-                    pause: pause(),
-                });
-            }
+            request.finish("redirect", None);
+            redirects += 1;
+            current = next;
+            continue;
         }
-        let failure = match response {
-            Ok(response) if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) => {
-                if redirects >= 3 {
-                    report("redirect_limit");
-                    return Err(invalid_address().into());
-                }
-                let Some(next) = response
-                    .headers()
-                    .get(LOCATION)
-                    .filter(|_| provider == Provider::Kinopoisk)
-                    .and_then(|s| s.to_str().ok())
-                    .and_then(|value| redirect(&current, value, id))
-                else {
-                    report("rejected_redirect");
-                    return Err(invalid_address().into());
-                };
-                if next == current || visited.contains(&next) {
-                    report("redirect_loop");
-                    return Err(invalid_address().into());
-                }
-                report("redirect");
-                redirects += 1;
-                visited.push(current);
-                current = next;
-                continue;
+        let failure = match timeout_at(deadline, request.image(response, &mut remaining))
+            .await
+            .unwrap_or(Err(Failure::BodyTimeout))
+        {
+            Ok(bytes) => {
+                hosts.healthy(&host);
+                request.finish("received", None);
+                return Ok(bytes);
             }
-            Ok(response) => match image(response, &mut remaining).await {
-                Ok(bytes) => {
-                    report("received");
-                    return Ok(bytes);
-                }
-                Err(error) => error,
-            },
-            Err(_) => Failure::Connection,
+            Err(error) => error,
         };
-        report(failure.code());
-        visited.push(current);
-        // A full KP request may already have followed two redirects. In that
-        // case use the thumbnail host directly: a second two-hop chain would
-        // exceed the common three-hop limit. All retries share the byte budget.
-        let unused = |candidate: &String| !visited.contains(candidate);
-        let next = match failure {
-            // Only if the declared length was rejected before reading any
-            // image bytes. A partially consumed budget must stay bounded.
-            Failure::Size if started_large && remaining == initial_budget => thumbnail.take(),
-            Failure::Connection | Failure::Dimensions => {
-                thumbnail.take().filter(unused).or_else(|| backup.take())
-            }
-            Failure::Format | Failure::Http(404 | 410 | 500..=599)
-                if started_large && redirects >= 2 =>
-            {
-                thumbnail.take()
-            }
-            Failure::Format | Failure::Http(404 | 410 | 500..=599) => {
-                backup.take().filter(unused).or_else(|| thumbnail.take())
-            }
-            _ => None,
+
+        let next = if remaining > 0 && Timer::now() < deadline {
+            versions
+                .after_response(
+                    provider,
+                    &failure,
+                    &visited,
+                    redirects,
+                    remaining == initial_budget,
+                )
+                .filter(|url| !visited.contains(url))
+        } else {
+            None
         };
-        if remaining == 0 {
+        let interrupted = matches!(failure, Failure::BodyTimeout | Failure::BodyInterrupted);
+        // A body failure followed by another size on that same host counts
+        // as one failed poster, and only if the alternate fails too.
+        let retry_here = next
+            .as_ref()
+            .is_some_and(|url| Url::parse(url).is_ok_and(|u| u.host_str() == Some(&host)));
+        let pause = if interrupted && !retry_here {
+            hosts.failed(&host, Instant::now())
+        } else {
+            if !interrupted && status == 200 {
+                hosts.healthy(&host);
+            }
+            None
+        };
+        request.finish(failure.code(), pause);
+        let Some(next) = next else {
+            if pause.is_some() {
+                return Err(unavailable(pause));
+            }
             return Err(failure.reason().into());
-        }
-        current = next.filter(unused).ok_or_else(|| failure.reason())?;
+        };
+        current = next;
     }
 }
