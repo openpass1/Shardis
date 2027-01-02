@@ -7,7 +7,7 @@ mod posters;
 mod tests;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, mpsc::RecvTimeoutError},
     time::{Duration, Instant},
@@ -33,6 +33,7 @@ pub(super) struct Query {
     revision: i64,
     provider: Provider,
     title: String,
+    alternative: Option<String>,
     year: Option<i32>,
     // Interactive results are always reviewed before applying. Automatic
     // matches must be unambiguous and never replace manually chosen data.
@@ -55,7 +56,7 @@ pub(super) struct Poster {
 
 pub(super) enum Response {
     Check(Result<(), String>),
-    Search(Query, Result<Vec<Movie>, String>),
+    Search(Query, Result<Vec<Movie>, provider::SearchError>),
     Poster(Poster, Result<Vec<u8>, provider::PosterError>),
 }
 
@@ -65,6 +66,7 @@ struct Worker {
     keys: Keys,
     watch: Watch,
     posters: Cache,
+    poster_pauses: HashMap<Provider, (Instant, Duration)>,
     sidecars: sidecar::Index,
     failed_covers: HashSet<String>,
     shown: HashSet<String>,
@@ -82,6 +84,7 @@ struct Worker {
     next_scan: Instant,
     matched: usize,
     reviewed: usize,
+    skipped: usize,
     published: bool,
 }
 
@@ -158,6 +161,7 @@ impl Worker {
             keys: Keys::new(profile),
             watch: Watch::default(),
             posters: Cache::new(profile),
+            poster_pauses: HashMap::new(),
             sidecars: sidecar::Index::default(),
             failed_covers: HashSet::new(),
             shown: HashSet::new(),
@@ -175,6 +179,7 @@ impl Worker {
             next_scan: Instant::now(),
             matched: 0,
             reviewed: 0,
+            skipped: 0,
             published: false,
         })
     }
@@ -191,6 +196,7 @@ impl Worker {
             let mut counts = media::Counts {
                 downloads: self.data.downloads,
                 automatic: self.data.automatic && self.data.provider != Provider::Local,
+                linked_posters_enabled: self.data.allow_linked_posters(),
                 folders: self.data.folders.len(),
                 queue: self.queue_stats,
                 files: self.store.file_stats,
@@ -202,6 +208,7 @@ impl Worker {
                 counts.unavailable += usize::from(!card.files.iter().any(|f| f.available));
                 if let Some(movie) = &card.movie {
                     counts.with_description += usize::from(movie.has_description());
+                    counts.wiki_with_kp_id += usize::from(provider::linked_kp_url(movie).is_some());
                     if self.shown.contains(&movie.poster_url) {
                         counts.cached_covers += 1;
                         continue;
@@ -209,7 +216,7 @@ impl Worker {
                     if card.can_download_poster() {
                         counts.retryable_covers += 1;
                     }
-                    if provider::allowed_poster(movie.provider, &movie.poster_url) {
+                    if card.poster_provider().is_some() {
                         continue;
                     }
                 }
@@ -248,8 +255,9 @@ impl Worker {
     }
 
     fn publish_snapshot(&mut self, mut data: Snapshot) -> Result<()> {
+        let linked = data.allow_linked_posters();
         for card in &mut data.cards {
-            self.attach_local_data(card);
+            self.attach_local_data(card, linked);
             card.lookup_note = self.auto.note(card).into();
         }
         data.tmdb_key = self.keys.load(Provider::Tmdb).ok().flatten().is_some();
@@ -290,6 +298,7 @@ impl Worker {
             task.abort();
         }
         self.reviewed = 0;
+        self.skipped = 0;
         self.matched = 0;
     }
 
@@ -329,7 +338,8 @@ impl Worker {
             };
             if let Job::Poster(poster) = &job
                 && let Some((id, revision)) = poster.retry
-                && self.saved_poster(id, revision).ok() != Some(poster.url.as_str())
+                && self.saved_poster(id, revision).ok()
+                    != Some((poster.provider, poster.url.as_str()))
             {
                 media::poster(poster.provider.tag(), "retry", "stale", None);
                 self.poster_finished(Some(changed()));
@@ -386,7 +396,7 @@ impl Worker {
                                 c.search(query.provider, &key, &query.title, query.year)
                                     .await
                             }
-                            None => Err(unavailable()),
+                            None => Err(unavailable().into()),
                         };
                         Response::Search(query, result)
                     }
@@ -424,12 +434,14 @@ impl Worker {
         self.data.cards.iter().any(|c| {
             c.id == query.id
                 && c.revision == query.revision
-                && if self.auto.running {
-                    c.needs_lookup(query.provider)
-                } else {
-                    c.eligible(query.single, query.provider)
-                }
+                && c.eligible(query.single, query.provider)
         }) && self.store.still_present(query.id).unwrap_or(false)
+    }
+
+    fn posters_paused(&self, source: Provider) -> bool {
+        self.poster_pauses
+            .get(&source)
+            .is_some_and(|(start, delay)| start.elapsed() < *delay)
     }
 
     fn artwork(&mut self, movie: &Movie) {
@@ -455,7 +467,7 @@ impl Worker {
             media::poster(movie.provider.tag(), "cache", "hit", None);
             self.shown.insert(url.clone());
             self.send(Event::Poster(url.clone(), path));
-        } else {
+        } else if !self.posters_paused(movie.provider) {
             let job = Job::Poster(Poster {
                 provider: movie.provider,
                 url: url.clone(),
@@ -469,14 +481,14 @@ impl Worker {
         }
     }
 
-    fn saved_poster(&self, id: i64, revision: i64) -> Result<&str> {
+    fn saved_poster(&self, id: i64, revision: i64) -> Result<(Provider, &str)> {
         let card = self
             .data
             .cards
             .iter()
             .find(|c| c.id == id && c.revision == revision);
         let Some(card) = card.filter(|c| {
-            if self.retries.is_some() {
+            if self.auto.running || self.retries.is_some() {
                 self.data.provider != Provider::Local && c.can_download_poster()
             } else {
                 c.can_retry_poster(self.data.provider)
@@ -485,9 +497,8 @@ impl Worker {
             anyhow::bail!(changed());
         };
         ensure!(self.store.still_present(id)?, changed());
-        card.movie
-            .as_ref()
-            .map(|m| m.poster_url.as_str())
+        card.poster_provider()
+            .zip(card.movie.as_ref().map(|m| m.poster_url.as_str()))
             .ok_or_else(|| anyhow::anyhow!(changed()))
     }
 
@@ -499,11 +510,19 @@ impl Worker {
                 "Wait for the current download to finish"
             )
         );
-        let url = self.saved_poster(card, revision)?.to_owned();
+        let (provider, url) = self.saved_poster(card, revision)?;
+        ensure!(
+            !self.posters_paused(provider),
+            text(
+                "Сервис постеров попросил подождать. Повторите позже.",
+                "The poster service requested a pause. Try again later.",
+            )
+        );
+        let url = url.to_owned();
         // The UI only offers this after the local thumbnail was missing
         // or could not be decoded. A bad PNG can still have a valid header.
         self.jobs.push_back(Job::Poster(Poster {
-            provider: self.data.provider,
+            provider,
             url,
             retry: Some((card, revision)),
         }));
@@ -520,11 +539,14 @@ impl Worker {
             }
             Response::Poster(poster, result) => {
                 let result = result.map_err(|error| {
-                    if error.pause {
-                        // Do not turn a quota response into a request for every
-                        // other film. The user can retry in a later batch.
-                        self.jobs.clear();
-                        self.auto.paused = true;
+                    if let Some(delay) = error.pause {
+                        // A CDN quota concerns that service's images only.
+                        // Preserve text searches and independent providers.
+                        self.jobs.retain(
+                            |job| !matches!(job, Job::Poster(p) if p.provider == poster.provider),
+                        );
+                        self.poster_pauses
+                            .insert(poster.provider, (Instant::now(), delay));
                         media::poster(poster.provider.tag(), "queue", "rate_limited", None);
                         return crate::tr_format!(
                             "Загрузка приостановлена. {}",
@@ -535,7 +557,8 @@ impl Worker {
                     error.message
                 });
                 if let Some((id, revision)) = poster.retry
-                    && self.saved_poster(id, revision).ok() != Some(poster.url.as_str())
+                    && self.saved_poster(id, revision).ok()
+                        != Some((poster.provider, poster.url.as_str()))
                 {
                     media::poster(poster.provider.tag(), "retry", "stale", None);
                     if self.retries.is_some() {
@@ -594,12 +617,13 @@ impl Worker {
                     Err(_) => (),
                 }
             }
-            Response::Search(query, result) => {
+            Response::Search(mut query, result) => {
                 let id = query.id;
                 let revision = query.revision;
                 let valid = self.current_query(&query);
                 let code = match &result {
                     _ if !valid => "stale",
+                    Err(provider::SearchError::Item(_)) => "item_error",
                     Err(_) => "failed",
                     Ok(items) if items.is_empty() => "empty",
                     Ok(items) if items.iter().all(|m| m.poster_url.is_empty()) => "no_cover_link",
@@ -607,7 +631,11 @@ impl Worker {
                 };
                 media::lookup(query.provider.tag(), "result", code, None);
                 if let Some(ticket) = query.ticket {
-                    let result = if valid { result } else { Err(changed().into()) };
+                    let result = if valid {
+                        result.map_err(provider::SearchError::into_message)
+                    } else {
+                        Err(changed().into())
+                    };
                     self.send(Event::Results {
                         ticket,
                         card: id,
@@ -621,10 +649,29 @@ impl Worker {
                         }
                     }
                 } else if valid {
+                    if (matches!(&result, Ok(m) if provider::no_candidate(m, &query.title, query.year))
+                        || matches!(&result, Err(provider::SearchError::Item(_))))
+                        && let Some(title) = query.alternative.take()
+                    {
+                        media::lookup(query.provider.tag(), "alternative", "started", None);
+                        query.title = title;
+                        self.jobs.push_front(Job::Search(query));
+                        return Ok(());
+                    }
+                    self.reviewed += 1;
                     let movies = match result {
-                        Err(error) => {
-                            // In particular, never keep spending a rejected key or quota.
-                            self.jobs.clear();
+                        Err(provider::SearchError::Item(_)) => {
+                            self.skipped += 1;
+                            self.remember(id, query.provider, false, AttemptReason::ItemError)?;
+                            self.publish()?;
+                            self.batch_status();
+                            return Ok(());
+                        }
+                        Err(provider::SearchError::Service(error)) => {
+                            // Stop calls to this API without losing independent images.
+                            self.jobs.retain(
+                                |job| matches!(job, Job::Poster(p) if p.provider != query.provider),
+                            );
                             self.remember(id, query.provider, false, AttemptReason::Unavailable)?;
                             self.publish()?;
                             self.status(error);
@@ -632,7 +679,6 @@ impl Worker {
                         }
                         Ok(movies) => movies,
                     };
-                    self.reviewed += 1;
                     let matched = provider::confident(&movies, &query.title, query.year);
                     if let Some(index) = matched
                         && self.can_apply(&query, &movies[index])
@@ -660,16 +706,36 @@ impl Worker {
                         self.remember(id, query.provider, false, reason)?;
                         self.publish()?;
                     }
-                    self.status(crate::tr_format!(
-                        "Обработано — {}. Найдено — {}. Остальные можно уточнить вручную.",
-                        "Processed {}. Matched {}. You can refine the remaining titles manually.",
-                        self.reviewed,
-                        self.matched
-                    ));
+                    self.batch_status();
                 }
             }
         }
         Ok(())
+    }
+
+    fn batch_status(&self) {
+        let with_description = self
+            .data
+            .cards
+            .iter()
+            .filter(|c| c.movie.as_ref().is_some_and(Movie::has_description))
+            .count();
+        let mut status = crate::tr_format!(
+            "Проверено — {}. Новых описаний — {}. Всего с описанием — {} из {}.",
+            "Checked {}. New descriptions: {}. With descriptions: {} of {}.",
+            self.reviewed,
+            self.matched,
+            with_description,
+            self.data.cards.len()
+        );
+        if self.skipped != 0 {
+            status.push_str(&crate::tr_format!(
+                " Ошибок поиска — {}.",
+                " Lookup errors: {}.",
+                self.skipped
+            ));
+        }
+        self.status(status);
     }
 
     fn request(&mut self, request: Request) -> Result<()> {
@@ -686,14 +752,29 @@ impl Worker {
                 self.store.opened()?;
                 self.sync()?;
             }
-            Request::Sync => {
+            Request::Sync { failed_posters } => {
                 media::operation(self.data.provider.tag(), "sync", "manual");
                 self.sync()?;
+                // Only an explicit rescan can retry previously inconclusive
+                // matches, never a watch notification or a repeat visit.
+                if self.data.automatic && self.data.provider != Provider::Local {
+                    // A PNG header may be valid even when decoding failed.
+                    // Only remove cache markers. The new snapshot supplies
+                    // and authorizes every URL sent to the network.
+                    for key in failed_posters {
+                        self.shown.remove(&key);
+                    }
+                    self.auto.rescan = true;
+                    self.auto.stopped.clear();
+                }
                 self.status(crate::tr_format!(
                     "Сверка завершена. Фильмов — {}",
                     "Scan complete. Movies — {}",
                     self.data.cards.len()
                 ));
+                if !self.data.automatic && self.data.provider != Provider::Local {
+                    self.send(Event::Scanned);
+                }
             }
             Request::AddFolder(path, recursive) => {
                 self.store.add_folder(&path, recursive)?;
@@ -718,9 +799,10 @@ impl Worker {
             Request::Configure {
                 provider,
                 automatic,
+                wiki_posters,
             } => {
                 self.cancel();
-                self.store.configure(provider, automatic)?;
+                self.store.configure(provider, automatic, wiki_posters)?;
                 self.auto = Default::default();
                 let data = self.store.snapshot()?;
                 self.refresh_attempts(&data)?;
@@ -768,6 +850,7 @@ impl Worker {
                 provider,
                 targets,
                 single,
+                posters,
             } => {
                 self.cancel();
                 self.send(Event::BatchStarted);
@@ -775,20 +858,16 @@ impl Worker {
                     provider != Provider::Local && provider == self.data.provider,
                     text("Выберите источник данных", "Select a metadata provider")
                 );
+                if !posters.is_empty() {
+                    self.add_posters(posters);
+                }
                 let approved = targets.into_iter().collect::<HashSet<_>>();
                 for card in &self.data.cards {
                     if approved.contains(&(card.id, card.revision))
                         && card.eligible(single, provider)
                     {
-                        self.jobs.push_back(Job::Search(Query {
-                            id: card.id,
-                            revision: card.revision,
-                            provider,
-                            title: card.title.clone(),
-                            year: card.year,
-                            ticket: None,
-                            single,
-                        }));
+                        self.jobs
+                            .push_back(Job::Search(Query::catalog(card, provider, single)));
                     }
                 }
                 media::lookup(
@@ -842,6 +921,7 @@ impl Worker {
                         id: card,
                         revision,
                         title: title.clone(),
+                        alternative: None,
                         year,
                         provider,
                         ticket: Some(ticket),

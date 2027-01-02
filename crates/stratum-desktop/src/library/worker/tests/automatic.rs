@@ -2,7 +2,7 @@
 use super::*;
 use basic::{arrival, png};
 
-fn next_search(worker: &mut Worker) -> Query {
+pub(super) fn next_search(worker: &mut Worker) -> Query {
     let Some(Job::Search(query)) = worker.jobs.pop_front() else {
         panic!("missing automatic search");
     };
@@ -38,7 +38,12 @@ async fn only_new_movies_trigger_search_and_cached_art_and_decisions_survive_res
     worker.receive(Response::Poster(poster, Ok(png()?)))?;
     worker.finish_auto();
     assert!(worker.jobs.is_empty());
-    for action in [Request::Opened, Request::Sync] {
+    for action in [
+        Request::Opened,
+        Request::Sync {
+            failed_posters: vec![],
+        },
+    ] {
         worker.request(action)?;
         assert!(!worker.prepare_auto());
     }
@@ -63,6 +68,7 @@ async fn only_new_movies_trigger_search_and_cached_art_and_decisions_survive_res
     let card = worker.data.cards.iter().find(|c| c.id == id).unwrap();
     assert!(!card.lookup_note.is_empty());
     worker.request(Request::Metadata {
+        posters: vec![],
         provider: Provider::Wikimedia,
         targets: vec![(id, card.revision)],
         single: false,
@@ -90,10 +96,13 @@ async fn background_respects_opt_out_keys_private_unknown_year_nfo_and_cancel() 
     worker.request(Request::Opened)?;
     assert_eq!(worker.data.cards.len(), 4);
     worker.request(Request::Configure {
+        wiki_posters: false,
         provider: Provider::Wikimedia,
         automatic: false,
     })?;
-    worker.request(Request::Sync)?;
+    worker.request(Request::Sync {
+        failed_posters: vec![],
+    })?;
     assert!(!worker.prepare_auto());
     for provider in [Provider::Local, Provider::Kinopoisk, Provider::Tmdb] {
         worker.request(source(provider))?;
@@ -122,7 +131,7 @@ async fn background_respects_opt_out_keys_private_unknown_year_nfo_and_cancel() 
         root.join("Arrival.2016.nfo"),
         "<movie><plot>Saved locally</plot></movie>",
     )?;
-    worker.request(Request::Sync)?;
+    worker.sync()?;
     assert!(!worker.current_query(&query));
     worker.receive(Response::Search(
         query,
@@ -156,7 +165,7 @@ async fn missing_saved_cover_is_the_only_request_even_without_a_metadata_key() -
     assert!(worker.jobs.is_empty());
     worker.receive(Response::Poster(job, Err(String::from("Offline").into())))?;
     worker.finish_auto();
-    worker.request(Request::Sync)?;
+    worker.sync()?;
     assert!(!worker.prepare_auto());
     assert_eq!(worker.data.cards[0], saved);
     // A confirmed retry remains available during the cooldown.
@@ -182,7 +191,7 @@ async fn network_failure_is_throttled_across_opens_new_files_and_restarts() -> R
     assert!(worker.prepare_auto() && worker.jobs.len() == 2);
     let query = next_search(&mut worker);
     let id = query.id;
-    worker.receive(Response::Search(query, Err("Offline".into())))?;
+    worker.receive(Response::Search(query, Err("Offline".to_owned().into())))?;
     worker.finish_auto();
     assert!(worker.jobs.is_empty());
     drop(worker);
@@ -194,7 +203,9 @@ async fn network_failure_is_throttled_across_opens_new_files_and_restarts() -> R
     worker
         .queue
         .push(download(root, "Solaris.1972.mp4", false)?);
-    worker.request(Request::Sync)?;
+    worker.request(Request::Sync {
+        failed_posters: vec![],
+    })?;
     assert!(!worker.prepare_auto());
     worker.store.remember_attempt(
         id,
@@ -203,7 +214,9 @@ async fn network_failure_is_throttled_across_opens_new_files_and_restarts() -> R
         Some(0),
         AttemptReason::Unavailable,
     )?;
-    worker.request(Request::Sync)?;
+    worker.request(Request::Sync {
+        failed_posters: vec![],
+    })?;
     assert!(worker.prepare_auto() && worker.jobs.len() == 3);
     Ok(())
 }

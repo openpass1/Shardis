@@ -4,11 +4,13 @@ use super::*;
 use crate::library::Card;
 mod automatic;
 mod basic;
+mod fill;
 mod monitoring;
 mod preview;
 
 fn source(provider: Provider) -> Request {
     Request::Configure {
+        wiki_posters: false,
         provider,
         automatic: true,
     }
@@ -265,7 +267,9 @@ async fn del_retains_video_then_explorer_removal_drops_it_without_web_requests()
     worker.dispatch(Request::Queue(vec![]));
     assert_eq!(worker.data.cards[0].id, id);
     fs::remove_file(file.path)?;
-    worker.dispatch(Request::Sync);
+    worker.dispatch(Request::Sync {
+        failed_posters: vec![],
+    });
     assert!(worker.data.cards.is_empty());
     assert!(worker.client.is_none() && worker.jobs.is_empty());
     assert!(
@@ -300,6 +304,7 @@ async fn batch_uses_confirmed_revisions_and_cancel_discards_late_replies() -> Re
         .push(download(dir.path(), "New.2018.avi", false)?);
     worker.sync()?;
     worker.request(Request::Metadata {
+        posters: vec![],
         provider: Provider::Tmdb,
         targets,
         single: false,

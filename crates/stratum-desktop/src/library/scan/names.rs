@@ -86,7 +86,7 @@ pub(super) fn skip_folder(path: &Path) -> bool {
     ) || excluded(&name)
 }
 
-fn release_mark(word: &str, next: &str) -> bool {
+pub(super) fn release_mark(word: &str, next: &str) -> bool {
     const TAGS: &[&str] = &[
         "480p",
         "576p",

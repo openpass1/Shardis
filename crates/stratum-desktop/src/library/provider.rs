@@ -22,7 +22,7 @@ use tokio::{
 
 use super::{Movie, Provider, keys, scan};
 use crate::monitor::media;
-pub(super) use artwork::{allowed_poster, restore_poster};
+pub(super) use artwork::{allowed_poster, linked_kp_url, restore_poster};
 pub(super) use wikimedia::article_url;
 
 pub(super) fn poster_source(url: &str) -> Option<Provider> {
@@ -42,7 +42,7 @@ const POSTER_LIMIT: usize = 2 * 1024 * 1024;
 pub(super) struct Client {
     http: reqwest::Client,
     next_kp: Mutex<Instant>,
-    next_wiki: Mutex<Instant>,
+    next_wiki: Mutex<wikimedia::State>,
 }
 
 fn message(ru: &str, en: &str) -> String {
@@ -84,18 +84,54 @@ fn status(code: StatusCode) -> Result<(), String> {
 }
 
 #[derive(Debug)]
+pub(super) enum SearchError {
+    // Only the query is invalid. The next film may be processed normally.
+    Item(String),
+    Service(String),
+}
+
+impl From<String> for SearchError {
+    fn from(message: String) -> Self {
+        Self::Service(message)
+    }
+}
+
+impl SearchError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::Item(message) | Self::Service(message) => message,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct PosterError {
     pub(super) message: String,
-    pub(super) pause: bool,
+    pub(super) pause: Option<Duration>,
 }
 
 impl From<String> for PosterError {
     fn from(message: String) -> Self {
         Self {
             message,
-            pause: false,
+            pause: None,
         }
     }
+}
+
+fn retry_delay(wall: std::time::SystemTime, header: Option<&str>) -> Option<Duration> {
+    header.map(str::trim).and_then(|value| {
+        value
+            .parse::<u64>()
+            .map(Duration::from_secs)
+            .ok()
+            .or_else(|| {
+                httpdate::parse_http_date(value)
+                    .ok()?
+                    .duration_since(wall)
+                    .ok()
+            })
+    })
 }
 
 enum Operation<'a> {
@@ -272,7 +308,7 @@ impl Client {
         Ok(Self {
             http,
             next_kp: Mutex::new(Instant::now()),
-            next_wiki: Mutex::new(Instant::now()),
+            next_wiki: Mutex::new(wikimedia::State::default()),
         })
     }
 
@@ -359,7 +395,7 @@ impl Client {
         key: &str,
         title: &str,
         year: Option<i32>,
-    ) -> Result<Vec<Movie>, String> {
+    ) -> Result<Vec<Movie>, SearchError> {
         if provider == Provider::Wikimedia {
             return wikimedia::search(self, title, year).await;
         }
@@ -375,13 +411,14 @@ impl Client {
                 let details = self.get(provider, key, Operation::Details(id)).await?;
                 movies.push(data::details(candidate, &details)?);
             }
-            Ok(movies)
+            Ok::<_, String>(movies)
         })
         .await
         .map_err(|_| {
             media::lookup(provider.tag(), "request", "timeout", None);
             unavailable()
         })?
+        .map_err(SearchError::Service)
     }
 
     pub(super) async fn poster(
@@ -420,6 +457,13 @@ fn title_matches(movie: &Movie, title: &str) -> bool {
     [&movie.original, &movie.title_ru, &movie.title_en]
         .into_iter()
         .any(|name| !name.is_empty() && scan::same_title(name, title))
+}
+
+pub(super) fn no_candidate(movies: &[Movie], title: &str, year: Option<i32>) -> bool {
+    !movies.iter().any(|movie| {
+        movie.incomplete_search
+            || (movie.year.zip(year).is_none_or(|(a, b)| a == b) && title_matches(movie, title))
+    })
 }
 
 pub(super) fn confident(movies: &[Movie], title: &str, year: Option<i32>) -> Option<usize> {

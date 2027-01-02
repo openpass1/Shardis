@@ -144,12 +144,11 @@ export component App inherits Window {
     in-out property <int> library-filter;
     in-out property <int> library-total;
     in-out property <int> library-missing;
-    in-out property <int> library-upgrades;
-    in-out property <bool> library-has-missing-posters;
     in-out property <int> library-poster-count;
     in-out property <string> library-poster-services;
     in-out property <bool> library-en;
     in-out property <bool> library-automatic;
+    in-out property <bool> library-wiki-posters;
     in-out property <bool> library-shardis;
     in-out property <bool> library-tmdb;
     in-out property <bool> library-kp;
@@ -166,7 +165,7 @@ export component App inherits Window {
     changed library-query => { library-details = false; }
     public function library-back() {
         if library-dialog == 4 { library-action("clear-candidates", "", "", ""); }
-        if library-dialog == 6 || library-dialog == 9 { library-action("cancel-confirmation", "", "", ""); }
+        if library-dialog == 6 { library-action("cancel-confirmation", "", "", ""); }
         if library-dialog != 0 { library-dialog = 0; return; }
         if library-details { library-details = false; return; }
         if library-query != "" {
@@ -462,20 +461,9 @@ export component App inherits Window {
                 details <=> root.library-details;
                 downloads: root.library-shardis;
                 order: root.library-order; filter: root.library-filter;
-                total: root.library-total; missing: root.library-missing;
-                has-missing-posters: root.library-has-missing-posters;
-                query: root.library-query; source: root.library-source;
+                total: root.library-total; query: root.library-query;
                 status: root.library-status; busy: root.library-busy;
-                dialog(value) => {
-                    if value == 6 && ((root.library-source == 1 && !root.library-tmdb)
-                            || (root.library-source == 2 && !root.library-kp)) {
-                        root.library-dialog = 2;
-                    } else {
-                        if value == 6 { root.library-action("prepare-metadata", "", "", ""); }
-                        if value == 9 { root.library-action("prepare-posters", "", "", ""); }
-                        root.library-dialog = value;
-                    }
-                }
+                dialog(value) => { root.library-dialog = value; }
                 lookup(compare) => { root.library-compare = compare; root.library-dialog = 3; }
                 request(name, a, b, c) => { root.library-action(name, a, b, c); }
             }
@@ -537,9 +525,9 @@ export component App inherits Window {
     if root.library-open && root.library-dialog != 0: LibraryDialog {
         page <=> root.library-dialog; compare: root.library-compare;
         folders: root.library-folders; downloads: root.library-shardis;
-        automatic: root.library-automatic;
+        automatic: root.library-automatic; wiki-posters: root.library-wiki-posters;
         tmdb: root.library-tmdb; kp: root.library-kp;
-        missing: root.library-missing; upgrades: root.library-upgrades; source: root.library-source;
+        missing: root.library-missing; source: root.library-source;
         poster-count: root.library-poster-count; poster-services: root.library-poster-services;
         candidates: root.library-candidates; movie: root.library-current;
         busy: root.library-busy; english: root.library-en; status: root.library-status;

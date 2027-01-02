@@ -2,10 +2,14 @@
 //! Each Wikipedia excerpt retains its own source title for CC BY-SA credit.
 mod data;
 mod images;
+mod pace;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 
 use reqwest::{
     StatusCode, Url,
@@ -16,8 +20,8 @@ use serde_json::Value;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::{
-    Client, JSON_LIMIT, Movie, Provider, content_type, invalid_response, message, read_body,
-    unavailable, valid_title,
+    Client, JSON_LIMIT, Movie, Provider, SearchError as Error, content_type, invalid_response,
+    message, read_body, unavailable, valid_title,
 };
 use crate::monitor::media;
 use data::{Candidate, Entity};
@@ -26,11 +30,16 @@ pub(super) use images::allowed_poster;
 // wbgetentities returns ALL statements and references, even when only a
 // handful are wanted. Deserialize just the useful fields (see data.rs).
 const ENTITIES_LIMIT: usize = 12 * 1024 * 1024;
-const REQUEST_GAP: Duration = Duration::from_millis(1100);
 const WIKIDATA: &str = "https://www.wikidata.org";
 const COMMONS: &str = "https://commons.wikimedia.org";
 const RU: &str = "https://ru.wikipedia.org";
 const EN: &str = "https://en.wikipedia.org";
+
+#[derive(Default)]
+pub(super) struct State {
+    pace: pace::Pace,
+    labels: data::Labels,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -112,14 +121,18 @@ fn limited() -> String {
 
 // Serialize requests across all lookups, including both language editions.
 // Never expose the response's diagnostic text (it may contain the query).
-async fn get(client: &Client, url: Url, limit: usize) -> Result<Reply, String> {
+async fn get(client: &Client, url: Url, limit: usize) -> Result<Reply, Error> {
     let stage = match url.host_str() {
         Some("www.wikidata.org") => "wikidata",
         Some("ru.wikipedia.org") => "wiki_ru",
         Some("en.wikipedia.org") => "wiki_en",
         Some("commons.wikimedia.org") => "commons",
-        _ => return Err(invalid_response()),
+        _ => return Err(invalid_response().into()),
     };
+    let search = stage == "wikidata"
+        && url
+            .query_pairs()
+            .any(|(key, value)| key == "action" && value == "wbsearchentities");
     let report = |code: &'static str, http| {
         if stage == "commons" {
             media::poster("wikimedia", stage, code, http);
@@ -127,13 +140,13 @@ async fn get(client: &Client, url: Url, limit: usize) -> Result<Reply, String> {
             media::lookup("wikimedia", stage, code, http);
         }
     };
-    let mut next = client.next_wiki.lock().await;
-    if *next > Instant::now() + REQUEST_GAP {
+    let mut state = client.next_wiki.lock().await;
+    let Some(next) = state.pace.due(stage, Instant::now()) else {
         report("rate_limited", None);
-        return Err(limited());
-    }
-    sleep_until(*next).await;
-    *next = Instant::now() + REQUEST_GAP;
+        return Err(limited().into());
+    };
+    sleep_until(next).await;
+    state.pace.started(stage, Instant::now());
     let response = client
         .http
         .get(url)
@@ -155,23 +168,23 @@ async fn get(client: &Client, url: Url, limit: usize) -> Result<Reply, String> {
     if response.status() == StatusCode::TOO_MANY_REQUESTS
         || response.headers().contains_key(RETRY_AFTER)
     {
-        let seconds = response
+        let retry = response
             .headers()
             .get(RETRY_AFTER)
-            .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
-            .unwrap_or(60)
-            .clamp(2, 86_400);
-        *next = Instant::now() + Duration::from_secs(seconds);
+            .and_then(|h| h.to_str().ok());
+        state
+            .pace
+            .back_off(Instant::now(), SystemTime::now(), retry);
         report("rate_limited", http);
-        return Err(limited());
+        return Err(limited().into());
     }
     if response.status() != StatusCode::OK {
         report("http_error", http);
-        return Err(unavailable());
+        return Err(unavailable().into());
     }
     if !content_type(&response).eq_ignore_ascii_case("application/json") {
         report("invalid_response", http);
-        return Err(invalid_response());
+        return Err(invalid_response().into());
     }
     let mut remaining = limit;
     let body = read_body(response, &mut remaining)
@@ -182,13 +195,12 @@ async fn get(client: &Client, url: Url, limit: usize) -> Result<Reply, String> {
         invalid_response()
     })?;
     if let Some(error) = &reply.error {
-        if matches!(error["code"].as_str(), Some("ratelimited" | "maxlag")) {
-            *next = Instant::now() + Duration::from_secs(60);
-            report("rate_limited", http);
-            return Err(limited());
-        }
-        report("api_error", http);
-        return Err(unavailable());
+        let (code, reason) = state.pace.api_failure(search, error, Instant::now());
+        report(code, http);
+        return Err(reason);
+    }
+    if search && reply.search.is_some() {
+        state.pace.search_succeeded();
     }
     reply.bytes_read = body.len();
     Ok(reply)
@@ -206,13 +218,13 @@ fn entity_query(ids: &[String]) -> Result<Url, String> {
     Ok(url)
 }
 
-async fn check_candidates<F: Future<Output = Result<Reply, String>>>(
+async fn check_candidates<F: Future<Output = Result<Reply, Error>>>(
     ids: &[String],
     mut coverage: data::Coverage,
     title: &str,
     year: Option<i32>,
     mut fetch: impl FnMut(Url, usize) -> F,
-) -> Result<Vec<Candidate>, String> {
+) -> Result<Vec<Candidate>, Error> {
     let (first, extra) = ids.split_at(ids.len().min(data::MAX_ENTITIES));
     let reply = fetch(entity_query(first)?, ENTITIES_LIMIT).await?;
     let remaining = ENTITIES_LIMIT.saturating_sub(reply.bytes_read);
@@ -222,9 +234,9 @@ async fn check_candidates<F: Future<Output = Result<Reply, String>>>(
     if !extra.is_empty() {
         if remaining > 0 && data::confirmed(&items, coverage, title, year).is_some() {
             media::lookup("wikimedia", "wikidata", "checking_contenders", None);
-            let checked = fetch(entity_query(extra)?, remaining)
-                .await
-                .and_then(|r| data::collect_candidates(r, extra, &mut coverage));
+            let checked = fetch(entity_query(extra)?, remaining).await.and_then(|r| {
+                data::collect_candidates(r, extra, &mut coverage).map_err(Error::from)
+            });
             match checked {
                 Ok(others) => items.extend(others),
                 Err(_) => coverage = data::Coverage::Partial,
@@ -239,7 +251,7 @@ async fn check_candidates<F: Future<Output = Result<Reply, String>>>(
     Ok(data::finish(items, coverage, title, year))
 }
 
-async fn find(client: &Client, title: &str, year: Option<i32>) -> Result<Vec<Candidate>, String> {
+async fn find(client: &Client, title: &str, year: Option<i32>) -> Result<Vec<Candidate>, Error> {
     let english = !title
         .chars()
         .any(|c| ('\u{0400}'..='\u{04ff}').contains(&c));
@@ -296,13 +308,13 @@ pub(super) async fn search(
     client: &Client,
     title: &str,
     year: Option<i32>,
-) -> Result<Vec<Movie>, String> {
+) -> Result<Vec<Movie>, Error> {
     let title = title.trim();
     if !valid_title(title) || year.is_some_and(|y| !(1800..=2200).contains(&y)) {
-        return Err(message(
+        return Err(Error::Item(message(
             "Проверьте название фильма и год",
             "Check the film title and year",
-        ));
+        )));
     }
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut items = timeout_at(deadline, find(client, title, year))
@@ -322,12 +334,12 @@ pub(super) async fn search(
                 }
                 Ok(Ok(_)) => {
                     media::lookup("wikimedia", stage, "invalid_response", Some(200));
-                    failure = Some(invalid_response());
+                    failure = Some(Error::Service(invalid_response()));
                 }
                 Ok(Err(err)) => failure = Some(err),
                 Err(_) => {
                     media::lookup("wikimedia", stage, "timeout", None);
-                    failure = Some(unavailable());
+                    failure = Some(Error::Service(unavailable()));
                 }
             }
         }
@@ -341,17 +353,33 @@ pub(super) async fn search(
     {
         return Err(err);
     }
-    if let Some(url) = data::label_query(&items)
-        && let Ok(Ok(reply)) = timeout_at(deadline, get(client, url, JSON_LIMIT)).await
-    {
-        data::apply_labels(&mut items, &reply, preferred);
-    }
     if let Some(url) = images::query(&items)? {
         match timeout_at(deadline, get(client, url, JSON_LIMIT)).await {
             Ok(Ok(reply)) => images::apply(&mut items, &reply.query),
             Ok(Err(_)) => (), // get already recorded the failure.
             Err(_) => media::poster("wikimedia", "commons", "timeout", None),
         }
+    }
+    // Commons can run between two Wikidata requests. Only fetch label IDs
+    // not yet verified in this client and retain the cached part on failure.
+    let labels = async {
+        let query = client.next_wiki.lock().await.labels.query(&items);
+        if let Some(url) = query
+            && let Ok(reply) = get(client, url, JSON_LIMIT).await
+        {
+            client
+                .next_wiki
+                .lock()
+                .await
+                .labels
+                .remember(&items, &reply);
+        }
+    };
+    if timeout_at(deadline, labels).await.is_err() {
+        media::lookup("wikimedia", "wikidata", "timeout", None);
+    }
+    if let Ok(state) = client.next_wiki.try_lock() {
+        state.labels.apply(&mut items, preferred);
     }
     Ok(items.into_iter().map(|c| c.movie).collect())
 }

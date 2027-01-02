@@ -108,6 +108,14 @@ pub(in super::super) fn restore_poster(movie: &mut Movie) {
     }
 }
 
+// A confirmed Wikidata film can supply this cross-reference. Never parse
+// a local NFO, a title, an API credential or a redirect as a film ID.
+pub(in super::super) fn linked_kp_url(movie: &Movie) -> Option<String> {
+    let id = movie.id.strip_prefix('Q')?;
+    (movie.provider == Provider::Wikimedia && valid_id(id) && valid_id(&movie.kp_id))
+        .then(|| format!("{KP_PREVIEWS}{}.jpg", movie.kp_id))
+}
+
 pub(super) fn kinopoisk_url(id: &str, url: &str) -> Option<String> {
     // Some API examples still use http for the full-size variant. Construct
     // the HTTPS URL locally, without ever making an insecure request.
@@ -239,20 +247,33 @@ pub(super) async fn download(
         let http = response.as_ref().ok().map(|r| r.status().as_u16());
         let report = |code| media::poster(provider.tag(), stage, code, http);
         if let Ok(reply) = &response {
+            let pause = || {
+                Some(
+                    super::retry_delay(
+                        std::time::SystemTime::now(),
+                        reply
+                            .headers()
+                            .get(RETRY_AFTER)
+                            .and_then(|value| value.to_str().ok()),
+                    )
+                    .unwrap_or(std::time::Duration::from_secs(3600))
+                    .max(std::time::Duration::from_secs(2)),
+                )
+            };
             if matches!(reply.status().as_u16(), 402 | 429)
                 && let Err(message) = super::status(reply.status())
             {
                 report("http_error");
                 return Err(super::PosterError {
                     message,
-                    pause: true,
+                    pause: pause(),
                 });
             }
             if reply.status() != StatusCode::OK && reply.headers().contains_key(RETRY_AFTER) {
                 report("retry_after");
                 return Err(super::PosterError {
                     message: Failure::Http(reply.status().as_u16()).reason(),
-                    pause: true,
+                    pause: pause(),
                 });
             }
         }

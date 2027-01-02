@@ -19,6 +19,18 @@ impl Worker {
                 "Wait for the current download to finish"
             )
         );
+        self.add_posters(targets);
+        if self.jobs.is_empty() {
+            self.status(text("Нет постеров для загрузки", "No posters to download"));
+        } else {
+            self.lookup = None;
+            self.send(Event::BatchStarted);
+            self.status(text("Загружаем постеры…", "Loading posters…"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_posters(&mut self, targets: Vec<(i64, i64)>) {
         let approved: HashSet<_> = targets.into_iter().collect();
         let mut queued = HashSet::new();
         for card in &self.data.cards {
@@ -26,9 +38,12 @@ impl Worker {
             if !approved.contains(&key) || !card.can_download_poster() {
                 continue;
             }
+            let Some(provider) = card.poster_provider() else {
+                continue;
+            };
             let Some(movie) = &card.movie else { continue };
             let url = &movie.poster_url;
-            if !queued.insert(url) {
+            if self.posters_paused(provider) || !queued.insert(url) {
                 continue;
             }
             // The UI can be catching up with a long list of cached images.
@@ -37,31 +52,30 @@ impl Worker {
             {
                 self.shown.insert(url.clone());
                 self.send(Event::Poster(url.clone(), path));
-                media::poster(movie.provider.tag(), "retry", "cache_hit", None);
+                media::poster(provider.tag(), "retry", "cache_hit", None);
                 continue;
             }
             self.jobs.push_back(Job::Poster(Poster {
-                provider: movie.provider,
+                provider,
                 url: url.clone(),
                 retry: Some(key),
             }));
         }
         if self.jobs.is_empty() {
             media::poster(self.data.provider.tag(), "batch", "no_eligible", None);
-            self.status(text("Нет постеров для загрузки", "No posters to download"));
-            return Ok(());
+            return;
         }
-        self.lookup = None;
         self.retries = Some(Progress::default());
-        self.send(Event::BatchStarted);
         media::poster(self.data.provider.tag(), "batch", "confirmed", None);
-        self.status(text("Загружаем постеры…", "Loading posters…"));
-        Ok(())
     }
 
     pub(super) fn poster_finished(&mut self, error: Option<&str>) {
         let Some(progress) = &mut self.retries else {
-            self.status(error.unwrap_or_else(|| text("Постер загружен", "Poster loaded")));
+            if self.reviewed > 0 && error.is_none() {
+                self.batch_status();
+            } else {
+                self.status(error.unwrap_or_else(|| text("Постер загружен", "Poster loaded")));
+            }
             return;
         };
         if let Some(reason) = error {
@@ -77,7 +91,7 @@ impl Worker {
             progress.failed,
             progress.last_error
         );
-        if self.jobs.is_empty() {
+        if !matches!(self.jobs.front(), Some(Job::Poster(_))) {
             self.retries = None;
             self.report("posters");
         }

@@ -167,7 +167,8 @@ fn version_one_migration_keeps_the_provider_import_choice_and_pinned_movies() ->
             .db
             .execute("UPDATE movies SET details=?1", [details.to_string()])?;
         store.db.execute_batch(
-            "DROP TABLE automatic_settings;
+            "DROP TABLE wiki_settings;
+             DROP TABLE automatic_settings;
              DROP TABLE automatic_attempts;
              ALTER TABLE settings DROP COLUMN import_on_open;
              ALTER TABLE movies DROP COLUMN custom_poster;
@@ -197,10 +198,12 @@ fn automatic_settings_and_decisions_persist_without_mutating_a_v2_movie() -> Res
     store.sync(std::slice::from_ref(&file))?;
     let before = store.snapshot()?;
     assert!(before.automatic);
+    assert!(!before.wiki_posters);
     let id = before.cards[0].id;
-    // The catalog from the preceding v2 test build has neither extension.
+    // The original v2 catalog predates both automatic search and the poster opt-in.
     store.db.execute_batch(
-        "DROP TABLE automatic_settings;
+        "DROP TABLE wiki_settings;
+         DROP TABLE automatic_settings;
          DROP TABLE automatic_attempts;",
     )?;
     drop(store);
@@ -222,11 +225,12 @@ fn automatic_settings_and_decisions_persist_without_mutating_a_v2_movie() -> Res
     store.remember_attempt(id, wiki, false, None, AttemptReason::Empty)?;
     assert_eq!(store.db.total_changes(), writes);
     assert_eq!(store.snapshot()?, before);
-    store.configure(tmdb, false)?;
+    store.configure(tmdb, false, true)?;
     drop(store);
 
     let mut store = Store::open(home.path())?;
     assert!(!store.snapshot()?.automatic);
+    assert!(store.snapshot()?.wiki_posters);
     assert_eq!(store.snapshot()?.provider, tmdb);
     assert_eq!(store.snapshot()?.cards, before.cards);
     assert_eq!(
@@ -251,7 +255,7 @@ fn automatic_settings_and_decisions_persist_without_mutating_a_v2_movie() -> Res
         store.completed_attempts(wiki, i64::MAX)?[&(id, true)],
         AttemptReason::Saved
     );
-    store.configure(wiki, true)?;
+    store.configure(wiki, true, false)?;
     assert_eq!(store.snapshot()?, before);
     fs::remove_file(file.path)?;
     store.sync(&[])?;
@@ -262,15 +266,124 @@ fn automatic_settings_and_decisions_persist_without_mutating_a_v2_movie() -> Res
 }
 
 #[test]
+fn upgrading_automatic_v2_retries_only_unlinked_public_wiki_misses_once() -> Result<()> {
+    use AttemptReason::{Empty, ItemError, NoDescription, Saved, Unavailable, Uncertain};
+
+    for automatic in [false, true] {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::open(home.path())?;
+        let wiki = Provider::Wikimedia;
+        store.configure(wiki, automatic, false)?;
+        // Card 4 has both public and private copies. Card 5 is pinned, and
+        // card 6 already contains data. None of those should be retried.
+        store.db.execute_batch(
+            "INSERT INTO movies(id,manual) VALUES
+                 (1,0),(2,0),(3,0),(4,0),(5,1),(6,0),(7,0),(8,0),(9,0),(10,0);
+             INSERT INTO files(name,path,card,title,size,modified,private,available)
+                 SELECT id||'.mkv',id||'.mkv',id,'Film',5,0,0,1 FROM movies;
+             INSERT INTO files(name,path,card,title,size,modified,private,available)
+                 VALUES('private.mp4','private.mp4',4,'Film',5,0,1,1);",
+        )?;
+        store.db.execute(
+            "UPDATE movies SET details=?1 WHERE id=6",
+            [serde_json::to_string(&movie())?],
+        )?;
+        for (id, reason, deadline) in [
+            (1, Empty, None),
+            (2, Uncertain, None),
+            (3, Unavailable, Some(20)),
+            (4, Empty, None),
+            (5, Uncertain, None),
+            (6, Empty, None),
+            (7, Saved, None),
+            (8, NoDescription, None),
+            (9, ItemError, Some(20)),
+            (10, Uncertain, Some(20)),
+        ] {
+            store.remember_attempt(id, wiki, false, deadline, reason)?;
+        }
+        store.remember_attempt(1, wiki, true, Some(20), Unavailable)?;
+        store.remember_attempt(2, Provider::Tmdb, false, None, Empty)?;
+        let before = store.snapshot()?;
+        store.db.execute_batch("DROP TABLE wiki_settings;")?;
+        drop(store);
+
+        let mut store = Store::open(home.path())?;
+        assert_eq!(store.snapshot()?, before);
+        assert_eq!(store.automatic_settings()?, (automatic, false));
+        assert_eq!(
+            store.completed_attempts(wiki, 10)?,
+            [
+                ((1, true), Unavailable),
+                ((3, false), Unavailable),
+                ((4, false), Empty),
+                ((5, false), Uncertain),
+                ((6, false), Empty),
+                ((7, false), Saved),
+                ((8, false), NoDescription),
+                ((9, false), ItemError),
+                ((10, false), Uncertain),
+            ]
+            .into()
+        );
+        assert_eq!(store.completed_attempts(wiki, 20)?.len(), 5);
+        assert_eq!(
+            store.completed_attempts(Provider::Tmdb, 10)?[&(2, false)],
+            Empty
+        );
+        store.remember_attempt(1, wiki, false, None, Empty)?;
+        drop(store);
+        let store = Store::open(home.path())?;
+        assert_eq!(store.completed_attempts(wiki, 10)?[&(1, false)], Empty);
+    }
+    Ok(())
+}
+
+#[test]
+fn temporary_card_errors_are_readable_by_the_previous_v2_client() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    let wiki = Provider::Wikimedia;
+    store
+        .db
+        .execute_batch("INSERT INTO movies(id) VALUES(1),(2),(3);")?;
+    store.remember_attempt(1, wiki, false, Some(20), AttemptReason::ItemError)?;
+    store.remember_attempt(2, wiki, false, Some(20), AttemptReason::Unavailable)?;
+    store.remember_attempt(3, wiki, false, None, AttemptReason::Empty)?;
+    let legacy: (String, i64) = store.db.query_row(
+        "SELECT reason,wait_until FROM automatic_attempts WHERE card=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(legacy, (serde_json::to_string(&AttemptReason::Empty)?, 20));
+    drop(store);
+    let store = Store::open(home.path())?;
+    assert_eq!(
+        store.completed_attempts(wiki, 19)?,
+        [
+            ((1, false), AttemptReason::ItemError),
+            ((2, false), AttemptReason::Unavailable),
+            ((3, false), AttemptReason::Empty),
+        ]
+        .into()
+    );
+    assert_eq!(
+        store.completed_attempts(wiki, 20)?,
+        [((3, false), AttemptReason::Empty)].into()
+    );
+    Ok(())
+}
+
+#[test]
 fn configuring_source_and_automatic_lookup_is_atomic() -> Result<()> {
     let home = tempfile::tempdir()?;
     let mut store = Store::open(home.path())?;
     let before = store.snapshot()?;
     store.db.execute_batch(
-        "CREATE TEMP TRIGGER fail_config BEFORE UPDATE ON automatic_settings
+        "CREATE TEMP TRIGGER fail_config BEFORE UPDATE ON wiki_settings
          BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
     )?;
-    assert!(store.configure(Provider::Tmdb, false).is_err());
+    assert!(store.configure(Provider::Tmdb, false, true).is_err());
     assert_eq!(store.snapshot()?, before);
     Ok(())
 }
@@ -304,7 +417,7 @@ fn merged_cards_keep_existing_attempts_and_clear_forgets_all_decisions() -> Resu
             .into()
         );
         assert_eq!(store.completed_attempts(source, 10)?.len(), 1);
-        store.configure(source, false)?;
+        store.configure(source, false, false)?;
         store.clear()?;
         drop(store);
         let store = Store::open(home.path())?;

@@ -24,9 +24,7 @@ pub(super) fn file_name(name: &str) -> bool {
 // PageImages can return e.g. a portrait of the director. Require both a
 // poster marker and the exact film title, allowing only known qualifiers.
 pub(super) fn article_poster(movie: &Movie, file: &str) -> bool {
-    if !file_name(file) {
-        return false;
-    }
+    // Called after file_name has checked the candidate's format.
     let tokens = |s: &str| {
         s.to_lowercase()
             .replace('ё', "е")
@@ -152,7 +150,9 @@ pub(in super::super) fn allowed_poster(url: &str) -> bool {
 
 pub(super) fn query(items: &[Candidate]) -> Result<Option<Url>, String> {
     for item in items.iter().filter(|item| item.images.is_empty()) {
-        let code = if item.unsupported_file {
+        let code = if item.unverified_page_image {
+            "unverified_page_image"
+        } else if item.unsupported_file {
             "unsupported_file"
         } else {
             "no_candidates"

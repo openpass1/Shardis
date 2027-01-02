@@ -165,7 +165,12 @@ async fn blocked_and_rate_limited_posters_never_try_another_route() {
         .unwrap_err();
         assert_eq!(calls, 1);
         assert!(reason.message.contains(&header[..3]));
-        assert_eq!(reason.pause, header.contains("Retry-After"));
+        assert_eq!(
+            reason.pause,
+            header
+                .contains("Retry-After")
+                .then(|| std::time::Duration::from_secs(60))
+        );
         assert!(!reason.message.contains("private"));
     }
     let reason = download(Provider::Kinopoisk, FULL, 2048, async |_| {

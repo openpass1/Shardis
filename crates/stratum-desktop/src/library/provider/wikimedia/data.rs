@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::{confident, scan, title_matches};
 use super::{
@@ -21,6 +21,7 @@ pub(super) struct Candidate {
     /// Ordered by specificity. A Commons image (P18) is not always a poster.
     pub images: Vec<String>,
     pub unsupported_file: bool,
+    pub unverified_page_image: bool,
     posters: usize,
     genres: Vec<String>,
     countries: Vec<String>,
@@ -188,51 +189,92 @@ fn refs(rows: &[Statement]) -> Vec<String> {
     ids
 }
 
-pub(super) fn label_query(items: &[Candidate]) -> Option<Url> {
-    let ids = items
+// Only small, public genre and country labels are retained. The client
+// never caches a search term, film ID, article or URL here.
+#[derive(Default)]
+pub(super) struct Labels(BTreeMap<String, [String; 2]>);
+
+fn label_ids(items: &[Candidate]) -> BTreeSet<&str> {
+    items
         .iter()
         .flat_map(|item| item.genres.iter().chain(&item.countries))
         .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    if ids.is_empty() {
-        return None;
-    }
-    let mut url = api(WIKIDATA, "wbgetentities").ok()?;
-    let ids = ids.into_iter().collect::<Vec<_>>().join("|");
-    url.query_pairs_mut().extend_pairs([
-        ("ids", ids.as_str()),
-        ("props", "labels"),
-        ("languages", "ru|en"),
-        ("redirects", "no"),
-    ]);
-    Some(url)
+        .collect()
 }
 
-pub(super) fn apply_labels(items: &mut [Candidate], reply: &Reply, english: bool) {
-    let Some(entities) = &reply.entities else {
-        return;
-    };
-    for item in items {
-        for (ids, names) in [
-            (&item.genres, &mut item.movie.genres),
-            (&item.countries, &mut item.movie.countries),
-        ] {
-            for id in ids {
-                let Some(entity) = entities.get(id).filter(|e| &e.id == id) else {
-                    continue;
-                };
-                for lang in [language(english), language(!english)] {
-                    let label = &entity.labels[lang];
-                    let name = text(&label["value"]);
-                    if label["language"] == lang
-                        && !name.is_empty()
-                        && name.chars().count() <= 128
-                        && !name.chars().any(char::is_control)
-                    {
-                        if !names.iter().any(|s| s == name) {
-                            names.push(name.to_owned());
-                        }
-                        break;
+impl Labels {
+    pub fn query(&self, items: &[Candidate]) -> Option<Url> {
+        let ids = label_ids(items)
+            .into_iter()
+            .filter(|id| !self.0.contains_key(*id))
+            .collect::<Vec<_>>()
+            .join("|");
+        if ids.is_empty() {
+            return None;
+        }
+        let mut url = api(WIKIDATA, "wbgetentities").ok()?;
+        url.query_pairs_mut().extend_pairs([
+            ("ids", ids.as_str()),
+            ("props", "labels"),
+            ("languages", "ru|en"),
+            ("redirects", "no"),
+        ]);
+        Some(url)
+    }
+
+    pub fn remember(&mut self, items: &[Candidate], reply: &Reply) {
+        let Some(entities) = &reply.entities else {
+            return;
+        };
+        let wanted = label_ids(items);
+        // At most 48 requested IDs. Evict old entries without losing the
+        // current films' cached labels when the bounded dictionary is full.
+        if self.0.len() + wanted.len() > 512 {
+            self.0.retain(|id, _| wanted.contains(id.as_str()));
+        }
+        for id in wanted {
+            if self.0.contains_key(id) {
+                continue;
+            }
+            let Some(entity) = entities.get(id).filter(|e| e.id == id) else {
+                continue;
+            };
+            let names = ["ru", "en"].map(|lang| {
+                let label = &entity.labels[lang];
+                let name = text(&label["value"]);
+                if label["language"] == lang
+                    && name.chars().count() <= 128
+                    && !name.chars().any(char::is_control)
+                {
+                    name.to_owned()
+                } else {
+                    String::new()
+                }
+            });
+            if names.iter().any(|name| !name.is_empty()) {
+                self.0.insert(id.to_owned(), names);
+            }
+        }
+    }
+
+    pub fn apply(&self, items: &mut [Candidate], english: bool) {
+        for item in items {
+            for (ids, names) in [
+                (&item.genres, &mut item.movie.genres),
+                (&item.countries, &mut item.movie.countries),
+            ] {
+                for id in ids {
+                    let Some(pair) = self.0.get(id) else {
+                        continue;
+                    };
+                    let preferred = &pair[english as usize];
+                    let name = if preferred.is_empty() {
+                        &pair[(!english) as usize]
+                    } else {
+                        preferred
+                    };
+                    if !names.contains(name) {
+                        names.push(name.clone());
                     }
                 }
             }
@@ -345,6 +387,21 @@ fn film(entity: &Entity, coverage: &mut Coverage) -> Option<Candidate> {
         let link = text(&entity.sitelinks[site]["title"]);
         if valid_page(link) {
             *source = link.to_owned();
+            // Some films have an article in this language but no label.
+            // Only strip a film-specific suffix with the independently
+            // verified release year. Never infer the year from a title.
+            if entity.labels.get(lang).is_none()
+                && let Some(year) = movie.year
+            {
+                let suffix = if lang == "en" {
+                    format!(" ({year} film)")
+                } else {
+                    format!(" (фильм, {year})")
+                };
+                if let Some(name) = link.strip_suffix(&suffix).filter(|name| valid_page(name)) {
+                    *title = name.to_owned();
+                }
+            }
         }
     }
     if movie.title_ru.is_empty() && movie.title_en.is_empty() && movie.original.is_empty() {
@@ -365,6 +422,7 @@ fn film(entity: &Entity, coverage: &mut Coverage) -> Option<Candidate> {
         movie,
         images,
         unsupported_file,
+        unverified_page_image: false,
         posters,
         genres: refs(&claims.genres),
         countries: refs(&claims.countries),
@@ -463,19 +521,22 @@ pub(super) fn apply_excerpts(items: &mut [Candidate], query: &Value, english: bo
         };
         // A lead image can be a person, a location or an unrelated logo.
         // Only promote a named poster for this exact film and article.
-        if let Some(file) = page["pageimage"].as_str()
-            && item.images.len() < super::images::MAX_FILES_PER_FILM
-            && super::images::article_poster(&item.movie, file)
-        {
-            let file = file.replace(' ', "_");
-            match item.images.iter().position(|name| name == &file) {
-                Some(i) if i < item.posters => (),
-                previous => {
-                    if let Some(i) = previous {
-                        item.images.remove(i);
+        if let Some(file) = page["pageimage"].as_str().filter(|s| !s.is_empty()) {
+            if !super::images::file_name(file) {
+                item.unsupported_file = true;
+            } else if !super::images::article_poster(&item.movie, file) {
+                item.unverified_page_image = true;
+            } else if item.images.len() < super::images::MAX_FILES_PER_FILM {
+                let file = file.replace(' ', "_");
+                match item.images.iter().position(|name| name == &file) {
+                    Some(i) if i < item.posters => (),
+                    previous => {
+                        if let Some(i) = previous {
+                            item.images.remove(i);
+                        }
+                        item.images.insert(item.posters, file);
+                        item.posters += 1;
                     }
-                    item.images.insert(item.posters, file);
-                    item.posters += 1;
                 }
             }
         }

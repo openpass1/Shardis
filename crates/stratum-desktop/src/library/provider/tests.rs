@@ -87,7 +87,8 @@ async fn invalid_input_fails_without_network_or_echoing_sensitive_data() {
         let err = client
             .search(Provider::Tmdb, "test-token", input, None)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .into_message();
         assert!(!err.contains(input));
         assert!(!err.contains("test-token"));
     }
@@ -321,7 +322,7 @@ async fn poster_quota_is_not_retried() {
         .await;
         assert_eq!(count, 1);
         let err = result.unwrap_err();
-        assert!(err.pause);
+        assert!(err.pause.is_some());
         assert_eq!(err.message, status(code).unwrap_err());
     }
 }

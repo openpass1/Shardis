@@ -1,4 +1,5 @@
 //! A local video index, independent of torrent lifetime and the scheduler's database.
+mod key_links;
 mod keys;
 mod posters;
 mod provider;
@@ -15,7 +16,7 @@ pub(crate) use queue::Feed;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 enum Provider {
     #[default]
     Local,
@@ -94,6 +95,10 @@ struct Movie {
     #[serde(default)]
     age_rating: String,
     poster_url: String,
+    // A prior source's thumbnail is for local display only. Never fetch
+    // this field, even when the new source did not return a poster.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cached_poster: String,
     #[serde(skip)]
     incomplete_search: bool,
 }
@@ -111,6 +116,7 @@ enum AttemptReason {
     Empty,
     Uncertain,
     NoDescription,
+    ItemError,
     Unavailable,
 }
 
@@ -126,6 +132,8 @@ struct Card {
     private: bool,
     manual: bool,
     lookup_note: String,
+    // View-only. Recomputed after local cover selection and consent checks.
+    linked_poster: bool,
 }
 
 impl Card {
@@ -146,36 +154,52 @@ impl Card {
                 .is_none_or(|(a, b)| a == b)
     }
 
+    fn poster_provider(&self) -> Option<Provider> {
+        let movie = self.movie.as_ref()?;
+        if provider::allowed_poster(movie.provider, &movie.poster_url) {
+            return Some(movie.provider);
+        }
+        // Never treat an arbitrary URL stored against a Wikipedia movie
+        // as a Kinopoisk link.
+        if !self.linked_poster {
+            return None;
+        }
+        provider::linked_kp_url(movie)
+            .filter(|url| url == &movie.poster_url)
+            .map(|_| Provider::Kinopoisk)
+    }
+
     fn can_download_poster(&self) -> bool {
         !self.private
+            && self.custom_poster.is_none()
             && self.files.iter().any(|file| file.available)
-            && self
-                .movie
-                .as_ref()
-                .is_some_and(|movie| provider::allowed_poster(movie.provider, &movie.poster_url))
+            && self.poster_provider().is_some()
     }
 
     fn can_retry_poster(&self, source: Provider) -> bool {
-        self.can_download_poster() && self.movie.as_ref().is_some_and(|m| m.provider == source)
+        self.can_download_poster()
+            && (self.movie.as_ref().is_some_and(|m| m.provider == source)
+                || self.poster_provider() == Some(source))
     }
 
     fn eligible(&self, single: bool, source: Provider) -> bool {
-        self.files.iter().any(|f| f.available)
-            && (single
-                || (!self.private
-                    && self.year.is_some()
-                    && self.movie.as_ref().is_none_or(|m| {
-                        m.provider == Provider::Local
-                            || (m.provider == Provider::Wikimedia
-                                && (source == Provider::Tmdb
-                                    || (source == Provider::Wikimedia && !m.has_description())))
-                    })
-                    && !self.manual
-                    && provider::valid_title(&self.title)))
+        if single {
+            self.files.iter().any(|file| file.available)
+        } else {
+            self.needs_lookup(source)
+        }
     }
 
     fn needs_lookup(&self, source: Provider) -> bool {
-        self.eligible(false, source) && self.movie.as_ref().is_none_or(|m| !m.has_description())
+        source != Provider::Local
+            && !self.private
+            && !self.manual
+            && self.year.is_some()
+            && self.files.iter().any(|file| file.available)
+            && self.movie.as_ref().is_none_or(|m| {
+                !m.has_description() && matches!(m.provider, Provider::Local | Provider::Wikimedia)
+            })
+            && provider::valid_title(&self.title)
     }
 }
 
@@ -206,6 +230,7 @@ struct Folder {
 struct Snapshot {
     cards: Vec<Card>,
     automatic: bool,
+    wiki_posters: bool,
     folders: Vec<Folder>,
     downloads: bool,
     provider: Provider,
@@ -234,11 +259,14 @@ enum Request {
     AddFolder(PathBuf, bool),
     DetachFolder(i64),
     Opened,
-    Sync,
+    Sync {
+        failed_posters: Vec<String>,
+    },
     Downloads(bool),
     Configure {
         provider: Provider,
         automatic: bool,
+        wiki_posters: bool,
     },
     SaveKey(Provider, String),
     CheckKey(Provider, String),
@@ -269,6 +297,7 @@ enum Request {
         provider: Provider,
         targets: Vec<(i64, i64)>,
         single: bool,
+        posters: Vec<(i64, i64)>,
     },
     Lookup {
         card: i64,
@@ -287,6 +316,7 @@ enum Request {
 }
 
 enum Event {
+    Scanned,
     BatchStarted,
     Busy(bool),
     Snapshot(Snapshot),

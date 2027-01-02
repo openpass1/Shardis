@@ -120,7 +120,7 @@ async fn checks_only_remaining_contenders_before_approving_a_noisy_result() {
                 let requested: Vec<_> = params["ids"].split('|').collect();
                 assert!((1..=6).contains(&requested.len()));
                 if attempt == 2 && scenario == "failed" {
-                    return Err(unavailable());
+                    return Err(Error::Service(unavailable()));
                 }
                 let mut entities = json!({});
                 for id in requested {
@@ -135,6 +135,7 @@ async fn checks_only_remaining_contenders_before_approving_a_noisy_result() {
                         ("Q7", "untitled") => {
                             row["claims"]["P1476"] = json!([]);
                             row["labels"] = json!({});
+                            row["sitelinks"] = json!({});
                         }
                         ("Q7", "unknown_year") => row["claims"]["P577"] = json!([]),
                         ("Q1", "no_id") => {
@@ -186,6 +187,23 @@ async fn checks_only_remaining_contenders_before_approving_a_noisy_result() {
             "{scenario}"
         );
     }
+}
+
+#[test]
+fn title_fallback_requires_the_same_known_release_year_and_a_film_suffix() {
+    let mut film = entity("Q1", 1972);
+    film["labels"] = json!({});
+    film["claims"]["P1476"] = json!([]);
+    let found = results(json!({"Q1":film}), true);
+    assert_eq!(found[0].movie.title_ru, "Солярис");
+    assert_eq!(found[0].movie.title_en, "Solaris");
+    assert!(!found[0].movie.incomplete_search);
+    film["sitelinks"]["ruwiki"]["title"] = json!("Солярис (фильм, 2002)");
+    film["sitelinks"]["enwiki"]["title"] = json!("Solaris (1972 novel)");
+    assert!(results(json!({"Q1":film}), true).is_empty());
+    film["sitelinks"]["enwiki"]["title"] = json!("Solaris (1972 film)");
+    film["claims"]["P577"] = json!([]);
+    assert!(results(json!({"Q1":film}), true).is_empty());
 }
 
 #[test]
@@ -252,17 +270,22 @@ fn requests_use_fixed_hosts_and_encode_titles() {
 #[tokio::test]
 async fn invalid_input_and_cooldown_stop_before_network_access() {
     let client = Client::new().unwrap();
-    *client.next_wiki.lock().await = Instant::now() + Duration::from_secs(60);
+    client
+        .next_wiki
+        .lock()
+        .await
+        .pace
+        .back_off(Instant::now(), SystemTime::now(), Some("60"));
     for bad in ["Private.mkv", r"C:\Private\Movie", "magnet:?xt=private"] {
         let error = search(&client, bad, None).await.unwrap_err();
-        assert_ne!(error, limited());
-        assert!(!error.contains(bad));
+        assert!(matches!(error, Error::Item(_)));
+        assert!(!error.into_message().contains(bad));
     }
     let error = search(&client, "Private query", Some(2000))
         .await
         .unwrap_err();
-    assert_eq!(error, limited());
-    assert!(!error.contains("Private query"));
+    assert!(matches!(error, Error::Service(_)));
+    assert_eq!(error.into_message(), limited());
 }
 
 #[test]
@@ -373,25 +396,33 @@ fn translates_genres_and_countries_with_one_optional_batch() {
         "Q40":{"id":"Q41", "labels":{"en":{"language":"en","value":"wrong entity"}}}
     }}))
     .unwrap();
+    let mut labels = data::Labels::default();
     for (english, genre) in [(false, "драма"), (true, "drama")] {
         let mut items = results(entities.clone(), true);
-        let query = data::label_query(&items).unwrap();
+        let query = labels.query(&items).unwrap();
         let params: BTreeMap<_, _> = query.query_pairs().collect();
         assert_eq!(query.host_str(), Some("www.wikidata.org"));
-        assert_eq!(params["ids"], "Q10|Q20|Q30|Q40");
+        // The second film can reuse only verified labels. Q40 came back
+        // with a different entity ID and must still be requested.
+        assert_eq!(
+            params["ids"],
+            if english { "Q40" } else { "Q10|Q20|Q30|Q40" }
+        );
         assert_eq!(params["props"], "labels");
         assert_eq!(params["languages"], "ru|en");
         let before = items[0].movie.clone();
-        data::apply_labels(&mut items, &Reply::default(), english);
+        labels.remember(&items, &Reply::default());
         assert_eq!(before, items[0].movie);
-        data::apply_labels(&mut items, &reply, english);
+        labels.remember(&items, &reply);
+        labels.apply(&mut items, english);
+        assert!(labels.query(&items[1..]).is_none());
         assert_eq!(items[0].movie.genres, [genre, "science fiction"]);
         assert_eq!(items[0].movie.countries, ["СССР"]);
         assert_eq!(items[1].movie.genres, [genre]);
         assert!(items[1].movie.countries.is_empty());
     }
     let none = results(json!({"Q1":entity("Q1",1972)}), true);
-    assert!(data::label_query(&none).is_none());
+    assert!(labels.query(&none).is_none());
 }
 
 #[test]
@@ -501,6 +532,7 @@ fn page_image_requires_matched_article_film_title_poster_marker_and_commons_righ
         data::apply_excerpts(&mut items, &page("Q1", bad), true);
     }
     assert!(items[0].images.is_empty());
+    assert!(items[0].unverified_page_image);
     assert!(images::query(&items).unwrap().is_none());
     data::apply_excerpts(&mut items, &page("Q1", name), true);
     assert_eq!(items[0].images, [name]);

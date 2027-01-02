@@ -53,7 +53,9 @@ async fn recording_traces_real_catalog_and_simulated_http_without_identifiers() 
     recorder.enable_checks(&log_dir, false)?;
     recorder.record(&engine, "initial", Duration::ZERO, false, None);
     worker.dispatch(Request::Report);
-    worker.request(Request::Sync)?;
+    worker.request(Request::Sync {
+        failed_posters: vec![],
+    })?;
     let mut jpeg = std::io::Cursor::new(Vec::new());
     image::RgbImage::new(30, 40).write_to(&mut jpeg, image::ImageFormat::Jpeg)?;
     for data in [None, Some(jpeg.get_ref().as_slice())] {
@@ -147,9 +149,34 @@ async fn rate_limit_stops_other_poster_requests_in_the_batch() -> Result<()> {
         job,
         Err(provider::PosterError {
             message: "retry later".into(),
-            pause: true,
+            pause: Some(Duration::from_secs(60)),
         }),
     ))?;
     assert!(worker.jobs.is_empty() && worker.retries.is_none());
+    worker.request(source(Provider::Kinopoisk))?;
+    assert!(worker.posters_paused(Provider::Kinopoisk));
+    assert!(!worker.posters_paused(Provider::Wikimedia));
+    worker.request(Request::RetryPosters {
+        targets: vec![(card.id, card.revision)],
+    })?;
+    assert!(worker.jobs.is_empty());
+    worker.request(Request::Sync {
+        failed_posters: vec![],
+    })?;
+    assert!(!worker.prepare_auto());
+    worker
+        .poster_pauses
+        .get_mut(&Provider::Kinopoisk)
+        .unwrap()
+        .0 -= Duration::from_secs(61);
+    // An explicit rescan can retry the failed image as soon as the
+    // requested delay expires. A background refresh still backs off.
+    worker.sync()?;
+    assert!(!worker.prepare_auto());
+    worker.request(Request::Sync {
+        failed_posters: vec![],
+    })?;
+    assert!(worker.prepare_auto());
+    assert!(matches!(worker.jobs.pop_front(), Some(Job::Poster(_))));
     Ok(())
 }

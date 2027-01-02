@@ -1,0 +1,189 @@
+//! Search aliases only. Never change the stored title or the grouping key.
+use super::names::release_mark;
+
+pub(in super::super) fn lookup_titles(title: &str) -> Vec<String> {
+    bilingual(title).unwrap_or_else(|| vec![title.to_owned()])
+}
+
+fn part(word: &str) -> bool {
+    matches!(
+        word.trim_end_matches('.').to_lowercase().as_str(),
+        "часть" | "глава" | "том" | "part" | "chapter" | "vol" | "volume"
+    )
+}
+
+fn number(word: &str) -> Option<u32> {
+    let word = word.trim_end_matches(['.', ':']);
+    if word.bytes().all(|c| c.is_ascii_digit()) {
+        return word.parse().ok();
+    }
+    ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"]
+        .iter()
+        .position(|&n| n == word)
+        .map(|n| n as u32 + 1)
+}
+
+fn bilingual(title: &str) -> Option<Vec<String>> {
+    if title.contains(['/', '\\']) || title.chars().any(char::is_control) {
+        return None;
+    }
+    let words: Vec<_> = title.split_whitespace().collect();
+    // Narrowly recognize a two-digit collection index. Do not remove
+    // numbers from a single title, titles like "007", or times like "01:30".
+    let start = usize::from(matches!(
+        words.first()?.trim_end_matches('.').as_bytes(),
+        [b'0', b'1'..=b'9']
+    ));
+    let words = &words[start..];
+    // Old catalog titles may retain release tags. Words such as "Dual"
+    // and "Multi" can themselves be titles, so keep ambiguous tokens.
+    let end = (2..words.len())
+        .find(|&index| {
+            let word = words[index].trim_matches(['[', ']']).to_ascii_lowercase();
+            let next = words
+                .get(index + 1)
+                .copied()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !matches!(word.as_str(), "dual" | "multi" | "rus" | "eng" | "repack")
+                && release_mark(&word, &next)
+        })
+        .unwrap_or(words.len());
+    let words = &words[..end];
+    let last = *words.last()?;
+    let mut language = None;
+    let mut boundary = None;
+    let mut letters = [0usize; 2];
+    for (index, &word) in words.iter().enumerate() {
+        // "Часть I The ..." belongs to the first title. A standalone
+        // English "I" at the beginning of the second title stays there.
+        if number(word).is_some() && (index == 0 || part(words[index - 1]) || word == last) {
+            continue;
+        }
+        let mut in_word = false;
+        for ch in word.chars().filter(|ch| ch.is_alphabetic()) {
+            let latin = match ch {
+                'a'..='z' | 'A'..='Z' | '\u{00c0}'..='\u{024f}' => true,
+                '\u{0400}'..='\u{052f}' => false,
+                _ => return None,
+            };
+            if language.is_some_and(|prev| prev != latin) {
+                // Multiple switches or mixed-script words can be a
+                // single name. Don't extract tempting partial matches.
+                if in_word || boundary.is_some() {
+                    return None;
+                }
+                boundary = Some(index);
+            }
+            language = Some(latin);
+            letters[usize::from(latin)] += 1;
+            in_word = true;
+        }
+    }
+    let mut split = boundary?;
+    if letters.into_iter().any(|count| count < 3) {
+        return None;
+    }
+    // Repeated leading numbers start both translations, rather than
+    // ending the first one. Keep trailing sequel numbers on both sides.
+    if split > 1 && words[0] == words[split - 1] && number(words[0]).is_some() {
+        split -= 1;
+    }
+    let (a, b) = words.split_at(split);
+    let clean = |words: &[&str]| {
+        words
+            .join(" ")
+            .trim_matches([' ', '-', '–', '—', '|', '(', ')', '[', ']'])
+            .to_owned()
+    };
+    let (a, b) = (clean(a), clean(b));
+    let fragment = |s: &str| {
+        s.split_whitespace().next().is_some_and(part)
+            || matches!(
+                s.to_ascii_lowercase().as_str(),
+                "the" | "eng" | "rus" | "hdr" | "uhd"
+            )
+    };
+    let suffix = |s: &str| s.split_whitespace().next_back().and_then(number);
+    if fragment(&a) || fragment(&b) || suffix(&a) != suffix(&b) {
+        return None;
+    }
+    Some(if language? { vec![b, a] } else { vec![a, b] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilingual_collection_numbers_and_parts_are_search_aliases_only() {
+        for (input, en, ru) in [
+            (
+                "01 Звёздный порт The Star Port",
+                "The Star Port",
+                "Звёздный порт",
+            ),
+            (
+                "02. Лунный луч — Moon Ray [1080p] x265",
+                "Moon Ray",
+                "Лунный луч",
+            ),
+            (
+                "03 Снежный путь Часть I The Snow Trail Part 1",
+                "The Snow Trail Part 1",
+                "Снежный путь Часть I",
+            ),
+            (
+                "04 Снежный путь Часть II The Snow Trail Part 2",
+                "The Snow Trail Part 2",
+                "Снежный путь Часть II",
+            ),
+            (
+                "05 Amber Sun Part I Янтарное солнце Часть 1",
+                "Amber Sun Part I",
+                "Янтарное солнце Часть 1",
+            ),
+            (
+                "Тихая река 2 Still River 2",
+                "Still River 2",
+                "Тихая река 2",
+            ),
+            ("12 шагов 12 Steps", "12 Steps", "12 шагов"),
+            ("Я помню I Remember", "I Remember", "Я помню"),
+            ("Двойник Dual", "Dual", "Двойник"),
+        ] {
+            assert_eq!(lookup_titles(input), [en, ru], "{input}");
+        }
+    }
+
+    #[test]
+    fn preserve_short_numeric_and_ambiguous_names() {
+        for input in [
+            "01",
+            "01:30",
+            "01 Имя",
+            "III Город",
+            "Ночь HDR",
+            "Лето ENG",
+            "007",
+            "007 Agent",
+            "1917",
+            "12 Steps",
+            "2",
+            "Part I",
+            "City 2",
+            "Снег Часть II",
+            "Я I",
+            "Она It",
+            "Снег Part II",
+            "Снег Часть I Snow Part 2",
+            "Снег 2 Snow",
+            "СнегWhite",
+            "Ночь Test Ночь",
+            "01 Искра Flame/Video",
+            "01 Зима Winter\nsecret",
+        ] {
+            assert_eq!(lookup_titles(input), [input], "{input}");
+        }
+    }
+}

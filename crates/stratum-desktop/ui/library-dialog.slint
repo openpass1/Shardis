@@ -93,6 +93,8 @@ component FolderSettings inherits VerticalLayout {
 component SourceSettings inherits VerticalLayout {
     in-out property <int> choice;
     in-out property <bool> automatic;
+    in-out property <bool> wiki-posters;
+    in property <string> status;
     in property <bool> keys-only;
     in property <bool> configured;
     in property <bool> busy;
@@ -102,7 +104,7 @@ component SourceSettings inherits VerticalLayout {
     spacing: 6px;
     SourceTabs { local: true; value <=> root.choice; }
     if root.choice != 0 && !root.keys-only: VerticalLayout {
-        alignment: start; spacing: 5px;
+        alignment: start; spacing: 4px;
         Toggle {
             text: @tr("Automatically load descriptions and posters for new movies");
             checked: root.automatic; enabled: !root.busy;
@@ -110,10 +112,26 @@ component SourceSettings inherits VerticalLayout {
         }
         Hint {
             text: !root.automatic
-                ? @tr("Use the buttons in the library to request descriptions and posters manually.")
+                ? @tr("After Rescan, Shardis asks before downloading missing descriptions and posters.")
                 : root.choice == 3
                     ? @tr("Wikidata receives cleaned titles. Shardis checks years locally. Searches also include movies without descriptions that Wikidata has not checked yet. Private torrents are skipped.")
                     : @tr("The provider receives cleaned titles and years. Searches also include movies without descriptions that this provider has not checked yet. Private torrents are skipped.");
+            wrap: word-wrap; min-width: 0px;
+        }
+        if root.automatic: Hint {
+            text: @tr("Saved links to other providers fetch only posters, without a search or API key.");
+            wrap: word-wrap; min-width: 0px;
+        }
+    }
+    if root.choice == 3 && !root.keys-only: VerticalLayout {
+        alignment: start; spacing: 4px;
+        Toggle {
+            text: @tr("Get missing posters from Kinopoisk");
+            checked: root.wiki-posters; enabled: !root.busy;
+            toggled(value) => { root.wiki-posters = value; }
+        }
+        Hint {
+            text: @tr("Only with a movie ID from Wikidata. Kinopoisk and Yandex receive an image request without a title or API key.");
             wrap: word-wrap; min-width: 0px;
         }
     }
@@ -145,7 +163,7 @@ component SourceSettings inherits VerticalLayout {
         }
     }
     if root.choice == 1 || root.choice == 2: VerticalLayout {
-        spacing: 6px; alignment: start;
+        spacing: 5px; alignment: start;
         HorizontalLayout {
             height: 22px;
             Label {
@@ -154,10 +172,23 @@ component SourceSettings inherits VerticalLayout {
             }
             Hint { text: root.configured ? @tr("Key saved") : @tr("No saved key"); color: root.configured ? Colors.green : Colors.muted; }
         }
-        LibraryEdit {
-            input-type: password; text <=> root.token;
-            accessible-label: @tr("API key");
-            placeholder-text: root.configured ? @tr("Paste a new key to replace the saved one") : @tr("Paste your access token or API key");
+        HorizontalLayout {
+            height: 32px; spacing: 8px;
+            LibraryEdit {
+                horizontal-stretch: 1; min-width: 0px;
+                input-type: password; text <=> root.token;
+                accessible-label: @tr("API key");
+                placeholder-text: root.configured ? @tr("Paste a new key to replace the saved one") : @tr("Paste your access token or API key");
+            }
+            ModeTab {
+                width: 152px; height: 32px;
+                label: @tr("Get a key") + " ↗"; selected: true;
+                accessible-checkable: false; accessible-checked: false;
+                accessible-description: @tr("Open the provider’s website in your browser")
+                    + " · " + (root.choice == 1 ? "TMDB" : "Kinopoisk API Unofficial");
+                background: self.hovered ? Colors.ink.transparentize(0.8) : Colors.selected;
+                clicked => { root.request("get-key", "" + root.choice, "", ""); }
+            }
         }
         HorizontalLayout {
             height: 35px; spacing: 6px;
@@ -191,11 +222,16 @@ component SourceSettings inherits VerticalLayout {
             text: @tr("This third-party service is independent of Kinopoisk. English descriptions may be unavailable.");
             wrap: word-wrap; min-width: 0px;
         }
+        if root.choice == 2 && !root.keys-only: Hint {
+            text: @tr("For Wikipedia entries, Shardis can request a poster from Kinopoisk and Yandex by movie ID from Wikidata, without a title or API key.");
+            wrap: word-wrap; min-width: 0px;
+        }
     }
     Rectangle { vertical-stretch: 1; }
-    if !root.keys-only: Hint {
-        text: @tr("Rescan checks for added or removed files. Saved descriptions stay unchanged.");
-        min-width: 0px; wrap: word-wrap;
+    if !root.keys-only || root.status != "": Hint {
+        text: root.status != "" ? root.status : @tr("Rescan checks for added or removed files. Saved descriptions stay unchanged.");
+        color: root.status != "" ? Colors.ink : Colors.muted;
+        min-width: 0px; wrap: word-wrap; max-height: 34px;
     }
 }
 
@@ -322,8 +358,8 @@ export component LibraryDialog inherits Rectangle {
     in-out property <int> page;
     in property <int> source;
     in property <bool> automatic;
+    in property <bool> wiki-posters;
     in property <int> missing;
-    in property <int> upgrades;
     in property <int> poster-count;
     in property <string> poster-services;
     in property <bool> tmdb;
@@ -341,6 +377,7 @@ export component LibraryDialog inherits Rectangle {
     private property <LibraryFolder> removing;
     private property <int> provider: source;
     private property <bool> auto-choice: automatic;
+    private property <bool> wiki-poster-choice: wiki-posters;
     // Local mode remains local. Preselect a keyless option for explicit searches.
     private property <int> lookup-source: source == 0 ? 3 : source;
     private property <bool> pair: compare;
@@ -366,7 +403,7 @@ export component LibraryDialog inherits Rectangle {
     Panel {
         width: root.page == 4 ? 726px : 596px;
         height: root.page == 2 ? 566px
-            : root.page == 6 ? (root.upgrades > 0 ? 418px : 372px)
+            : root.page == 6 ? (root.missing == 0 ? 324px : root.poster-count > 0 ? 416px : 368px)
             : root.page >= 5 ? 338px
             : root.page == 3 ? 396px + (root.movie.restricted ? 47px : 0px) + (root.missing-key ? 47px : 0px)
             : 520px;
@@ -377,8 +414,7 @@ export component LibraryDialog inherits Rectangle {
                 height: 33px;
                 Label {
                     text: root.settings ? @tr("Media library") : root.page == 5 ? @tr("Disconnect folder?")
-                        : root.page == 6 ? @tr("Get descriptions?") : root.page == 7 ? @tr("Clear the library?")
-                        : root.page == 9 ? @tr("Download missing posters?")
+                        : root.page == 6 ? @tr("Scan complete. Get missing details?") : root.page == 7 ? @tr("Clear the library?")
                         : root.pair ? @tr("Compare sources") : @tr("Identify movie");
                     font-size: 20px; font-weight: 650; horizontal-stretch: 1;
                 }
@@ -405,7 +441,8 @@ export component LibraryDialog inherits Rectangle {
             }
             if root.page == 2: SourceSettings {
                 choice <=> root.provider; configured: root.configured; busy: root.busy;
-                automatic <=> root.auto-choice; keys-only: root.return-to-search;
+                automatic <=> root.auto-choice; wiki-posters <=> root.wiki-poster-choice;
+                keys-only: root.return-to-search; status: root.status;
                 request(action, a, b, c) => { root.request(action, a, b, c); }
             }
             if root.page == 3: SearchForm {
@@ -437,46 +474,38 @@ export component LibraryDialog inherits Rectangle {
                 }
             }
             if root.page == 6: VerticalLayout {
-                spacing: 9px; alignment: start;
+                spacing: 8px; alignment: start;
                 Label {
-                    text: (root.source == 3 ? @tr("Wikipedia and Wikidata") : root.source == 1 ? "TMDB" : "Kinopoisk API Unofficial")
-                        + "   ·   " + @tr("Movies") + "  " + root.missing;
-                    font-weight: 600;
-                }
-                Label {
-                    text: root.source == 3
-                        ? @tr("Send cleaned movie titles to Wikidata? Shardis checks years locally. This covers the entire library, including movies hidden by filters.")
-                        : @tr("Send cleaned movie titles and years from completed downloads and connected folders to this provider? This covers the entire library, including movies hidden by filters.");
-                    min-width: 0px; wrap: word-wrap;
-                }
-                Hint {
-                    text: @tr("Movies with local NFO descriptions are eligible. NFO files stay on your computer.");
-                    min-width: 0px; wrap: word-wrap;
-                }
-                if root.upgrades > 0: Label {
-                    text: @tr("Automatic Wikipedia matches included") + " · " + root.upgrades + ". "
-                        + @tr("TMDB results may replace these entries.");
-                    min-width: 0px; wrap: word-wrap; font-weight: 600;
-                }
-                Hint {
-                    text: root.upgrades > 0
-                        ? @tr("Other online matches, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer.")
-                        : @tr("Movies with online descriptions, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer.");
-                    min-width: 0px; wrap: word-wrap;
-                }
-            }
-            if root.page == 9: VerticalLayout {
-                spacing: 10px; alignment: start;
-                Label {
-                    text: @tr("Movies") + "  " + root.poster-count + "   ·   " + root.poster-services;
+                    text: @tr("Description lookups") + "  ·  " + root.missing
+                        + (root.missing == 0 ? "" : "    " + (root.source == 3 ? @tr("Wikipedia and Wikidata") : root.source == 1 ? "TMDB" : "Kinopoisk API Unofficial"));
                     font-weight: 600; min-width: 0px; wrap: word-wrap;
                 }
+                if root.missing > 0: Hint {
+                    text: root.source == 3
+                        ? @tr("Wikidata receives cleaned titles. Shardis checks years locally.")
+                        : @tr("The provider receives cleaned movie titles and years.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0 && root.source == 3 && root.wiki-posters: Hint {
+                    text: @tr("Only with a movie ID from Wikidata. Kinopoisk and Yandex receive an image request without a title or API key.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0: Hint {
+                    text: @tr("Saved descriptions, including those from NFO files, stay unchanged.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                Rule {}
                 Label {
-                    text: @tr("Shardis will contact the image servers listed above using saved links, regardless of the current provider. This includes movies hidden by filters.");
+                    text: @tr("Posters from saved links") + "  ·  " + root.poster-count
+                        + (root.poster-count == 0 ? "" : "    " + root.poster-services);
+                    font-weight: 600; min-width: 0px; wrap: word-wrap;
+                }
+                if root.poster-count > 0: Hint {
+                    text: @tr("Saved links fetch images directly, without a title search or API key. Existing descriptions stay unchanged.");
                     min-width: 0px; wrap: word-wrap;
                 }
                 Hint {
-                    text: @tr("No movie searches or API keys. Private torrents and unavailable files are skipped. Descriptions stay unchanged.");
+                    text: @tr("Includes movies hidden by filters. Private torrents and unavailable files are skipped. File paths stay on your computer.");
                     min-width: 0px; wrap: word-wrap;
                 }
             }
@@ -511,7 +540,7 @@ export component LibraryDialog inherits Rectangle {
             if (root.page == 3 || root.page == 4) && root.movie.id == "": Hint {
                 text: @tr("This movie is no longer available."); color: Colors.red;
             }
-            if (root.settings || (root.page == 4 && (root.candidates.length == 0 || (!root.pair && root.lookup-source == 3)))) && root.status != "": Hint {
+            if (root.page == 1 || (root.page == 4 && (root.candidates.length == 0 || (!root.pair && root.lookup-source == 3)))) && root.status != "": Hint {
                 text: root.status; wrap: word-wrap; min-width: 0px; max-height: 34px; color: Colors.ink;
             }
             Rule {}
@@ -529,7 +558,7 @@ export component LibraryDialog inherits Rectangle {
                 if root.page == 4: Hint { text: @tr("For this movie only"); }
                 Rectangle { horizontal-stretch: 1; }
                 ModeTab {
-                    width: 109px; label: root.page == 1 ? @tr("Close") : @tr("Cancel");
+                    width: 109px; label: root.page == 1 ? @tr("Close") : root.page == 6 ? @tr("Skip for now") : @tr("Cancel");
                     clicked => {
                         if root.page == 5 || root.page == 7 { root.page = 1; }
                         else { root.cancel(); }
@@ -541,7 +570,10 @@ export component LibraryDialog inherits Rectangle {
                 }
                 if root.page == 2 && !root.return-to-search: ModeTab {
                     width: 152px; label: @tr("Use source"); primary: true; enabled: root.configured && !root.busy;
-                    clicked => { root.request("provider", "" + root.provider, root.auto-choice ? "1" : "0", ""); root.page = 0; }
+                    clicked => {
+                        root.request("provider", "" + root.provider, root.auto-choice ? "1" : "0", root.wiki-poster-choice ? "1" : "0");
+                        root.page = 0;
+                    }
                 }
                 if root.page == 3: ModeTab {
                     width: 152px; label: @tr("Search"); primary: true;
@@ -556,14 +588,9 @@ export component LibraryDialog inherits Rectangle {
                     clicked => { root.request("detach-folder", root.removing.id, "", ""); root.page = 1; }
                 }
                 if root.page == 6: ModeTab {
-                    width: 183px; label: @tr("Get descriptions"); primary: true;
-                    enabled: root.missing > 0 && !root.busy && root.source != 0 && (root.source == 3 || (root.source == 1 ? root.tmdb : root.kp));
+                    width: 156px; label: @tr("Get details"); primary: true;
+                    enabled: (root.missing > 0 || root.poster-count > 0) && !root.busy && root.source != 0;
                     clicked => { root.request("metadata", "all", "", ""); root.page = 0; }
-                }
-                if root.page == 9: ModeTab {
-                    width: 183px; label: @tr("Download posters"); primary: true;
-                    enabled: root.poster-count > 0 && !root.busy && root.source != 0;
-                    clicked => { root.request("retry-posters", "", "", ""); root.page = 0; }
                 }
                 if root.page == 7: ModeTab {
                     width: 170px; label: @tr("Clear library"); destructive: true; primary: true; enabled: !root.busy;

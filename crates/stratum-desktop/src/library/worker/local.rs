@@ -4,7 +4,7 @@ use super::{Movie, Path, Provider, Query, Result, Worker, changed, ensure, provi
 use crate::library::Card;
 
 impl Worker {
-    pub(super) fn attach_local_data(&mut self, card: &mut Card) {
+    pub(super) fn attach_local_data(&mut self, card: &mut Card, linked: bool) {
         let local = self.sidecars.get(card);
         if card.movie.is_none() {
             card.movie = local.and_then(|data| data.movie.clone());
@@ -42,6 +42,24 @@ impl Worker {
         if let Some(key) = key {
             let movie = card.movie.get_or_insert_with(Movie::default);
             movie.poster_url = key.to_owned();
+        } else if !card.private
+            && card.custom_poster.is_none()
+            && let Some(movie) = &mut card.movie
+            && movie.poster_url.is_empty()
+            && let Some(url) = provider::linked_kp_url(movie)
+            && (linked || cached(&url))
+        {
+            // Derive the link only for this snapshot. Revoking permission
+            // leaves an existing thumbnail visible but prevents new requests.
+            card.linked_poster = linked;
+            movie.poster_url = url;
+        } else if let Some(movie) = &mut card.movie
+            && movie.poster_url.is_empty()
+            && !movie.cached_poster.is_empty()
+            && provider::poster_source(&movie.cached_poster).is_some_and(|p| p != movie.provider)
+            && cached(&movie.cached_poster)
+        {
+            movie.poster_url.clone_from(&movie.cached_poster);
         }
     }
 
@@ -100,26 +118,21 @@ impl Worker {
     // A selected local cover can override a provider's proposed image.
     // Don't request an unused image after saving a successful match.
     pub(super) fn saved_artwork(&mut self, id: i64, movie: &Movie) {
-        if self.auto.running {
-            if let Some(card) = self.data.cards.iter().find(|c| c.id == id)
-                && card.can_retry_poster(self.data.provider)
-                && let Some(saved) = &card.movie
-                && !self.shown.contains(&saved.poster_url)
-            {
-                self.jobs.push_front(super::Job::Poster(super::Poster {
-                    provider: saved.provider,
-                    url: saved.poster_url.clone(),
-                    retry: Some((id, card.revision)),
-                }));
+        let Some(card) = self.data.cards.iter().find(|c| c.id == id) else {
+            return;
+        };
+        if self.auto.running || card.linked_poster {
+            if let Some(poster) = self.next_cover(card, false) {
+                if card.linked_poster {
+                    crate::monitor::media::poster(poster.provider.tag(), "linked", "queued", None);
+                }
+                self.jobs.push_front(super::Job::Poster(poster));
             }
             return;
         }
-        if self
-            .data
-            .cards
-            .iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.movie.as_ref())
+        if card
+            .movie
+            .as_ref()
             .is_some_and(|saved| saved.poster_url == movie.poster_url)
         {
             self.artwork(movie);
@@ -132,7 +145,8 @@ impl Worker {
         if new.provider != query.provider
             || (new.provider == Provider::Wikimedia
                 && !new.has_description()
-                && new.poster_url.is_empty())
+                && new.poster_url.is_empty()
+                && !(self.data.allow_linked_posters() && provider::linked_kp_url(new).is_some()))
         {
             return false;
         }
@@ -151,6 +165,9 @@ impl Worker {
             return false;
         }
         (old.imdb.is_empty() || new.imdb.is_empty() || old.imdb == new.imdb)
+            && (old.kinopoisk_id().is_empty()
+                || new.kinopoisk_id().is_empty()
+                || old.kinopoisk_id() == new.kinopoisk_id())
             && old.year.zip(new.year).is_none_or(|(a, b)| a == b)
             && (old.overview_ru.is_empty()
                 || (!new.overview_ru.is_empty() && (old.short_ru || !new.short_ru)))

@@ -35,6 +35,8 @@ pub(crate) struct FileStats {
 pub(crate) struct Counts {
     pub downloads: bool,
     pub automatic: bool,
+    pub linked_posters_enabled: bool,
+    pub wiki_with_kp_id: usize,
     pub folders: usize,
     pub queue: QueueStats,
     pub files: FileStats,

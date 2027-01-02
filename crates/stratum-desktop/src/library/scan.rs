@@ -2,6 +2,7 @@
 mod names;
 #[cfg(test)]
 mod tests;
+mod titles;
 
 use std::{
     fs::{self, Metadata},
@@ -11,6 +12,7 @@ use std::{
 };
 
 pub(super) use names::same_title;
+pub(super) use titles::lookup_titles;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Video {

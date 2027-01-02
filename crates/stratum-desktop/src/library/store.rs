@@ -257,7 +257,8 @@ impl Store {
 
     #[cfg(test)]
     pub(super) fn source(&mut self, provider: Provider) -> Result<()> {
-        self.configure(provider, self.automatic_enabled()?)
+        let (automatic, wiki_posters) = self.automatic_settings()?;
+        self.configure(provider, automatic, wiki_posters)
     }
 
     pub(super) fn add_folder(&mut self, path: &Path, recursive: bool) -> Result<()> {
@@ -297,6 +298,7 @@ impl Store {
 
     pub(super) fn snapshot(&self) -> Result<Snapshot> {
         let (downloads, provider) = self.settings()?;
+        let (automatic, wiki_posters) = self.automatic_settings()?;
         let mut folders = self.folders()?;
         let roots: Vec<_> = folders.iter().map(Root::of).collect();
         let mut cards = BTreeMap::new();
@@ -351,7 +353,8 @@ impl Store {
             folders,
             downloads,
             provider,
-            automatic: self.automatic_enabled()?,
+            automatic,
+            wiki_posters,
             ..Snapshot::default()
         })
     }
@@ -422,18 +425,37 @@ impl Store {
         if (pinned && !manual) || !self.still_present(id)? {
             return Ok(false);
         }
-        // A metadata refresh for the same film may omit the artwork.
-        // Use the persisted URL, never a local override from the view.
+        // A plot refresh can omit an existing poster or cross-reference.
+        // Only carry data across a verified identity, never just a title.
         let mut refreshed;
-        let movie = if movie.poster_url.is_empty()
-            && let Some(details) = previous
-            && let Ok(old) = serde_json::from_str::<Movie>(&details)
-            && old.provider == movie.provider
-            && old.id == movie.id
-            && super::provider::allowed_poster(old.provider, &old.poster_url)
+        let movie = if let Some(old) = previous
+            .as_deref()
+            .and_then(|details| serde_json::from_str::<Movie>(details).ok())
+            && (old.provider == movie.provider && old.id == movie.id
+                || old.provider != movie.provider
+                    && !manual
+                    && (!old.imdb.is_empty() && old.imdb == movie.imdb
+                        || !old.kinopoisk_id().is_empty()
+                            && old.kinopoisk_id() == movie.kinopoisk_id()))
         {
             refreshed = movie.clone();
-            refreshed.poster_url = old.poster_url;
+            if refreshed.provider == Provider::Wikimedia && refreshed.kp_id.is_empty() {
+                refreshed.kp_id.clone_from(&old.kp_id);
+            }
+            if refreshed.poster_url.is_empty() {
+                if old.provider == movie.provider
+                    && super::provider::allowed_poster(old.provider, &old.poster_url)
+                {
+                    refreshed.poster_url = old.poster_url;
+                } else if old.provider != movie.provider
+                    && super::provider::allowed_poster(old.provider, &old.poster_url)
+                {
+                    refreshed.cached_poster = old.poster_url;
+                } else {
+                    refreshed.cached_poster =
+                        super::provider::linked_kp_url(&old).unwrap_or(old.cached_poster);
+                }
+            }
             &refreshed
         } else {
             movie

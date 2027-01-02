@@ -72,7 +72,7 @@ export component LibraryToolbar inherits HorizontalLayout {
     if !root.batch: Action {
         vertical: true; width: 78px; height: 56px;
         label: @tr("Rescan"); glyph: @image-url("icons/refresh.svg"); enabled: !root.busy;
-        accessible-description: @tr("Check for new or deleted files. New movies use your automatic lookup setting.");
+        accessible-description: @tr("Check for new or deleted files and get missing details according to the provider settings.");
         clicked => { root.request("sync", "", "", ""); }
     }
     if root.batch: Action {
@@ -289,7 +289,7 @@ component LibraryDetails inherits Panel {
                 if root.movie.poster.width == 0 && root.movie.can-retry-poster: ModeTab {
                     width: 228px; has-icon: true; glyph: @image-url("icons/download.svg");
                     label: @tr("Download poster");
-                    accessible-description: @tr("Source") + " · " + root.movie.source;
+                    accessible-description: @tr("Source") + " · " + root.movie.poster-service;
                     enabled: root.active && !root.busy;
                     clicked => { root.request("retry-poster", root.movie.id, "", ""); }
                 }
@@ -378,9 +378,6 @@ export component LibraryView inherits Rectangle {
     in property <bool> active;
     in property <bool> downloads;
     in property <int> total;
-    in property <int> source;
-    in property <int> missing;
-    in property <bool> has-missing-posters;
     in property <int> order;
     in property <int> filter;
     in property <string> query;
@@ -406,16 +403,6 @@ export component LibraryView inherits Rectangle {
                 Label { text: @tr("Media library"); font-size: 20px; font-weight: 650; }
                 Hint { text: root.cards.length; }
                 Rectangle { horizontal-stretch: 1; }
-                if root.source != 0 && root.has-missing-posters: ModeTab {
-                    width: 164px; label: @tr("Download posters");
-                    selected: true; enabled: root.active && !root.busy;
-                    clicked => { root.dialog(9); }
-                }
-                if root.total > 0 && root.missing > 0: ModeTab {
-                    width: 196px; label: root.source == 0 ? @tr("Connect a provider") : @tr("Get descriptions");
-                    selected: true; enabled: root.active && !root.busy;
-                    clicked => { root.dialog(root.source == 0 ? 2 : 6); }
-                }
             }
             if root.total > 0: HorizontalLayout {
                 height: 34px; spacing: 4px;

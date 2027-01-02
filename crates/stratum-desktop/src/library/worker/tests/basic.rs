@@ -25,12 +25,13 @@ pub(super) fn arrival(provider: Provider) -> Movie {
     }
 }
 
-fn apply_batch(worker: &mut Worker, movie: Movie) -> Result<()> {
+fn apply_single(worker: &mut Worker, movie: Movie) -> Result<()> {
     let card = &worker.data.cards[0];
     worker.request(Request::Metadata {
+        posters: vec![],
         provider: movie.provider,
         targets: vec![(card.id, card.revision)],
-        single: false,
+        single: true,
     })?;
     let Some(Job::Search(query)) = worker.jobs.pop_front() else {
         anyhow::bail!("missing search job");
@@ -70,7 +71,7 @@ async fn first_open_shows_ready_files_and_sidecars_without_requesting_a_key() ->
             |e| matches!(e, Event::Poster(key,path) if key==movie.poster_url && path.exists())
         )
     );
-    assert!(card.eligible(false, Provider::Wikimedia));
+    assert!(!card.eligible(false, Provider::Wikimedia));
     assert!(worker.store.snapshot()?.cards[0].movie.is_none());
     worker.queue[1].ready = true;
     worker.sync()?;
@@ -86,7 +87,7 @@ async fn first_open_shows_ready_files_and_sidecars_without_requesting_a_key() ->
 }
 
 #[tokio::test]
-async fn batch_lookup_does_not_replace_a_local_plot_with_a_short_summary() -> Result<()> {
+async fn explicit_single_lookup_does_not_replace_a_local_plot_with_a_short_summary() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut worker, _) = setup(dir.path())?;
     worker
@@ -102,14 +103,14 @@ async fn batch_lookup_does_not_replace_a_local_plot_with_a_short_summary() -> Re
     film.id = "718811".into();
     film.overview_en.clear();
     film.short_ru = true;
-    apply_batch(&mut worker, film.clone())?;
+    apply_single(&mut worker, film.clone())?;
     assert_eq!(
         worker.data.cards[0].movie.as_ref().unwrap().overview_ru,
         "Подробный сюжет"
     );
     assert!(worker.store.snapshot()?.cards[0].movie.is_none());
     film.short_ru = false;
-    apply_batch(&mut worker, film)?;
+    apply_single(&mut worker, film)?;
     assert_eq!(
         worker.data.cards[0].movie.as_ref().unwrap().provider,
         Provider::Kinopoisk
@@ -129,11 +130,11 @@ async fn wiki_can_be_enriched_but_a_weaker_or_conflicting_match_is_not_saved() -
     let mut empty = wiki.clone();
     empty.overview_ru.clear();
     empty.overview_en.clear();
-    apply_batch(&mut worker, empty)?;
+    apply_single(&mut worker, empty)?;
     assert_eq!(worker.matched, 0);
     assert!(worker.data.cards[0].movie.is_none());
     assert!(worker.data.cards[0].eligible(false, Provider::Wikimedia));
-    apply_batch(&mut worker, wiki.clone())?;
+    apply_single(&mut worker, wiki.clone())?;
     assert_eq!(worker.data.cards[0].movie.as_ref(), Some(&wiki));
     assert!(!worker.data.cards[0].eligible(false, Provider::Wikimedia));
     worker.request(source(Provider::Tmdb))?;
@@ -141,13 +142,13 @@ async fn wiki_can_be_enriched_but_a_weaker_or_conflicting_match_is_not_saved() -
     tmdb.overview_ru = "Подробный сюжет".into();
     let mut incomplete = tmdb.clone();
     incomplete.overview_en.clear();
-    apply_batch(&mut worker, incomplete)?;
+    apply_single(&mut worker, incomplete)?;
     assert_eq!(worker.data.cards[0].movie.as_ref(), Some(&wiki));
     let mut other = tmdb.clone();
     other.imdb = "tt1111111".into();
-    apply_batch(&mut worker, other)?;
+    apply_single(&mut worker, other)?;
     assert_eq!(worker.data.cards[0].movie.as_ref(), Some(&wiki));
-    apply_batch(&mut worker, tmdb.clone())?;
+    apply_single(&mut worker, tmdb.clone())?;
     assert_eq!(worker.data.cards[0].movie.as_ref(), Some(&tmdb));
     assert!(!worker.data.cards[0].eligible(false, Provider::Tmdb));
     Ok(())
@@ -182,7 +183,7 @@ async fn local_cover_survives_restart_and_matching_then_clear_leaves_the_origina
     film.poster_url =
         "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Cover.jpg/330px-Cover.jpg"
             .into();
-    apply_batch(&mut worker, film)?;
+    apply_single(&mut worker, film)?;
     let saved = worker.data.cards[0].movie.as_ref().unwrap();
     assert_eq!(saved.poster_url, key);
     assert_eq!(saved.provider, Provider::Wikimedia);
