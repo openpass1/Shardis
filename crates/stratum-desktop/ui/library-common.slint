@@ -1,0 +1,178 @@
+import { LineEdit } from "std-widgets.slint";
+import { Colors, Glyph, Hint, Label, ModeTab } from "controls.slint";
+
+export struct LibraryRating { source: string, value: string, votes: string }
+export struct LibraryCard {
+    id: string, title: string, original: string, year: string, detail: string,
+    query-year: string, ratings: [LibraryRating], poster-note: string, diagnostic: string,
+    description: string, source: string, poster: image, poster-service: string, copies: int, available: bool,
+    unresolved: bool, lookup-note: string, has-en: bool, has-ru: bool, query: string, restricted: bool,
+    can-retry-poster: bool, custom-poster: bool, wikimedia: bool, article-ru: bool, article-en: bool,
+}
+export struct LibraryFolder { id: string, path: string, count: int, available: bool, recursive: bool }
+export struct LibraryFile { path: string, name: string, folder: string, detail: string, available: bool }
+export struct LibraryCandidate {
+    id: string, source: int, title: string, year: string, description: string, detail: string,
+    services: string, year-group: int, wikimedia: bool, ratings: [LibraryRating],
+    poster: image, selectable: bool, has-en: bool, has-ru: bool, article-ru: bool, article-en: bool,
+    can-use-poster: bool,
+}
+
+// Keep the score and its source together even in a two-provider comparison.
+export component Ratings inherits Rectangle {
+    in property <[LibraryRating]> items;
+    in property <bool> expanded;
+    height: root.expanded ? 82px : 8px + root.items.length * 28px;
+    background: Colors.hover; border-radius: 8px;
+    accessible-role: groupbox; accessible-label: @tr("Ratings");
+    for score[i] in root.items: Rectangle {
+        width: root.expanded ? root.width / max(1, root.items.length) : root.width;
+        height: root.expanded ? root.height : 28px;
+        x: root.expanded ? i * self.width : 0px;
+        y: root.expanded ? 0px : 4px + i * self.height;
+        if root.expanded && i > 0: Rectangle {
+            x: 0px; width: 1px; height: parent.height - 24px; background: Colors.line;
+        }
+        if root.expanded: VerticalLayout {
+            alignment: center; spacing: 2px; padding-left: 4px; padding-right: 4px;
+            Label { text: score.source; font-weight: 650; horizontal-alignment: center; }
+            HorizontalLayout {
+                alignment: center; spacing: 4px;
+                Label { text: score.value; font-size: 19px; font-weight: 700; color: Colors.ink; }
+                Hint { text: "/ 10"; }
+            }
+            if score.votes != "": Hint {
+                text: score.votes; min-width: 0px; wrap: word-wrap; horizontal-alignment: center;
+            }
+        }
+        if !root.expanded: HorizontalLayout {
+            padding-left: 8px; padding-right: 8px; spacing: 3px;
+            Label { width: 73px; text: score.source; font-size: 12px; font-weight: 650; }
+            Label {
+                width: 32px; text: score.value; font-size: 14px; font-weight: 700;
+                horizontal-alignment: right; color: Colors.ink;
+            }
+            Hint { text: "/ 10"; font-size: 11px; }
+            Hint {
+                horizontal-stretch: 1; min-width: 0px; text: score.votes; font-size: 11px;
+                wrap: word-wrap; horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+// Keep article attribution alongside the text, including uncommitted results.
+export component WikipediaCredit inherits VerticalLayout {
+    in property <bool> ru;
+    in property <bool> en;
+    in property <bool> excerpt;
+    in property <bool> enabled: true;
+    callback copy-link(string);
+    spacing: 3px;
+    if root.excerpt: Hint {
+        text: @tr("Article introduction · CC BY-SA 4.0");
+        wrap: word-wrap; min-width: 0px;
+    }
+    HorizontalLayout {
+        alignment: start; spacing: 3px; height: 28px;
+        Hint { text: @tr("Copy link"); }
+        if root.ru: ModeTab {
+            label: "RU"; width: 35px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy Russian Wikipedia article link");
+            clicked => { root.copy-link("ru"); }
+        }
+        if root.en: ModeTab {
+            label: "EN"; width: 35px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy English Wikipedia article link");
+            clicked => { root.copy-link("en"); }
+        }
+        if root.ru || root.en: ModeTab {
+            label: @tr("License"); width: 83px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy CC BY-SA 4.0 license link");
+            clicked => { root.copy-link("license"); }
+        }
+        if !root.ru && !root.en: ModeTab {
+            label: "Wikidata · CC0"; width: 124px; selected: true; enabled: root.enabled;
+            accessible-label: @tr("Copy Wikidata item link");
+            clicked => { root.copy-link("data"); }
+        }
+    }
+}
+
+export component LibraryEdit inherits LineEdit {
+    key-pressed(event) => {
+        // Support Ctrl+V with the Russian keyboard layout too.
+        if event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift && !event.modifiers.meta
+            && (event.text == "м" || event.text == "М" || event.text == "v" || event.text == "V") {
+            if !event.repeat { root.paste(); }
+            return accept;
+        }
+        return reject;
+    }
+}
+
+export component Poster inherits Rectangle {
+    in property <image> picture;
+    in property <bool> show-whole;
+    in property <string> title;
+    in property <string> movie-id;
+    in property <bool> selected;
+    in property <bool> hover;
+    border-radius: 8px; clip: true;
+    background: Colors.bg;
+    if root.picture.width > 0: Image {
+        source: root.picture;
+        width: parent.width; height: parent.height;
+        image-fit: root.show-whole ? contain : cover;
+    }
+    // Keep an offline cover recognizable when the list is sorted or filtered.
+    // A real poster always replaces the generated title card.
+    if root.picture.width == 0: Rectangle {
+        property <int> variation: root.movie-id.is-float() ? mod(root.movie-id.to-float(), 5) : 0;
+        property <color> tint: Colors.accent == 4 ? #495363
+            : variation == 1 ? #226a71 : variation == 2 ? #4c5090 : variation == 3 ? #99523b
+            : variation == 4 ? #754766 : #34587c;
+        background: @linear-gradient(152deg, tint.brighter(0.24), tint, tint.darker(0.62));
+        Rectangle {
+            width: parent.width * 1.28; height: self.width; border-radius: self.width / 2;
+            x: parent.variation < 3 ? -self.width * 0.30 : parent.width * 0.28;
+            y: -self.height * 0.69; background: #ffffff10;
+        }
+        Rectangle {
+            width: parent.width * 1.55; height: self.width; border-radius: self.width / 2;
+            x: parent.variation < 3 ? -self.width * 0.10 : -self.width * 0.48;
+            y: parent.height - self.height * 0.29; background: #00000014;
+        }
+        VerticalLayout {
+            alignment: center; padding: 11px; spacing: 12px;
+            Glyph {
+                source: @image-url("icons/movies.svg");
+                width: min(34px, root.width * 0.4); height: self.width;
+                colorize: #ffffffb2; cross-axis-self-alignment: center;
+            }
+            if root.width >= 125px: Label {
+                text: root.title; horizontal-alignment: center; font-weight: 650;
+                color: white; font-size: 15px;
+                min-width: 0px; wrap: word-wrap; max-height: 65px;
+            }
+        }
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-color: root.selected || root.hover ? Colors.ink : Colors.line;
+        border-width: root.selected ? 3px : root.hover || root.picture.width == 0 ? 1px : 0px;
+        animate border-color { duration: Colors.motion ? 110ms : 0ms; }
+    }
+}
+
+export component LanguageSwitch inherits HorizontalLayout {
+    in property <bool> english;
+    in property <bool> enabled: true;
+    callback change(string);
+    spacing: 2px; height: 29px;
+    for locale[i] in ["RU", "EN"]: ModeTab {
+        width: 40px; height: 29px;
+        label: locale; selected: root.english == (i == 1); enabled: root.enabled;
+        clicked => { root.change(i == 1 ? "en" : "ru"); }
+    }
+}

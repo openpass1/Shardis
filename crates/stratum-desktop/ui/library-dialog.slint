@@ -1,0 +1,787 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Colors, Label, Hint, Action, ModeTab, Rule, Panel, Toggle, VRule } from "controls.slint";
+import { LibraryCard, LibraryFolder, LibraryCandidate, LibraryEdit, LanguageSwitch, Poster, WikipediaCredit, Ratings } from "library-common.slint";
+
+component SourceTabs inherits HorizontalLayout {
+    in-out property <int> value;
+    in property <bool> local;
+    spacing: 3px; height: 36px;
+    if root.local: ModeTab {
+        width: 117px; selected: root.value == 0;
+        label: @tr("Local only"); clicked => { root.value = 0; }
+    }
+    ModeTab {
+        width: 61px; selected: root.value == 6;
+        label: @tr("Auto"); clicked => { root.value = 6; }
+    }
+    ModeTab {
+        horizontal-stretch: 1; selected: root.value == 3;
+        label: root.local ? @tr("Wikipedia") : @tr("Wikipedia · no key");
+        clicked => { root.value = 3; }
+    }
+    ModeTab {
+        width: root.local ? 58px : 68px; selected: root.value == 1;
+        label: "TMDB"; clicked => { root.value = 1; }
+    }
+    ModeTab {
+        width: root.local ? 106px : 141px; selected: root.value == 2;
+        label: root.local ? @tr("KP · unofficial") : @tr("Kinopoisk (unoff.)");
+        accessible-description: "Kinopoisk API Unofficial";
+        clicked => { root.value = 2; }
+    }
+    ModeTab {
+        width: root.local ? 96px : 104px; selected: root.value == 4;
+        label: @tr("PoiskKino"); clicked => { root.value = 4; }
+    }
+}
+
+component FolderSettings inherits VerticalLayout {
+    in property <[LibraryFolder]> folders;
+    in property <bool> downloads;
+    in property <bool> busy;
+    private property <bool> recursive: true;
+    callback request(string,string,string,string);
+    callback detach(LibraryFolder);
+    spacing: 10px;
+    Toggle {
+        text: @tr("Completed Shardis downloads"); checked: root.downloads;
+        enabled: !root.busy;
+        toggled(value) => { root.request("downloads", value ? "1" : "0", "", ""); }
+    }
+    Hint {
+        text: @tr("Includes verified imports, even when stopped, and verified originals you share. Removing the torrent keeps the video until you delete the file.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    Rule {}
+    Rectangle {
+        vertical-stretch: 1; min-height: 65px;
+        if root.folders.length == 0: VerticalLayout {
+            alignment: center; spacing: 8px;
+            Label { horizontal-alignment: center; font-weight: 600; text: @tr("No folders connected"); }
+            Hint { horizontal-alignment: center; text: @tr("Add a video folder without creating a torrent."); }
+        }
+        ListView {
+            for folder in root.folders: Rectangle {
+                height: 69px;
+                HorizontalLayout {
+                    padding-right: 17px; spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 3px;
+                        Label { text: folder.path; min-width: 0px; max-height: 35px; wrap: char-wrap; font-weight: 600; }
+                        Hint {
+                            text: (folder.available ? @tr("Files") + " · " + folder.count : @tr("Unavailable"))
+                                + (folder.recursive ? @tr("   ·   Include subfolders") : "");
+                            color: folder.available ? Colors.green : Colors.muted;
+                            min-width: 0px;
+                        }
+                    }
+                    ModeTab {
+                        width: 116px; label: @tr("Disconnect");
+                        cross-axis-self-alignment: center; enabled: !root.busy;
+                        clicked => { root.detach(folder); }
+                    }
+                }
+                Rule { y: parent.height - 1px; }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 14px; height: 36px;
+        Action {
+            label: @tr("Add folder"); glyph: @image-url("icons/plus.svg"); width: 159px;
+            enabled: !root.busy; primary: true;
+            clicked => { root.request("add-folder", root.recursive ? "1" : "0", "", ""); }
+        }
+        Toggle {
+            cross-axis-self-alignment: center;
+            text: @tr("Include subfolders"); checked: root.recursive;
+            toggled(value) => { root.recursive = value; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+component SourceSettings inherits VerticalLayout {
+    in-out property <int> choice;
+    in-out property <bool> automatic;
+    in-out property <bool> wiki-posters;
+    in property <string> status;
+    in property <string> services;
+    in property <bool> tmdb;
+    in property <bool> kp;
+    in property <bool> fanart;
+    in property <bool> configured;
+    in property <bool> busy;
+    callback keys();
+    spacing: root.choice == 6 ? 4px : 6px;
+    SourceTabs { local: true; value <=> root.choice; }
+    if root.choice != 0: VerticalLayout {
+        alignment: start; spacing: 4px;
+        Toggle {
+            text: @tr("Automatically load descriptions and posters for new movies");
+            checked: root.automatic; enabled: !root.busy;
+            toggled(value) => { root.automatic = value; }
+        }
+        if !root.automatic: Hint {
+            text: @tr("After Rescan, Shardis asks before downloading missing descriptions and posters.");
+            wrap: word-wrap; min-width: 0px;
+        }
+        if root.automatic && root.choice != 6: Hint {
+            text: root.choice == 3
+                ? @tr("Wikidata receives cleaned titles. Shardis checks years locally. Searches also include movies without descriptions that Wikidata has not checked yet. Private torrents are skipped.")
+                : @tr("The provider receives cleaned titles and years or a known movie ID to fill missing details. Private torrents are skipped.");
+            wrap: word-wrap; min-width: 0px;
+        }
+        if root.automatic: Hint {
+            text: @tr("Saved links to other providers fetch only posters, without a search or API key.");
+            wrap: word-wrap; min-width: 0px;
+        }
+    }
+    if root.choice == 6: VerticalLayout {
+        alignment: start; spacing: 4px;
+        Label { text: root.services; font-weight: 650; wrap: word-wrap; min-width: 0px; }
+        Hint {
+            text: @tr("Auto uses Wikipedia and all saved API keys to fill gaps in descriptions, ratings and posters. Your manual choices are preserved.");
+            wrap: word-wrap; min-width: 0px;
+        }
+        Hint {
+            text: @tr("Services receive movie IDs or cleaned titles and years. Wikidata receives titles only. Private torrents and file paths are excluded.");
+            wrap: word-wrap; min-width: 0px;
+        }
+        if root.fanart: Hint {
+            text: @tr("Fanart.tv receives an IMDb or TMDB ID and the project key for posters, without a movie title.");
+            wrap: word-wrap; min-width: 0px;
+        }
+    }
+    if root.choice == 3 || (root.choice == 6 && !root.kp): VerticalLayout {
+        alignment: start; spacing: 4px;
+        Toggle {
+            text: @tr("Get missing posters from Kinopoisk");
+            checked: root.wiki-posters; enabled: !root.busy;
+            toggled(value) => { root.wiki-posters = value; }
+        }
+        Hint {
+            text: @tr("Only with a movie ID from Wikidata. Kinopoisk and Yandex receive an image request without a title or API key.");
+            wrap: word-wrap; min-width: 0px;
+        }
+    }
+    if root.choice == 0: VerticalLayout {
+        alignment: center; spacing: 9px;
+        Label { text: @tr("Your files stay on this computer"); font-weight: 600; horizontal-alignment: center; }
+        Hint {
+            text: @tr("Browse your videos and search saved descriptions without contacting a provider.");
+            wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
+        Hint {
+            text: @tr("For descriptions without an account or API key, choose Wikipedia.");
+            color: Colors.ink; wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
+    }
+    if root.choice == 3: VerticalLayout {
+        alignment: center; spacing: 10px;
+        Label {
+            text: @tr("Wikipedia · no account or API key needed");
+            font-weight: 650; horizontal-alignment: center;
+        }
+        Hint {
+            text: @tr("Shardis uses Wikidata and Wikipedia to find article introductions in Russian and English, plus an image when available.");
+            wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
+        Hint {
+            text: @tr("For a plot summary, try TMDB from the movie details.");
+            wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
+        }
+    }
+    if root.choice == 1 || root.choice == 2 || root.choice == 4: HorizontalLayout {
+        height: 30px; spacing: 8px;
+        Label {
+            text: root.choice == 1 ? "TMDB" : root.choice == 2 ? "Kinopoisk API Unofficial" : @tr("PoiskKino");
+            font-weight: 650; horizontal-stretch: 1;
+        }
+        Hint { text: root.configured ? @tr("Key saved") : @tr("No saved key"); color: root.configured ? Colors.green : Colors.muted; }
+    }
+    if root.choice == 2: Hint {
+        text: @tr("This third-party service is independent of Kinopoisk. English descriptions may be unavailable.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.choice == 2 || (root.choice == 6 && root.kp): Hint {
+        text: @tr("For Wikipedia entries, Shardis can request a poster from Kinopoisk and Yandex by movie ID from Wikidata, without a title or API key.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.choice == 1 || (root.choice == 6 && root.tmdb): Hint {
+        text: @tr("This product uses the TMDB API but is not endorsed or certified by TMDB.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.choice == 4: Hint {
+        text: @tr("PoiskKino provides Russian movie details. Use a separate API key from poiskkino.dev.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.choice != 0 && root.choice != 3: HorizontalLayout {
+        height: 35px; spacing: 9px;
+        ModeTab {
+            width: 174px; label: @tr("Configure keys"); selected: true;
+            enabled: !root.busy; clicked => { root.keys(); }
+        }
+        if root.choice == 6 && !root.fanart: Hint {
+            text: @tr("A Fanart.tv project key adds posters by IMDb or TMDB ID.");
+            min-width: 0px; wrap: word-wrap; horizontal-stretch: 1;
+        }
+        Rectangle { horizontal-stretch: root.choice == 6 && !root.fanart ? 0 : 1; }
+    }
+    Rectangle { vertical-stretch: 1; }
+    Hint {
+        text: root.status != "" ? root.status
+            : root.choice == 6 && root.automatic ? @tr("Ratings on complete entries refresh only when you click Rescan.")
+            : @tr("Rescan checks for added or removed files. Full descriptions stay unchanged.");
+        color: root.status != "" ? Colors.ink : Colors.muted;
+        min-width: 0px; wrap: word-wrap; max-height: 34px;
+    }
+}
+
+// Key management is independent of the draft source and auto-download setting.
+component KeySettings inherits VerticalLayout {
+    in-out property <int> choice;
+    in property <bool> configured;
+    in property <bool> busy;
+    in property <string> status;
+    callback request(string,string,string,string);
+    private property <string> token;
+    private property <bool> awaiting-status;
+    private property <string> provider-name: choice == 1 ? "TMDB" : choice == 2 ? "Kinopoisk API Unofficial"
+        : choice == 4 ? @tr("PoiskKino") : "Fanart.tv";
+    changed choice => { token = ""; awaiting-status = false; }
+    function key-action(action: string, value: string) {
+        root.awaiting-status = true;
+        root.request(action, "" + root.choice, value, "");
+    }
+    spacing: 12px;
+    HorizontalLayout {
+        spacing: 5px; height: 36px;
+        ModeTab { width: 89px; label: "TMDB"; enabled: !root.busy; selected: root.choice == 1; clicked => { root.choice = 1; } }
+        ModeTab { width: 185px; label: @tr("Kinopoisk (unoff.)"); enabled: !root.busy; selected: root.choice == 2; clicked => { root.choice = 2; } }
+        ModeTab { width: 130px; label: @tr("PoiskKino"); enabled: !root.busy; selected: root.choice == 4; clicked => { root.choice = 4; } }
+        ModeTab { horizontal-stretch: 1; label: "Fanart.tv"; enabled: !root.busy; selected: root.choice == 5; clicked => { root.choice = 5; } }
+    }
+    Rule {}
+    HorizontalLayout {
+        height: 22px;
+        Label {
+            text: root.provider-name + " · " + (root.choice == 1 ? "API Read Access Token (v4)" : root.choice == 5 ? @tr("Project API key") : "X-API-KEY");
+            font-weight: 600; horizontal-stretch: 1;
+        }
+        Hint { text: root.configured ? @tr("Key saved") : @tr("No saved key"); color: root.configured ? Colors.green : Colors.muted; }
+    }
+    HorizontalLayout {
+        height: 34px; spacing: 8px;
+        LibraryEdit {
+            horizontal-stretch: 1; min-width: 0px;
+            input-type: password; text <=> root.token;
+            accessible-label: root.choice == 5 ? @tr("Project API key") : @tr("API key");
+            placeholder-text: root.configured ? @tr("Paste a new key to replace the saved one") : @tr("Paste your access token or API key");
+        }
+        ModeTab {
+            width: 152px; height: 34px;
+            label: @tr("Get a key") + " ↗"; selected: true;
+            accessible-checkable: false; accessible-checked: false;
+            accessible-description: @tr("Open the provider’s website in your browser") + " · " + root.provider-name;
+            background: self.hovered ? Colors.ink.transparentize(0.8) : Colors.selected;
+            clicked => { root.key-action("get-key", ""); }
+        }
+    }
+    HorizontalLayout {
+        height: 35px; spacing: 6px;
+        ModeTab {
+            label: @tr("Save key"); width: 150px; selected: true;
+            enabled: !root.busy && root.token != "";
+            clicked => {
+                root.key-action("save-key", root.token);
+                root.token = "";
+            }
+        }
+        ModeTab {
+            horizontal-stretch: 1; label: @tr("Test connection");
+            enabled: !root.busy && (root.configured || root.token != "");
+            clicked => { root.key-action("check-key", root.token); }
+        }
+        ModeTab {
+            label: @tr("Remove key"); width: 142px; enabled: !root.busy && root.configured;
+            clicked => { root.token = ""; root.key-action("remove-key", ""); }
+        }
+    }
+    if root.choice == 1: Hint {
+        text: @tr("This product uses the TMDB API but is not endorsed or certified by TMDB.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.choice == 2: Hint {
+        text: @tr("This third-party service is independent of Kinopoisk. English descriptions may be unavailable.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.choice == 4: Hint {
+        text: @tr("PoiskKino provides Russian movie details. Use a separate API key from poiskkino.dev.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.choice == 5: Hint {
+        text: @tr("Use the Fanart.tv project key. Auto requests posters by IMDb or TMDB ID without sending movie titles.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    Rule {}
+    Hint {
+        text: @tr("Windows Credential Manager keeps a separate key for each service. Auto uses all saved keys.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    Rectangle { vertical-stretch: 1; }
+    if root.awaiting-status && root.status != "": Hint {
+        text: root.status; color: Colors.ink; wrap: word-wrap; min-width: 0px; max-height: 34px;
+    }
+}
+
+component SearchForm inherits VerticalLayout {
+    in property <LibraryCard> movie;
+    in property <bool> compare;
+    in property <string> services;
+    in-out property <bool> allow-private;
+    in-out property <int> choice;
+    in-out property <string> name;
+    in-out property <string> year;
+    spacing: 10px;
+    Label {
+        text: root.compare ? @tr("Send the same movie query to both providers") : @tr("Choose a provider for this movie");
+        font-weight: 600;
+    }
+    if !root.compare: SourceTabs { value <=> root.choice; }
+    if root.compare: Hint { text: "TMDB   ·   Kinopoisk API Unofficial"; color: Colors.ink; }
+    HorizontalLayout {
+        height: 35px; spacing: 10px;
+        LibraryEdit {
+            horizontal-stretch: 1; placeholder-text: @tr("Movie title");
+            accessible-label: @tr("Movie title"); text <=> root.name;
+        }
+        LibraryEdit {
+            width: 107px; placeholder-text: @tr("Year");
+            accessible-label: @tr("Year"); text <=> root.year;
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px; height: 32px;
+        ModeTab {
+            label: @tr("From file"); width: 150px;
+            clicked => { root.name = root.movie.query; root.year = root.movie.query-year; }
+        }
+        if root.movie.title != root.movie.query || root.movie.year != root.movie.query-year: ModeTab {
+            label: @tr("Current title"); width: 171px;
+            clicked => { root.name = root.movie.title; root.year = root.movie.year; }
+        }
+        if root.movie.original != "" && root.movie.original != root.movie.title && root.movie.original != root.movie.query: ModeTab {
+            label: @tr("Original title"); width: 154px;
+            clicked => { root.name = root.movie.original; root.year = root.movie.year; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    Rule {}
+    if !root.compare && root.choice == 6: Label {
+        text: root.services; color: Colors.ink; font-weight: 600; min-width: 0px; wrap: word-wrap;
+    }
+    Label {
+        text: !root.compare && root.choice == 6
+            ? @tr("Only these services receive the title. TMDB and Kinopoisk also receive the year if connected. Pick one result to save it.")
+            : !root.compare && root.choice == 3
+            ? @tr("Send this title to Wikidata? Shardis checks the year locally. File paths and torrent details stay on your computer.")
+            : !root.compare && root.choice == 4
+            ? @tr("Send this title to PoiskKino? Shardis checks the year locally. File paths and torrent details stay on your computer.")
+            : @tr("Only the title and year shown above and the movie type will be sent. File paths and torrent details stay on your computer.");
+        min-width: 0px; wrap: word-wrap;
+    }
+    if root.movie.restricted: VerticalLayout {
+        spacing: 5px;
+        Label {
+            text: @tr("Private torrent. This search discloses the title to the selected services.");
+            color: Colors.red; font-weight: 600; min-width: 0px; wrap: word-wrap;
+        }
+        Toggle {
+            text: @tr("Allow this search once"); checked: root.allow-private;
+            toggled(value) => { root.allow-private = value; }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+// Keep both columns scrollable and independent while the second service replies.
+component SearchColumn inherits VerticalLayout {
+    in property <[LibraryCandidate]> candidates;
+    in property <int> provider;
+    in property <bool> english;
+    in property <bool> other-years;
+    callback apply(string, bool);
+    callback article(string, string);
+    spacing: 7px;
+    Label {
+        text: root.provider == 6 ? @tr("Auto") : root.provider == 3 ? @tr("Wikipedia") : root.provider == 1 ? "TMDB" : root.provider == 4 ? @tr("PoiskKino") : "Kinopoisk API Unofficial";
+        font-weight: 650; color: Colors.ink;
+    }
+    list := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        content-height: results.preferred-height;
+        results := VerticalLayout {
+            height: self.preferred-height; width: max(0px, list.visible-width - 16px);
+            for item in root.candidates: Rectangle {
+                visible: (root.provider == 6 || root.provider == item.source)
+                    && (root.other-years ? item.year-group > 0 : item.year-group == 0);
+                height: self.visible ? row.preferred-height : 0px;
+                row := VerticalLayout {
+                    spacing: 7px; padding-bottom: 14px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        if item.selectable: Poster {
+                            width: 62px; height: 93px; picture: item.poster; title: item.title;
+                            cross-axis-self-alignment: start;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 4px;
+                            Label { text: item.title; font-weight: 600; wrap: word-wrap; min-width: 0px; }
+                            if item.selectable: Hint {
+                                text: (item.year == "" ? @tr("Year unknown") : item.year)
+                                    + (item.has-ru ? "   RU" : "") + (item.has-en ? "   EN" : "");
+                                min-width: 0px; color: item.year-group > 0 ? Colors.ink : Colors.muted;
+                            }
+                            if root.provider == 6: Hint { text: item.services; color: Colors.ink; wrap: word-wrap; min-width: 0px; }
+                            if item.detail != "": Hint { text: item.detail; min-width: 0px; wrap: word-wrap; }
+                        }
+                    }
+                    if item.ratings.length > 0: Ratings { items: item.ratings; }
+                    if item.selectable: HorizontalLayout {
+                        spacing: 6px; height: 35px;
+                        ModeTab {
+                            label: root.provider == 6 ? @tr("Choose this movie") : root.provider == 3 ? @tr("Use Wikipedia") : root.provider == 1 ? @tr("Use TMDB") : root.provider == 4 ? @tr("Use PoiskKino") : @tr("Use Kinopoisk");
+                            selected: true; horizontal-stretch: 1;
+                            clicked => { root.apply(item.id, false); }
+                        }
+                        if item.can-use-poster && item.poster.width > 0: ModeTab {
+                            width: 137px; label: @tr("Poster only");
+                            accessible-description: @tr("Keep the saved description and use this poster");
+                            clicked => { root.apply(item.id, true); }
+                        }
+                    }
+                    if item.selectable: Label {
+                        text: item.description != "" ? item.description : root.english
+                            ? @tr("No English description") : @tr("No Russian description");
+                        color: item.description == "" ? Colors.muted : Colors.text;
+                        min-width: 0px; wrap: word-wrap;
+                    }
+                    if item.selectable && item.wikimedia: WikipediaCredit {
+                        ru: item.article-ru; en: item.article-en;
+                        excerpt: item.description != "";
+                        copy-link(kind) => { root.article(item.id, kind); }
+                    }
+                    Rule {}
+                }
+            }
+        }
+    }
+}
+
+export component LibraryDialog inherits Rectangle {
+    in-out property <int> page;
+    in property <int> source;
+    in property <bool> automatic;
+    in property <bool> wiki-posters;
+    in property <int> missing;
+    in property <int> poster-count;
+    in property <string> poster-services;
+    in property <bool> tmdb;
+    in property <bool> kp;
+    in property <bool> poiskkino;
+    in property <bool> fanart;
+    in property <bool> english;
+    in property <bool> downloads;
+    in property <bool> compare;
+    in property <bool> more-years;
+    in property <bool> busy;
+    in property <string> status;
+    in property <LibraryCard> movie;
+    in property <[LibraryFolder]> folders;
+    in property <[LibraryCandidate]> candidates;
+    callback request(string,string,string,string);
+    callback cancel();
+    private property <LibraryFolder> removing;
+    private property <int> provider: source;
+    private property <int> key-source: provider == 2 || provider == 4 ? provider : 1;
+    private property <string> search-services: @tr("Wikipedia") + (tmdb ? " · TMDB" : "")
+        + (kp ? " · " + @tr("Kinopoisk (unoff.)") : "")
+        + (poiskkino ? " · " + @tr("PoiskKino") : "");
+    private property <string> services: search-services + (fanart ? " · Fanart.tv" : "");
+    private property <bool> auto-choice: automatic;
+    private property <bool> wiki-poster-choice: wiki-posters;
+    // Local mode remains local. Preselect a keyless option for explicit searches.
+    private property <int> lookup-source: source == 0 ? 3 : source;
+    private property <bool> pair: compare;
+    private property <string> name: movie.query;
+    private property <string> year: movie.query-year != "" ? movie.query-year : movie.year;
+    private property <bool> other-years;
+    private property <bool> allow-private;
+    changed lookup-source => { root.allow-private = false; }
+    changed name => { root.allow-private = false; }
+    changed year => { root.allow-private = false; }
+    changed search-services => { root.allow-private = false; }
+    pure function has-key(id: int) -> bool {
+        return id == 1 ? root.tmdb : id == 2 ? root.kp : id == 4 ? root.poiskkino : id == 5 && root.fanart;
+    }
+    private property <bool> configured: provider == 0 || provider == 3 || provider == 6 || root.has-key(provider);
+    private property <bool> ready: pair ? tmdb || kp : lookup-source == 3 || lookup-source == 6 || root.has-key(lookup-source);
+    private property <bool> missing-key: !ready || (pair && (!tmdb || !kp));
+    private property <bool> settings: page == 1 || page == 2 || page == 9;
+    private property <bool> return-to-search;
+
+    function manage-keys(id: int) {
+        root.key-source = id == 2 || id == 4 ? id : 1;
+        root.page = 9;
+    }
+
+    // Reuse the normal review / confirmation flow for an existing Wikipedia card.
+    init => {
+        if root.page == 8 {
+            root.lookup-source = 1;
+            root.pair = false;
+            root.page = 3;
+        }
+    }
+
+    background: (Colors.dark ? #000000 : Colors.text).transparentize(0.65);
+    TouchArea { clicked => { root.cancel(); } }
+    Panel {
+        width: root.page == 4 ? 726px : 596px;
+        height: root.page == 2 || root.page == 9 ? 566px
+            : root.page == 6 ? (root.missing == 0 ? 324px : root.source == 6 ? 524px : root.poster-count > 0 ? 416px : 368px)
+            : root.page >= 5 ? 338px
+            : root.page == 3 ? 396px + (root.movie.restricted ? 77px : 0px) + (root.missing-key ? 47px : 0px)
+            : 520px;
+        TouchArea {}
+        VerticalLayout {
+            padding: 21px; spacing: 11px;
+            HorizontalLayout {
+                height: 33px;
+                Label {
+                    text: root.settings ? @tr("Media library") : root.page == 5 ? @tr("Disconnect folder?")
+                        : root.page == 6 ? @tr("Scan complete. Get missing details?") : root.page == 7 ? @tr("Clear the library?")
+                        : root.pair ? @tr("Compare sources") : @tr("Identify movie");
+                    font-size: 20px; font-weight: 650; horizontal-stretch: 1;
+                }
+                if root.page == 4: LanguageSwitch {
+                    english: root.english; change(language) => { root.request("language", language, "", ""); }
+                }
+                Action {
+                    width: 32px; height: 32px; glyph: @image-url("icons/close.svg");
+                    accessible-label: @tr("Close"); clicked => { root.cancel(); }
+                }
+            }
+            if root.settings && !root.return-to-search: HorizontalLayout {
+                height: 35px; spacing: 5px;
+                for title[i] in [@tr("Folders"), @tr("Metadata source"), @tr("API keys")]: ModeTab {
+                    label: title; horizontal-stretch: 1; selected: root.page == (i == 2 ? 9 : i + 1);
+                    clicked => {
+                        if i == 2 { root.manage-keys(root.provider); }
+                        else { root.page = i + 1; }
+                    }
+                }
+            }
+            Rule {}
+            if root.page == 1: FolderSettings {
+                folders: root.folders; downloads: root.downloads; busy: root.busy;
+                detach(folder) => { root.removing = folder; root.page = 5; }
+                request(action, a, b, c) => { root.request(action, a, b, c); }
+            }
+            if root.page == 2: SourceSettings {
+                choice <=> root.provider; configured: root.configured; busy: root.busy;
+                automatic <=> root.auto-choice; wiki-posters <=> root.wiki-poster-choice;
+                services: root.services; tmdb: root.tmdb; kp: root.kp; fanart: root.fanart; status: root.status;
+                keys => { root.manage-keys(root.provider); }
+            }
+            if root.page == 9: KeySettings {
+                choice <=> root.key-source; configured: root.has-key(root.key-source);
+                busy: root.busy; status: root.status;
+                request(action, a, b, c) => { root.request(action, a, b, c); }
+            }
+            if root.page == 3: SearchForm {
+                movie: root.movie; compare: root.pair; choice <=> root.lookup-source;
+                name <=> root.name; year <=> root.year;
+                services: root.search-services; allow-private <=> root.allow-private;
+            }
+            if root.page == 4 && root.more-years: HorizontalLayout {
+                height: 32px; spacing: 6px;
+                ModeTab {
+                    width: 100px; label: root.year;
+                    selected: !root.other-years; clicked => { root.other-years = false; }
+                }
+                ModeTab {
+                    width: 245px; label: @tr("Other or unknown years");
+                    selected: root.other-years; clicked => { root.other-years = true; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.page == 4: HorizontalLayout {
+                vertical-stretch: 1; spacing: root.pair ? 14px : 0px;
+                for column[i] in (root.pair ? 2 : 1): Rectangle {
+                    width: root.pair ? (parent.width - 14px) / 2 : parent.width;
+                    clip: true;
+                    SearchColumn {
+                        candidates: root.candidates; provider: root.pair ? i + 1 : root.lookup-source; english: root.english;
+                        other-years: root.more-years && root.other-years;
+                        article(id, kind) => { root.request("article", id, kind, "candidate"); }
+                        apply(id, cover-only) => {
+                            root.request(cover-only ? "apply-poster" : "apply", id, "", "");
+                            root.page = 0;
+                        }
+                    }
+                }
+            }
+            if root.page == 5: VerticalLayout {
+                spacing: 10px; alignment: start;
+                Label { text: root.removing.path; min-width: 0px; wrap: char-wrap; max-height: 70px; font-weight: 600; }
+                Hint { text: @tr("Files in this folder") + " · " + root.removing.count; }
+                Label {
+                    text: @tr("Videos known only through this folder will leave the library. Your files stay on disk.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+            }
+            if root.page == 6: VerticalLayout {
+                spacing: 8px; alignment: start;
+                Label {
+                    text: @tr("Movies to complete") + "  ·  " + root.missing
+                        + (root.missing == 0 ? "" : "    " + (root.source == 6 ? @tr("Auto")
+                            : root.source == 3 ? @tr("Wikipedia and Wikidata") : root.source == 4 ? @tr("PoiskKino")
+                            : root.source == 1 ? "TMDB" : "Kinopoisk API Unofficial"));
+                    font-weight: 600; min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0 && root.source == 6: Label {
+                    text: root.services; color: Colors.ink; min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0: Hint {
+                    text: root.source == 3 ? @tr("Wikidata receives cleaned titles. Shardis checks years locally.")
+                        : root.source == 6 ? @tr("Auto uses Wikipedia and all saved API keys to fill gaps in descriptions, ratings and posters. Your manual choices are preserved.")
+                        : @tr("The provider receives cleaned movie titles and years or a known movie ID.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0 && root.source == 6: Hint {
+                    text: @tr("Services receive movie IDs or cleaned titles and years. Wikidata receives titles only. Private torrents and file paths are excluded.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0 && root.source == 6 && root.fanart: Hint {
+                    text: @tr("Fanart.tv receives an IMDb or TMDB ID and the project key for posters, without a movie title.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0 && ((root.source == 3 && root.wiki-posters) || (root.source == 6 && (root.kp || root.wiki-posters))): Hint {
+                    text: @tr("For Wikipedia entries, Shardis can request a poster from Kinopoisk and Yandex by movie ID from Wikidata, without a title or API key.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                if root.missing > 0: Hint {
+                    text: @tr("Saved NFO descriptions and your manual choices stay unchanged.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                Rule {}
+                Label {
+                    text: @tr("Posters from saved links") + "  ·  " + root.poster-count
+                        + (root.poster-count == 0 ? "" : "    " + root.poster-services);
+                    font-weight: 600; min-width: 0px; wrap: word-wrap;
+                }
+                if root.poster-count > 0: Hint {
+                    text: @tr("Saved links fetch images directly, without a title search or API key. Existing descriptions stay unchanged.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                Hint {
+                    text: @tr("Includes movies hidden by filters. Private torrents and unavailable files are skipped. File paths stay on your computer.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+            }
+            if root.page == 7: VerticalLayout {
+                spacing: 12px; alignment: start;
+                Label {
+                    text: @tr("All movie entries and cached posters will be removed. Folders and completed downloads will be disconnected.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                Hint {
+                    text: @tr("Files, torrents and API keys will stay in place. The library will return to local mode.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+            }
+            if root.page == 3 && root.missing-key: HorizontalLayout {
+                height: 36px; spacing: 6px;
+                Hint {
+                    text: root.pair && root.ready ? (root.tmdb ? "Kinopoisk API Unofficial" : "TMDB") + " · " + @tr("No saved key")
+                        : root.pair ? @tr("TMDB and Kinopoisk use separate API keys.")
+                        : @tr("This source requires a key. Wikipedia works without one.");
+                    wrap: word-wrap; horizontal-stretch: 1; min-width: 0px;
+                }
+                ModeTab {
+                    width: 158px; label: @tr("Configure keys"); selected: true;
+                    clicked => {
+                        root.return-to-search = true;
+                        root.manage-keys(root.pair ? (root.tmdb ? 2 : 1) : root.lookup-source);
+                    }
+                }
+            }
+            if (root.page == 3 || root.page == 4) && root.movie.id == "": Hint {
+                text: @tr("This movie is no longer available."); color: Colors.red;
+            }
+            if (root.page == 1 || (root.page == 4 && (root.candidates.length == 0 || (!root.pair && root.lookup-source == 3)))) && root.status != "": Hint {
+                text: root.status; wrap: word-wrap; min-width: 0px; max-height: 34px; color: Colors.ink;
+            }
+            Rule {}
+            HorizontalLayout {
+                height: 36px; spacing: 6px;
+                if root.page == 1: ModeTab {
+                    width: 184px; label: @tr("Clear library…");
+                    enabled: !root.busy;
+                    clicked => { root.page = 7; }
+                }
+                if root.page == 4: ModeTab {
+                    width: 150px; label: @tr("Edit search");
+                    clicked => { root.request("clear-candidates", "", "", ""); root.page = 3; }
+                }
+                if root.page == 4: Hint { text: @tr("For this movie only"); }
+                Rectangle { horizontal-stretch: 1; }
+                ModeTab {
+                    width: 109px; label: root.page == 1 || root.page == 9 ? @tr("Close") : root.page == 6 ? @tr("Skip for now") : @tr("Cancel");
+                    clicked => {
+                        if root.page == 5 || root.page == 7 { root.page = 1; }
+                        else { root.cancel(); }
+                    }
+                }
+                if root.page == 9: ModeTab {
+                    width: 190px; label: root.return-to-search ? @tr("Back to search") : @tr("Back to source"); primary: true;
+                    clicked => { root.page = root.return-to-search ? 3 : 2; root.return-to-search = false; }
+                }
+                if root.page == 2: ModeTab {
+                    width: 152px; label: @tr("Use source"); primary: true; enabled: root.configured && !root.busy;
+                    clicked => {
+                        root.request("provider", "" + root.provider, root.auto-choice ? "1" : "0", root.wiki-poster-choice ? "1" : "0");
+                        root.page = 0;
+                    }
+                }
+                if root.page == 3: ModeTab {
+                    width: 152px; label: @tr("Search"); primary: true;
+                    enabled: root.name != "" && root.movie.id != "" && root.ready && !root.busy
+                        && (!root.movie.restricted || root.allow-private);
+                    clicked => {
+                        root.other-years = false;
+                        root.page = 4;
+                        root.request(root.movie.restricted ? "lookup-private" : "lookup", root.name, root.year, root.pair ? "compare" : "" + root.lookup-source);
+                        root.allow-private = false;
+                    }
+                }
+                if root.page == 5: ModeTab {
+                    width: 148px; label: @tr("Disconnect"); primary: true; enabled: !root.busy;
+                    clicked => { root.request("detach-folder", root.removing.id, "", ""); root.page = 1; }
+                }
+                if root.page == 6: ModeTab {
+                    width: 156px; label: @tr("Get details"); primary: true;
+                    enabled: (root.missing > 0 || root.poster-count > 0) && !root.busy && root.source != 0;
+                    clicked => { root.request("metadata", "all", "", ""); root.page = 0; }
+                }
+                if root.page == 7: ModeTab {
+                    width: 170px; label: @tr("Clear library"); destructive: true; primary: true; enabled: !root.busy;
+                    clicked => { root.request("clear", "", "", ""); root.page = 0; }
+                }
+            }
+        }
+    }
+}

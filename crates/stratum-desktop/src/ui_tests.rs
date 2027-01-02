@@ -3,6 +3,8 @@ use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
 use shardis::metainfo::File;
 use slint::{LogicalSize, Model};
 
+mod library_view;
+
 pub(super) fn capture(app: &impl ComponentHandle, name: &str) -> Result<()> {
     slint::platform::update_timers_and_animations();
     let buffer = app.window().take_snapshot()?;
@@ -435,6 +437,27 @@ fn desktop_views() -> Result<()> {
     assert!(matches!(rx.try_recv(), Ok(Command::Remove(k, false)) if k == "0"));
     app.set_pending_action(false);
     app.invoke_cancel();
+    // Neither the native shortcut nor a key propagated into Slint may
+    // operate on a torrent selected before opening the library.
+    app.set_library_open(true);
+    assert!(!delete_shortcut(&app, ModifiersState::empty()));
+    assert!(!delete_shortcut(&app, ModifiersState::SHIFT));
+    press(UiKey::Delete);
+    app.window().dispatch_event(UiEvent::KeyPressed {
+        text: UiKey::Control.into(),
+    });
+    for key in ["a", "s", "r", "e"] {
+        app.window()
+            .dispatch_event(UiEvent::KeyPressed { text: key.into() });
+        app.window()
+            .dispatch_event(UiEvent::KeyReleased { text: key.into() });
+    }
+    app.window().dispatch_event(UiEvent::KeyReleased {
+        text: UiKey::Control.into(),
+    });
+    assert_eq!(app.get_modal(), 0);
+    assert!(rx.try_recv().is_err());
+    app.set_library_open(false);
     right(&app, 318., 115.);
     assert_eq!(app.get_menu(), 3);
     capture(&app, "columns")?;
@@ -947,7 +970,7 @@ fn preview_appearance(app: &App) -> Result<()> {
     let original = app.get_prefs();
     let before = (colors.get_bg(), colors.get_paper(), colors.get_motion());
     let settings = app.window().take_snapshot()?.as_slice()[0];
-    click(app, 825., 210.);
+    click(app, 730., 210.);
     assert_eq!(app.window().take_snapshot()?.as_slice()[0], settings);
     click(app, 362., 355.);
     assert_ne!(colors.get_motion(), original.motion);
@@ -1008,7 +1031,7 @@ fn network_controls(
     app: &App,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
 ) -> Result<()> {
-    click(app, 690., 210.);
+    click(app, 620., 210.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Auto);
     assert_eq!(app.get_draft().engine, EngineChoice::Libtorrent);
     let mut language_only = app.get_draft();
@@ -1074,7 +1097,7 @@ fn network_controls(
     app.set_prefs(previous);
     app.set_active_upload("17 КиБ/с".into());
     app.invoke_show_settings();
-    click(app, 535., 128.);
+    click(app, 465., 128.);
     capture(app, "network-legacy")?;
     click(app, 390., 368.);
     assert_eq!(app.get_draft().upload_mode, UploadMode::Manual);
@@ -1095,7 +1118,7 @@ fn network_controls(
     // Saving a preference must not switch the currently running engine.
     app.set_prefs(saved);
     app.invoke_show_settings();
-    click(app, 535., 128.);
+    click(app, 465., 128.);
     assert_eq!(app.get_draft().engine, EngineChoice::Shardis);
     assert_eq!(app.get_running_engine(), EngineChoice::Libtorrent);
     app.set_running_engine(EngineChoice::Shardis);
@@ -1262,6 +1285,7 @@ async fn restart_only_after_saving_a_different_engine_or_language() -> Result<()
         draft.language = language;
         draft.shardis_dht = false;
         draft.theme = 2;
+        draft.library_full = true;
         if invalid {
             draft.folder = "".into();
         }
@@ -1273,6 +1297,7 @@ async fn restart_only_after_saving_a_different_engine_or_language() -> Result<()
             slint::Weak::default(),
             rx,
             Queue::open(&database)?,
+            None,
         )
         .await?;
         if !invalid && (choice != settings.engine || language != 0) {
@@ -1286,6 +1311,7 @@ async fn restart_only_after_saving_a_different_engine_or_language() -> Result<()
         } else {
             assert_eq!(reopened.settings().engine, choice);
             assert_eq!(view::prefs(reopened.settings()).language, language);
+            assert!(view::prefs(reopened.settings()).library_full);
             assert!(!reopened.settings().shardis_dht);
             assert_eq!(reopened.settings().theme, Theme::Dark);
         }

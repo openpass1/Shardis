@@ -4,6 +4,7 @@ mod creator;
 mod file_rows;
 mod importer;
 mod launch;
+mod library;
 mod locks;
 mod monitor;
 mod paste;
@@ -146,7 +147,8 @@ fn menu_action(tx: &Sender, name: &str, row: Row, file: Line) -> Result<()> {
 }
 
 fn delete_shortcut(app: &App, modifiers: ModifiersState) -> bool {
-    if app.get_modal() != 0
+    if app.get_library_open()
+        || app.get_modal() != 0
         || app.get_pending_action()
         || (app.get_menu() != 1 && !app.get_table_focused())
         || modifiers
@@ -400,7 +402,9 @@ fn bind(app: &App, tx: Sender) {
             return EventResult::Propagate;
         };
         match event {
-            WindowEvent::DroppedFile(path) if app.get_modal() == 0 => {
+            WindowEvent::DroppedFile(path)
+                if app.get_modal() == 0 && app.get_library_dialog() == 0 =>
+            {
                 app.set_menu(0);
                 if path
                     .extension()
@@ -424,6 +428,14 @@ fn bind(app: &App, tx: Sender) {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) if app.get_menu() != 0 => app.set_menu(0),
                     Key::Named(NamedKey::Escape) if app.get_modal() != 0 => app.invoke_cancel(),
+                    Key::Named(NamedKey::Escape) if app.get_library_open() => {
+                        app.invoke_library_back()
+                    }
+                    // Let the focused editor handle Delete and paste. The torrent
+                    // shortcuts below must not operate on a hidden selection.
+                    _ if app.get_library_open() && app.get_modal() == 0 => {
+                        return EventResult::Propagate;
+                    }
                     Key::Named(NamedKey::Delete) if delete_shortcut(&app, modifiers) => (),
                     _ if creator::shortcut(&event.logical_key, event.physical_key, modifiers)
                         && matches!(app.get_modal(), 0 | 1)
@@ -610,6 +622,7 @@ fn run() -> Result<()> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx.clone());
     bind_documents(&app, tx.clone());
+    let (_library_timer, library) = library::bind(&app);
     app.set_prefs(view::prefs(queue.settings()));
     app.set_running_engine(queue.settings().engine.into());
     #[cfg(windows)]
@@ -622,7 +635,15 @@ fn run() -> Result<()> {
     let worker = std::thread::spawn(move || {
         let result = tokio::runtime::Runtime::new()
             .map_err(anyhow::Error::from)
-            .and_then(|rt| rt.block_on(service::start(profile, ui.clone(), rx, queue)));
+            .and_then(|rt| {
+                rt.block_on(service::start(
+                    profile,
+                    ui.clone(),
+                    rx,
+                    queue,
+                    Some(library),
+                ))
+            });
         if !matches!(result, Ok(service::Exit::Quit)) {
             let _ = ui.upgrade_in_event_loop(|_| {
                 let _ = slint::quit_event_loop();

@@ -82,6 +82,7 @@ pub fn prefs(s: &Settings) -> Options {
         accent: s.palette as i32,
         motion: s.animations,
         map: s.piece_map,
+        library_full: s.library_full,
         card: s.show_card,
         tray: s.minimize_to_tray,
         preview: s.update_channel == UpdateChannel::PreRelease,
@@ -153,6 +154,7 @@ pub fn settings(p: Options) -> Result<Settings> {
         },
         animations: p.motion,
         piece_map: p.map,
+        library_full: p.library_full,
         show_card: p.card,
         minimize_to_tray: p.tray,
         update_channel: if p.preview {

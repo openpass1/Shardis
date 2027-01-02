@@ -93,6 +93,7 @@ async fn monitor_is_opt_in_redacts_queue_and_reports_state_transitions() -> Resu
     let mut paused = Recorder {
         started: Instant::now(),
         imports: None,
+        library: None,
         last: None,
         last_probe: None,
         ids: Ids::default(),
@@ -263,6 +264,8 @@ fn keep_only_metrics_and_do_not_split_large_records_at_the_limit() -> Result<()>
         totals: Default::default(),
     };
     let sample = Sample {
+        library: vec![],
+        missed_library: 0,
         decisions: vec![],
         imports: vec![],
         missed_imports: 0,
@@ -529,9 +532,21 @@ async fn restart_links_decisions_once_without_exporting_identifiers() -> Result<
     assert!(Recorder::resume(&folder, kind).await?.is_none());
     let (mut before, first) = Recorder::start(folder.clone(), kind).await?;
     let wizard = ImportLog::new("utorrent");
+    media::poster("tmdb", "test_before", "received", Some(200));
     wizard.row(2, "profile", "before_recording", 0);
     before.enable_checks(&folder, true)?;
     before.record(&engine, "initial", Duration::ZERO, false, None);
+    media::snapshot("wikimedia", "test_library", || media::Counts {
+        cards: 6,
+        queue: media::QueueStats {
+            torrents: 31,
+            stopped_originals: 22,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    media::lookup("wikimedia", "test_lookup", "no_candidates", None);
+    media::poster("kinopoisk", "test_preview", "http_error", Some(403));
     wizard.begin("scan", "resume.dat");
     for row in 1..=1000 {
         wizard.row(
@@ -560,10 +575,30 @@ async fn restart_links_decisions_once_without_exporting_identifiers() -> Result<
     private.row(1, "SECRET-site", "magnet:?xt=SECRET", 0);
     recheck::event(key, "release", "test_stamp", Some(4), 0, None);
     before.record(&engine, "final", Duration::ZERO, false, None);
+    media::poster("tmdb", "test_after", "received", Some(200));
     before.finish().await?;
     let a = read(&first);
     let stamp = a.iter().find(|row| row["reason"] == "test_stamp").unwrap();
     let snapshot = a.iter().find(|row| row["event"] == "initial").unwrap();
+    let rows = a
+        .iter()
+        .filter(|r| r["event"] == "library")
+        .collect::<Vec<_>>();
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r["stage"] == "test_before" || r["stage"] == "test_after")
+    );
+    let scan = rows.iter().find(|r| r["stage"] == "test_library").unwrap();
+    assert_eq!(scan["counts"]["cards"], 6);
+    assert_eq!(scan["counts"]["queue"]["stopped_originals"], 22);
+    assert!(rows.iter().any(|r| r["stage"] == "test_preview"
+        && r["http_status"] == 403
+        && r["session"] == stamp["session"]));
+    assert!(
+        rows.iter()
+            .any(|r| r["stage"] == "test_lookup" && r["action"] == "lookup")
+    );
     let imports = a
         .iter()
         .filter(|row| row["event"] == "import")

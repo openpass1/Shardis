@@ -27,7 +27,11 @@ export struct Filter { name: string, count: int, glyph: image }
 export struct Sample { down: float, up: float }
 
 export component Sidebar inherits Rectangle {
-    in property <bool> compact;
+    // Measure the actual space left after the optional recheck action.
+    private property <bool> compact: self.height < 525px;
+    private property <bool> chart-visible: self.height >= 465px;
+    private property <bool> minimal: self.height < 420px;
+    in property <int> movies;
     in property <[int]> counts;
     in property <int> active;
     in property <string> down;
@@ -41,14 +45,19 @@ export component Sidebar inherits Rectangle {
         {name:@tr("Queued"), count:counts[2], glyph:@image-url("icons/queue.svg")},
         {name:@tr("Seeding"), count:counts[3], glyph:@image-url("icons/upload.svg")},
         {name:@tr("Stopped"), count:counts[4], glyph:@image-url("icons/stop.svg")},
-        {name:@tr("Errors"), count:counts[5], glyph:@image-url("icons/warning.svg")}
+        {name:@tr("Errors"), count:counts[5], glyph:@image-url("icons/warning.svg")},
+        {name:@tr("Media library"), count:movies, glyph:@image-url("icons/movies.svg")}
     ];
     VerticalLayout {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
         spacing: 4px; padding-top: 5px;
         for f[i] in root.filters: Rectangle {
             height: root.compact ? 34px : 39px;
             border-radius: 8px;
             property <bool> selected: root.active == i;
+            accessible-role: button;
+            accessible-label: f.name;
+            accessible-action-default => { root.select(i); }
             background: selected ? Colors.selected : mouse.has-hover ? Colors.hover : transparent;
             animate background { duration: Colors.motion ? 110ms : 0ms; }
             if selected: Rectangle { x: 0; width: 3px; height: 23px; border-radius: 2px; background: Colors.ink; }
@@ -62,14 +71,14 @@ export component Sidebar inherits Rectangle {
         }
         Rectangle { vertical-stretch: 1; }
         Panel {
-            height: root.compact ? 133px : 163px;
+            height: root.minimal ? 66px : !root.chart-visible ? 100px : root.compact ? 133px : 163px;
             VerticalLayout {
-                padding: 12px; spacing: 5px;
-                HorizontalLayout {
+                padding: root.minimal ? 8px : 12px; spacing: 5px;
+                if !root.minimal: HorizontalLayout {
                     Label { text: @tr("Speed"); font-weight: 600; }
-                    Hint { text: @tr("60 s"); horizontal-alignment: right; }
+                    if root.chart-visible: Hint { text: @tr("60 s"); horizontal-alignment: right; }
                 }
-                Rectangle {
+                if root.chart-visible: Rectangle {
                     height: root.compact ? 28px : 58px;
                     for k in 3: Rule { y: (k+1) * parent.height / 3; }
                     Image { width: parent.width; height: parent.height; source: root.chart; image-fit: fill; }

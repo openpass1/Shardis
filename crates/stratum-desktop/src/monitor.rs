@@ -1,6 +1,7 @@
 //! Opt-in recordings for one session or a linked restart. Build a whitelist of
 //! metrics on the queue worker. Only those values cross to the file writer.
 mod import;
+pub(crate) mod media;
 mod process;
 mod restart;
 
@@ -52,6 +53,8 @@ struct Sample {
     decisions: Vec<Decision>,
     #[serde(skip)]
     imports: Vec<import::Observation>,
+    #[serde(skip)]
+    library: Vec<media::Observation>,
     event: &'static str,
     elapsed_ms: u128,
     operation_ms: u128,
@@ -64,6 +67,7 @@ struct Sample {
     missed: u64,
     missed_rechecks: u64,
     missed_imports: u64,
+    missed_library: u64,
     process: process::Process,
     download_limit_kib_s: Option<u32>,
     upload_limit_bytes_per_s: Option<u32>,
@@ -531,6 +535,7 @@ impl Lookup {
 
 pub struct Recorder {
     started: Instant,
+    library: Option<std::sync::Arc<media::Sink>>,
     imports: Option<std::sync::Arc<import::Sink>>,
     last: Option<(Instant, Option<Idle>)>,
     last_probe: Option<Instant>,
@@ -608,6 +613,7 @@ impl Recorder {
 
     fn attach(&mut self, salt: [u8; 32]) {
         let capture = Capture::begin(salt, self.started);
+        self.library = Some(media::Sink::subscribe(capture.task(""), self.started));
         self.imports = Some(import::Sink::subscribe(capture.clone(), self.started));
         self.ids.capture = Some(capture);
     }
@@ -638,6 +644,7 @@ impl Recorder {
             Self {
                 started: Instant::now(),
                 imports: None,
+                library: None,
                 last: None,
                 last_probe: None,
                 ids: Ids::default(),
@@ -724,6 +731,7 @@ impl Recorder {
         };
         if periodic
             && idle.is_some()
+            && !self.library.as_ref().is_some_and(|s| s.pending())
             && self
                 .last
                 .as_ref()
@@ -739,7 +747,14 @@ impl Recorder {
             .map(Capture::take)
             .unwrap_or_default();
         let (imports, missed_imports) = self.imports.as_ref().map(|s| s.take()).unwrap_or_default();
+        let (library, missed_library) = self
+            .library
+            .as_ref()
+            .map(|s| s.take(event == "final"))
+            .unwrap_or_default();
         slot.send(Sample {
+            library,
+            missed_library,
             imports,
             missed_imports,
             missed_rechecks: lost,
@@ -776,6 +791,7 @@ impl Recorder {
 
     pub async fn finish(self) -> Result<End> {
         drop(self.ids);
+        drop(self.library);
         drop(self.imports);
         drop(self.tx);
         self.writer
@@ -834,6 +850,12 @@ fn write_log(
             }
         }
         for observation in &sample.imports {
+            if !write_record(&mut file, observation, &mut line, &mut size, limit)? {
+                end = End::Limit;
+                break 'records;
+            }
+        }
+        for observation in &sample.library {
             if !write_record(&mut file, observation, &mut line, &mut size, limit)? {
                 end = End::Limit;
                 break 'records;

@@ -107,6 +107,7 @@ impl Command {
 
 struct Worker {
     engine: Engine,
+    library: crate::library::Feed,
     ui: Weak<App>,
     view: View,
     pending: Option<Preview>,
@@ -428,6 +429,7 @@ impl Worker {
                             }
                             self.before_restart = across;
                             recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
+                            self.library.report();
                             self.log_file = Some(path);
                             self.recorder = Some(recorder);
                             self.monitor_status(if across {
@@ -459,6 +461,8 @@ impl Worker {
             }
             Command::Batch(request) => self.batch_command(request).await,
             Command::Remove(key, files) => {
+                // Remember completed files even when Del races the next periodic tick.
+                self.library.refresh(&self.engine);
                 self.engine.remove(key, files).await?;
                 close = true;
             }
@@ -776,6 +780,7 @@ impl Worker {
             self.monitor_status(crate::i18n::text("Запись выключена."));
         }
         self.engine.tick().await?;
+        self.library.refresh(&self.engine);
         // Scope the opt-in to work already admitted at startup. A new task
         // or a later manual check must not extend the recording.
         let startup_runs: std::collections::HashSet<_> = self
@@ -903,6 +908,9 @@ impl Worker {
                     error(&self.ui, e);
                 }
             }
+            if event.is_some() {
+                self.library.refresh(&self.engine);
+            }
             self.view.render(&self.engine, &self.ui, sample);
         }
     }
@@ -913,6 +921,7 @@ pub async fn start(
     ui: Weak<App>,
     rx: UnboundedReceiver<Command>,
     queue: Queue,
+    library: Option<crate::library::Port>,
 ) -> Result<Exit> {
     #[cfg(windows)]
     let _documents = crate::launch::pipe::serve(&profile, ui.clone())?;
@@ -938,6 +947,7 @@ pub async fn start(
         engine.apply(Input::Configure(s)).await?;
     }
     let mut worker = Worker {
+        library: crate::library::Feed::start(library, profile),
         engine,
         ui,
         view: View::default(),
@@ -958,6 +968,7 @@ pub async fn start(
         closing_logs: JoinSet::new(),
     };
     let result = worker.run(rx).await;
+    worker.library.stop();
     worker.previews.shutdown().await;
     let reason = match &result {
         #[cfg(windows)]
@@ -974,6 +985,7 @@ pub async fn start(
         worker.engine.shutdown_after_error().await
     };
     worker.stop_recording(true);
+    worker.library.finish().await;
     // Saving a diagnostic file must never delay stopping transfers or saving the queue.
     while let Some(log) = worker.closing_logs.join_next().await {
         if let Err(e) = log.map_err(anyhow::Error::from).and_then(|r| r) {

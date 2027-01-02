@@ -1,3 +1,8 @@
+import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate, LibraryRating } from "library-common.slint";
+import { LibraryToolbar, LibraryView, LibrarySettings, LibraryClearConfirmation } from "library.slint";
+import { LibraryDialog } from "library-dialog.slint";
+export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate, LibraryRating }
+
 import { Importer, ImportRow } from "importer.slint";
 import { Creator } from "creator.slint";
 import { Original } from "original.slint";
@@ -21,7 +26,7 @@ export struct Options {
     shardis-port: int, shardis-port-mapping: bool,
     engine: EngineChoice, shardis-dht: bool, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
     folder: string, theme: int, language: int, accent: int, motion: bool, map: bool, tray: bool,
-    card: bool, preview: bool, automatic: bool,
+    card: bool, preview: bool, automatic: bool, library-full: bool,
 }
 
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
@@ -127,6 +132,53 @@ export component App inherits Window {
     in property <string> down;
     in property <string> up;
     in property <string> space;
+    in-out property <bool> library-open;
+    in-out property <int> library-dialog;
+    in-out property <[LibraryCard]> library-cards;
+    in-out property <[LibraryFolder]> library-folders;
+    in-out property <[LibraryFile]> library-files;
+    in-out property <[LibraryCandidate]> library-candidates;
+    in-out property <LibraryCard> library-current;
+    in-out property <int> library-source;
+    in-out property <int> library-order;
+    in-out property <int> library-filter;
+    in-out property <int> library-total;
+    in-out property <int> library-missing;
+    in-out property <int> library-poster-count;
+    in-out property <string> library-poster-services;
+    in-out property <bool> library-en;
+    in-out property <bool> library-automatic;
+    in-out property <bool> library-wiki-posters;
+    in-out property <bool> library-shardis;
+    in-out property <bool> library-tmdb;
+    in-out property <bool> library-kp;
+    in-out property <bool> library-poiskkino;
+    in-out property <bool> library-fanart;
+    in-out property <bool> library-busy;
+    in-out property <bool> library-batch;
+    in-out property <string> library-query;
+    in-out property <string> library-status;
+    callback library-action(string,string,string,string);
+    in-out property <bool> library-details;
+    in-out property <bool> library-compare;
+    in-out property <bool> library-more-years;
+    // The transfer table stays mounted, only the library view is recreated.
+    private property <length> library-scroll;
+    private property <bool> library-active: library-open && library-dialog == 0 && modal == 0;
+    changed library-query => { library-details = false; }
+    public function library-back() {
+        if library-dialog == 4 { library-action("clear-candidates", "", "", ""); }
+        if library-dialog == 6 { library-action("cancel-confirmation", "", "", ""); }
+        if library-dialog != 0 { library-dialog = 0; return; }
+        if library-details { library-details = false; return; }
+        if library-query != "" {
+            library-query = "";
+            library-action("query", "", "", "");
+            return;
+        }
+        library-open = false;
+        library-action("close", "", "", "");
+    }
     in property <string> summary;
     in property <int> filter;
     in property <int> tab;
@@ -180,7 +232,7 @@ export component App inherits Window {
     in-out property <bool> waiting-documents;
     Timer {
         interval: 100ms;
-        running: root.waiting-documents && root.modal == 0 && !root.pending-action && !root.updating;
+        running: root.waiting-documents && root.modal == 0 && root.library-dialog == 0 && !root.pending-action && !root.updating;
         triggered => { root.next-document(); }
     }
     in-out property <int> preview-request;
@@ -222,6 +274,8 @@ export component App inherits Window {
     in property <float> update-progress;
     in-out property <Options> draft;
     private property <int> settings-tab;
+    private property <bool> confirm-library-clear;
+    private property <bool> show-clear-status;
     private property <bool> return-to-settings;
     private property <Options> appearance: modal == 4 || return-to-settings ? draft : prefs;
     private property <bool> change-engine: draft.engine != running-engine;
@@ -245,8 +299,12 @@ export component App inherits Window {
     }
     changed appearance => { style(); }
     init => { style(); }
-    public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
+    public function show-settings() {
+        draft = prefs; settings-tab = library-open ? 4 : 0;
+        confirm-library-clear = false; show-clear-status = false; modal = 4;
+    }
     public function cancel() {
+        if modal == 4 && confirm-library-clear { confirm-library-clear = false; return; }
         if modal == 16 { import-command("cancel", 0); return; }
         if modal == 14 && origin-committing { return; }
         if modal == 13 || modal == 14 { creator("cancel"); return; }
@@ -275,6 +333,7 @@ export component App inherits Window {
             Panel {
                 horizontal-stretch: 1;
                 HorizontalLayout {
+                    visible: !root.library-open;
                     padding: 7px; spacing: 3px;
                     Tool { primary: true; width: 88px; label: @tr("Add"); glyph: @image-url("icons/plus.svg"); clicked => { root.modal = 1; } }
                     Tool { width: 94px; label: @tr("Resume"); glyph: @image-url("icons/play.svg"); enabled: !root.pending-action && root.task-marks.can-resume; clicked => { root.action("resume"); } }
@@ -307,16 +366,43 @@ export component App inherits Window {
                     if root.wide: Tool { label: @tr("Details"); glyph: @image-url("icons/card.svg"); selected: root.prefs.card; clicked => { root.action("card"); } }
                     Tool { width: 84px; label: @tr("Settings"); glyph: @image-url("icons/settings.svg"); clicked => { root.show-settings(); } }
                 }
+                if root.library-open: LibraryToolbar {
+                    query <=> root.library-query;
+                    batch: root.library-batch;
+                    source: root.library-source; busy: root.library-busy; active: root.library-active;
+                    settings => { root.show-settings(); }
+                    dialog(value) => { root.library-dialog = value; }
+                    request(name, a, b, c) => { root.library-action(name, a, b, c); }
+                }
             }
         }
         HorizontalLayout {
             spacing: 10px; vertical-stretch: 1;
             VerticalLayout {
                 width: 177px; spacing: 4px;
-                Sidebar { vertical-stretch: 1; compact: root.height < 670px; counts: root.counts; active: root.filter; down: root.down; up: root.up; space: root.space; chart: root.graph(root.history, Colors.ink, Colors.green);
-                    select(i) => { root.set-filter(i); }
+                Sidebar {
+                    vertical-stretch: 1;
+                    counts: root.counts; active: root.library-open ? 6 : root.filter;
+                    movies: root.library-total;
+                    down: root.down; up: root.up; space: root.space;
+                    chart: root.graph(root.history, Colors.ink, Colors.green);
+                    select(i) => {
+                        if i == 6 {
+                            if !root.library-open {
+                                root.menu = 0;
+                                root.library-open = true;
+                                root.library-action("open", "", "", "");
+                            }
+                        } else {
+                            if root.library-open {
+                                root.library-open = false;
+                                root.library-action("close", "", "", "");
+                            }
+                            root.set-filter(i);
+                        }
+                    }
                 }
-                if root.suspect-count > 0: Action {
+                if root.suspect-count > 0 && !root.library-open: Action {
                     height: 33px; width: 177px; glyph: @image-url("icons/verify.svg");
                     label: @tr("Recheck errors (") + root.suspect-count + ")";
                     clicked => { root.action("suspect"); }
@@ -328,8 +414,10 @@ export component App inherits Window {
                     clicked => { root.modal = 5; }
                 }
             }
+            Rectangle { horizontal-stretch: 1;
             HorizontalLayout {
-                horizontal-stretch: 1;
+                visible: !root.library-open;
+                width: parent.width; height: parent.height;
                 VerticalLayout {
                     horizontal-stretch: 1;
                     transfers := Transfers { mark: logo.mark; vertical-stretch: 1; rows: root.rows; current: root.current; empty: root.counts[0] == 0; columns: root.columns;
@@ -359,7 +447,7 @@ export component App inherits Window {
                         copy-error => { root.row-action("copy-error",root.current,root.menu-file); }
                         file-marks: root.file-marks;
                         compact: root.width - (root.prefs.card && root.wide ? min(root.card-width, root.width - 865px) : 0px) < 975px;
-                        file-actions: root.modal == 0 && root.menu == 0 && !root.pending-action;
+                        file-actions: !root.library-open && root.modal == 0 && root.menu == 0 && !root.pending-action;
                         mark-file(action, index, ctrl, shift) => { root.mark-file(action, index, ctrl, shift); }
                         set-files(download) => { root.set-files(root.current.key, download); }
                         file-menu(file,x,y) => {
@@ -373,6 +461,22 @@ export component App inherits Window {
                 }
                 if root.prefs.card && root.wide: Inspector { width: min(root.card-width, root.width - 865px); item: root.current; close => { root.action("card"); } }
             }
+            if root.library-open: LibraryView {
+                width: parent.width; height: parent.height;
+                scroll <=> root.library-scroll;
+                cards: root.library-cards; current: root.library-current; files: root.library-files;
+                active: root.library-active; wide: root.wide; english: root.library-en;
+                full: root.prefs.library-full; recording: root.recording;
+                details <=> root.library-details;
+                downloads: root.library-shardis;
+                order: root.library-order; filter: root.library-filter;
+                total: root.library-total; query: root.library-query;
+                status: root.library-status; busy: root.library-busy;
+                dialog(value) => { root.library-dialog = value; }
+                lookup(compare) => { root.library-compare = compare; root.library-dialog = 3; }
+                request(name, a, b, c) => { root.library-action(name, a, b, c); }
+            }
+            }
         }
     }
     }
@@ -382,7 +486,7 @@ export component App inherits Window {
         mouse-cursor: pointer; clicked => { root.modal = 7; }
     }
     private property <string> check-hint: @tr("Verify files, then resume seeding or download missing pieces.");
-    private property <bool> over-check: verify-button.hovered && verify-button.enabled && root.menu == 0 && root.modal == 0;
+    private property <bool> over-check: !root.library-open && verify-button.hovered && verify-button.enabled && root.menu == 0 && root.modal == 0;
     private property <bool> show-check-hint;
     changed over-check => { show-check-hint = false; }
     Timer {
@@ -427,6 +531,20 @@ export component App inherits Window {
             }
         }
     }
+    if root.library-open && root.library-dialog != 0: LibraryDialog {
+        page <=> root.library-dialog; compare: root.library-compare;
+        more-years: root.library-more-years;
+        folders: root.library-folders; downloads: root.library-shardis;
+        automatic: root.library-automatic; wiki-posters: root.library-wiki-posters;
+        tmdb: root.library-tmdb; kp: root.library-kp;
+        poiskkino: root.library-poiskkino; fanart: root.library-fanart;
+        missing: root.library-missing; source: root.library-source;
+        poster-count: root.library-poster-count; poster-services: root.library-poster-services;
+        candidates: root.library-candidates; movie: root.library-current;
+        busy: root.library-busy; english: root.library-en; status: root.library-status;
+        request(name, a, b, c) => { root.library-action(name, a, b, c); }
+        cancel => { root.library-back(); }
+    }
     if root.modal != 0: Rectangle {
         background: (Colors.dark ? #000000 : Colors.text).transparentize(0.8);
         TouchArea { clicked => { root.cancel(); } }
@@ -434,7 +552,8 @@ export component App inherits Window {
             width: root.modal == 13 || root.modal == 14 || root.add-dialog ? min(900px, root.width - 80px)
                 : root.modal == 3 ? min(900px, root.width - 130px)
                 : root.modal == 10 ? 726px : 596px;
-            height: root.modal == 15 ? min(514px, root.height - 42px)
+            height: root.modal == 4 && root.confirm-library-clear ? 338px
+                : root.modal == 15 ? min(514px, root.height - 42px)
                 : root.modal == 13 || root.modal == 14 || root.modal == 16 ? min(720px, root.height - 44px)
                 : root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
@@ -454,7 +573,8 @@ export component App inherits Window {
                         }
                     }
                     if !root.add-dialog: Label {
-                        text: root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
+                        text: root.modal == 4 && root.confirm-library-clear ? @tr("Clear the library?")
+                            : root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
                             : root.modal == 13 ? @tr("Create torrent") : root.modal == 11 ? @tr("Monitoring") : root.modal == 3 ? root.choice-title : root.modal == 10 ? @tr("Component licenses") : root.modal == 9 ? @tr("Who’s using this file?") : root.modal == 7 ? @tr("About") : root.modal == 4 ? @tr("Settings") : root.modal == 5 ? @tr("Updates") : root.modal == 6 && root.batch-remove ? (root.with-files ? @tr("Remove torrents and delete their files?") : @tr("Remove torrents from the list?"))
                             : root.modal == 6 ? (root.with-files ? @tr("Remove torrent and delete its files?") : @tr("Remove torrent from the list?")) : root.modal == 8 ? @tr("Files already exist") : @tr("Add torrent");
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
@@ -647,12 +767,24 @@ export component App inherits Window {
                         }
                     }
                 }
-                if root.modal == 4: VerticalLayout {
+                // Replace the settings content in place, keeping the draft and the active tab.
+                if root.modal == 4 && root.confirm-library-clear: LibraryClearConfirmation {
+                    busy: root.library-busy;
+                    cancel => { root.cancel(); }
+                    confirm => {
+                        if !root.library-busy && root.confirm-library-clear {
+                            root.confirm-library-clear = false;
+                            root.show-clear-status = true;
+                            root.library-action("clear", "", "", "");
+                        }
+                    }
+                }
+                if root.modal == 4 && !root.confirm-library-clear: VerticalLayout {
                     spacing: 14px;
                     HorizontalLayout {
                         spacing: 5px; height: 35px;
-                        for title[i] in [@tr("Queue"),@tr("Downloads"),@tr("Network"),@tr("Appearance")]: Action {
-                            label: title; has-icon: false; selected: root.settings-tab == i || (root.settings-tab == 4 && i == 2);
+                        for title[i] in [@tr("Queue"),@tr("Downloads"),@tr("Network"),@tr("Appearance"),@tr("Media library")]: Action {
+                            label: title; has-icon: false; selected: root.settings-tab == i || (root.settings-tab == 5 && i == 2);
                             clicked => { root.settings-tab = i; }
                         }
                     }
@@ -732,7 +864,7 @@ export component App inherits Window {
                             }
                             if root.draft.engine == EngineChoice.shardis: Action {
                                 height: 23px; width: 110px; has-icon: false; label: @tr("Ports…"); selected: true;
-                                clicked => { root.settings-tab = 4; }
+                                clicked => { root.settings-tab = 5; }
                             }
                             Hint {
                                 text: root.draft.engine == EngineChoice.shardis
@@ -782,7 +914,7 @@ export component App inherits Window {
                             wrap: word-wrap;
                         }
                     }
-                    if root.settings-tab == 4: VerticalLayout {
+                    if root.settings-tab == 5: VerticalLayout {
                         spacing: 12px; alignment: start;
                         HorizontalLayout {
                             Label { text: @tr("Incoming connections in Shardis"); font-weight: 600; horizontal-stretch: 1; }
@@ -819,6 +951,14 @@ export component App inherits Window {
                         }
                         Action { label: @tr("About"); has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
                     }
+                    if root.settings-tab == 4: LibrarySettings {
+                        width: parent.width;
+                        full: root.draft.library-full;
+                        busy: root.library-busy;
+                        status: root.show-clear-status ? root.library-status : "";
+                        change(full) => { root.draft.library-full = full; }
+                        ask-clear => { if !root.library-busy { root.confirm-library-clear = true; } }
+                    }
                     if root.settings-tab != 2: Rectangle { vertical-stretch: 1; }
                     Rule {}
                     HorizontalLayout { height: 37px;
@@ -842,7 +982,7 @@ export component App inherits Window {
                     }
                     Toggle { text: @tr("Include the next startup in the recording"); checked: root.monitor-restart; enabled: !root.recording && !root.monitor-busy; toggled(value) => { root.monitor-restart = value; } }
                     Label { text: root.monitor-restart ? @tr("Shardis will create two logs. The second will show the results of torrent checks after restart.") : @tr("Shardis records snapshots every 5 seconds during transfers and once a minute when idle. Reasons for rechecks are logged separately."); wrap: word-wrap; }
-                    Hint { text: @tr("The log excludes names, paths, links, addresses and error messages. It stays on this computer unless you share it manually."); wrap: word-wrap; }
+                    Hint { text: @tr("The log includes library scans, lookups and poster downloads. Names, titles, paths, links, addresses, API keys and error messages are excluded. The file stays on this computer unless you share it."); wrap: word-wrap; }
                     Rule {}
                     Label { text: root.monitor-busy ? @tr("Please wait…") : root.monitor-note; wrap: word-wrap; vertical-stretch: 1; color: root.recording ? Colors.green : Colors.text; }
                     Hint { text: root.monitor-restart ? @tr("Stopping manually also cancels recording at the next startup.") : @tr("Recording stops when you exit or reach the size limit."); }
