@@ -130,14 +130,15 @@ impl Directory {
         }
         // Count even skipped episodes, trailers and other unindexed videos.
         // Only a directory with exactly this one video can use Kodi defaults.
-        let mut shared_names = false;
+        // An unindexed video can temporarily suppress shared names. Remember
+        // them even then: Windows can report the same directory timestamp
+        // after that extra video is removed and exact sidecars are added.
+        let shared_names = shared.nfo.is_some() || !shared.images.is_empty();
         if count == 1
             && let Some(path) = first_video
             && videos.iter().any(|v| v.path == path)
             && let Some(entry) = names.get_mut(stem(&path))
         {
-            shared_names =
-                (entry.nfo.is_none() && shared.nfo.is_some()) || !shared.images.is_empty();
             if entry.nfo.is_none() {
                 entry.nfo = shared.nfo;
             }
@@ -193,6 +194,12 @@ pub(super) struct Index {
 }
 
 impl Index {
+    // A user-requested scan must see new file names even when the file
+    // system's directory timestamp has not advanced. Keep parsed NFOs.
+    pub(super) fn invalidate_names(&mut self) {
+        self.directories.clear();
+    }
+
     pub(super) fn refresh(&mut self, cards: &[Card]) {
         let mut groups: HashMap<&Path, Vec<&CopyFile>> = HashMap::new();
         for video in cards.iter().flat_map(|c| &c.files) {
@@ -211,7 +218,7 @@ impl Index {
             };
             // A periodic refresh also works on volumes with coarse timestamps.
             let cached = old_dirs.remove(dir).filter(|old| {
-                !old.shared_names
+                (!old.shared_names || (old.names.len() > 1 && videos.len() > 1))
                     && old.stamp == stamp
                     && old.scanned.elapsed() < Duration::from_secs(300)
                     && videos.iter().all(|v| old.names.contains_key(stem(&v.path)))

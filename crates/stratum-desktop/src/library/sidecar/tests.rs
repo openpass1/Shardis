@@ -237,6 +237,8 @@ fn shared_kodi_names_require_a_single_video_and_lose_to_exact_names() {
     )
     .unwrap();
     fs::write(dir.join("Arrival.jpg"), image(ImageFormat::Jpeg)).unwrap();
+    // Simulate directory writes that land in the same timestamp tick.
+    index.directories.get_mut(dir).unwrap().stamp = files::directory(dir).unwrap();
     index.refresh(cards);
     let data = index.get(&card).unwrap();
     assert_eq!(data.movie.as_ref().unwrap().title_en, "Exact");
@@ -244,6 +246,27 @@ fn shared_kodi_names_require_a_single_video_and_lose_to_exact_names() {
         data.poster.as_ref().unwrap().read().unwrap(),
         image(ImageFormat::Jpeg)
     );
+}
+
+#[test]
+fn manual_scan_discovers_new_names_even_if_the_directory_timestamp_is_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let card = video(dir, "Harbor.mkv");
+    let cards = std::slice::from_ref(&card);
+    let mut index = Index::default();
+    index.refresh(cards);
+    assert!(index.get(&card).is_none());
+    fs::write(
+        dir.join("Harbor.nfo"),
+        b"<movie><title>Harbor</title></movie>",
+    )
+    .unwrap();
+    index.directories.get_mut(dir).unwrap().stamp = files::directory(dir).unwrap();
+    index.invalidate_names();
+    index.refresh(cards);
+    let data = index.get(&card).unwrap();
+    assert_eq!(data.movie.as_ref().unwrap().title_en, "Harbor");
 }
 
 #[test]

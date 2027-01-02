@@ -605,6 +605,7 @@ impl Worker {
             }
             Request::Sync { failed_posters } => {
                 media::operation(self.data.provider.tag(), "sync", "manual");
+                self.sidecars.invalidate_names();
                 self.sync()?;
                 // Explicit scans retry broken thumbnails, but keep recent
                 // negative title results and server-requested pauses.

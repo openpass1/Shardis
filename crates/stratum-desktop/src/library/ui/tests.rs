@@ -5,8 +5,9 @@ use crate::{
     library::{Folder, Rating, RatingSource},
     ui_tests::{capture, click},
 };
-use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+use i_slint_backend_testing::{ElementRoot, TestingBackend, TestingBackendOptions};
 use slint::LogicalSize;
+use slint::private_unstable_api::re_exports::{AccessibleRole, AccessibleStringProperty, ItemRc};
 
 fn poster_event(url: String, path: PathBuf) -> Event {
     Event::Poster(url, path, media::Trace::default())
@@ -1573,6 +1574,62 @@ fn comparison_keeps_each_language_and_rejects_stale_results() -> Result<()> {
     Ok(())
 }
 
+// ElementHandle needs a build with SLINT_EMIT_DEBUG_INFO. Accessibility
+// properties and item geometry are also available in normal CI builds.
+// Locate the laid-out control after every dialog transition, since wrapping
+// and font metrics place the privacy switch at different heights on Windows.
+fn dialog_control(app: &App, label: &str) -> ItemRc {
+    use std::ops::ControlFlow;
+    ItemRc::new_root(app.item_tree())
+        .visit_descendants(|item| {
+            if matches!(
+                item.accessible_role(),
+                AccessibleRole::Button | AccessibleRole::Switch
+            ) && item.is_visible()
+                && item
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .is_some_and(|value| value == label)
+            {
+                ControlFlow::Break(item.clone())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap_or_else(|| panic!("Dialog control {label} is not visible"))
+}
+
+fn click_dialog_control(app: &App, label: &str) {
+    let item = dialog_control(app, label);
+    let bounds = item.geometry();
+    let center = item.map_to_window(bounds.center());
+    let window = app.window().size().to_logical(app.window().scale_factor());
+    assert!(
+        bounds.size.width > 0.
+            && bounds.size.height > 0.
+            && (0.0..window.width).contains(&center.x)
+            && (0.0..window.height).contains(&center.y),
+        "Dialog control {label} is outside the window at {center:?}"
+    );
+    click(app, center.x, center.y);
+}
+
+fn assert_private_consent(app: &App, allowed: bool) {
+    for (label, property) in [
+        (
+            "Разрешить поиск один раз",
+            AccessibleStringProperty::Checked,
+        ),
+        ("Искать", AccessibleStringProperty::Enabled),
+    ] {
+        let value = dialog_control(app, label).accessible_string_property(property);
+        assert_eq!(
+            value.as_deref(),
+            Some(if allowed { "true" } else { "false" }),
+            "{label}"
+        );
+    }
+}
+
 #[test]
 fn manual_auto_preselects_the_source_and_restores_both_fields_from_the_file() -> Result<()> {
     let app = example_app()?;
@@ -1601,18 +1658,18 @@ fn manual_auto_preselects_the_source_and_restores_both_fields_from_the_file() ->
     slint::select_bundled_translation("en").unwrap();
     capture(&app, "library-identify-auto-en")?;
     slint::select_bundled_translation("ru").unwrap();
-    click(&app, 426., 312.); // Saved title and its (wrong) year
-    click(&app, 660., 456.);
+    click_dialog_control(&app, "Текущее название"); // Saved title and its (wrong) year
+    click_dialog_control(&app, "Искать");
     let (action, title, year, choice) = actions.try_recv()?;
     assert_eq!(action.as_str(), "lookup");
     assert_eq!(
         (title.as_str(), year.as_str(), choice.as_str()),
         ("Маяк", "1908", "6")
     );
-    click(&app, 221., 520.); // Edit search
+    click_dialog_control(&app, "Уточнить поиск"); // Edit search
     assert_eq!(app.get_library_dialog(), 3);
-    click(&app, 258., 312.); // Parsed title and year
-    click(&app, 660., 456.);
+    click_dialog_control(&app, "Из имени файла"); // Parsed title and year
+    click_dialog_control(&app, "Искать");
     let (_, title, year, choice) = actions.try_recv()?;
     assert_eq!(
         (title.as_str(), year.as_str(), choice.as_str()),
@@ -1650,11 +1707,13 @@ fn private_lookups_require_separate_consent_each_time() -> Result<()> {
     });
     app.set_library_dialog(3);
     capture(&app, "library-private-auto")?;
-    click(&app, 660., 495.);
+    assert_private_consent(&app, false);
+    click_dialog_control(&app, "Искать");
     assert_eq!(app.get_library_dialog(), 3);
     assert!(actions.try_recv().is_err());
-    click(&app, 207., 438.);
-    click(&app, 660., 495.);
+    click_dialog_control(&app, "Разрешить поиск один раз");
+    assert_private_consent(&app, true);
+    click_dialog_control(&app, "Искать");
     let (action, title, year, choice) = actions.try_recv()?;
     assert_eq!(
         (
@@ -1665,8 +1724,9 @@ fn private_lookups_require_separate_consent_each_time() -> Result<()> {
         ),
         ("lookup-private", "Arrival", "2016", "6")
     );
-    click(&app, 221., 520.);
-    click(&app, 660., 495.);
+    click_dialog_control(&app, "Уточнить поиск");
+    assert_private_consent(&app, false);
+    click_dialog_control(&app, "Искать");
     assert_eq!(app.get_library_dialog(), 3);
     assert!(actions.try_recv().is_err());
     let Some(Request::Lookup {
@@ -1826,7 +1886,7 @@ fn manual_auto_merges_verified_ids_separates_years_and_survives_partial_failure(
         Provider::Tmdb
     );
     capture(&app, "library-auto-results")?;
-    click(&app, 386., 134.);
+    click_dialog_control(&app, "Другой год или год неизвестен");
     capture(&app, "library-auto-other-years")?;
     let Request::Apply {
         card,
