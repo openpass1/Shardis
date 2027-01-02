@@ -38,7 +38,7 @@ component FolderSettings inherits VerticalLayout {
         toggled(value) => { root.request("downloads", value ? "1" : "0", "", ""); }
     }
     Hint {
-        text: @tr("Keep tracking these videos after the torrent leaves the queue. Deleting a file also removes it from the library.");
+        text: @tr("Includes verified imports, even when stopped, and verified originals you share. Removing the torrent keeps the video until you delete the file.");
         wrap: word-wrap; min-width: 0px;
     }
     Rule {}
@@ -92,13 +92,31 @@ component FolderSettings inherits VerticalLayout {
 
 component SourceSettings inherits VerticalLayout {
     in-out property <int> choice;
+    in-out property <bool> automatic;
+    in property <bool> keys-only;
     in property <bool> configured;
     in property <bool> busy;
     callback request(string,string,string,string);
     private property <string> token;
     changed choice => { token = ""; }
-    spacing: 9px;
+    spacing: 6px;
     SourceTabs { local: true; value <=> root.choice; }
+    if root.choice != 0 && !root.keys-only: VerticalLayout {
+        alignment: start; spacing: 5px;
+        Toggle {
+            text: @tr("Automatically load descriptions and posters for new movies");
+            checked: root.automatic; enabled: !root.busy;
+            toggled(value) => { root.automatic = value; }
+        }
+        Hint {
+            text: !root.automatic
+                ? @tr("Use the buttons in the library to request descriptions and posters manually.")
+                : root.choice == 3
+                    ? @tr("Wikidata receives cleaned titles. Shardis checks years locally. Searches also include movies without descriptions that Wikidata has not checked yet. Private torrents are skipped.")
+                    : @tr("The provider receives cleaned titles and years. Searches also include movies without descriptions that this provider has not checked yet. Private torrents are skipped.");
+            wrap: word-wrap; min-width: 0px;
+        }
+    }
     if root.choice == 0: VerticalLayout {
         alignment: center; spacing: 9px;
         Label { text: @tr("Your files stay on this computer"); font-weight: 600; horizontal-alignment: center; }
@@ -122,12 +140,12 @@ component SourceSettings inherits VerticalLayout {
             wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
         }
         Hint {
-            text: @tr("Searches start only after you confirm. For a plot summary, try TMDB from the movie details.");
+            text: @tr("For a plot summary, try TMDB from the movie details.");
             wrap: word-wrap; min-width: 0px; horizontal-alignment: center;
         }
     }
     if root.choice == 1 || root.choice == 2: VerticalLayout {
-        spacing: 8px; alignment: start;
+        spacing: 6px; alignment: start;
         HorizontalLayout {
             height: 22px;
             Label {
@@ -175,8 +193,8 @@ component SourceSettings inherits VerticalLayout {
         }
     }
     Rectangle { vertical-stretch: 1; }
-    Hint {
-        text: @tr("Changing the source only affects future requests. Saved movie details stay unchanged.");
+    if !root.keys-only: Hint {
+        text: @tr("Rescan checks for added or removed files. Saved descriptions stay unchanged.");
         min-width: 0px; wrap: word-wrap;
     }
 }
@@ -219,7 +237,7 @@ component SearchForm inherits VerticalLayout {
     Rule {}
     Label {
         text: !root.compare && root.choice == 3
-            ? @tr("Search Wikidata and Wikipedia for this title and year? File paths and torrent details stay on your computer.")
+            ? @tr("Send this title to Wikidata? Shardis checks the year locally. File paths and torrent details stay on your computer.")
             : @tr("Only the title and year shown above and the movie type will be sent. File paths and torrent details stay on your computer.");
         min-width: 0px; wrap: word-wrap;
     }
@@ -303,8 +321,11 @@ component SearchColumn inherits VerticalLayout {
 export component LibraryDialog inherits Rectangle {
     in-out property <int> page;
     in property <int> source;
+    in property <bool> automatic;
     in property <int> missing;
     in property <int> upgrades;
+    in property <int> poster-count;
+    in property <string> poster-services;
     in property <bool> tmdb;
     in property <bool> kp;
     in property <bool> english;
@@ -319,6 +340,7 @@ export component LibraryDialog inherits Rectangle {
     callback cancel();
     private property <LibraryFolder> removing;
     private property <int> provider: source;
+    private property <bool> auto-choice: automatic;
     // Local mode remains local. Preselect a keyless option for explicit searches.
     private property <int> lookup-source: source == 0 ? 3 : source;
     private property <bool> pair: compare;
@@ -343,7 +365,8 @@ export component LibraryDialog inherits Rectangle {
     TouchArea { clicked => { root.cancel(); } }
     Panel {
         width: root.page == 4 ? 726px : 596px;
-        height: root.page == 6 ? (root.upgrades > 0 ? 418px : 372px)
+        height: root.page == 2 ? 566px
+            : root.page == 6 ? (root.upgrades > 0 ? 418px : 372px)
             : root.page >= 5 ? 338px
             : root.page == 3 ? 396px + (root.movie.restricted ? 47px : 0px) + (root.missing-key ? 47px : 0px)
             : 520px;
@@ -355,6 +378,7 @@ export component LibraryDialog inherits Rectangle {
                 Label {
                     text: root.settings ? @tr("Media library") : root.page == 5 ? @tr("Disconnect folder?")
                         : root.page == 6 ? @tr("Get descriptions?") : root.page == 7 ? @tr("Clear the library?")
+                        : root.page == 9 ? @tr("Download missing posters?")
                         : root.pair ? @tr("Compare sources") : @tr("Identify movie");
                     font-size: 20px; font-weight: 650; horizontal-stretch: 1;
                 }
@@ -381,6 +405,7 @@ export component LibraryDialog inherits Rectangle {
             }
             if root.page == 2: SourceSettings {
                 choice <=> root.provider; configured: root.configured; busy: root.busy;
+                automatic <=> root.auto-choice; keys-only: root.return-to-search;
                 request(action, a, b, c) => { root.request(action, a, b, c); }
             }
             if root.page == 3: SearchForm {
@@ -437,6 +462,21 @@ export component LibraryDialog inherits Rectangle {
                     text: root.upgrades > 0
                         ? @tr("Other online matches, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer.")
                         : @tr("Movies with online descriptions, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+            }
+            if root.page == 9: VerticalLayout {
+                spacing: 10px; alignment: start;
+                Label {
+                    text: @tr("Movies") + "  " + root.poster-count + "   ·   " + root.poster-services;
+                    font-weight: 600; min-width: 0px; wrap: word-wrap;
+                }
+                Label {
+                    text: @tr("Shardis will contact the image servers listed above using saved links, regardless of the current provider. This includes movies hidden by filters.");
+                    min-width: 0px; wrap: word-wrap;
+                }
+                Hint {
+                    text: @tr("No movie searches or API keys. Private torrents and unavailable files are skipped. Descriptions stay unchanged.");
                     min-width: 0px; wrap: word-wrap;
                 }
             }
@@ -501,7 +541,7 @@ export component LibraryDialog inherits Rectangle {
                 }
                 if root.page == 2 && !root.return-to-search: ModeTab {
                     width: 152px; label: @tr("Use source"); primary: true; enabled: root.configured && !root.busy;
-                    clicked => { root.request("provider", "" + root.provider, "", ""); root.page = 0; }
+                    clicked => { root.request("provider", "" + root.provider, root.auto-choice ? "1" : "0", ""); root.page = 0; }
                 }
                 if root.page == 3: ModeTab {
                     width: 152px; label: @tr("Search"); primary: true;
@@ -519,6 +559,11 @@ export component LibraryDialog inherits Rectangle {
                     width: 183px; label: @tr("Get descriptions"); primary: true;
                     enabled: root.missing > 0 && !root.busy && root.source != 0 && (root.source == 3 || (root.source == 1 ? root.tmdb : root.kp));
                     clicked => { root.request("metadata", "all", "", ""); root.page = 0; }
+                }
+                if root.page == 9: ModeTab {
+                    width: 183px; label: @tr("Download posters"); primary: true;
+                    enabled: root.poster-count > 0 && !root.busy && root.source != 0;
+                    clicked => { root.request("retry-posters", "", "", ""); root.page = 0; }
                 }
                 if root.page == 7: ModeTab {
                     width: 170px; label: @tr("Clear library"); destructive: true; primary: true; enabled: !root.busy;

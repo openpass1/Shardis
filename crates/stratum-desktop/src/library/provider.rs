@@ -1,9 +1,11 @@
-//! Network access for explicit movie lookups. Keep untrusted response data,
+//! Network access for movie lookups. Keep untrusted response data,
 //! request URLs, and credentials out of errors and diagnostic messages.
 mod artwork;
 mod data;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::library) use tests::simulated_kinopoisk;
 mod wikimedia;
 
 use std::{path::Path, time::Duration};
@@ -19,6 +21,7 @@ use tokio::{
 };
 
 use super::{Movie, Provider, keys, scan};
+use crate::monitor::media;
 pub(super) use artwork::{allowed_poster, restore_poster};
 pub(super) use wikimedia::article_url;
 
@@ -77,6 +80,21 @@ fn status(code: StatusCode) -> Result<(), String> {
             "Too many requests. Try again later",
         )),
         _ => Err(unavailable()),
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PosterError {
+    pub(super) message: String,
+    pub(super) pause: bool,
+}
+
+impl From<String> for PosterError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            pause: false,
+        }
     }
 }
 
@@ -169,18 +187,49 @@ fn content_type(response: &reqwest::Response) -> &str {
         .map_or("", str::trim)
 }
 
-async fn bounded(request: RequestBuilder, limit: usize, mime: &str) -> Result<Vec<u8>, String> {
-    let response = request
-        .header(ACCEPT, mime)
-        .send()
-        .await
-        .map_err(|_| unavailable())?;
-    status(response.status())?;
+fn network_failure(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect_failed"
+    } else if error.is_body() {
+        "body_failed"
+    } else {
+        "request_failed"
+    }
+}
+
+async fn bounded(
+    request: RequestBuilder,
+    limit: usize,
+    mime: &str,
+    provider: Provider,
+    stage: &'static str,
+) -> Result<Vec<u8>, String> {
+    let response = request.header(ACCEPT, mime).send().await.map_err(|err| {
+        media::lookup(provider.tag(), stage, network_failure(&err), None);
+        unavailable()
+    })?;
+    let http = Some(response.status().as_u16());
+    status(response.status())
+        .inspect_err(|_| media::lookup(provider.tag(), stage, "http_error", http))?;
     if !content_type(&response).eq_ignore_ascii_case(mime) {
+        media::lookup(provider.tag(), stage, "unexpected_type", http);
         return Err(invalid_response());
     }
     let mut remaining = limit;
-    read_body(response, &mut remaining).await
+    let result = read_body(response, &mut remaining).await;
+    media::lookup(
+        provider.tag(),
+        stage,
+        if result.is_ok() {
+            "received"
+        } else {
+            "body_failed"
+        },
+        http,
+    );
+    result
 }
 
 async fn read_body(
@@ -262,15 +311,34 @@ impl Client {
         key: &str,
         operation: Operation<'_>,
     ) -> Result<Value, String> {
-        let request = self.request(provider, key, operation)?;
+        let stage = match operation {
+            Operation::Search(..) => "search",
+            Operation::Details(_) => "details",
+            Operation::Check => "check",
+        };
+        let request = self.request(provider, key, operation).inspect_err(|_| {
+            media::lookup(
+                provider.tag(),
+                stage,
+                if key.is_empty() {
+                    "no_key"
+                } else {
+                    "invalid_request"
+                },
+                None,
+            )
+        })?;
         if provider == Provider::Kinopoisk {
             // This API allows at most five requests per second per key.
             let mut next = self.next_kp.lock().await;
             sleep_until(*next).await;
             *next = Instant::now() + Duration::from_millis(220);
         }
-        let body = bounded(request, JSON_LIMIT, "application/json").await?;
-        serde_json::from_slice(&body).map_err(|_| invalid_response())
+        let body = bounded(request, JSON_LIMIT, "application/json", provider, stage).await?;
+        serde_json::from_slice(&body).map_err(|_| {
+            media::lookup(provider.tag(), stage, "invalid_json", None);
+            invalid_response()
+        })
     }
 
     pub(super) async fn check(&self, provider: Provider, key: &str) -> Result<(), String> {
@@ -310,10 +378,17 @@ impl Client {
             Ok(movies)
         })
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| {
+            media::lookup(provider.tag(), "request", "timeout", None);
+            unavailable()
+        })?
     }
 
-    pub(super) async fn poster(&self, provider: Provider, url: &str) -> Result<Vec<u8>, String> {
+    pub(super) async fn poster(
+        &self,
+        provider: Provider,
+        url: &str,
+    ) -> Result<Vec<u8>, PosterError> {
         // Create a fresh, unauthenticated GET at each hop. API requests keep
         // their separate redirect policy, which never follows a Location.
         let http = self.http.clone();
@@ -324,11 +399,15 @@ impl Client {
                     .header(ACCEPT, "image/jpeg, image/png, image/webp")
                     .send()
                     .await
-                    .map_err(|_| unavailable())
+                    .map_err(|err| {
+                        media::poster(provider.tag(), "transport", network_failure(&err), None);
+                        unavailable()
+                    })
             }),
         )
         .await
         .map_err(|_| {
+            media::poster(provider.tag(), "download", "timeout", None);
             message(
                 "Истекло время загрузки постера",
                 "Poster download timed out",

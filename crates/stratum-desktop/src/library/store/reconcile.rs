@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+use crate::monitor::media::FileStats;
 use anyhow::Result;
 use rusqlite::params;
 
@@ -50,17 +51,41 @@ type Index = BTreeMap<String, Record>;
 
 // An incomplete selection wins over an overlapping completed selection.
 // In particular, a preallocated file may already have the final length.
-fn queue_paths(files: &[QueueFile]) -> HashMap<String, QueueFile> {
+fn queue_paths(
+    files: &[QueueFile],
+    stats: &mut FileStats,
+    downloads: bool,
+    found: &Found,
+) -> HashMap<String, QueueFile> {
     let mut result = HashMap::<String, QueueFile>::new();
+    let mut checks = shardis::files::OriginalChecks::default();
     for file in files.iter().filter(|f| scan::is_video(&f.path)) {
+        let name = key(&file.path);
+        if !downloads && !found.covered(&name) {
+            continue;
+        }
+        stats.videos += 1;
+        let mut file = file.clone();
+        if !file.ready {
+            stats.pending += 1;
+        } else if file.original {
+            file.ready = file
+                .proof
+                .as_ref()
+                .is_some_and(|stamp| stamp.matches(&file.path, &mut checks));
+            if file.ready {
+                stats.originals_verified += 1;
+            } else {
+                stats.originals_unverified += 1;
+            }
+        }
         result
-            .entry(key(&file.path))
+            .entry(name)
             .and_modify(|q| {
                 q.private |= file.private;
-                q.original &= file.original;
                 q.ready &= file.ready && q.size == file.size;
             })
-            .or_insert_with(|| file.clone());
+            .or_insert(file);
     }
     result
 }
@@ -133,6 +158,7 @@ impl Store {
     }
 
     pub(in crate::library) fn sync(&mut self, files: &[QueueFile]) -> Result<()> {
+        self.file_stats = FileStats::default();
         let (downloads, _) = self.settings()?;
         let old = self.index()?;
         let folders = self.folders()?;
@@ -140,7 +166,6 @@ impl Store {
             self.waiting.clear();
             return self.save(&old, Index::new(), vec![]);
         }
-        let queue = queue_paths(files);
         let mut found = Found::default();
         let mut changes = vec![];
         for folder in folders {
@@ -161,10 +186,17 @@ impl Store {
                 }
             }
         }
+        let queue = queue_paths(files, &mut self.file_stats, downloads, &found);
         if downloads {
             for (name, q) in &queue {
-                if q.ready && !q.original {
+                if q.ready {
                     found.probe(name, &q.path, &q.root);
+                    match found.files.get(name) {
+                        None if found.inaccessible(name) => self.file_stats.inaccessible += 1,
+                        None => self.file_stats.missing += 1,
+                        Some(f) if f.size != q.size => self.file_stats.size_mismatch += 1,
+                        _ => (),
+                    }
                 }
             }
             // Del leaves a single monitored path. Never scan its parent or
@@ -172,7 +204,7 @@ impl Store {
             for (name, record) in &old {
                 if let Some(root) = &record.download_root
                     && !found.covered(name)
-                    && queue.get(name).is_none_or(|q| !q.ready || q.original)
+                    && queue.get(name).is_none_or(|q| !q.ready)
                 {
                     found.probe(name, &record.path, root);
                 }
@@ -239,7 +271,7 @@ impl Store {
                 continue;
             }
             let download_root = if downloads {
-                task.filter(|q| q.ready && !q.original && q.size == file.size)
+                task.filter(|q| q.ready && q.size == file.size)
                     .map(|q| q.root.clone())
                     .or_else(|| prior.and_then(|r| r.download_root.clone()))
             } else {

@@ -24,6 +24,17 @@ enum Provider {
     Wikimedia,
 }
 
+impl Provider {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Tmdb => "tmdb",
+            Self::Kinopoisk => "kinopoisk",
+            Self::Wikimedia => "wikimedia",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum RatingSource {
     Tmdb,
@@ -94,6 +105,15 @@ struct CopyFile {
     available: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+enum AttemptReason {
+    Saved,
+    Empty,
+    Uncertain,
+    NoDescription,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Card {
     id: i64,
@@ -105,6 +125,7 @@ struct Card {
     custom_poster: Option<String>,
     private: bool,
     manual: bool,
+    lookup_note: String,
 }
 
 impl Card {
@@ -125,13 +146,17 @@ impl Card {
                 .is_none_or(|(a, b)| a == b)
     }
 
-    fn can_retry_poster(&self, source: Provider) -> bool {
-        source != Provider::Local
-            && !self.private
+    fn can_download_poster(&self) -> bool {
+        !self.private
             && self.files.iter().any(|file| file.available)
-            && self.movie.as_ref().is_some_and(|movie| {
-                movie.provider == source && provider::allowed_poster(source, &movie.poster_url)
-            })
+            && self
+                .movie
+                .as_ref()
+                .is_some_and(|movie| provider::allowed_poster(movie.provider, &movie.poster_url))
+    }
+
+    fn can_retry_poster(&self, source: Provider) -> bool {
+        self.can_download_poster() && self.movie.as_ref().is_some_and(|m| m.provider == source)
     }
 
     fn eligible(&self, single: bool, source: Provider) -> bool {
@@ -147,6 +172,10 @@ impl Card {
                     })
                     && !self.manual
                     && provider::valid_title(&self.title)))
+    }
+
+    fn needs_lookup(&self, source: Provider) -> bool {
+        self.eligible(false, source) && self.movie.as_ref().is_none_or(|m| !m.has_description())
     }
 }
 
@@ -176,6 +205,7 @@ struct Folder {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Snapshot {
     cards: Vec<Card>,
+    automatic: bool,
     folders: Vec<Folder>,
     downloads: bool,
     provider: Provider,
@@ -191,10 +221,12 @@ struct QueueFile {
     private: bool,
     size: u64,
     original: bool,
+    proof: Option<shardis::files::OriginalStamp>,
 }
 
 enum Request {
     Queue(Vec<queue::Selection>),
+    Report,
     Finished(u64, worker::Response),
     Stop,
     CancelLookup(u64),
@@ -204,13 +236,19 @@ enum Request {
     Opened,
     Sync,
     Downloads(bool),
-    Source(Provider),
+    Configure {
+        provider: Provider,
+        automatic: bool,
+    },
     SaveKey(Provider, String),
     CheckKey(Provider, String),
     RemoveKey(Provider),
     RetryPoster {
         card: i64,
         revision: i64,
+    },
+    RetryPosters {
+        targets: Vec<(i64, i64)>,
     },
     SetPoster {
         card: i64,

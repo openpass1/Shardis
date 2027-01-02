@@ -774,8 +774,8 @@ msgstr "Остановка"
 msgid "Table columns"
 msgstr "Столбцы таблицы"
 
-msgid "The log excludes names, paths, links, addresses and error messages. It stays on this computer unless you share it manually."
-msgstr "Имена, пути, ссылки, адреса и тексты ошибок в журнал не попадают. Файл остаётся на компьютере. Поделиться им можно вручную."
+msgid "The log includes library scans, lookups and poster downloads. Names, titles, paths, links, addresses, API keys and error messages are excluded. The file stays on this computer unless you share it."
+msgstr "Журнал включает сверку медиатеки, поиск фильмов и загрузку постеров. Имена, названия, пути, ссылки, адреса, ключи API и тексты ошибок не записываются. Файл остаётся на компьютере, пока вы сами им не поделитесь."
 
 msgid "Theme"
 msgstr "Тема"
@@ -904,7 +904,7 @@ msgid "All movie entries and cached posters will be removed. Folders and complet
 msgstr "Все карточки фильмов и сохранённые постеры будут удалены. Папки и готовые загрузки отключатся от медиатеки."
 
 msgid "Back to movies"
-msgstr "К фильмам"
+msgstr "Назад к фильмам"
 
 msgid "Back to search"
 msgstr "Вернуться к поиску"
@@ -918,11 +918,23 @@ msgstr "По названию"
 msgid "By year"
 msgstr "По году"
 
-msgid "Changing the source only affects future requests. Saved movie details stay unchanged."
-msgstr "Выбор источника действует на следующие запросы. Сохранённые карточки фильмов останутся без изменений."
+msgid "Automatically load descriptions and posters for new movies"
+msgstr "Автоматически загружать описания и постеры новых фильмов"
 
-msgid "Check files on disk without contacting metadata providers."
-msgstr "Проверить файлы на диске без запросов к сервисам."
+msgid "Use the buttons in the library to request descriptions and posters manually."
+msgstr "Для загрузки описаний и постеров вручную используйте кнопки в медиатеке."
+
+msgid "Wikidata receives cleaned titles. Shardis checks years locally. Searches also include movies without descriptions that Wikidata has not checked yet. Private torrents are skipped."
+msgstr "Викиданные получат очищенные названия. Год сверяется на компьютере. Поиск охватит и фильмы без описания, ещё не проверенные в Викиданных. Приватные раздачи пропускаются."
+
+msgid "The provider receives cleaned titles and years. Searches also include movies without descriptions that this provider has not checked yet. Private torrents are skipped."
+msgstr "Сервис получит очищенные названия и год выпуска. Поиск охватит и фильмы без описания, которые этот сервис ещё не проверял. Приватные раздачи пропускаются."
+
+msgid "Rescan checks for added or removed files. Saved descriptions stay unchanged."
+msgstr "«Сверить» обновляет список файлов. Сохранённые описания не меняются."
+
+msgid "Check for new or deleted files. New movies use your automatic lookup setting."
+msgstr "Проверить, какие файлы появились или исчезли. Для новых фильмов действует настройка автозагрузки."
 
 msgid "Choose a provider for this movie"
 msgstr "Выберите источник для этого фильма"
@@ -963,6 +975,18 @@ msgstr "Отключить папку?"
 msgid "Download poster"
 msgstr "Загрузить постер"
 
+msgid "Download posters"
+msgstr "Загрузить постеры"
+
+msgid "Download missing posters?"
+msgstr "Загрузить недостающие постеры?"
+
+msgid "Shardis will contact the image servers listed above using saved links, regardless of the current provider. This includes movies hidden by filters."
+msgstr "Shardis запросит изображения у указанных сервисов по сохранённым ссылкам независимо от выбранного источника. В список входят и фильмы, скрытые фильтрами."
+
+msgid "No movie searches or API keys. Private torrents and unavailable files are skipped. Descriptions stay unchanged."
+msgstr "Поиск по названию и ключи API не нужны. Приватные раздачи и недоступные файлы пропускаются. Описания останутся прежними."
+
 msgid "Edit search"
 msgstr "Уточнить поиск"
 
@@ -999,8 +1023,8 @@ msgstr "Включая подпапки"
 msgid "KP · unofficial"
 msgstr "КП · неоф."
 
-msgid "Keep tracking these videos after the torrent leaves the queue. Deleting a file also removes it from the library."
-msgstr "После удаления торрента из очереди фильм останется в медиатеке. Если удалить файл с диска, он исчезнет из медиатеки."
+msgid "Includes verified imports, even when stopped, and verified originals you share. Removing the torrent keeps the video until you delete the file."
+msgstr "Включает проверенные видео из остановленных импортов и собственных раздач. Если убрать торрент, фильм останется до удаления файла."
 
 msgid "Key saved"
 msgstr "Ключ сохранён"
@@ -1100,9 +1124,6 @@ msgstr "Порядок фильмов"
 
 msgid "Source"
 msgstr "Источник"
-
-msgid "Stop search"
-msgstr "Остановить поиск"
 
 msgid "Test connection"
 msgstr "Проверить подключение"
@@ -1209,11 +1230,11 @@ msgstr "Только обложка"
 msgid "Other online matches, manual selections, private torrents and movies without a year are skipped. File paths stay on your computer."
 msgstr "Пропускаем остальные найденные в сети фильмы, карточки с ручным выбором, приватные раздачи и фильмы без года выпуска. Пути к файлам останутся на компьютере."
 
-msgid "Search Wikidata and Wikipedia for this title and year? File paths and torrent details stay on your computer."
-msgstr "Найти фильм по этому названию и году в Викиданных и Википедии? Пути к файлам и сведения о торренте останутся на компьютере."
+msgid "Send this title to Wikidata? Shardis checks the year locally. File paths and torrent details stay on your computer."
+msgstr "Отправить название в Викиданные? Shardis сверит год на компьютере. Пути к файлам и сведения о торренте останутся на компьютере."
 
-msgid "Searches start only after you confirm. For a plot summary, try TMDB from the movie details."
-msgstr "Поиск начнётся только после подтверждения. Чтобы найти описание сюжета, выберите TMDB в карточке фильма."
+msgid "For a plot summary, try TMDB from the movie details."
+msgstr "Чтобы найти описание сюжета, выберите TMDB в карточке фильма."
 
 msgid "Shardis uses Wikidata and Wikipedia to find article introductions in Russian and English, plus an image when available."
 msgstr "Shardis ищет в Викиданных и Википедии введение из статьи на русском и английском языках и загружает изображение, если оно есть."
@@ -1308,3 +1329,21 @@ msgstr "Shardis остановит эти раздачи и удалит их и
 
 msgid "Locate drive folder…"
 msgstr "Указать папку на диске…"
+
+msgid "Movie details"
+msgstr "Карточка фильма"
+
+msgid "Right panel"
+msgstr "Панель справа"
+
+msgid "Full library view"
+msgstr "На всю медиатеку"
+
+msgid "Keep the movie list in view."
+msgstr "Список фильмов остаётся на экране."
+
+msgid "Return to the list with Back or Esc."
+msgstr "Для возврата нажмите «Назад к фильмам» или Esc."
+
+msgid "In narrow windows, movie details always fill the library."
+msgstr "В узком окне карточка всегда открывается на всю медиатеку."

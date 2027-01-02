@@ -1,5 +1,8 @@
 //! Convert the two providers' JSON envelopes to film records. Missing text
 //! stays empty so that the UI can distinguish a fallback from a translation.
+#[cfg(test)]
+mod tests;
+
 use super::{
     Movie, Provider, TMDB_POSTERS, Value, allowed_poster, artwork, confident, invalid_response,
     title_matches,
@@ -49,7 +52,7 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
         provider,
         ..Movie::default()
     };
-    let id = match provider {
+    let (id, date) = match provider {
         Provider::Tmdb => {
             if item.get("media_type").is_some_and(|kind| kind != "movie") {
                 return None;
@@ -58,8 +61,7 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
             // Search always requests ru-RU. The details endpoint can also
             // provide a translated title for non-English originals.
             movie.title_ru = title(&item["title"]);
-            movie.year = year(&item["release_date"]);
-            item["id"].as_u64()?
+            (item["id"].as_u64()?, &item["release_date"])
         }
         Provider::Kinopoisk => {
             if item["type"] != "FILM" || item["serial"] == true {
@@ -68,8 +70,7 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
             movie.title_ru = title(&item["nameRu"]);
             movie.title_en = title(&item["nameEn"]);
             movie.original = title(&item["nameOriginal"]);
-            movie.year = year(&item["year"]);
-            item["kinopoiskId"].as_u64()?
+            (item["kinopoiskId"].as_u64()?, &item["year"])
         }
         Provider::Local | Provider::Wikimedia => return None,
     };
@@ -79,6 +80,12 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
         return None;
     }
     movie.id = id.to_string();
+    movie.year = year(date);
+    // An omitted date may be supplied by the details endpoint. Invalid
+    // values must not silently be treated as missing dates.
+    movie.incomplete_search = movie.year.is_none()
+        && !date.is_null()
+        && !date.as_str().is_some_and(|s| s.trim().is_empty());
     if provider == Provider::Kinopoisk {
         movie.poster_url = ["posterUrlPreview", "posterUrl"]
             .into_iter()
@@ -109,16 +116,33 @@ pub(super) fn candidates(
         .collect();
     // Decide uniqueness before limiting detail requests. Truncated, malformed
     // or ambiguous pages must never become certain just by dropping entries.
+    const DETAIL_LIMIT: usize = 3;
     let complete = page[pages] == 1
         && page[total].as_u64() == Some(movies.len() as u64)
-        && items.len() == movies.len();
+        && items.len() == movies.len()
+        && movies.iter().enumerate().all(|(i, m)| {
+            !m.incomplete_search && !movies[..i].iter().any(|other| other.id == m.id)
+        });
     if complete && let Some(index) = confident(&movies, title, year) {
         return Ok(vec![movies.swap_remove(index)]);
     }
+    // A translated or original title may only appear in the details. Let
+    // confident() re-evaluate the *whole* result after enrichment, but never
+    // resolve an existing tie just because one title changes in the details.
+    let recheck = complete
+        && movies.len() <= DETAIL_LIMIT
+        && year.is_some()
+        && movies
+            .iter()
+            .filter(|m| (m.year.is_none() || m.year == year) && title_matches(m, title))
+            .count()
+            < 2;
     movies.sort_by_key(|m| (!title_matches(m, title), m.year != year));
-    movies.truncate(3);
-    for candidate in &mut movies {
-        candidate.incomplete_search = true;
+    movies.truncate(DETAIL_LIMIT);
+    if !recheck {
+        for candidate in &mut movies {
+            candidate.incomplete_search = true;
+        }
     }
     Ok(movies)
 }
@@ -219,9 +243,11 @@ pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
         return Err(invalid_response());
     }
     if movie.year != updated.year {
-        movie.incomplete_search = true;
+        // A known release year cannot disappear or change during lookup.
+        movie.incomplete_search |= movie.year.is_some();
         movie.year = updated.year.or(movie.year);
     }
+    movie.incomplete_search |= updated.incomplete_search;
     if !updated.original.is_empty() {
         movie.original = updated.original;
     }

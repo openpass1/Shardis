@@ -1,5 +1,5 @@
 import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate } from "library-common.slint";
-import { LibraryToolbar, LibraryView } from "library.slint";
+import { LibraryToolbar, LibraryView, LibrarySettings } from "library.slint";
 import { LibraryDialog } from "library-dialog.slint";
 export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate }
 
@@ -26,7 +26,7 @@ export struct Options {
     shardis-port: int, shardis-port-mapping: bool,
     engine: EngineChoice, shardis-dht: bool, upload-mode: UploadMode, upload-mbps: int, legacy-kib: string,
     folder: string, theme: int, language: int, accent: int, motion: bool, map: bool, tray: bool,
-    card: bool, preview: bool, automatic: bool,
+    card: bool, preview: bool, automatic: bool, library-full: bool,
 }
 
 component Tool inherits Action { vertical: true; width: 78px; height: 56px; }
@@ -145,7 +145,11 @@ export component App inherits Window {
     in-out property <int> library-total;
     in-out property <int> library-missing;
     in-out property <int> library-upgrades;
+    in-out property <bool> library-has-missing-posters;
+    in-out property <int> library-poster-count;
+    in-out property <string> library-poster-services;
     in-out property <bool> library-en;
+    in-out property <bool> library-automatic;
     in-out property <bool> library-shardis;
     in-out property <bool> library-tmdb;
     in-out property <bool> library-kp;
@@ -162,7 +166,7 @@ export component App inherits Window {
     changed library-query => { library-details = false; }
     public function library-back() {
         if library-dialog == 4 { library-action("clear-candidates", "", "", ""); }
-        if library-dialog == 6 { library-action("cancel-metadata", "", "", ""); }
+        if library-dialog == 6 || library-dialog == 9 { library-action("cancel-confirmation", "", "", ""); }
         if library-dialog != 0 { library-dialog = 0; return; }
         if library-details { library-details = false; return; }
         if library-query != "" {
@@ -291,7 +295,7 @@ export component App inherits Window {
     }
     changed appearance => { style(); }
     init => { style(); }
-    public function show-settings() { draft = prefs; settings-tab = 0; modal = 4; }
+    public function show-settings() { draft = prefs; settings-tab = library-open ? 4 : 0; modal = 4; }
     public function cancel() {
         if modal == 16 { import-command("cancel", 0); return; }
         if modal == 14 && origin-committing { return; }
@@ -454,10 +458,12 @@ export component App inherits Window {
                 scroll <=> root.library-scroll;
                 cards: root.library-cards; current: root.library-current; files: root.library-files;
                 active: root.library-active; wide: root.wide; english: root.library-en;
+                full: root.prefs.library-full;
                 details <=> root.library-details;
                 downloads: root.library-shardis;
                 order: root.library-order; filter: root.library-filter;
                 total: root.library-total; missing: root.library-missing;
+                has-missing-posters: root.library-has-missing-posters;
                 query: root.library-query; source: root.library-source;
                 status: root.library-status; busy: root.library-busy;
                 dialog(value) => {
@@ -466,6 +472,7 @@ export component App inherits Window {
                         root.library-dialog = 2;
                     } else {
                         if value == 6 { root.library-action("prepare-metadata", "", "", ""); }
+                        if value == 9 { root.library-action("prepare-posters", "", "", ""); }
                         root.library-dialog = value;
                     }
                 }
@@ -530,8 +537,10 @@ export component App inherits Window {
     if root.library-open && root.library-dialog != 0: LibraryDialog {
         page <=> root.library-dialog; compare: root.library-compare;
         folders: root.library-folders; downloads: root.library-shardis;
+        automatic: root.library-automatic;
         tmdb: root.library-tmdb; kp: root.library-kp;
         missing: root.library-missing; upgrades: root.library-upgrades; source: root.library-source;
+        poster-count: root.library-poster-count; poster-services: root.library-poster-services;
         candidates: root.library-candidates; movie: root.library-current;
         busy: root.library-busy; english: root.library-en; status: root.library-status;
         request(name, a, b, c) => { root.library-action(name, a, b, c); }
@@ -761,8 +770,8 @@ export component App inherits Window {
                     spacing: 14px;
                     HorizontalLayout {
                         spacing: 5px; height: 35px;
-                        for title[i] in [@tr("Queue"),@tr("Downloads"),@tr("Network"),@tr("Appearance")]: Action {
-                            label: title; has-icon: false; selected: root.settings-tab == i || (root.settings-tab == 4 && i == 2);
+                        for title[i] in [@tr("Queue"),@tr("Downloads"),@tr("Network"),@tr("Appearance"),@tr("Media library")]: Action {
+                            label: title; has-icon: false; selected: root.settings-tab == i || (root.settings-tab == 5 && i == 2);
                             clicked => { root.settings-tab = i; }
                         }
                     }
@@ -842,7 +851,7 @@ export component App inherits Window {
                             }
                             if root.draft.engine == EngineChoice.shardis: Action {
                                 height: 23px; width: 110px; has-icon: false; label: @tr("Ports…"); selected: true;
-                                clicked => { root.settings-tab = 4; }
+                                clicked => { root.settings-tab = 5; }
                             }
                             Hint {
                                 text: root.draft.engine == EngineChoice.shardis
@@ -892,7 +901,7 @@ export component App inherits Window {
                             wrap: word-wrap;
                         }
                     }
-                    if root.settings-tab == 4: VerticalLayout {
+                    if root.settings-tab == 5: VerticalLayout {
                         spacing: 12px; alignment: start;
                         HorizontalLayout {
                             Label { text: @tr("Incoming connections in Shardis"); font-weight: 600; horizontal-stretch: 1; }
@@ -929,6 +938,11 @@ export component App inherits Window {
                         }
                         Action { label: @tr("About"); has-icon: false; selected: true; width: 192px; clicked => { root.return-to-settings = true; root.modal = 7; } }
                     }
+                    if root.settings-tab == 4: LibrarySettings {
+                        width: parent.width;
+                        full: root.draft.library-full;
+                        change(full) => { root.draft.library-full = full; }
+                    }
                     if root.settings-tab != 2: Rectangle { vertical-stretch: 1; }
                     Rule {}
                     HorizontalLayout { height: 37px;
@@ -952,7 +966,7 @@ export component App inherits Window {
                     }
                     Toggle { text: @tr("Include the next startup in the recording"); checked: root.monitor-restart; enabled: !root.recording && !root.monitor-busy; toggled(value) => { root.monitor-restart = value; } }
                     Label { text: root.monitor-restart ? @tr("Shardis will create two logs. The second will show the results of torrent checks after restart.") : @tr("Shardis records snapshots every 5 seconds during transfers and once a minute when idle. Reasons for rechecks are logged separately."); wrap: word-wrap; }
-                    Hint { text: @tr("The log excludes names, paths, links, addresses and error messages. It stays on this computer unless you share it manually."); wrap: word-wrap; }
+                    Hint { text: @tr("The log includes library scans, lookups and poster downloads. Names, titles, paths, links, addresses, API keys and error messages are excluded. The file stays on this computer unless you share it."); wrap: word-wrap; }
                     Rule {}
                     Label { text: root.monitor-busy ? @tr("Please wait…") : root.monitor-note; wrap: word-wrap; vertical-stretch: 1; color: root.recording ? Colors.green : Colors.text; }
                     Hint { text: root.monitor-restart ? @tr("Stopping manually also cancels recording at the next startup.") : @tr("Recording stops when you exit or reach the size limit."); }

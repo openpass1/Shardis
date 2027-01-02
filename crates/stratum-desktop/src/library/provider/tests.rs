@@ -146,7 +146,7 @@ pub(super) async fn loopback<T>(response: &[u8], run: impl AsyncFnOnce(RequestBu
 async fn bounded_response_checks_chunked_bodies_and_drops_server_messages() {
     async fn read(response: &str, limit: usize) -> Result<Vec<u8>, String> {
         loopback(response.as_bytes(), async |request| {
-            bounded(request, limit, "application/json").await
+            bounded(request, limit, "application/json", Provider::Tmdb, "search").await
         })
         .await
     }
@@ -166,6 +166,20 @@ const PREVIEW: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp_sma
 const FULL: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp/301.jpg";
 const IPHONE: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_301.jpg";
 const AVATAR: &str = "https://avatars.mds.yandex.net/get-kinopoisk-image/1773646/a12b-34cd/300x450";
+
+pub(in crate::library) async fn simulated_kinopoisk(
+    url: &str,
+    data: Option<&[u8]>,
+) -> Result<Vec<u8>, PosterError> {
+    artwork::download(Provider::Kinopoisk, url, POSTER_LIMIT, async |target| {
+        assert_eq!(target.as_str(), PREVIEW);
+        match data {
+            Some(body) => poster_response("200 OK\r\nContent-Type: image/jpeg", body).await,
+            None => poster_response("403 Forbidden", b"SECRET-server-text").await,
+        }
+    })
+    .await
+}
 
 #[tokio::test]
 #[ignore = "set SHARDIS_TEST_POSTERS to a directory containing a real JPEG poster"]
@@ -218,11 +232,16 @@ pub(super) async fn poster_response(
 
 #[tokio::test]
 async fn poster_follows_checked_kinopoisk_redirects_and_accepts_only_matching_image_types() {
-    for (mime, bytes) in [
-        ("image/jpeg", b"\xff\xd8\xff".as_slice()),
-        ("image/png", b"\x89PNG\r\n\x1a\n"),
-        ("image/webp", b"RIFF\x04\0\0\0WEBP"),
+    for (mime, format) in [
+        ("image/jpeg", image::ImageFormat::Jpeg),
+        ("image/png", image::ImageFormat::Png),
+        ("image/webp", image::ImageFormat::WebP),
     ] {
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 6)
+            .write_to(&mut buffer, format)
+            .unwrap();
+        let bytes = buffer.get_ref().as_slice();
         let mut visited = Vec::new();
         let result =
             artwork::download(Provider::Kinopoisk, PREVIEW, POSTER_LIMIT, async |target| {
@@ -255,18 +274,23 @@ async fn poster_follows_checked_kinopoisk_redirects_and_accepts_only_matching_im
 #[tokio::test]
 async fn missing_preview_retries_the_full_poster_for_the_same_film() {
     let mut visited = Vec::new();
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(4, 6)
+        .write_to(&mut buffer, image::ImageFormat::Jpeg)
+        .unwrap();
+    let jpeg = buffer.get_ref().as_slice();
     let bytes = artwork::download(Provider::Kinopoisk, PREVIEW, POSTER_LIMIT, async |url| {
         visited.push(url.to_string());
         match url.as_str() {
             PREVIEW => poster_response("404 Not Found", &[]).await,
-            FULL => poster_response("200 OK\r\nContent-Type: image/jpeg", b"\xff\xd8\xff").await,
+            FULL => poster_response("200 OK\r\nContent-Type: image/jpeg", jpeg).await,
             _ => panic!("unexpected fallback"),
         }
     })
     .await
     .unwrap();
     assert_eq!(visited, [PREVIEW, FULL]);
-    assert_eq!(bytes, b"\xff\xd8\xff");
+    assert_eq!(bytes, jpeg);
 }
 
 #[tokio::test]
@@ -296,7 +320,9 @@ async fn poster_quota_is_not_retried() {
         })
         .await;
         assert_eq!(count, 1);
-        assert_eq!(result.unwrap_err(), status(code).unwrap_err());
+        let err = result.unwrap_err();
+        assert!(err.pause);
+        assert_eq!(err.message, status(code).unwrap_err());
     }
 }
 

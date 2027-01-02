@@ -100,6 +100,20 @@ impl Worker {
     // A selected local cover can override a provider's proposed image.
     // Don't request an unused image after saving a successful match.
     pub(super) fn saved_artwork(&mut self, id: i64, movie: &Movie) {
+        if self.auto.running {
+            if let Some(card) = self.data.cards.iter().find(|c| c.id == id)
+                && card.can_retry_poster(self.data.provider)
+                && let Some(saved) = &card.movie
+                && !self.shown.contains(&saved.poster_url)
+            {
+                self.jobs.push_front(super::Job::Poster(super::Poster {
+                    provider: saved.provider,
+                    url: saved.poster_url.clone(),
+                    retry: Some((id, card.revision)),
+                }));
+            }
+            return;
+        }
         if self
             .data
             .cards

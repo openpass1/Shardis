@@ -12,6 +12,7 @@ use reqwest::{
 use super::{
     KP_POSTERS, KP_PREVIEWS, Movie, Provider, TMDB_POSTERS, content_type, message, read_body,
 };
+use crate::monitor::media;
 
 const IPHONE: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_";
 const LARGE: &str = "https://st.kp.yandex.net/images/film_big/";
@@ -51,6 +52,36 @@ fn avatar(url: &str) -> bool {
             || size.split_once('x').is_some_and(|(w, h)| {
                 (dimension(w) && (h.is_empty() || dimension(h))) || (w.is_empty() && dimension(h))
             }))
+}
+
+// Never pass a destination, file name, film ID or response text to the monitor.
+fn route(provider: Provider, url: &str) -> &'static str {
+    match provider {
+        Provider::Tmdb => "tmdb",
+        Provider::Wikimedia => "commons",
+        Provider::Kinopoisk if url.starts_with(KP_PREVIEWS) => "kp_preview",
+        Provider::Kinopoisk if url.starts_with(KP_POSTERS) => "kp_full",
+        Provider::Kinopoisk if url.starts_with(IPHONE) => "kp_iphone",
+        Provider::Kinopoisk if url.starts_with(LARGE) => "kp_large",
+        Provider::Kinopoisk if url.starts_with(AVATARS) => "kp_avatars",
+        _ => "unknown",
+    }
+}
+
+fn redirect(from: &str, location: &str, id: Option<&str>) -> Option<String> {
+    // Expand only network-path and root-relative references, preserving the
+    // raw path for the same checks as absolute URLs. Url::join would remove
+    // dot segments before we could reject them.
+    let url = if location.starts_with("//") {
+        format!("https:{location}")
+    } else if location.starts_with('/') {
+        let host = from.strip_prefix("https://")?.split_once('/')?.0;
+        format!("https://{host}{location}")
+    } else {
+        location.to_owned()
+    };
+    // Only the CDN uses an opaque image identifier instead of a film ID.
+    (avatar(&url) || (id.is_some() && film_id(&url) == id)).then_some(url)
 }
 
 // Check the raw URL, so encoded separators, dot segments, credentials, query
@@ -93,10 +124,21 @@ enum Failure {
     Connection,
     Http(u16),
     Size,
+    Dimensions,
     Format,
 }
 
 impl Failure {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Connection => "network",
+            Self::Http(_) => "http_error",
+            Self::Size => "too_large",
+            Self::Dimensions => "image_too_large",
+            Self::Format => "rejected_type",
+        }
+    }
+
     fn reason(&self) -> String {
         match self {
             Self::Connection => message(
@@ -107,7 +149,7 @@ impl Failure {
                 "{} (HTTP {code})",
                 message("Постер недоступен", "Poster unavailable")
             ),
-            Self::Size => message(
+            Self::Size | Self::Dimensions => message(
                 "Постер превышает лимит размера",
                 "Poster exceeds the size limit",
             ),
@@ -147,7 +189,8 @@ async fn image(response: Response, remaining: &mut usize) -> Result<Vec<u8>, Fai
             Failure::Connection
         }
     })?;
-    // Full decoding and dimension limits belong to the thumbnail cache.
+    // Reject a truncated header or ineligible dimensions while a smaller
+    // alternative still exists. The cache performs the full bounded decode.
     let detected = image::guess_format(&bytes).map_err(|_| Failure::Format)?;
     if !matches!(
         detected,
@@ -155,6 +198,12 @@ async fn image(response: Response, remaining: &mut usize) -> Result<Vec<u8>, Fai
     ) || format.is_some_and(|expected| expected != detected)
     {
         return Err(Failure::Format);
+    }
+    let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&bytes), detected)
+        .into_dimensions()
+        .map_err(|_| Failure::Format)?;
+    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+        return Err(Failure::Dimensions);
     }
     Ok(bytes)
 }
@@ -164,10 +213,12 @@ pub(super) async fn download(
     url: &str,
     mut remaining: usize,
     mut send: impl AsyncFnMut(Url) -> Result<Response, String>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, super::PosterError> {
     if !allowed_poster(provider, url) {
-        return Err(invalid_address());
+        media::poster(provider.tag(), "unknown", "rejected_address", None);
+        return Err(invalid_address().into());
     }
+    let initial_budget = remaining;
     let id = film_id(url);
     let mut backup = id
         .filter(|_| url.starts_with(KP_PREVIEWS))
@@ -179,59 +230,88 @@ pub(super) async fn download(
     let mut redirects = 0;
     let mut visited = Vec::new();
     loop {
-        if visited.contains(&current) {
-            return Err(invalid_address());
-        }
-        let target = Url::parse(&current).map_err(|_| invalid_address())?;
-        visited.push(current);
+        let stage = route(provider, &current);
+        let Ok(target) = Url::parse(&current) else {
+            media::poster(provider.tag(), stage, "rejected_address", None);
+            return Err(invalid_address().into());
+        };
         let response = send(target).await;
+        let http = response.as_ref().ok().map(|r| r.status().as_u16());
+        let report = |code| media::poster(provider.tag(), stage, code, http);
         if let Ok(reply) = &response {
-            if matches!(reply.status().as_u16(), 402 | 429) {
-                super::status(reply.status())?;
+            if matches!(reply.status().as_u16(), 402 | 429)
+                && let Err(message) = super::status(reply.status())
+            {
+                report("http_error");
+                return Err(super::PosterError {
+                    message,
+                    pause: true,
+                });
             }
             if reply.status() != StatusCode::OK && reply.headers().contains_key(RETRY_AFTER) {
-                return Err(Failure::Http(reply.status().as_u16()).reason());
+                report("retry_after");
+                return Err(super::PosterError {
+                    message: Failure::Http(reply.status().as_u16()).reason(),
+                    pause: true,
+                });
             }
         }
         let failure = match response {
             Ok(response) if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) => {
-                if provider != Provider::Kinopoisk || redirects >= 3 {
-                    return Err(invalid_address());
+                if redirects >= 3 {
+                    report("redirect_limit");
+                    return Err(invalid_address().into());
                 }
-                let location = response
+                let Some(next) = response
                     .headers()
                     .get(LOCATION)
+                    .filter(|_| provider == Provider::Kinopoisk)
                     .and_then(|s| s.to_str().ok())
-                    .ok_or_else(invalid_address)?;
-                // Preserve the film ID where the destination uses one. The
-                // final avatar URL instead carries an opaque image identifier.
-                if !avatar(location) && (id.is_none() || film_id(location) != id) {
-                    return Err(invalid_address());
+                    .and_then(|value| redirect(&current, value, id))
+                else {
+                    report("rejected_redirect");
+                    return Err(invalid_address().into());
+                };
+                if next == current || visited.contains(&next) {
+                    report("redirect_loop");
+                    return Err(invalid_address().into());
                 }
+                report("redirect");
                 redirects += 1;
-                current = location.to_owned();
+                visited.push(current);
+                current = next;
                 continue;
             }
             Ok(response) => match image(response, &mut remaining).await {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    report("received");
+                    return Ok(bytes);
+                }
                 Err(error) => error,
             },
             Err(_) => Failure::Connection,
         };
+        report(failure.code());
+        let full_size = current.starts_with(KP_POSTERS);
+        visited.push(current);
         // A missing preview may still have a full-size image. If the host
         // itself cannot be reached, try the same ID on the known thumbnail
         // host directly. Every attempt shares the time, byte and hop limits.
         let unused = |candidate: &String| !visited.contains(candidate);
         let next = match failure {
-            Failure::Connection => thumbnail.take().filter(unused).or_else(|| backup.take()),
-            Failure::Http(404 | 410 | 500..=599) => {
+            // Only if the declared length was rejected before reading any
+            // image bytes. A partially consumed budget must stay bounded.
+            Failure::Size if full_size && remaining == initial_budget => thumbnail.take(),
+            Failure::Connection | Failure::Dimensions => {
+                thumbnail.take().filter(unused).or_else(|| backup.take())
+            }
+            Failure::Format | Failure::Http(404 | 410 | 500..=599) => {
                 backup.take().filter(unused).or_else(|| thumbnail.take())
             }
-            Failure::Format => backup.take(),
             _ => None,
         };
         if remaining == 0 {
-            return Err(failure.reason());
+            return Err(failure.reason().into());
         }
         current = next.filter(unused).ok_or_else(|| failure.reason())?;
     }

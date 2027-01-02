@@ -7,7 +7,7 @@ use std::{
 use anyhow::Result;
 
 use super::Store;
-use crate::library::{Movie, Provider, QueueFile, Snapshot, scan};
+use crate::library::{AttemptReason, Movie, Provider, QueueFile, Snapshot, scan};
 
 fn video(folder: &Path, name: &str) -> Result<PathBuf> {
     let path = folder.join(name);
@@ -29,6 +29,7 @@ fn ready(path: &Path) -> QueueFile {
         private: false,
         size: 5,
         original: false,
+        proof: None,
     }
 }
 
@@ -166,7 +167,9 @@ fn version_one_migration_keeps_the_provider_import_choice_and_pinned_movies() ->
             .db
             .execute("UPDATE movies SET details=?1", [details.to_string()])?;
         store.db.execute_batch(
-            "ALTER TABLE settings DROP COLUMN import_on_open;
+            "DROP TABLE automatic_settings;
+             DROP TABLE automatic_attempts;
+             ALTER TABLE settings DROP COLUMN import_on_open;
              ALTER TABLE movies DROP COLUMN custom_poster;
              PRAGMA user_version=1;",
         )?;
@@ -181,6 +184,132 @@ fn version_one_migration_keeps_the_provider_import_choice_and_pinned_movies() ->
             store.sync(&[ready(&path)])?;
             assert_eq!(store.snapshot()?, before);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn automatic_settings_and_decisions_persist_without_mutating_a_v2_movie() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let file = ready(&video(home.path(), "Arrival.2016.mkv")?);
+    let mut store = Store::open(home.path())?;
+    store.opened()?;
+    store.sync(std::slice::from_ref(&file))?;
+    let before = store.snapshot()?;
+    assert!(before.automatic);
+    let id = before.cards[0].id;
+    // The catalog from the preceding v2 test build has neither extension.
+    store.db.execute_batch(
+        "DROP TABLE automatic_settings;
+         DROP TABLE automatic_attempts;",
+    )?;
+    drop(store);
+
+    let mut store = Store::open(home.path())?;
+    assert!(!store.snapshot()?.automatic);
+    assert!(!store.opened()?);
+    assert_eq!(store.snapshot()?, before);
+    let version: i64 = store
+        .db
+        .pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(version, 2);
+    let wiki = Provider::Wikimedia;
+    let tmdb = Provider::Tmdb;
+    store.remember_attempt(id, wiki, false, None, AttemptReason::Empty)?;
+    store.remember_attempt(id, wiki, true, Some(12), AttemptReason::Unavailable)?;
+    store.remember_attempt(id, tmdb, false, None, AttemptReason::Uncertain)?;
+    let writes = store.db.total_changes();
+    store.remember_attempt(id, wiki, false, None, AttemptReason::Empty)?;
+    assert_eq!(store.db.total_changes(), writes);
+    assert_eq!(store.snapshot()?, before);
+    store.configure(tmdb, false)?;
+    drop(store);
+
+    let mut store = Store::open(home.path())?;
+    assert!(!store.snapshot()?.automatic);
+    assert_eq!(store.snapshot()?.provider, tmdb);
+    assert_eq!(store.snapshot()?.cards, before.cards);
+    assert_eq!(
+        store.completed_attempts(wiki, 11)?,
+        [
+            ((id, false), AttemptReason::Empty),
+            ((id, true), AttemptReason::Unavailable)
+        ]
+        .into()
+    );
+    assert_eq!(
+        store.completed_attempts(wiki, 12)?,
+        [((id, false), AttemptReason::Empty)].into()
+    );
+    assert_eq!(
+        store.completed_attempts(tmdb, 12)?,
+        [((id, false), AttemptReason::Uncertain)].into()
+    );
+    assert!(store.completed_attempts(Provider::Kinopoisk, 0)?.is_empty());
+    store.remember_attempt(id, wiki, true, None, AttemptReason::Saved)?;
+    assert_eq!(
+        store.completed_attempts(wiki, i64::MAX)?[&(id, true)],
+        AttemptReason::Saved
+    );
+    store.configure(wiki, true)?;
+    assert_eq!(store.snapshot()?, before);
+    fs::remove_file(file.path)?;
+    store.sync(&[])?;
+    store.remember_attempt(id, wiki, false, None, AttemptReason::Saved)?;
+    assert!(store.completed_attempts(wiki, 0)?.is_empty());
+    assert!(store.completed_attempts(tmdb, 0)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn configuring_source_and_automatic_lookup_is_atomic() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    let before = store.snapshot()?;
+    store.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_config BEFORE UPDATE ON automatic_settings
+         BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+    )?;
+    assert!(store.configure(Provider::Tmdb, false).is_err());
+    assert_eq!(store.snapshot()?, before);
+    Ok(())
+}
+
+#[test]
+fn merged_cards_keep_existing_attempts_and_clear_forgets_all_decisions() -> Result<()> {
+    for manual in [true, false] {
+        let home = tempfile::tempdir()?;
+        video(home.path(), "Fight.Club.1999.mkv")?;
+        video(home.path(), "Бойцовский.клуб.1999.avi")?;
+        let mut store = Store::open(home.path())?;
+        let source = Provider::Tmdb;
+        store.source(source)?;
+        store.add_folder(home.path(), false)?;
+        store.sync(&[])?;
+        let cards = store.snapshot()?.cards;
+        let keep = cards[usize::from(manual)].id;
+        let other = cards[usize::from(!manual)].id;
+        store.remember_attempt(keep, source, false, None, AttemptReason::Saved)?;
+        store.remember_attempt(other, source, false, None, AttemptReason::NoDescription)?;
+        store.remember_attempt(other, source, true, Some(10), AttemptReason::Unavailable)?;
+        for card in cards {
+            assert!(store.apply(card.id, card.revision, &movie(), manual)?);
+        }
+        assert_eq!(
+            store.completed_attempts(source, 5)?,
+            [
+                ((keep, false), AttemptReason::Saved),
+                ((keep, true), AttemptReason::Unavailable)
+            ]
+            .into()
+        );
+        assert_eq!(store.completed_attempts(source, 10)?.len(), 1);
+        store.configure(source, false)?;
+        store.clear()?;
+        drop(store);
+        let store = Store::open(home.path())?;
+        assert!(!store.snapshot()?.automatic);
+        assert!(store.completed_attempts(source, 0)?.is_empty());
     }
     Ok(())
 }
@@ -344,6 +473,7 @@ fn del_keeps_only_the_download_across_restart_until_file_deletion() -> Result<()
         store.snapshot()?,
         Snapshot {
             provider: Provider::Wikimedia,
+            automatic: true,
             ..Snapshot::default()
         }
     );
@@ -485,7 +615,7 @@ fn inaccessible_child_keeps_its_card_without_disabling_the_whole_root() -> Resul
 }
 
 #[test]
-fn originals_need_a_folder_and_an_incomplete_torrent_blocks_a_folder_hit() -> Result<()> {
+fn unverified_originals_and_incomplete_torrents_block_a_folder_hit() -> Result<()> {
     let home = tempfile::tempdir()?;
     let folder = home.path().join("films");
     let path = video(&folder, "Fight.Club.1999.mkv")?;
@@ -497,6 +627,11 @@ fn originals_need_a_folder_and_an_incomplete_torrent_blocks_a_folder_hit() -> Re
     store.sync(std::slice::from_ref(&task))?;
     assert!(store.snapshot()?.cards.is_empty());
     store.add_folder(&folder, false)?;
+    store.sync(std::slice::from_ref(&task))?;
+    assert!(store.snapshot()?.cards.is_empty());
+    assert_eq!(store.file_stats.originals_unverified, 1);
+    store.downloads(false)?;
+    task.original = false;
     task.ready = false;
     store.sync(&[task.clone(), ready(&path)])?;
     assert!(store.snapshot()?.cards.is_empty());
@@ -711,6 +846,7 @@ fn source_changes_manual_selection_replacement_and_clear_reject_late_results() -
         store.snapshot()?,
         Snapshot {
             provider: Provider::Local,
+            automatic: true,
             ..Snapshot::default()
         }
     );

@@ -2,6 +2,58 @@ import { ComboBox, ListView, ScrollView } from "std-widgets.slint";
 import { Colors, Glyph, Panel, Label, Hint, Rule, VRule, Action, ModeTab } from "controls.slint";
 import { LibraryCard, LibraryFile, LibraryEdit, Poster, LanguageSwitch, WikipediaCredit } from "library-common.slint";
 
+export component LibrarySettings inherits VerticalLayout {
+    in property <bool> full;
+    callback change(bool);
+    spacing: 14px; alignment: start;
+    Label { text: @tr("Movie details"); font-weight: 600; }
+    HorizontalLayout {
+        spacing: 12px;
+        for title[i] in [@tr("Right panel"), @tr("Full library view")]: Rectangle {
+            width: (root.width - 12px) / 2; height: 195px; border-radius: 8px;
+            background: option.selected ? Colors.selected : option.hovered ? Colors.hover : transparent;
+            VerticalLayout {
+                padding: 12px; spacing: 8px; alignment: center;
+                Rectangle {
+                    width: 168px; height: 84px; cross-axis-self-alignment: center;
+                    background: Colors.paper; border-radius: 6px;
+                    border-width: 1px; border-color: Colors.line;
+                    if i == 0: Rectangle {
+                        x: 8px; width: 96px;
+                        for item[j] in 8: Rectangle {
+                            x: mod(j, 4) * 24px; y: 8px + floor(j / 4) * 36px;
+                            width: 20px; height: 32px; border-radius: 3px;
+                            background: j == 0 ? Colors.ink : Colors.line;
+                        }
+                    }
+                    Rectangle {
+                        x: i == 0 ? 108px : 8px; y: 8px; width: i == 0 ? 52px : 46px; height: 68px;
+                        background: i == 0 ? Colors.selected : Colors.ink; border-radius: 3px;
+                    }
+                    for line[j] in 5: Rectangle {
+                        x: i == 0 ? 115px : 64px; y: 16px + j * 11px;
+                        width: (i == 0 ? 38px : 94px) * (j == 0 ? 0.7 : j == 4 ? 0.5 : 1);
+                        height: 4px; border-radius: 2px;
+                        background: j == 0 ? Colors.ink : Colors.line;
+                    }
+                }
+                Label { height: 20px; text: title; font-weight: 600; horizontal-alignment: center; }
+                Hint {
+                    text: i == 0 ? @tr("Keep the movie list in view.") : @tr("Return to the list with Back or Esc.");
+                    height: 36px; horizontal-alignment: center; wrap: word-wrap; min-width: 0px;
+                }
+            }
+            option := ModeTab {
+                width: parent.width; height: parent.height;
+                background: transparent;
+                accessible-label: title; selected: root.full == (i == 1);
+                clicked => { root.change(i == 1); }
+            }
+        }
+    }
+    Hint { text: @tr("In narrow windows, movie details always fill the library."); wrap: word-wrap; }
+}
+
 export component LibraryToolbar inherits HorizontalLayout {
     in-out property <string> query;
     in property <int> source;
@@ -20,12 +72,12 @@ export component LibraryToolbar inherits HorizontalLayout {
     if !root.batch: Action {
         vertical: true; width: 78px; height: 56px;
         label: @tr("Rescan"); glyph: @image-url("icons/refresh.svg"); enabled: !root.busy;
-        accessible-description: @tr("Check files on disk without contacting metadata providers.");
+        accessible-description: @tr("Check for new or deleted files. New movies use your automatic lookup setting.");
         clicked => { root.request("sync", "", "", ""); }
     }
     if root.batch: Action {
-        vertical: true; width: 120px; height: 56px;
-        label: @tr("Stop search"); glyph: @image-url("icons/stop.svg"); danger: true;
+        vertical: true; width: 78px; height: 56px;
+        label: @tr("Stop"); glyph: @image-url("icons/stop.svg"); danger: true;
         clicked => { root.request("cancel-batch", "", "", ""); }
     }
     LibraryEdit {
@@ -184,7 +236,7 @@ component LibraryDetails inherits Panel {
         HorizontalLayout {
             height: 32px; spacing: 6px; padding-right: 10px;
             if root.expanded: ModeTab {
-                label: @tr("Back to movies"); width: 128px; height: 32px;
+                label: @tr("Back to movies"); width: 148px; height: 32px;
                 selected: true; enabled: root.active; clicked => { root.back(); }
             }
             Hint {
@@ -203,24 +255,32 @@ component LibraryDetails inherits Panel {
             }
         }
         scroll := ScrollView {
+            // Center the poster and a readable text column on very wide displays.
+            property <length> margin: max(0px, (self.visible-width - 1114px) / 2);
+            property <length> cover-width: root.expanded ? clamp(root.width * 0.26, 192px, 304px) : 0px;
             horizontal-scrollbar-policy: always-off;
             content-width: self.visible-width;
-            content-height: body.preferred-height;
+            content-height: max(body.preferred-height, self.cover-width * 1.5);
+            if root.expanded: Poster {
+                x: scroll.margin; y: 0px; width: scroll.cover-width; height: self.width * 1.5;
+                picture: root.movie.poster; title: root.movie.title; movie-id: root.movie.id;
+            }
             body := VerticalLayout {
-                width: max(0px, scroll.visible-width - 14px);
+                x: root.expanded ? scroll.margin + scroll.cover-width + 24px : 0px;
+                width: max(0px, scroll.visible-width - self.x - scroll.margin - 14px);
                 height: self.preferred-height; spacing: 11px;
                 HorizontalLayout {
-                    spacing: 12px; alignment: start;
-                    Poster {
-                        width: root.expanded ? 105px : 72px; height: self.width * 1.5;
+                    spacing: 12px;
+                    if !root.expanded: Poster {
+                        width: 72px; height: self.width * 1.5;
                         picture: root.movie.poster; title: root.movie.title; movie-id: root.movie.id;
                         cross-axis-self-alignment: start;
                     }
                     VerticalLayout {
                         horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 5px;
-                        Label { text: root.movie.title; font-size: 17px; font-weight: 650; wrap: word-wrap; min-width: 0px; }
+                        Label { text: root.movie.title; font-size: root.expanded ? 25px : 17px; font-weight: 650; wrap: word-wrap; min-width: 0px; }
                         if root.movie.original != "" && root.movie.title != root.movie.original: Hint {
-                            text: root.movie.original; wrap: word-wrap; min-width: 0px;
+                            text: root.movie.original; font-size: root.expanded ? 14px : 12px; wrap: word-wrap; min-width: 0px;
                         }
                         if root.movie.year != "": Hint { text: root.movie.year; }
                         if root.movie.restricted: Hint { text: @tr("Private torrent"); color: Colors.ink; }
@@ -245,10 +305,18 @@ component LibraryDetails inherits Panel {
                     enabled: root.active && !root.busy;
                     clicked => { root.request("reset-poster", root.movie.id, "", ""); }
                 }
-                if root.movie.detail != "": Hint { text: root.movie.detail; wrap: word-wrap; min-width: 0px; }
-                if root.movie.description != "": Label { text: root.movie.description; min-width: 0px; wrap: word-wrap; }
+                if root.movie.detail != "": Hint {
+                    text: root.movie.detail; wrap: word-wrap; min-width: 0px;
+                    font-size: root.expanded ? 14px : 12px;
+                }
+                if root.movie.description != "": Label {
+                    text: root.movie.description; min-width: 0px; wrap: word-wrap;
+                    font-size: root.expanded ? 15px : 13px;
+                    line-height-factor: root.expanded ? 1.2 : 1;
+                }
                 if root.movie.description == "": Hint {
-                    text: @tr("No description yet. Identify this movie to look up its details.");
+                    text: root.movie.lookup-note != "" ? root.movie.lookup-note
+                        : @tr("No description yet. Identify this movie to look up its details.");
                     min-width: 0px; wrap: word-wrap;
                 }
                 if root.movie.description != "" && (root.english ? !root.movie.has-en : !root.movie.has-ru): Hint {
@@ -261,6 +329,7 @@ component LibraryDetails inherits Panel {
                     copy-link(kind) => { root.request("article", root.movie.id, kind, "movie"); }
                 }
                 if root.movie.wikimedia: ModeTab {
+                    width: min(body.width, 320px);
                     label: @tr("Find a plot summary on TMDB"); selected: true;
                     enabled: root.active && !root.busy;
                     clicked => { root.find-plot(); }
@@ -270,7 +339,7 @@ component LibraryDetails inherits Panel {
                     min-width: 0px; wrap: word-wrap;
                 }
                 HorizontalLayout {
-                    spacing: 8px;
+                    width: min(body.width, 320px); spacing: 8px;
                     ModeTab { label: @tr("Identify"); selected: !root.movie.wikimedia; enabled: root.active; horizontal-stretch: 1; clicked => { root.lookup(false); } }
                     ModeTab { label: @tr("Compare"); enabled: root.active; horizontal-stretch: 1; clicked => { root.lookup(true); } }
                 }
@@ -304,12 +373,14 @@ export component LibraryView inherits Rectangle {
     in property <LibraryCard> current;
     in property <bool> english;
     in property <bool> wide;
+    in property <bool> full;
     in property <bool> busy;
     in property <bool> active;
     in property <bool> downloads;
     in property <int> total;
     in property <int> source;
     in property <int> missing;
+    in property <bool> has-missing-posters;
     in property <int> order;
     in property <int> filter;
     in property <string> query;
@@ -319,13 +390,14 @@ export component LibraryView inherits Rectangle {
     callback dialog(int);
     callback lookup(bool);
     private property <bool> showing: details && current.id != "";
-    private property <bool> expanded: showing && !wide;
+    private property <bool> expanded: showing && (full || !wide);
     private property <length> inspector-width: expanded ? self.width : 300px;
 
     Panel {
         x: 0px; y: 0px;
         visible: !root.expanded;
-        width: root.width - (root.wide && root.showing ? root.inspector-width + 10px : 0px);
+        // Keep the hidden gallery mounted at its original width and scroll position.
+        width: root.width - (root.showing && !root.expanded ? root.inspector-width + 10px : 0px);
         height: root.height;
         VerticalLayout {
             padding: 14px; padding-bottom: 10px; spacing: 8px;
@@ -334,6 +406,11 @@ export component LibraryView inherits Rectangle {
                 Label { text: @tr("Media library"); font-size: 20px; font-weight: 650; }
                 Hint { text: root.cards.length; }
                 Rectangle { horizontal-stretch: 1; }
+                if root.source != 0 && root.has-missing-posters: ModeTab {
+                    width: 164px; label: @tr("Download posters");
+                    selected: true; enabled: root.active && !root.busy;
+                    clicked => { root.dialog(9); }
+                }
                 if root.total > 0 && root.missing > 0: ModeTab {
                     width: 196px; label: root.source == 0 ? @tr("Connect a provider") : @tr("Get descriptions");
                     selected: true; enabled: root.active && !root.busy;

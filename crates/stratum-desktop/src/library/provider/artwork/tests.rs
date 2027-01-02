@@ -5,6 +5,7 @@ use std::io::Cursor;
 const PREVIEW: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp_small/301.jpg";
 const FULL: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp/301.jpg";
 const DIRECT: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_301.jpg";
+const AVATAR: &str = "https://avatars.mds.yandex.net/get-kinopoisk-image/1773646/a12b-34cd/300x450";
 const COMMONS: &str =
     "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Example.jpg/330px-Example.jpg";
 
@@ -14,6 +15,115 @@ fn bitmap(format: ImageFormat) -> Vec<u8> {
         .write_to(&mut buffer, format)
         .unwrap();
     buffer.into_inner()
+}
+
+#[tokio::test]
+async fn relative_kinopoisk_redirects_keep_the_known_routes_and_film_id() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    let mut visited = Vec::new();
+    let bytes = download(Provider::Kinopoisk, PREVIEW, jpeg.len(), async |target| {
+        visited.push(route(Provider::Kinopoisk, target.as_str()));
+        let location = match target.as_str() {
+            PREVIEW => "/images/posters/kp/301.jpg",
+            FULL => "//st.kp.yandex.net/images/film_iphone/iphone360_301.jpg",
+            DIRECT => "//avatars.mds.yandex.net/get-kinopoisk-image/1773646/a12b-34cd/300x450",
+            AVATAR => return poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await,
+            _ => panic!("unexpected poster route"),
+        };
+        poster_response(&format!("302 Found\r\nLocation: {location}"), &[]).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        visited,
+        ["kp_preview", "kp_full", "kp_iphone", "kp_avatars"]
+    );
+    assert_eq!(bytes, jpeg);
+}
+
+#[test]
+fn relative_locations_cannot_change_ids_or_hide_an_unsafe_path() {
+    for location in [
+        "/images/posters/kp/302.jpg",
+        "/images/posters/../posters/kp/301.jpg",
+        "/images/posters/%2e%2e/posters/kp/301.jpg",
+        "/images/posters/kp/301.jpg?next=https://example.com/",
+        "//st.kp.yandex.net:444/images/film_big/301.jpg",
+        "//st.kp.yandex.net@example.com/images/film_big/301.jpg",
+        "//st.kp.yandex.net/images/film_big/302.jpg",
+        "//st.kp.yandex.net/images/film_big/301.jpg#extra",
+        r"//st.kp.yandex.net\images\film_big\301.jpg",
+        "///st.kp.yandex.net/images/film_big/301.jpg",
+        "//avatars.mds.yandex.net/get-kinopoisk-image/1/../abc/360",
+        "/api/v2.2/films/301",
+    ] {
+        assert_eq!(redirect(PREVIEW, location, Some("301")), None);
+    }
+    assert_eq!(redirect(AVATAR, DIRECT, None), None);
+}
+
+#[tokio::test]
+async fn invalid_content_at_both_api_sizes_can_still_use_the_known_thumbnail() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    let mut visited = Vec::new();
+    let bytes = download(
+        Provider::Kinopoisk,
+        PREVIEW,
+        jpeg.len() + 5,
+        async |target| {
+            visited.push(target.to_string());
+            match target.as_str() {
+                PREVIEW => poster_response("200 OK\r\nContent-Type: text/html", b"<html>").await,
+                FULL => poster_response("200 OK\r\nContent-Type: image/jpeg", b"bogus").await,
+                DIRECT => poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await,
+                _ => panic!("unexpected poster route"),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(visited, [PREVIEW, FULL, DIRECT]);
+    assert_eq!(bytes, jpeg);
+}
+
+#[tokio::test]
+async fn bad_jpeg_header_and_oversized_full_image_reach_the_smaller_thumbnail() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    let mut large = Cursor::new(Vec::new());
+    image::RgbImage::new(10, 2049)
+        .write_to(&mut large, ImageFormat::Png)
+        .unwrap();
+    let mut visited = Vec::new();
+    let bytes = download(Provider::Kinopoisk, PREVIEW, 32_768, async |target| {
+        visited.push(target.to_string());
+        match target.as_str() {
+            PREVIEW => poster_response("200 OK\r\nContent-Type: image/jpeg", b"\xff\xd8\xff").await,
+            FULL => poster_response("200 OK\r\nContent-Type: image/png", large.get_ref()).await,
+            DIRECT => poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await,
+            _ => panic!("unexpected poster route"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(visited, [PREVIEW, FULL, DIRECT]);
+    assert_eq!(bytes, jpeg);
+}
+
+#[tokio::test]
+async fn oversized_full_size_header_still_allows_the_thumbnail_within_the_byte_budget() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    let too_large = vec![0u8; jpeg.len() + 1];
+    let bytes = download(Provider::Kinopoisk, FULL, jpeg.len(), async |target| {
+        let payload = match target.as_str() {
+            FULL => &too_large,
+            DIRECT => &jpeg,
+            _ => panic!("unexpected poster route"),
+        };
+        poster_response("200 OK\r\nContent-Type: image/jpeg", payload).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(bytes, jpeg);
 }
 
 #[tokio::test]
@@ -54,15 +164,16 @@ async fn blocked_and_rate_limited_posters_never_try_another_route() {
         .await
         .unwrap_err();
         assert_eq!(calls, 1);
-        assert!(reason.contains(&header[..3]));
-        assert!(!reason.contains("private"));
+        assert!(reason.message.contains(&header[..3]));
+        assert_eq!(reason.pause, header.contains("Retry-After"));
+        assert!(!reason.message.contains("private"));
     }
     let reason = download(Provider::Kinopoisk, FULL, 2048, async |_| {
         Err(format!("{FULL}?private=yes"))
     })
     .await
     .unwrap_err();
-    assert_eq!(reason, Failure::Connection.reason());
+    assert_eq!(reason.message, Failure::Connection.reason());
 }
 
 #[tokio::test]
@@ -87,7 +198,7 @@ async fn generic_binary_responses_require_a_supported_image_signature_and_fit_th
         })
         .await
         .unwrap_err();
-        assert_eq!(reason, Failure::Format.reason());
+        assert_eq!(reason.message, Failure::Format.reason());
     }
     let mut calls = 0;
     let reason = download(Provider::Kinopoisk, PREVIEW, png.len() - 1, async |_| {
@@ -96,7 +207,7 @@ async fn generic_binary_responses_require_a_supported_image_signature_and_fit_th
     })
     .await
     .unwrap_err();
-    assert_eq!(reason, Failure::Size.reason());
+    assert_eq!(reason.message, Failure::Size.reason());
     assert_eq!(calls, 1);
 }
 
@@ -112,6 +223,6 @@ async fn commons_thumbnails_must_be_direct() {
     })
     .await
     .unwrap_err();
-    assert_eq!(error, invalid_address());
+    assert_eq!(error.message, invalid_address());
     assert_eq!(calls, 1);
 }

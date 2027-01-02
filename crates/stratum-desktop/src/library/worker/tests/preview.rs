@@ -15,8 +15,8 @@ use slint::{ComponentHandle, Model};
 async fn real_gallery_survives_restart() -> Result<()> {
     let profile = tempfile::tempdir()?;
     let films = tempfile::tempdir()?;
-    let source = std::env::var_os("SHARDIS_TEST_POSTERS").expect("SHARDIS_TEST_POSTERS");
-    let mut images = fs::read_dir(source)?
+    let gallery = std::env::var_os("SHARDIS_TEST_POSTERS").expect("SHARDIS_TEST_POSTERS");
+    let mut images = fs::read_dir(gallery)?
         .map(|entry| entry.map(|file| file.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
     images.sort();
@@ -40,7 +40,7 @@ async fn real_gallery_survives_restart() -> Result<()> {
     let (mut worker, rx) = setup(profile.path())?;
     worker.queue = queue.clone();
     worker.request(Request::Opened)?;
-    worker.request(Request::Source(Provider::Local))?;
+    worker.request(source(Provider::Local))?;
     assert_eq!(worker.data.cards.len(), queue.len());
     assert!(worker.client.is_none() && worker.jobs.is_empty());
     let mut first = vec![];
@@ -81,6 +81,11 @@ async fn real_gallery_survives_restart() -> Result<()> {
     tick();
     assert!(app.get_library_current().poster.size().width > 0);
     capture(&app, "library-real-details")?;
+    let mut prefs = app.get_prefs();
+    prefs.library_full = true;
+    app.set_prefs(prefs);
+    tick();
+    capture(&app, "library-real-full")?;
     app.hide()?;
     Ok(())
 }

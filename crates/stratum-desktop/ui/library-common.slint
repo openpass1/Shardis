@@ -4,7 +4,7 @@ import { Colors, Glyph, Hint, Label, ModeTab } from "controls.slint";
 export struct LibraryCard {
     id: string, title: string, original: string, year: string, detail: string,
     description: string, source: string, poster: image, copies: int, available: bool,
-    unresolved: bool, has-en: bool, has-ru: bool, query: string, restricted: bool,
+    unresolved: bool, lookup-note: string, has-en: bool, has-ru: bool, query: string, restricted: bool,
     can-retry-poster: bool, custom-poster: bool, wikimedia: bool, article-ru: bool, article-en: bool,
 }
 export struct LibraryFolder { id: string, path: string, count: int, available: bool, recursive: bool }

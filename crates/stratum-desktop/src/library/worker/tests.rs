@@ -2,8 +2,17 @@ use std::{fs, sync::mpsc};
 
 use super::*;
 use crate::library::Card;
+mod automatic;
 mod basic;
+mod monitoring;
 mod preview;
+
+fn source(provider: Provider) -> Request {
+    Request::Configure {
+        provider,
+        automatic: true,
+    }
+}
 
 fn setup(profile: &Path) -> Result<(Worker, mpsc::Receiver<Event>)> {
     let (input, requests) = mpsc::channel();
@@ -26,6 +35,7 @@ fn download(profile: &Path, name: &str, private: bool) -> Result<QueueFile> {
         private,
         ready: true,
         original: false,
+        proof: None,
     })
 }
 
@@ -61,9 +71,9 @@ async fn retry_only_downloads_the_saved_poster_and_preserves_the_manual_choice()
         revision: card.revision,
     };
     assert!(worker.request(retry()).is_err());
-    worker.request(Request::Source(Provider::Tmdb))?;
+    worker.request(source(Provider::Tmdb))?;
     assert!(worker.request(retry()).is_err());
-    worker.request(Request::Source(Provider::Kinopoisk))?;
+    worker.request(source(Provider::Kinopoisk))?;
     worker.sync()?;
     assert!(worker.jobs.is_empty() && worker.client.is_none() && !worker.data.kp_key);
     worker.request(retry())?;
@@ -89,12 +99,81 @@ async fn retry_only_downloads_the_saved_poster_and_preserves_the_manual_choice()
 }
 
 #[tokio::test]
+async fn confirm_missing_covers_uses_saved_provider_after_source_change_without_search()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut worker, rx) = setup(dir.path())?;
+    let card = saved_kp_movie(&mut worker, dir.path(), false)?;
+    let request = |revision| Request::RetryPosters {
+        targets: vec![(card.id, revision); 2],
+    };
+    worker.request(source(Provider::Local))?;
+    assert!(worker.request(request(card.revision)).is_err());
+    worker.request(source(Provider::Wikimedia))?;
+    worker.request(request(card.revision + 1))?;
+    assert!(worker.jobs.is_empty());
+    worker.request(request(card.revision))?;
+    let Some(Job::Poster(job)) = worker.jobs.pop_front() else {
+        panic!("no poster job")
+    };
+    assert!(worker.jobs.is_empty() && worker.client.is_none() && !worker.data.kp_key);
+    assert_eq!(job.provider, Provider::Kinopoisk);
+    assert_eq!(job.retry, Some((card.id, card.revision)));
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(30, 40).write_to(&mut buffer, image::ImageFormat::Png)?;
+    worker.receive(Response::Poster(job, Ok(buffer.into_inner())))?;
+    assert!(worker.retries.is_none());
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e,Event::Poster(_,path) if path.is_file()))
+    );
+    assert_eq!(worker.data.cards[0], card);
+    assert_eq!(worker.data.provider, Provider::Wikimedia);
+    worker.request(request(card.revision))?;
+    assert!(worker.jobs.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn poster_batch_excludes_private_or_removed_copies_and_reports_download_failures()
+-> Result<()> {
+    for private in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let (mut worker, rx) = setup(dir.path())?;
+        let card = saved_kp_movie(&mut worker, dir.path(), private)?;
+        worker.request(source(Provider::Wikimedia))?;
+        let request = || Request::RetryPosters {
+            targets: vec![(card.id, card.revision)],
+        };
+        worker.request(request())?;
+        if private {
+            assert!(worker.jobs.is_empty());
+            continue;
+        }
+        let Some(Job::Poster(job)) = worker.jobs.pop_front() else {
+            panic!("no poster job")
+        };
+        worker.receive(Response::Poster(job, Err("offline".to_owned().into())))?;
+        assert!(
+            rx.try_iter()
+                .any(|e| matches!(e,Event::Status(s) if s.contains("offline")))
+        );
+        worker.request(request())?;
+        fs::remove_file(&card.files[0].path)?;
+        worker.schedule();
+        assert!(worker.jobs.is_empty() && worker.client.is_none() && worker.retries.is_none());
+        assert_eq!(worker.data.cards[0], card);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_reports_errors_and_ignores_removed_private_or_stale_movies() -> Result<()> {
     for private in [true, false] {
         let dir = tempfile::tempdir()?;
         let (mut worker, rx) = setup(dir.path())?;
         let card = saved_kp_movie(&mut worker, dir.path(), private)?;
-        worker.request(Request::Source(Provider::Kinopoisk))?;
+        worker.request(source(Provider::Kinopoisk))?;
         let retry = |revision| Request::RetryPoster {
             card: card.id,
             revision,
@@ -109,7 +188,7 @@ async fn retry_reports_errors_and_ignores_removed_private_or_stale_movies() -> R
         let Some(Job::Poster(poster)) = worker.jobs.pop_front() else {
             panic!("missing poster job");
         };
-        worker.receive(Response::Poster(poster, Err("offline".into())))?;
+        worker.receive(Response::Poster(poster, Err("offline".to_owned().into())))?;
         assert!(
             rx.try_iter()
                 .any(|e| matches!(e, Event::Status(s) if s == "offline"))
@@ -161,6 +240,7 @@ async fn live_folder_detects_removal_without_a_refresh_request() -> Result<()> {
         anyhow::bail!("No update for {count} movies")
     };
     // The UI can send a folder before the scheduler has published its queue.
+    input.send(source(Provider::Local))?;
     input.send(Request::AddFolder(folder.path().to_owned(), true))?;
     input.send(Request::Queue(Vec::new()))?;
     let result = next(1).and_then(|_| {
@@ -208,7 +288,7 @@ async fn batch_uses_confirmed_revisions_and_cancel_discards_late_replies() -> Re
         worker.queue.push(download(dir.path(), name, private)?);
     }
     worker.request(Request::Downloads(true))?;
-    worker.request(Request::Source(Provider::Tmdb))?;
+    worker.request(source(Provider::Tmdb))?;
     let targets = worker
         .data
         .cards
@@ -257,7 +337,7 @@ async fn choosing_a_result_stops_comparison_and_never_switches_the_default_provi
         .queue
         .push(download(dir.path(), "Arrival.2016.mkv", true)?);
     worker.request(Request::Downloads(true))?;
-    worker.request(Request::Source(Provider::Kinopoisk))?;
+    worker.request(source(Provider::Kinopoisk))?;
     let card = worker.data.cards[0].clone();
     worker.request(Request::Lookup {
         card: card.id,

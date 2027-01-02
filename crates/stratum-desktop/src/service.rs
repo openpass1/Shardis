@@ -429,6 +429,7 @@ impl Worker {
                             }
                             self.before_restart = across;
                             recorder.record(&self.engine, "initial", Duration::ZERO, false, None);
+                            self.library.report();
                             self.log_file = Some(path);
                             self.recorder = Some(recorder);
                             self.monitor_status(if across {

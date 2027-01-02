@@ -1,6 +1,7 @@
 //! Map a torrent's selected files to a download directory. All disk operations
 //! use paths rebuilt from validated metainfo, never strings supplied by a row.
 mod audit;
+mod catalog;
 pub mod creator;
 mod native;
 pub(crate) mod original;
@@ -10,6 +11,7 @@ mod selection;
 pub(crate) mod volumes;
 pub use audit::Audit;
 pub(crate) use audit::verify;
+pub use catalog::{OriginalChecks, OriginalStamp, original_stamps};
 pub(crate) use native::{
     FileProof, Native, active_options, before_native_start, before_shardis_start, mark_sparse,
     open_released,

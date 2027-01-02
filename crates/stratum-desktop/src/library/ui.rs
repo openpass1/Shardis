@@ -1,8 +1,8 @@
 //! Slint owns the dialogs. Keep the local search index and in-flight comparison
 //! on the UI thread, separate from both network requests and queue selection.
 use std::{
-    cell::RefCell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{Receiver, Sender},
@@ -232,15 +232,39 @@ struct Row {
 
 // Only visible ListView delegates request an image. Storing decoded covers
 // in every row would pin roughly 500 MiB per thousand 300x450 thumbnails.
-fn poster(path: Option<&PathBuf>) -> Image {
-    path.and_then(|path| Image::load_from_path(path).ok())
-        .unwrap_or_default()
+struct Thumbnail {
+    path: PathBuf,
+    failed: Cell<bool>,
+    decoded: Cell<bool>,
+    refresh: Rc<Cell<bool>>,
+}
+
+fn poster(thumbnail: Option<&Rc<Thumbnail>>) -> Image {
+    let Some(thumbnail) = thumbnail.filter(|t| !t.failed.get()) else {
+        return Image::default();
+    };
+    match Image::load_from_path(&thumbnail.path) {
+        Ok(image) if image.size().width > 0 => {
+            if !thumbnail.decoded.replace(true) {
+                crate::monitor::media::poster("local", "display", "decoded", None);
+            }
+            image
+        }
+        _ => {
+            // A corrupt cache file can have a valid header. Report it once
+            // and restore the retry button outside Slint's binding evaluation.
+            thumbnail.failed.set(true);
+            thumbnail.refresh.set(true);
+            crate::monitor::media::poster("local", "display", "decode_error", None);
+            Image::default()
+        }
+    }
 }
 
 #[derive(Clone)]
 struct Tile {
     card: LibraryCard,
-    path: Option<PathBuf>,
+    path: Option<Rc<Thumbnail>>,
 }
 
 impl Tile {
@@ -271,6 +295,7 @@ impl Row {
             available: card.files.iter().any(|f| f.available),
             restricted: card.private,
             unresolved: movie.is_none_or(|m| !m.has_description()),
+            lookup_note: card.lookup_note.as_str().into(),
             custom_poster: card.custom_poster.is_some(),
             ..Default::default()
         };
@@ -317,7 +342,7 @@ impl Row {
         &self,
         en: bool,
         provider: Provider,
-        posters: &HashMap<String, PathBuf>,
+        posters: &HashMap<String, Rc<Thumbnail>>,
     ) -> LibraryCard {
         let mut item = self.item.clone();
         if let Some(m) = &self.card.movie {
@@ -375,7 +400,7 @@ impl Lookup {
     fn candidates(
         &self,
         en: bool,
-        posters: &HashMap<String, PathBuf>,
+        posters: &HashMap<String, Rc<Thumbnail>>,
         missing_poster: Option<&Card>,
     ) -> Vec<LibraryCandidate> {
         let mut rows = Vec::new();
@@ -426,7 +451,9 @@ struct Library {
     opened: bool,
     rows: Vec<Row>,
     selected: Option<i64>,
-    posters: HashMap<String, PathBuf>,
+    posters: HashMap<String, Rc<Thumbnail>>,
+    missing_posters: HashSet<String>,
+    poster_refresh: Rc<Cell<bool>>,
     tiles: Rc<VecModel<Tile>>,
     positions: HashMap<String, Vec<usize>>,
     ticket: u64,
@@ -497,9 +524,58 @@ impl Library {
         app.set_library_upgrades(upgrades);
     }
 
+    fn poster_candidates(&self) -> impl Iterator<Item = (&Card, &Movie)> {
+        self.rows.iter().filter_map(|row| {
+            let card = &row.card;
+            let movie = card.movie.as_ref()?;
+            (self.provider != Provider::Local
+                && card.can_download_poster()
+                && self
+                    .posters
+                    .get(&movie.poster_url)
+                    .is_none_or(|t| t.failed.get()))
+            .then_some((card, movie))
+        })
+    }
+
+    fn update_posters(&mut self, app: &App) {
+        // Full snapshots include rows hidden by filters. Subsequent
+        // thumbnail events can retire each URL without rescanning all rows.
+        self.missing_posters = self
+            .poster_candidates()
+            .map(|(_, m)| m.poster_url.clone())
+            .collect();
+        app.set_library_has_missing_posters(!self.missing_posters.is_empty());
+    }
+
+    fn prepare_posters(&mut self, app: &App) {
+        let mut targets = Vec::new();
+        let mut services = Vec::new();
+        for (card, movie) in self.poster_candidates() {
+            let service = match movie.provider {
+                Provider::Tmdb => "TMDB",
+                Provider::Kinopoisk => text(
+                    "Кинопоиск (неоф.) / Яндекс",
+                    "Kinopoisk (unofficial) / Yandex",
+                ),
+                Provider::Wikimedia => text("Викисклад", "Wikimedia Commons"),
+                Provider::Local => continue,
+            };
+            if !services.contains(&service) {
+                services.push(service);
+            }
+            targets.push((card.id, card.revision));
+        }
+        app.set_library_poster_count(targets.len() as i32);
+        app.set_library_poster_services(services.join(", ").into());
+        self.batch = (!targets.is_empty()).then_some(Request::RetryPosters { targets });
+    }
+
     fn reset_requests(&mut self, app: &App) {
         self.clear_candidates(app);
         self.batch = None;
+        app.set_library_poster_count(0);
+        app.set_library_poster_services(Default::default());
         self.update_missing(app);
     }
 
@@ -553,6 +629,7 @@ impl Library {
         }
         self.provider = data.provider;
         app.set_library_source(data.provider as i32);
+        app.set_library_automatic(data.automatic);
         app.set_library_shardis(data.downloads);
         app.set_library_tmdb(data.tmdb_key);
         app.set_library_kp(data.kp_key);
@@ -570,6 +647,7 @@ impl Library {
         ));
         app.set_library_total(data.cards.len() as i32);
         self.rows = data.cards.into_iter().map(Row::new).collect();
+        self.update_posters(app);
         if self.batch.is_none() {
             self.update_missing(app);
         }
@@ -595,7 +673,17 @@ impl Library {
     }
 
     fn poster(&mut self, app: &App, url: String, path: PathBuf) {
+        crate::monitor::media::poster("local", "display", "received", None);
+        let path = Rc::new(Thumbnail {
+            path,
+            failed: Cell::new(false),
+            decoded: Cell::new(false),
+            refresh: self.poster_refresh.clone(),
+        });
         self.posters.insert(url.clone(), path.clone());
+        if self.missing_posters.remove(&url) && self.missing_posters.is_empty() {
+            app.set_library_has_missing_posters(false);
+        }
         for &i in self.positions.get(&url).into_iter().flatten() {
             if let Some(mut tile) = self.tiles.row_data(i) {
                 tile.path = Some(path.clone());
@@ -811,7 +899,7 @@ impl Library {
                 Request::Opened
             }
             "open" | "sync" => Request::Sync,
-            "close" | "clear-candidates" | "cancel-metadata" => {
+            "close" | "clear-candidates" | "cancel-confirmation" => {
                 let ticket = self.lookup.as_ref().map(|lookup| lookup.ticket);
                 self.reset_requests(app);
                 return Ok(ticket.map(Request::CancelLookup));
@@ -888,11 +976,14 @@ impl Library {
             }
             "provider" => {
                 self.reset_requests(app);
-                Request::Source(if a == "0" {
-                    Provider::Local
-                } else {
-                    provider(a).context(invalid)?
-                })
+                Request::Configure {
+                    provider: if a == "0" {
+                        Provider::Local
+                    } else {
+                        provider(a).context(invalid)?
+                    },
+                    automatic: b == "1",
+                }
             }
             "save-key" => {
                 self.reset_requests(app);
@@ -902,6 +993,24 @@ impl Library {
             "remove-key" => {
                 self.reset_requests(app);
                 Request::RemoveKey(key_provider(a).context(invalid)?)
+            }
+            "prepare-posters" => {
+                if !app.get_library_busy() {
+                    self.prepare_posters(app);
+                }
+                return Ok(None);
+            }
+            "retry-posters" => {
+                if self.provider == Provider::Local || app.get_library_busy() {
+                    self.reset_requests(app);
+                    return Ok(None);
+                }
+                let Some(request @ Request::RetryPosters { .. }) = self.batch.take() else {
+                    return Ok(None);
+                };
+                self.update_missing(app);
+                app.set_library_busy(true);
+                request
             }
             "prepare-metadata" => {
                 // Freeze the exact recipients shown in the confirmation dialog.
@@ -920,10 +1029,13 @@ impl Library {
             }
             "metadata" if a == "all" => {
                 self.update_missing(app);
-                self.batch.take().context(text(
-                    "Подтвердите выбор снова",
-                    "Confirm the selection again",
-                ))?
+                self.batch
+                    .take()
+                    .filter(|b| matches!(b, Request::Metadata { .. }))
+                    .context(text(
+                        "Подтвердите выбор снова",
+                        "Confirm the selection again",
+                    ))?
             }
             "metadata" => {
                 let card = &self
@@ -990,6 +1102,9 @@ pub(super) fn bind(app: &App, tx: Sender<Request>, rx: Receiver<Event>) -> Timer
         // regularly, even while the worker is still filling the channel.
         for event in rx.try_iter().take(16) {
             library.event(&app, event);
+        }
+        if library.poster_refresh.replace(false) {
+            library.update_posters(&app);
         }
     });
     timer

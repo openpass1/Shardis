@@ -5,22 +5,30 @@ use std::{path::PathBuf, sync::Arc};
 use shardis::{
     engine::{Engine, Phase},
     files,
-    metainfo::Meta,
+    metainfo::{File, Meta},
 };
-use stratum_core::Entry;
+use stratum_core::{Entry, Status};
 
 use super::{Event, Port, QueueFile, Request, Sender, scan, text, worker};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
 pub(super) struct Selection {
     entry: Entry,
     meta: Option<Arc<Meta>>,
     ready: bool,
+    paused_bytes: Option<u64>,
+    rechecked_original: bool,
 }
 
 impl PartialEq for Selection {
     fn eq(&self, rhs: &Self) -> bool {
         self.ready == rhs.ready
+            && self.paused_bytes == rhs.paused_bytes
+            && self.rechecked_original == rhs.rechecked_original
+            && self.stopped_original() == rhs.stopped_original()
             && self.meta.as_ref().map(Arc::as_ptr) == rhs.meta.as_ref().map(Arc::as_ptr)
             && std::ptr::eq(self.entry.torrent(), rhs.entry.torrent())
     }
@@ -29,23 +37,90 @@ impl PartialEq for Selection {
 fn selection(engine: &Engine, entry: &Entry) -> Selection {
     let key = &entry.torrent().key;
     let meta = engine.meta.get(key).cloned();
-    let ready = entry.complete()
+    // ImportPaused is committed only after a local check. The queue resets
+    // the seeding flag when stopped, retaining a historical count instead.
+    // Verify the count, manifest and actual files on the library thread.
+    let paused_bytes = if entry.torrent().original.is_some()
+        && !entry.complete()
+        && entry.status() == Status::Stopped
+    {
+        entry.last_known_downloaded()
+    } else {
+        None
+    };
+    let active = entry.run_id().and_then(|run| engine.snapshot(run));
+    let ready = (entry.complete() || paused_bytes.is_some())
+        && (entry.torrent().original.is_none() || !matches!(entry.status(), Status::Failed(_)))
         && entry.repair_file().is_none()
         && !engine.entry_needs_recheck(entry)
         && !engine.checking(key)
-        && entry.run_id().is_none_or(|run| {
-            engine
-                .snapshot(run)
-                .is_some_and(|s| s.phase != Phase::Checking)
-        })
+        && (entry.run_id().is_none() || active.is_some_and(|s| s.phase != Phase::Checking))
         && engine
             .audit(key)
             .is_none_or(|r| r.missing.is_empty() && r.mismatched.is_empty());
+    // Originals can enter the seed state *before* checking. Require both
+    // the completed queue record and confirmation from this live run.
+    let rechecked_original = ready
+        && entry.torrent().original.is_some()
+        && entry.complete()
+        && entry.status() == Status::Seeding
+        && active.is_some_and(|s| s.phase == Phase::Live && s.finished);
     Selection {
         entry: entry.clone(),
         meta,
         ready,
+        paused_bytes,
+        rechecked_original,
     }
+}
+
+impl Selection {
+    fn stopped_original(&self) -> bool {
+        self.entry.torrent().original.is_some() && self.entry.status() == Status::Stopped
+    }
+
+    fn ready_with(&self, meta: &Meta) -> bool {
+        self.ready
+            && self
+                .paused_bytes
+                .is_none_or(|size| size > 0 && size == meta.selected_size(&[]))
+    }
+
+    fn name<'a>(&'a self, index: usize, file: &'a File) -> &'a str {
+        self.entry
+            .torrent()
+            .original
+            .as_ref()
+            .and_then(|o| o.files.get(index))
+            .unwrap_or(&file.name)
+    }
+}
+
+pub(super) fn stats(items: &[Selection]) -> crate::monitor::media::QueueStats {
+    let mut result = crate::monitor::media::QueueStats {
+        torrents: items.len(),
+        ..Default::default()
+    };
+    for item in items {
+        if item.entry.torrent().original.is_some() {
+            result.originals += 1;
+            result.stopped_originals += usize::from(item.stopped_original());
+        }
+        let Some(meta) = &item.meta else {
+            result.missing_metadata += 1;
+            continue;
+        };
+        result.not_ready += usize::from(!item.ready_with(meta));
+        if !meta
+            .files
+            .iter()
+            .enumerate()
+            .any(|(index, file)| scan::is_video(item.name(index, file).as_ref()))
+        {
+            result.no_video += 1;
+        }
+    }
+    result
 }
 
 pub(super) fn expand(items: &[Selection]) -> (Vec<QueueFile>, Vec<PathBuf>) {
@@ -64,17 +139,16 @@ pub(super) fn expand(items: &[Selection]) -> (Vec<QueueFile>, Vec<PathBuf>) {
         // A per-torrent directory is named by Meta::folder_name. It can
         // disappear along with the video (including on Shift+Del). Check
         // existence relative to its parent, never enumerate that parent.
-        let root = if torrent.original.is_none() && dir.ends_with(meta.folder_name()) {
-            dir.parent().unwrap_or(dir)
-        } else {
-            dir
-        };
+        let root =
+            if (torrent.original.is_none() || meta.multi) && dir.ends_with(meta.folder_name()) {
+                dir.parent().unwrap_or(dir)
+            } else {
+                dir
+            };
+        let ready = item.ready_with(meta);
+        let stamps = files::original_stamps(torrent, meta, item.rechecked_original);
         for (index, file) in meta.files.iter().enumerate() {
-            let name = torrent
-                .original
-                .as_ref()
-                .and_then(|o| o.files.get(index))
-                .unwrap_or(&file.name);
+            let name = item.name(index, file);
             if !scan::is_video(name.as_ref()) {
                 continue;
             }
@@ -84,8 +158,11 @@ pub(super) fn expand(items: &[Selection]) -> (Vec<QueueFile>, Vec<PathBuf>) {
                 path,
                 size: file.size,
                 original: torrent.original.is_some(),
+                proof: stamps.as_ref().and_then(|v| v.get(index)).cloned(),
                 private: meta.private,
-                ready: item.ready && files::selected(&torrent.files, file.id),
+                ready: ready
+                    && (torrent.original.is_none() || stamps.is_some())
+                    && files::selected(&torrent.files, file.id),
             });
         }
     }
@@ -100,6 +177,12 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
+    pub(crate) fn report(&self) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Request::Report);
+        }
+    }
+
     pub(crate) fn start(port: Option<Port>, profile: PathBuf) -> Self {
         let Some(port) = port else {
             return Self::default();

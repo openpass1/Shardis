@@ -1,13 +1,13 @@
 use super::*;
 use std::io::Cursor;
 
-fn png() -> Result<Vec<u8>> {
+pub(super) fn png() -> Result<Vec<u8>> {
     let mut buffer = Cursor::new(Vec::new());
     image::RgbImage::new(40, 60).write_to(&mut buffer, image::ImageFormat::Png)?;
     Ok(buffer.into_inner())
 }
 
-fn arrival(provider: Provider) -> Movie {
+pub(super) fn arrival(provider: Provider) -> Movie {
     Movie {
         provider,
         id: if provider == Provider::Tmdb {
@@ -97,7 +97,7 @@ async fn batch_lookup_does_not_replace_a_local_plot_with_a_short_summary() -> Re
         "<movie><title>Прибытие</title><plot>Подробный сюжет</plot></movie>",
     )?;
     worker.request(Request::Opened)?;
-    worker.request(Request::Source(Provider::Kinopoisk))?;
+    worker.request(source(Provider::Kinopoisk))?;
     let mut film = arrival(Provider::Kinopoisk);
     film.id = "718811".into();
     film.overview_en.clear();
@@ -136,7 +136,7 @@ async fn wiki_can_be_enriched_but_a_weaker_or_conflicting_match_is_not_saved() -
     apply_batch(&mut worker, wiki.clone())?;
     assert_eq!(worker.data.cards[0].movie.as_ref(), Some(&wiki));
     assert!(!worker.data.cards[0].eligible(false, Provider::Wikimedia));
-    worker.request(Request::Source(Provider::Tmdb))?;
+    worker.request(source(Provider::Tmdb))?;
     let mut tmdb = arrival(Provider::Tmdb);
     tmdb.overview_ru = "Подробный сюжет".into();
     let mut incomplete = tmdb.clone();

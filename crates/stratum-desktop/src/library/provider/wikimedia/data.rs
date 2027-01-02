@@ -6,7 +6,7 @@ use super::{
     valid_page,
 };
 
-const MAX_ENTITIES: usize = 6;
+pub(super) const MAX_ENTITIES: usize = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Coverage {
@@ -20,6 +20,8 @@ pub(super) struct Candidate {
     pub movie: Movie,
     /// Ordered by specificity. A Commons image (P18) is not always a poster.
     pub images: Vec<String>,
+    pub unsupported_file: bool,
+    posters: usize,
     genres: Vec<String>,
     countries: Vec<String>,
 }
@@ -104,7 +106,17 @@ pub(super) fn select_ids(
         if ids.len() < MAX_ENTITIES {
             ids.push(id.to_owned());
         } else if contender {
-            coverage = Coverage::Partial;
+            // Only keep a second group if one extra query can settle the
+            // entire page. A partial set can never establish uniqueness.
+            if ids.len() == 2 * MAX_ENTITIES || year.is_none() || coverage == Coverage::Partial {
+                if ids.len() == 2 * MAX_ENTITIES {
+                    super::media::lookup("wikimedia", "wikidata", "too_many_contenders", None);
+                }
+                ids.truncate(MAX_ENTITIES);
+                coverage = Coverage::Partial;
+                break;
+            }
+            ids.push(id.to_owned());
         }
     }
     Ok((ids, coverage))
@@ -266,7 +278,25 @@ fn minutes(value: &Value) -> Option<i32> {
     (1.0..=9999.0).contains(&minutes).then_some(minutes as i32)
 }
 
-fn film(entity: &Entity) -> Option<Candidate> {
+// Keep an alternate when the first Commons file is unavailable or
+// requires attribution. Skip duplicate and deprecated statements.
+fn add_files(images: &mut Vec<String>, rows: &[Statement]) {
+    let start = images.len();
+    for name in values(rows)
+        .map(text)
+        .filter(|s| super::images::file_name(s))
+    {
+        let name = name.replace(' ', "_");
+        if !images.contains(&name) {
+            images.push(name);
+            if images.len() == start + 2 {
+                break;
+            }
+        }
+    }
+}
+
+fn film(entity: &Entity, coverage: &mut Coverage) -> Option<Candidate> {
     let claims = &entity.claims;
     // Film, feature, documentary, animation, TV movie, short. Never admit a
     // TV series, episode, film series or disambiguation entry as a film.
@@ -318,67 +348,99 @@ fn film(entity: &Entity) -> Option<Candidate> {
         }
     }
     if movie.title_ru.is_empty() && movie.title_en.is_empty() && movie.original.is_empty() {
+        // A retrieved film without any comparable title cannot be ruled
+        // out as an alternative, even if another result is an exact match.
+        *coverage = Coverage::Partial;
         return None;
     }
-    let images = [&claims.poster, &claims.image]
-        .into_iter()
-        .filter_map(|rows| values(rows).map(text).find(|s| super::images::file_name(s)))
-        .map(str::to_owned)
-        .collect();
+    let mut images = Vec::new();
+    add_files(&mut images, &claims.poster);
+    let posters = images.len();
+    add_files(&mut images, &claims.image);
+    let unsupported_file = images.is_empty()
+        && values(&claims.poster)
+            .chain(values(&claims.image))
+            .any(|v| !text(v).is_empty());
     Some(Candidate {
         movie,
         images,
+        unsupported_file,
+        posters,
         genres: refs(&claims.genres),
         countries: refs(&claims.countries),
     })
 }
 
-pub(super) fn candidates(
+pub(super) fn collect_candidates(
     reply: Reply,
     ids: &[String],
-    mut coverage: Coverage,
-    title: &str,
-    year: Option<i32>,
+    coverage: &mut Coverage,
 ) -> Result<Vec<Candidate>, String> {
     let entities = reply.entities.ok_or_else(invalid_response)?;
     if reply.warnings.is_some() {
-        coverage = Coverage::Partial;
+        *coverage = Coverage::Partial;
     }
     let mut items = Vec::new();
     for id in ids {
         let Some(entity) = entities.get(id).filter(|e| &e.id == id) else {
-            coverage = Coverage::Partial;
+            *coverage = Coverage::Partial;
             continue;
         };
         if values(&entity.claims.kind).next().is_none() {
-            coverage = Coverage::Partial;
+            *coverage = Coverage::Partial;
         }
-        if let Some(item) = film(entity) {
+        if let Some(item) = film(entity, coverage) {
             items.push(item);
         }
     }
-    // Evaluate uniqueness across the whole batch before narrowing the UI.
-    if coverage != Coverage::Partial {
-        let movies = items.iter().map(|c| c.movie.clone()).collect::<Vec<_>>();
-        if let Some(index) = confident(&movies, title, year) {
-            let m = &movies[index];
-            // On a noisy page require a literal title (not a transliteration)
-            // plus a verified external film identifier, as well as the year.
-            let exact = [&m.original, &m.title_ru, &m.title_en]
-                .into_iter()
-                .any(|s| s.to_lowercase() == title.to_lowercase());
-            if coverage == Coverage::Full || (exact && (!m.imdb.is_empty() || !m.kp_id.is_empty()))
-            {
-                return Ok(vec![items.swap_remove(index)]);
-            }
+    Ok(items)
+}
+
+pub(super) fn confirmed(
+    items: &[Candidate],
+    coverage: Coverage,
+    title: &str,
+    year: Option<i32>,
+) -> Option<usize> {
+    if coverage == Coverage::Partial {
+        return None;
+    }
+    let movies = items.iter().map(|c| c.movie.clone()).collect::<Vec<_>>();
+    let index = confident(&movies, title, year)?;
+    let m = &movies[index];
+    // On a noisy page require a literal title (not a transliteration)
+    // plus a verified external film identifier, as well as the year.
+    if coverage == Coverage::Relevant {
+        if m.imdb.is_empty() && m.kp_id.is_empty() {
+            super::media::lookup("wikimedia", "wikidata", "missing_external_id", None);
+            return None;
         }
+        if ![&m.original, &m.title_ru, &m.title_en]
+            .into_iter()
+            .any(|s| s.to_lowercase() == title.to_lowercase())
+        {
+            super::media::lookup("wikimedia", "wikidata", "literal_title_required", None);
+            return None;
+        }
+    }
+    Some(index)
+}
+
+pub(super) fn finish(
+    mut items: Vec<Candidate>,
+    coverage: Coverage,
+    title: &str,
+    year: Option<i32>,
+) -> Vec<Candidate> {
+    if let Some(index) = confirmed(&items, coverage, title, year) {
+        return vec![items.swap_remove(index)];
     }
     items.sort_by_key(|c| (!title_matches(&c.movie, title), c.movie.year != year));
     items.truncate(3);
     for item in &mut items {
         item.movie.incomplete_search = true;
     }
-    Ok(items)
+    items
 }
 
 pub(super) fn apply_excerpts(items: &mut [Candidate], query: &Value, english: bool) {
@@ -399,6 +461,24 @@ pub(super) fn apply_excerpts(items: &mut [Candidate], query: &Value, english: bo
         }) else {
             continue;
         };
+        // A lead image can be a person, a location or an unrelated logo.
+        // Only promote a named poster for this exact film and article.
+        if let Some(file) = page["pageimage"].as_str()
+            && item.images.len() < super::images::MAX_FILES_PER_FILM
+            && super::images::article_poster(&item.movie, file)
+        {
+            let file = file.replace(' ', "_");
+            match item.images.iter().position(|name| name == &file) {
+                Some(i) if i < item.posters => (),
+                previous => {
+                    if let Some(i) = previous {
+                        item.images.remove(i);
+                    }
+                    item.images.insert(item.posters, file);
+                    item.posters += 1;
+                }
+            }
+        }
         let overview = if english {
             &mut item.movie.overview_en
         } else {

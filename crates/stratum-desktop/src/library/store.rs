@@ -1,4 +1,5 @@
 //! The library worker owns this connection. The queue database is never opened here.
+mod automatic;
 mod reconcile;
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,7 @@ fn read_poster(row: &Row<'_>) -> rusqlite::Result<Option<String>> {
 
 pub(super) struct Store {
     db: Connection,
+    pub(super) file_stats: crate::monitor::media::FileStats,
     // The queue knows a destination but cannot currently load its metadata.
     private_roots: HashSet<PathBuf>,
     // A copy in progress has no persistent card until its stamp settles.
@@ -205,9 +207,11 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        automatic::initialize(&mut db, version == 0)?;
         Ok(Self {
             db,
             private_roots: HashSet::new(),
+            file_stats: Default::default(),
             waiting: HashMap::new(),
         })
     }
@@ -235,6 +239,7 @@ impl Store {
     // The worker opens this database at startup, even when the user never
     // visits the library. Only a visit may consume the one-time import.
     pub(super) fn opened(&mut self) -> Result<bool> {
+        automatic::enable_default(&self.db)?;
         let changed = self.db.execute(
             "UPDATE settings SET downloads=1, import_on_open=0 WHERE import_on_open=1",
             [],
@@ -250,12 +255,9 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn source(&mut self, provider: Provider) -> Result<()> {
-        self.db.execute(
-            "UPDATE settings SET provider=?1",
-            [serde_json::to_string(&provider)?],
-        )?;
-        Ok(())
+        self.configure(provider, self.automatic_enabled()?)
     }
 
     pub(super) fn add_folder(&mut self, path: &Path, recursive: bool) -> Result<()> {
@@ -349,6 +351,7 @@ impl Store {
             folders,
             downloads,
             provider,
+            automatic: self.automatic_enabled()?,
             ..Snapshot::default()
         })
     }
@@ -468,6 +471,7 @@ impl Store {
                 "UPDATE files SET card=?1 WHERE card=?2",
                 params![keep, drop],
             )?;
+            automatic::merge(&tx, keep, drop)?;
             tx.execute("DELETE FROM movies WHERE id=?1", [drop])?;
             if !manual {
                 tx.execute("UPDATE movies SET revision=revision+1 WHERE id=?1", [keep])?;
@@ -485,6 +489,7 @@ impl Store {
     }
 
     pub(super) fn clear(&mut self) -> Result<()> {
+        self.file_stats = Default::default();
         let tx = self.db.transaction()?;
         tx.execute_batch(
             "DELETE FROM files;

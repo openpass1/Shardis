@@ -138,6 +138,8 @@ pub struct Settings {
     pub check_updates: bool,
     pub animations: bool,
     pub piece_map: bool,
+    /// Open a movie in place of the gallery even when there is room for a side panel.
+    pub library_full: bool,
 }
 
 impl Default for Settings {
@@ -167,6 +169,7 @@ impl Default for Settings {
             check_updates: true,
             animations: true,
             piece_map: true,
+            library_full: false,
         }
     }
 }
