@@ -936,14 +936,8 @@ msgstr "Брать недостающие постеры с Кинопоиска
 msgid "Only with a movie ID from Wikidata. Kinopoisk and Yandex receive an image request without a title or API key."
 msgstr "Только по номеру фильма из Викиданных. Кинопоиск и Яндекс получат запрос изображения без ключа и названия фильма."
 
-msgid "Description lookups"
-msgstr "Поиск описаний"
-
 msgid "Wikidata receives cleaned titles. Shardis checks years locally."
 msgstr "Викиданные получат очищенные названия. Год Shardis сверит на компьютере."
-
-msgid "The provider receives cleaned movie titles and years."
-msgstr "Сервис получит очищенные названия фильмов и годы выпуска."
 
 msgid "Posters from saved links"
 msgstr "Постеры по сохранённым ссылкам"
@@ -954,17 +948,65 @@ msgstr "Изображения по ссылкам загружаются нап
 msgid "Includes movies hidden by filters. Private torrents and unavailable files are skipped. File paths stay on your computer."
 msgstr "Учитываются и фильмы, скрытые фильтрами. Приватные раздачи и недоступные файлы пропускаются. Пути к файлам останутся на компьютере."
 
+msgid "PoiskKino"
+msgstr "ПоискКино"
+
+msgid "API keys"
+msgstr "Ключи API"
+
+msgid "Project API key"
+msgstr "Ключ проекта"
+
+msgid "Back to source"
+msgstr "Вернуться к источнику"
+
+msgid "Use PoiskKino"
+msgstr "Выбрать ПоискКино"
+
+msgid "Movies to complete"
+msgstr "Карточки для дополнения"
+
+msgid "The provider receives cleaned titles and years or a known movie ID to fill missing details. Private torrents are skipped."
+msgstr "Для дополнения карточек сервис получит очищенные названия и год выпуска или известный номер фильма. Приватные раздачи пропускаются."
+
+msgid "Auto uses Wikipedia and all saved API keys to fill gaps in descriptions, ratings and posters. Your manual choices are preserved."
+msgstr "«Авто» использует Википедию и все сохранённые ключи API для поиска недостающих описаний, оценок и постеров. Ручной выбор сохраняется."
+
+msgid "Services receive movie IDs or cleaned titles and years. Wikidata receives titles only. Private torrents and file paths are excluded."
+msgstr "Сервисы получают номера фильмов или очищенные названия и годы выпуска. Викиданные получают только названия. Приватные раздачи и пути к файлам не передаются."
+
+msgid "Fanart.tv receives an IMDb or TMDB ID and the project key for posters, without a movie title."
+msgstr "Для постеров Fanart.tv получает только номер IMDb или TMDB и ключ проекта."
+
+msgid "PoiskKino provides Russian movie details. Use a separate API key from poiskkino.dev."
+msgstr "ПоискКино предоставляет сведения о фильмах на русском языке. Нужен отдельный ключ с poiskkino.dev."
+
+msgid "A Fanart.tv project key adds posters by IMDb or TMDB ID."
+msgstr "Ключ проекта Fanart.tv позволяет искать постеры по номеру IMDb или TMDB."
+
+msgid "Use the Fanart.tv project key. Auto requests posters by IMDb or TMDB ID without sending movie titles."
+msgstr "Вставьте ключ проекта Fanart.tv. В режиме «Авто» сервис получает запросы постеров по номеру IMDb или TMDB без названия фильма."
+
+msgid "Windows Credential Manager keeps a separate key for each service. Auto uses all saved keys."
+msgstr "Диспетчер учётных данных Windows хранит ключи сервисов отдельно. Режим «Авто» использует все сохранённые ключи."
+
+msgid "The provider receives cleaned movie titles and years or a known movie ID."
+msgstr "Сервис получит очищенные названия и годы выпуска или известные номера фильмов."
+
+msgid "Saved NFO descriptions and your manual choices stay unchanged."
+msgstr "Описания из файлов NFO и ваш ручной выбор сохраняются."
+
 msgid "Automatically load descriptions and posters for new movies"
 msgstr "Автоматически загружать описания и постеры новых фильмов"
 
 msgid "Wikidata receives cleaned titles. Shardis checks years locally. Searches also include movies without descriptions that Wikidata has not checked yet. Private torrents are skipped."
 msgstr "Викиданные получат очищенные названия. Год сверяется на компьютере. Поиск охватит и фильмы без описания, ещё не проверенные в Викиданных. Приватные раздачи пропускаются."
 
-msgid "The provider receives cleaned titles and years. Searches also include movies without descriptions that this provider has not checked yet. Private torrents are skipped."
-msgstr "Сервис получит очищенные названия и год выпуска. Поиск охватит и фильмы без описания, которые этот сервис ещё не проверял. Приватные раздачи пропускаются."
+msgid "Rescan checks for added or removed files. Full descriptions stay unchanged."
+msgstr "«Сверить» обновляет список файлов. Полные описания сохраняются."
 
-msgid "Rescan checks for added or removed files. Saved descriptions stay unchanged."
-msgstr "«Сверить» обновляет список файлов. Сохранённые описания не меняются."
+msgid "Ratings on complete entries refresh only when you click Rescan."
+msgstr "У готовых карточек оценки обновляются только по кнопке «Сверить»."
 
 msgid "Check for new or deleted files and get missing details according to the provider settings."
 msgstr "Проверить, какие файлы появились или исчезли, и дополнить карточки по настройкам источника."
@@ -1044,9 +1086,6 @@ msgstr "Включает проверенные видео из остановл
 msgid "Key saved"
 msgstr "Ключ сохранён"
 
-msgid "Windows Credential Manager stores separate keys for TMDB and Kinopoisk."
-msgstr "Диспетчер учётных данных Windows хранит ключи TMDB и Кинопоиска отдельно."
-
 msgid "Local only"
 msgstr "Только локально"
 
@@ -1097,9 +1136,6 @@ msgstr "Вставьте токен доступа или ключ API"
 
 msgid "Private torrent"
 msgstr "Приватная раздача"
-
-msgid "Saved descriptions, including those from NFO files, stay unchanged."
-msgstr "Сохранённые описания, в том числе из файлов NFO, останутся прежними."
 
 msgid "Recently added"
 msgstr "Сначала новые"
@@ -1350,3 +1386,12 @@ msgstr "Получить ключ"
 
 msgid "Open the provider’s website in your browser"
 msgstr "Открыть сайт сервиса в браузере"
+
+msgid "Wait for the library to finish updating."
+msgstr "Дождитесь завершения обновления медиатеки."
+
+msgid "Files, torrents and API keys will be kept."
+msgstr "Файлы, раздачи и ключи API сохранятся."
+
+msgid "Clearing takes effect immediately and cannot be undone."
+msgstr "Медиатека очистится сразу. Отменить это действие нельзя."

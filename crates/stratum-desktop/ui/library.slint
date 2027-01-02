@@ -4,13 +4,16 @@ import { LibraryCard, LibraryFile, LibraryEdit, Poster, LanguageSwitch, Wikipedi
 
 export component LibrarySettings inherits VerticalLayout {
     in property <bool> full;
+    in property <bool> busy;
+    in property <string> status;
     callback change(bool);
-    spacing: 14px; alignment: start;
+    callback ask-clear();
+    spacing: 10px; alignment: start;
     Label { text: @tr("Movie details"); font-weight: 600; }
     HorizontalLayout {
         spacing: 12px;
         for title[i] in [@tr("Right panel"), @tr("Full library view")]: Rectangle {
-            width: (root.width - 12px) / 2; height: 195px; border-radius: 8px;
+            width: (root.width - 12px) / 2; height: 180px; border-radius: 8px;
             background: option.selected ? Colors.selected : option.hovered ? Colors.hover : transparent;
             VerticalLayout {
                 padding: 12px; spacing: 8px; alignment: center;
@@ -52,6 +55,64 @@ export component LibrarySettings inherits VerticalLayout {
         }
     }
     Hint { text: @tr("In narrow windows, movie details always fill the library."); wrap: word-wrap; }
+    HorizontalLayout {
+        height: 36px; spacing: 12px;
+        ModeTab {
+            width: 207px; label: @tr("Clear library…");
+            has-icon: true; glyph: @image-url("icons/bin.svg"); danger: true;
+            border-width: 1px; border-color: self.hovered ? Colors.red : Colors.line;
+            accessible-checkable: false; enabled: !root.busy;
+            clicked => { root.ask-clear(); }
+        }
+        Hint {
+            text: root.busy ? @tr("Wait for the library to finish updating.")
+                : root.status != "" ? root.status : @tr("Files, torrents and API keys will be kept.");
+            color: !root.busy && root.status != "" ? Colors.ink : Colors.muted;
+            min-width: 0px; wrap: word-wrap; horizontal-stretch: 1;
+        }
+    }
+}
+
+export component LibraryClearConfirmation inherits VerticalLayout {
+    in property <bool> busy;
+    callback cancel();
+    callback confirm();
+    spacing: 14px;
+    Label {
+        text: @tr("All movie entries and cached posters will be removed. Folders and completed downloads will be disconnected.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    Label {
+        text: @tr("Files, torrents and API keys will stay in place. The library will return to local mode.");
+        wrap: word-wrap; min-width: 0px;
+    }
+    HorizontalLayout {
+        spacing: 9px;
+        Glyph { source: @image-url("icons/warning.svg"); colorize: Colors.red; cross-axis-self-alignment: center; }
+        Label {
+            text: @tr("Clearing takes effect immediately and cannot be undone.");
+            font-weight: 600; min-width: 0px; wrap: word-wrap; horizontal-stretch: 1;
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+    Rule {}
+    HorizontalLayout {
+        height: 36px; spacing: 10px;
+        Hint {
+            text: root.busy ? @tr("Wait for the library to finish updating.") : "";
+            min-width: 0px; wrap: word-wrap; horizontal-stretch: 1;
+        }
+        ModeTab {
+            width: 110px; label: @tr("Cancel"); accessible-checkable: false;
+            init => { self.focus(); }
+            clicked => { root.cancel(); }
+        }
+        ModeTab {
+            width: 184px; label: @tr("Clear library"); accessible-checkable: false;
+            primary: true; destructive: true; enabled: !root.busy;
+            clicked => { root.confirm(); }
+        }
+    }
 }
 
 export component LibraryToolbar inherits HorizontalLayout {
@@ -101,8 +162,9 @@ export component LibraryToolbar inherits HorizontalLayout {
             Hint { text: @tr("Source"); }
             HorizontalLayout {
                 provider := Label {
-                    text: root.source == 3 ? @tr("Wikipedia") : root.source == 1 ? "TMDB"
-                        : root.source == 2 ? @tr("KP · unofficial") : @tr("Local only");
+                    text: root.source == 6 ? @tr("Auto") : root.source == 5 ? "Fanart.tv"
+                        : root.source == 4 ? @tr("PoiskKino") : root.source == 3 ? @tr("Wikipedia")
+                        : root.source == 2 ? @tr("KP · unofficial") : root.source == 1 ? "TMDB" : @tr("Local only");
                     font-weight: 600; horizontal-stretch: 1;
                 }
                 Glyph {
@@ -161,6 +223,7 @@ component MovieTile inherits Rectangle {
 // One ListView delegate per visible poster row. A large collection never needs a
 // full window tree for every movie just to display its first few covers.
 component MovieGrid inherits Rectangle {
+    forward-focus: keys;
     in-out property <length> scroll <=> gallery.content-y;
     in property <[LibraryCard]> cards;
     in property <string> selected;
@@ -168,7 +231,7 @@ component MovieGrid inherits Rectangle {
     in property <string> query;
     in property <int> filter;
     in property <int> order;
-    callback choose(string);
+    callback choose(string, bool);
     private property <int> columns: max(1, floor((self.width - 4px) / 158px));
     private property <length> tile: max(1px, floor((self.width - 16px - (columns - 1) * 12px) / columns / 1px) * 1px);
     private property <int> cursor: -1;
@@ -176,17 +239,17 @@ component MovieGrid inherits Rectangle {
     changed query => { reset(); }
     changed filter => { reset(); }
     changed order => { reset(); }
-    function select-index(index: int) {
+    function select-index(index: int, keyboard: bool) {
         if index < 0 || index >= cards.length { return; }
         keys.focus(); cursor = index;
-        choose(cards[index].id);
+        choose(cards[index].id, keyboard);
     }
     keys := FocusScope {
         enabled: root.interactive;
         key-pressed(event) => {
             if root.cards.length == 0 || event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
             if event.text == Key.Return || event.text == Key.Space {
-                if !event.repeat { root.select-index(max(0, root.cursor)); }
+                if !event.repeat { root.select-index(max(0, root.cursor), true); }
                 return accept;
             }
             if event.text == Key.RightArrow { root.cursor += 1; }
@@ -211,9 +274,61 @@ component MovieGrid inherits Rectangle {
                 item: root.cards[index];
                 selected: self.item.id == root.selected;
                 focused: keys.has-focus && index == root.cursor;
-                choose => { root.select-index(self.index); }
+                choose => { root.select-index(self.index, false); }
             }
         }
+    }
+}
+
+component BackToMovies inherits ModeTab {
+    width: caption.preferred-width + 40px; height: 32px;
+    background: transparent;
+    accessible-label: caption.text; accessible-description: "Esc";
+    accessible-checkable: false; accessible-checked: false;
+    Glyph {
+        source: @image-url("icons/arrow-back.svg"); colorize: Colors.ink;
+        x: root.hovered ? 0px : 3px; width: 21px; height: self.width;
+        animate x { duration: Colors.motion ? 110ms : 0ms; }
+    }
+    caption := Label {
+        x: 30px; width: self.preferred-width;
+        text: @tr("Back to movies"); color: Colors.ink; font-size: 14px; font-weight: 600;
+        accessible-role: none;
+    }
+    if root.hovered: Rectangle {
+        x: caption.x; y: root.height - 6px; width: caption.width; height: 1px;
+        background: Colors.ink;
+    }
+}
+
+component PosterAction inherits ModeTab {
+    height: 35px;
+    border-radius: 7px; border-width: 1px; border-color: self.hovered ? Colors.ink : Colors.line;
+    accessible-checkable: false; accessible-checked: false;
+}
+
+component PosterActions inherits VerticalLayout {
+    in property <LibraryCard> movie;
+    in property <bool> enabled;
+    callback request(string);
+    spacing: 7px;
+    if root.movie.poster.width == 0 && root.movie.can-retry-poster: PosterAction {
+        has-icon: true; glyph: @image-url("icons/download.svg"); selected: true;
+        label: @tr("Download poster");
+        accessible-description: @tr("Source") + " · " + root.movie.poster-service;
+        enabled: root.enabled;
+        clicked => { root.request("retry-poster"); }
+    }
+    if root.movie.available && root.movie.poster.width == 0: PosterAction {
+        has-icon: true; glyph: @image-url("icons/folder.svg");
+        label: @tr("Choose poster…");
+        accessible-description: @tr("Choose an image from this computer");
+        enabled: root.enabled;
+        clicked => { root.request("choose-poster"); }
+    }
+    if root.movie.available && root.movie.custom-poster: PosterAction {
+        label: @tr("Reset cover selection"); enabled: root.enabled;
+        clicked => { root.request("reset-poster"); }
     }
 }
 
@@ -225,24 +340,30 @@ component LibraryDetails inherits Panel {
     in property <[LibraryFile]> files;
     in property <bool> english;
     in property <bool> expanded;
+    in property <bool> from-keyboard;
     callback back();
     callback lookup(bool);
     callback find-plot();
     callback request(string,string,string,string);
     private property <string> key: movie.id;
+    private property <bool> has-poster-actions: (movie.poster.width == 0 && (movie.can-retry-poster || movie.available))
+        || (movie.available && movie.custom-poster);
     changed key => { scroll.content-y = 0px; }
     VerticalLayout {
         padding: 14px; padding-right: 4px; spacing: 10px;
         HorizontalLayout {
             height: 32px; spacing: 6px; padding-right: 10px;
-            if root.expanded: ModeTab {
-                label: @tr("Back to movies"); width: 148px; height: 32px;
-                selected: true; enabled: root.active; clicked => { root.back(); }
+            if root.expanded: BackToMovies {
+                enabled: root.active;
+                init => { if root.from-keyboard { self.focus(); } }
+                clicked => { root.back(); }
             }
             Hint {
                 text: root.movie.source; min-width: 0px;
-                horizontal-stretch: 1; color: Colors.ink; font-weight: 600;
+                horizontal-stretch: 1; color: root.expanded ? Colors.muted : Colors.ink; font-weight: 600;
+                horizontal-alignment: root.expanded ? right : left;
             }
+            if root.expanded && root.movie.source != "": VRule { height: 16px; cross-axis-self-alignment: center; }
             LanguageSwitch {
                 enabled: root.active;
                 english: root.movie.has-en || root.movie.has-ru
@@ -260,13 +381,25 @@ component LibraryDetails inherits Panel {
             property <length> cover-width: root.expanded ? clamp(root.width * 0.26, 192px, 304px) : 0px;
             horizontal-scrollbar-policy: always-off;
             content-width: self.visible-width;
-            content-height: max(body.preferred-height, self.cover-width * 1.5);
-            if root.expanded: Poster {
-                x: scroll.margin; y: 0px; width: scroll.cover-width; height: self.width * 1.5;
-                picture: root.movie.poster; title: root.movie.title; movie-id: root.movie.id;
+            content-height: max(body.preferred-height, cover.preferred-height);
+            cover := VerticalLayout {
+                x: scroll.margin; y: 0px; width: scroll.cover-width;
+                height: self.preferred-height; spacing: 10px;
+                if root.expanded: Poster {
+                    width: scroll.cover-width;
+                    height: self.width * (self.picture.width > 0
+                        ? clamp(self.picture.height / self.picture.width, 0.6, 1.8) : 1.5);
+                    show-whole: true;
+                    picture: root.movie.poster; title: root.movie.title; movie-id: root.movie.id;
+                }
+                if root.expanded && root.has-poster-actions: PosterActions {
+                    movie: root.movie; enabled: root.active && !root.busy;
+                    request(action) => { root.request(action, root.movie.id, "", ""); }
+                }
             }
             body := VerticalLayout {
                 x: root.expanded ? scroll.margin + scroll.cover-width + 24px : 0px;
+                y: 0px;
                 width: max(0px, scroll.visible-width - self.x - scroll.margin - 14px);
                 height: self.preferred-height; spacing: 11px;
                 HorizontalLayout {
@@ -286,24 +419,9 @@ component LibraryDetails inherits Panel {
                         if root.movie.restricted: Hint { text: @tr("Private torrent"); color: Colors.ink; }
                     }
                 }
-                if root.movie.poster.width == 0 && root.movie.can-retry-poster: ModeTab {
-                    width: 228px; has-icon: true; glyph: @image-url("icons/download.svg");
-                    label: @tr("Download poster");
-                    accessible-description: @tr("Source") + " · " + root.movie.poster-service;
-                    enabled: root.active && !root.busy;
-                    clicked => { root.request("retry-poster", root.movie.id, "", ""); }
-                }
-                if root.movie.available && root.movie.poster.width == 0: ModeTab {
-                    width: 228px; has-icon: true; glyph: @image-url("icons/folder.svg");
-                    label: @tr("Choose poster…");
-                    accessible-description: @tr("Choose an image from this computer");
-                    enabled: root.active && !root.busy;
-                    clicked => { root.request("choose-poster", root.movie.id, "", ""); }
-                }
-                if root.movie.available && root.movie.custom-poster: ModeTab {
-                    width: 228px; label: @tr("Reset cover selection");
-                    enabled: root.active && !root.busy;
-                    clicked => { root.request("reset-poster", root.movie.id, "", ""); }
+                if !root.expanded && root.has-poster-actions: PosterActions {
+                    movie: root.movie; enabled: root.active && !root.busy;
+                    request(action) => { root.request(action, root.movie.id, "", ""); }
                 }
                 if root.movie.detail != "": Hint {
                     text: root.movie.detail; wrap: word-wrap; min-width: 0px;
@@ -388,6 +506,7 @@ export component LibraryView inherits Rectangle {
     callback lookup(bool);
     private property <bool> showing: details && current.id != "";
     private property <bool> expanded: showing && (full || !wide);
+    private property <bool> from-keyboard;
     private property <length> inspector-width: expanded ? self.width : 300px;
 
     Panel {
@@ -449,14 +568,17 @@ export component LibraryView inherits Rectangle {
                         }
                     }
                 }
-                MovieGrid {
+                grid := MovieGrid {
                     width: parent.width; height: parent.height;
                     scroll <=> root.scroll;
                     cards: root.cards; selected: root.current.id; query: root.query;
                     filter: root.filter; order: root.order;
                     interactive: root.active && !root.expanded;
                     visible: root.cards.length > 0;
-                    choose(id) => { root.request("select", id, "", ""); root.details = true; }
+                    choose(id, keyboard) => {
+                        root.from-keyboard = keyboard;
+                        root.request("select", id, "", ""); root.details = true;
+                    }
                 }
             }
             if root.status != "": Hint {
@@ -469,7 +591,8 @@ export component LibraryView inherits Rectangle {
         x: root.width - root.inspector-width; width: root.inspector-width; height: root.height;
         movie: root.current; files: root.files; english: root.english; expanded: root.expanded;
         status: root.status; active: root.active; busy: root.busy;
-        back => { root.details = false; }
+        from-keyboard: root.from-keyboard;
+        back => { root.details = false; grid.focus(); }
         lookup(compare) => { root.lookup(compare); }
         find-plot => { root.dialog(8); }
         request(action, a, b, c) => { root.request(action, a, b, c); }

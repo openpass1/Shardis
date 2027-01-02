@@ -1,5 +1,7 @@
 //! The library worker owns this connection. The queue database is never opened here.
 mod automatic;
+mod enrich;
+mod identities;
 mod reconcile;
 #[cfg(test)]
 mod tests;
@@ -11,9 +13,9 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 
-use super::{Card, CopyFile, Folder, Movie, Provider, Snapshot, scan};
+use super::{Card, CopyFile, Folder, Provider, Snapshot, scan};
 
 fn valid_poster_key(key: &str) -> bool {
     key.strip_prefix("user:").is_some_and(|digest| {
@@ -208,6 +210,7 @@ impl Store {
             tx.commit()?;
         }
         automatic::initialize(&mut db, version == 0)?;
+        identities::initialize(&mut db)?;
         Ok(Self {
             db,
             private_roots: HashSet::new(),
@@ -228,11 +231,12 @@ impl Store {
     }
 
     fn settings(&self) -> Result<(bool, Provider)> {
-        let (downloads, provider): (bool, String) =
-            self.db
-                .query_row("SELECT downloads, provider FROM settings", [], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
+        let (downloads, provider): (bool, String) = self.db.query_row(
+            "SELECT downloads, COALESCE((SELECT provider FROM extended_provider), provider)
+             FROM settings",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         Ok((downloads, serde_json::from_str(&provider)?))
     }
 
@@ -314,7 +318,7 @@ impl Store {
                 Card {
                     id,
                     revision: row.get(1)?,
-                    movie: details.as_deref().map(serde_json::from_str).transpose()?,
+                    movie: details.as_deref().map(identities::decode).transpose()?,
                     manual: row.get(3)?,
                     custom_poster: read_poster(row)?,
                     ..Card::default()
@@ -396,118 +400,6 @@ impl Store {
              WHERE id=?1 AND revision=?2 AND custom_poster IS NOT NULL",
             params![id, revision],
         )? != 0)
-    }
-
-    pub(super) fn apply(
-        &mut self,
-        id: i64,
-        revision: i64,
-        movie: &Movie,
-        manual: bool,
-    ) -> Result<bool> {
-        if movie.provider == Provider::Local
-            || movie.id.is_empty()
-            || (!manual && self.settings()?.1 != movie.provider)
-        {
-            return Ok(false);
-        }
-        let current: Option<(bool, Option<String>)> = self
-            .db
-            .query_row(
-                "SELECT manual, details FROM movies WHERE id=?1 AND revision=?2",
-                params![id, revision],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((pinned, previous)) = current else {
-            return Ok(false);
-        };
-        if (pinned && !manual) || !self.still_present(id)? {
-            return Ok(false);
-        }
-        // A plot refresh can omit an existing poster or cross-reference.
-        // Only carry data across a verified identity, never just a title.
-        let mut refreshed;
-        let movie = if let Some(old) = previous
-            .as_deref()
-            .and_then(|details| serde_json::from_str::<Movie>(details).ok())
-            && (old.provider == movie.provider && old.id == movie.id
-                || old.provider != movie.provider
-                    && !manual
-                    && (!old.imdb.is_empty() && old.imdb == movie.imdb
-                        || !old.kinopoisk_id().is_empty()
-                            && old.kinopoisk_id() == movie.kinopoisk_id()))
-        {
-            refreshed = movie.clone();
-            if refreshed.provider == Provider::Wikimedia && refreshed.kp_id.is_empty() {
-                refreshed.kp_id.clone_from(&old.kp_id);
-            }
-            if refreshed.poster_url.is_empty() {
-                if old.provider == movie.provider
-                    && super::provider::allowed_poster(old.provider, &old.poster_url)
-                {
-                    refreshed.poster_url = old.poster_url;
-                } else if old.provider != movie.provider
-                    && super::provider::allowed_poster(old.provider, &old.poster_url)
-                {
-                    refreshed.cached_poster = old.poster_url;
-                } else {
-                    refreshed.cached_poster =
-                        super::provider::linked_kp_url(&old).unwrap_or(old.cached_poster);
-                }
-            }
-            &refreshed
-        } else {
-            movie
-        };
-        let external_id = serde_json::to_string(&(movie.provider, &movie.id))?;
-        let tx = self.db.transaction()?;
-        let duplicate: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM movies WHERE external_id=?1 AND id<>?2",
-                params![external_id, id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        // Different local spellings (including names without a year) may
-        // converge on a confirmed provider ID. Never overwrite a manual
-        // selection on the destination during automatic lookup.
-        if let Some(other) = duplicate {
-            let (keep, drop) = if manual { (id, other) } else { (other, id) };
-            let poster = |id| {
-                tx.query_row(
-                    "SELECT custom_poster FROM movies WHERE id=?1",
-                    [id],
-                    read_poster,
-                )
-            };
-            if poster(keep)?.is_none()
-                && let Some(key) = poster(drop)?
-            {
-                tx.execute(
-                    "UPDATE movies SET custom_poster=?1 WHERE id=?2",
-                    params![key, keep],
-                )?;
-            }
-            tx.execute(
-                "UPDATE files SET card=?1 WHERE card=?2",
-                params![keep, drop],
-            )?;
-            automatic::merge(&tx, keep, drop)?;
-            tx.execute("DELETE FROM movies WHERE id=?1", [drop])?;
-            if !manual {
-                tx.execute("UPDATE movies SET revision=revision+1 WHERE id=?1", [keep])?;
-                tx.commit()?;
-                return Ok(true);
-            }
-        }
-        tx.execute(
-            "UPDATE movies SET revision=revision+1, external_id=?1, details=?2, manual=?3,
-             updated=unixepoch() WHERE id=?4",
-            params![external_id, serde_json::to_string(movie)?, manual, id],
-        )?;
-        tx.commit()?;
-        Ok(true)
     }
 
     pub(super) fn clear(&mut self) -> Result<()> {

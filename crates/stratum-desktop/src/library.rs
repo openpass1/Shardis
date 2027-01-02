@@ -1,6 +1,8 @@
 //! A local video index, independent of torrent lifetime and the scheduler's database.
 mod key_links;
 mod keys;
+#[cfg(test)]
+mod model_tests;
 mod posters;
 mod provider;
 mod queue;
@@ -23,6 +25,10 @@ enum Provider {
     Tmdb,
     Kinopoisk,
     Wikimedia,
+    Poiskkino,
+    Fanart,
+    // A user-selected routing policy. Never an outbound destination.
+    Mixed,
 }
 
 impl Provider {
@@ -32,6 +38,9 @@ impl Provider {
             Self::Tmdb => "tmdb",
             Self::Kinopoisk => "kinopoisk",
             Self::Wikimedia => "wikimedia",
+            Self::Poiskkino => "poiskkino",
+            Self::Fanart => "fanart",
+            Self::Mixed => "mixed",
         }
     }
 }
@@ -72,6 +81,18 @@ struct Movie {
     // Article titles and external IDs are optional in older saved cards.
     #[serde(default)]
     kp_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tmdb_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    wiki_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    poiskkino_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_ru: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_en: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poster_provider: Option<Provider>,
     #[serde(default)]
     wiki_ru: String,
     #[serde(default)]
@@ -146,6 +167,9 @@ impl Card {
             && provider::allowed_poster(movie.provider, &movie.poster_url)
             && !conflicts(&current.imdb, &movie.imdb)
             && !conflicts(current.kinopoisk_id(), movie.kinopoisk_id())
+            && !conflicts(current.tmdb_id(), movie.tmdb_id())
+            && !conflicts(current.poiskkino_id(), movie.poiskkino_id())
+            && !conflicts(current.wiki_id(), movie.wiki_id())
             && (current.provider != movie.provider || !conflicts(&current.id, &movie.id))
             && current
                 .year
@@ -156,8 +180,9 @@ impl Card {
 
     fn poster_provider(&self) -> Option<Provider> {
         let movie = self.movie.as_ref()?;
-        if provider::allowed_poster(movie.provider, &movie.poster_url) {
-            return Some(movie.provider);
+        let service = movie.poster_provider.unwrap_or(movie.provider);
+        if provider::allowed_poster(service, &movie.poster_url) {
+            return Some(service);
         }
         // Never treat an arbitrary URL stored against a Wikipedia movie
         // as a Kinopoisk link.
@@ -178,7 +203,8 @@ impl Card {
 
     fn can_retry_poster(&self, source: Provider) -> bool {
         self.can_download_poster()
-            && (self.movie.as_ref().is_some_and(|m| m.provider == source)
+            && (source == Provider::Mixed
+                || self.movie.as_ref().is_some_and(|m| m.provider == source)
                 || self.poster_provider() == Some(source))
     }
 
@@ -191,15 +217,34 @@ impl Card {
     }
 
     fn needs_lookup(&self, source: Provider) -> bool {
-        source != Provider::Local
-            && !self.private
-            && !self.manual
-            && self.year.is_some()
-            && self.files.iter().any(|file| file.available)
-            && self.movie.as_ref().is_none_or(|m| {
-                !m.has_description() && matches!(m.provider, Provider::Local | Provider::Wikimedia)
-            })
-            && provider::valid_title(&self.title)
+        if source == Provider::Local
+            || self.private
+            || self.manual
+            || !self.files.iter().any(|file| file.available)
+        {
+            return false;
+        }
+        let searchable = self.year.is_some() && provider::valid_title(&self.title);
+        let Some(movie) = &self.movie else {
+            return searchable && source != Provider::Fanart;
+        };
+        if movie.provider == Provider::Local {
+            // A saved NFO story is independent of the online catalogue.
+            return searchable && !movie.has_description() && source != Provider::Fanart;
+        }
+        if source == Provider::Mixed {
+            return movie.needs_fields(source, self.custom_poster.is_some())
+                && (searchable || movie.direct_lookup(source));
+        }
+        if source == Provider::Fanart {
+            return movie.needs_fields(source, self.custom_poster.is_some());
+        }
+        if !movie.has_description() && movie.provider == Provider::Wikimedia {
+            return searchable || movie.direct_lookup(source);
+        }
+        movie.provider != source
+            && movie.direct_lookup(source)
+            && movie.needs_fields(source, self.custom_poster.is_some())
     }
 }
 
@@ -215,6 +260,80 @@ impl Movie {
             &self.kp_id
         }
     }
+
+    fn tmdb_id(&self) -> &str {
+        if self.provider == Provider::Tmdb {
+            &self.id
+        } else {
+            &self.tmdb_id
+        }
+    }
+
+    fn wiki_id(&self) -> &str {
+        if self.provider == Provider::Wikimedia {
+            &self.id
+        } else {
+            &self.wiki_id
+        }
+    }
+
+    fn poiskkino_id(&self) -> &str {
+        if self.provider == Provider::Poiskkino {
+            &self.id
+        } else {
+            &self.poiskkino_id
+        }
+    }
+
+    fn direct_lookup(&self, source: Provider) -> bool {
+        let external = valid_number(self.tmdb_id()) || valid_imdb(&self.imdb);
+        match source {
+            Provider::Kinopoisk => valid_number(self.kinopoisk_id()),
+            Provider::Tmdb | Provider::Fanart => external,
+            Provider::Poiskkino => external || valid_number(self.poiskkino_id()),
+            Provider::Mixed => {
+                external || valid_number(self.kinopoisk_id()) || valid_number(self.poiskkino_id())
+            }
+            Provider::Local | Provider::Wikimedia => false,
+        }
+    }
+
+    // Ask only about fields a provider can actually supply. Never infer that
+    // an IMDb identifier implies the existence of an IMDb rating.
+    fn needs_fields(&self, source: Provider, has_local_cover: bool) -> bool {
+        if self.provider == source && self.has_description() {
+            return false;
+        }
+        let missing = |source| !self.ratings.iter().any(|r| r.source == source);
+        let ru = self.overview_ru.trim().is_empty() || self.short_ru;
+        let en = self.overview_en.trim().is_empty() || self.short_en;
+        let poster = !has_local_cover && self.poster_url.is_empty();
+        let ratings = missing(RatingSource::Kinopoisk) || missing(RatingSource::Imdb);
+        match source {
+            Provider::Local => false,
+            Provider::Fanart => poster && self.direct_lookup(source),
+            Provider::Kinopoisk => ru || poster || ratings,
+            Provider::Poiskkino => ru || poster || ratings || missing(RatingSource::Tmdb),
+            Provider::Tmdb => ru || en || poster || missing(RatingSource::Tmdb),
+            // A missing second language can be available in the linked article.
+            Provider::Wikimedia => {
+                !self.has_description()
+                    || (self.wiki_id().is_empty()
+                        && (self.overview_ru.is_empty() || self.overview_en.is_empty() || poster))
+            }
+            Provider::Mixed => ru || en || poster || ratings || missing(RatingSource::Tmdb),
+        }
+    }
+}
+
+fn valid_number(id: &str) -> bool {
+    (1..=12).contains(&id.len()) && !id.starts_with('0') && id.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn valid_imdb(id: &str) -> bool {
+    id.strip_prefix("tt").is_some_and(|digits| {
+        (7..=12).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit())
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -236,6 +355,8 @@ struct Snapshot {
     provider: Provider,
     tmdb_key: bool,
     kp_key: bool,
+    poiskkino_key: bool,
+    fanart_key: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -316,7 +437,9 @@ enum Request {
 }
 
 enum Event {
-    Scanned,
+    Scanned {
+        lookups: std::collections::HashSet<(i64, i64)>,
+    },
     BatchStarted,
     Busy(bool),
     Snapshot(Snapshot),

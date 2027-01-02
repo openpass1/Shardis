@@ -343,14 +343,32 @@ impl Store {
                 groups.insert(group, id);
             }
         }
+        let mut previous_titles = HashMap::new();
         for (name, record) in old {
+            if record.available
+                && let Some(id) = record.card
+            {
+                previous_titles
+                    .entry(id)
+                    .or_insert((&record.title, record.year));
+            }
             if !next.contains_key(name) {
                 tx.prepare_cached("DELETE FROM files WHERE name=?1")?
                     .execute([name])?;
                 touched.extend(record.card);
             }
         }
+        let mut renamed = Vec::new();
         for (name, mut record) in next {
+            // The first available path supplies the lookup title in snapshot().
+            if record.available
+                && let Some(id) = record.card
+                && let Some((title, year)) = previous_titles.remove(&id)
+                && (year != record.year
+                    || (title != &record.title && !scan::same_title(title, &record.title)))
+            {
+                renamed.push(id);
+            }
             if let Some(previous) = old.get(&name) {
                 if previous == &record {
                     continue;
@@ -390,6 +408,9 @@ impl Store {
                 record.private,
                 record.available,
             ])?;
+        }
+        for id in renamed {
+            super::automatic::clear_misses(&tx, id, None)?;
         }
         for id in touched {
             tx.prepare_cached(

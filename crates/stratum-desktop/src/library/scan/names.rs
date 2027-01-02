@@ -227,14 +227,55 @@ pub(super) fn title_year(path: &Path) -> (String, Option<i32>) {
     (title, year)
 }
 
-fn normalize(title: &str) -> String {
+pub(super) fn part(word: &str) -> bool {
+    matches!(
+        word.trim_end_matches(['.', ':']).to_lowercase().as_str(),
+        "часть" | "глава" | "том" | "part" | "chapter" | "vol" | "volume"
+    )
+}
+
+pub(super) fn number(word: &str) -> Option<u32> {
+    let word = word.trim_end_matches(['.', ':']);
+    if word.bytes().all(|c| c.is_ascii_digit()) {
+        return word.parse().ok();
+    }
+    ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"]
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(word))
+        .map(|n| n as u32 + 1)
+}
+
+// Roman numerals are part numbers only next to a label. For instance, "I"
+// can also be the first word of an English title and "X" can be the title.
+fn words(title: &str) -> impl Iterator<Item = (&str, Option<u32>)> {
+    let mut after_label = false;
     title
-        .to_lowercase()
-        .replace('ё', "е")
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+        .map(move |word| {
+            let value = after_label.then(|| number(word)).flatten();
+            after_label = part(word);
+            (word, value)
+        })
+}
+
+pub(in super::super) fn part_numbers(title: &str) -> impl Iterator<Item = u32> {
+    words(title).filter_map(|(_, number)| number)
+}
+
+fn normalize(title: &str) -> String {
+    let mut out = String::new();
+    let lower = title.to_lowercase().replace('ё', "е");
+    for (word, number) in words(&lower) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        match number {
+            Some(n) => out.push_str(&n.to_string()),
+            None => out.push_str(word),
+        }
+    }
+    out
 }
 
 /// Compare a single common transliteration only for sufficiently long,

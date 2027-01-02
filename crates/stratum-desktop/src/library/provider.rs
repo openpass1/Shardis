@@ -2,6 +2,10 @@
 //! request URLs, and credentials out of errors and diagnostic messages.
 mod artwork;
 mod data;
+mod direct;
+mod extra;
+mod matching;
+pub(super) use matching::confident_titles;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -26,22 +30,29 @@ pub(super) use artwork::{allowed_poster, linked_kp_url, restore_poster};
 pub(super) use wikimedia::article_url;
 
 pub(super) fn poster_source(url: &str) -> Option<Provider> {
-    [Provider::Tmdb, Provider::Kinopoisk, Provider::Wikimedia]
-        .into_iter()
-        .find(|&p| allowed_poster(p, url))
+    [
+        Provider::Tmdb,
+        Provider::Kinopoisk,
+        Provider::Wikimedia,
+        Provider::Poiskkino,
+        Provider::Fanart,
+    ]
+    .into_iter()
+    .find(|&p| allowed_poster(p, url))
 }
 
 const TMDB: &str = "https://api.themoviedb.org/3";
 const KP: &str = "https://kinopoiskapiunofficial.tech/api/v2.2";
-const TMDB_POSTERS: &str = "https://image.tmdb.org/t/p/w342/";
+const TMDB_POSTERS: &str = "https://image.tmdb.org/t/p/w780/";
 const KP_POSTERS: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp/";
 const KP_PREVIEWS: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp_small/";
 const JSON_LIMIT: usize = 512 * 1024;
-const POSTER_LIMIT: usize = 2 * 1024 * 1024;
+const POSTER_LIMIT: usize = 5 * 1024 * 1024;
 
 pub(super) struct Client {
     http: reqwest::Client,
     next_kp: Mutex<Instant>,
+    next_extra: Mutex<Instant>,
     next_wiki: Mutex<wikimedia::State>,
 }
 
@@ -88,6 +99,7 @@ pub(super) enum SearchError {
     // Only the query is invalid. The next film may be processed normally.
     Item(String),
     Service(String),
+    Paused { message: String, delay: Duration },
 }
 
 impl From<String> for SearchError {
@@ -99,7 +111,7 @@ impl From<String> for SearchError {
 impl SearchError {
     pub(super) fn into_message(self) -> String {
         match self {
-            Self::Item(message) | Self::Service(message) => message,
+            Self::Item(message) | Self::Service(message) | Self::Paused { message, .. } => message,
         }
     }
 }
@@ -138,6 +150,7 @@ enum Operation<'a> {
     Check,
     Search(&'a str, Option<i32>),
     Details(u64),
+    FindImdb(&'a str),
 }
 
 // No file paths or torrent identifiers, including when a user pastes a
@@ -172,7 +185,7 @@ fn api_url(provider: Provider, operation: Operation<'_>) -> Result<Url, String> 
     let root = match provider {
         Provider::Tmdb => TMDB,
         Provider::Kinopoisk => KP,
-        Provider::Local | Provider::Wikimedia => return Err(unavailable()),
+        _ => return Err(unavailable()),
     };
     let tmdb = provider == Provider::Tmdb;
     let path = match operation {
@@ -180,6 +193,10 @@ fn api_url(provider: Provider, operation: Operation<'_>) -> Result<Url, String> 
         Check => "/films/filters".to_owned(),
         Search(..) if tmdb => "/search/movie?language=ru-RU".to_owned(),
         Search(..) => "/films?type=FILM".to_owned(),
+        FindImdb(id) if tmdb && super::valid_imdb(id) => {
+            format!("/find/{id}?external_source=imdb_id")
+        }
+        FindImdb(_) | Details(0) => return Err(invalid_response()),
         Details(id) if tmdb => {
             let lang = if crate::i18n::english() {
                 "en-US"
@@ -235,37 +252,68 @@ fn network_failure(error: &reqwest::Error) -> &'static str {
     }
 }
 
-async fn bounded(
+// The API host and credentials are selected by each adapter. Only
+// aggregated status and known error classes may cross into the monitor.
+async fn fetch_json(
     request: RequestBuilder,
     limit: usize,
-    mime: &str,
     provider: Provider,
     stage: &'static str,
-) -> Result<Vec<u8>, String> {
-    let response = request.header(ACCEPT, mime).send().await.map_err(|err| {
-        media::lookup(provider.tag(), stage, network_failure(&err), None);
-        unavailable()
-    })?;
-    let http = Some(response.status().as_u16());
-    status(response.status())
-        .inspect_err(|_| media::lookup(provider.tag(), stage, "http_error", http))?;
-    if !content_type(&response).eq_ignore_ascii_case(mime) {
-        media::lookup(provider.tag(), stage, "unexpected_type", http);
-        return Err(invalid_response());
+) -> Result<Value, SearchError> {
+    let response = request
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|err| {
+            media::lookup(provider.tag(), stage, network_failure(&err), None);
+            unavailable()
+        })?;
+    let code = response.status();
+    let report = |event| media::lookup(provider.tag(), stage, event, Some(code.as_u16()));
+    if code == StatusCode::NOT_FOUND && matches!(stage, "details" | "find") {
+        report("missing");
+        return Ok(Value::Null);
+    }
+    if let Err(message) = status(code) {
+        use reqwest::header::RETRY_AFTER;
+        let retry = retry_delay(
+            std::time::SystemTime::now(),
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        );
+        let (event, default) = match code {
+            StatusCode::TOO_MANY_REQUESTS => ("rate_limited", 60),
+            StatusCode::SERVICE_UNAVAILABLE => ("service_unavailable", 60),
+            StatusCode::PAYMENT_REQUIRED => ("quota_exhausted", 3600),
+            _ => {
+                report("http_error");
+                return Err(message.into());
+            }
+        };
+        report(event);
+        return Err(SearchError::Paused {
+            message,
+            delay: retry
+                .unwrap_or(Duration::from_secs(default))
+                .max(Duration::from_secs(2)),
+        });
+    }
+    if !content_type(&response).eq_ignore_ascii_case("application/json") {
+        report("unexpected_type");
+        return Err(invalid_response().into());
     }
     let mut remaining = limit;
-    let result = read_body(response, &mut remaining).await;
-    media::lookup(
-        provider.tag(),
-        stage,
-        if result.is_ok() {
-            "received"
-        } else {
-            "body_failed"
-        },
-        http,
-    );
-    result
+    let bytes = read_body(response, &mut remaining)
+        .await
+        .inspect_err(|_| report("body_failed"))?;
+    let result = serde_json::from_slice(&bytes).map_err(|_| {
+        report("invalid_json");
+        invalid_response()
+    })?;
+    report("received");
+    Ok(result)
 }
 
 async fn read_body(
@@ -308,6 +356,7 @@ impl Client {
         Ok(Self {
             http,
             next_kp: Mutex::new(Instant::now()),
+            next_extra: Mutex::new(Instant::now()),
             next_wiki: Mutex::new(wikimedia::State::default()),
         })
     }
@@ -334,7 +383,7 @@ impl Client {
                 HeaderName::from_static("x-api-key"),
                 HeaderValue::from_str(key),
             ),
-            Provider::Local | Provider::Wikimedia => return Err(unavailable()),
+            _ => return Err(unavailable()),
         };
         let mut value = value.map_err(|_| invalid_key())?;
         value.set_sensitive(true);
@@ -346,8 +395,9 @@ impl Client {
         provider: Provider,
         key: &str,
         operation: Operation<'_>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, SearchError> {
         let stage = match operation {
+            Operation::FindImdb(_) => "find",
             Operation::Search(..) => "search",
             Operation::Details(_) => "details",
             Operation::Check => "check",
@@ -370,15 +420,17 @@ impl Client {
             sleep_until(*next).await;
             *next = Instant::now() + Duration::from_millis(220);
         }
-        let body = bounded(request, JSON_LIMIT, "application/json", provider, stage).await?;
-        serde_json::from_slice(&body).map_err(|_| {
-            media::lookup(provider.tag(), stage, "invalid_json", None);
-            invalid_response()
-        })
+        fetch_json(request, JSON_LIMIT, provider, stage).await
     }
 
     pub(super) async fn check(&self, provider: Provider, key: &str) -> Result<(), String> {
-        let value = self.get(provider, key, Operation::Check).await?;
+        if matches!(provider, Provider::Poiskkino | Provider::Fanart) {
+            return self.extra_check(provider, key).await;
+        }
+        let value = self
+            .get(provider, key, Operation::Check)
+            .await
+            .map_err(SearchError::into_message)?;
         match provider {
             Provider::Tmdb if value["success"] == true => Ok(()),
             Provider::Tmdb if value["success"] == false => Err(invalid_key()),
@@ -389,36 +441,80 @@ impl Client {
         }
     }
 
-    pub(super) async fn search(
+    pub(super) async fn has_resume(&self, title: &str, year: Option<i32>) -> bool {
+        wikimedia::has_resume(self, title, year).await
+    }
+
+    pub(super) async fn wiki_pause(&self) -> Option<Duration> {
+        match wikimedia::paused(self).await {
+            Some(SearchError::Paused { delay, .. }) => Some(delay),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn search_for(
         &self,
         provider: Provider,
         key: &str,
         title: &str,
         year: Option<i32>,
+        titles: &[String],
+        known: Option<&Movie>,
     ) -> Result<Vec<Movie>, SearchError> {
+        if known.is_some_and(|m| !m.direct_lookup(provider))
+            || (known.is_none()
+                && (!valid_title(title.trim())
+                    || year.is_some_and(|y| !(1800..=2200).contains(&y))))
+        {
+            return Err(SearchError::Item(message(
+                "Проверьте название фильма и год",
+                "Check the film title and year",
+            )));
+        }
         if provider == Provider::Wikimedia {
             return wikimedia::search(self, title, year).await;
         }
-        // Bound the entire sequence, including waits for the provider's limit.
+        // Include waits for the provider's limit in the time budget.
         timeout(Duration::from_secs(20), async {
+            if matches!(provider, Provider::Poiskkino | Provider::Fanart) {
+                return self
+                    .extra_search(provider, key, title, year, titles, known)
+                    .await;
+            }
+            if let Some(movie) = known {
+                return self.by_id(provider, key, movie).await;
+            }
             let page = self
                 .get(provider, key, Operation::Search(title, year))
                 .await?;
-            let candidates = data::candidates(provider, &page, title, year)?;
+            let candidates = data::candidates_for(provider, &page, title, year, titles)?;
+            // A partial page can never establish uniqueness. Only fetch
+            // those previews for an interactive picker, not for each scan.
+            if !titles.is_empty() && candidates.iter().any(|m| m.incomplete_search) {
+                return Ok(candidates);
+            }
             let mut movies = Vec::new();
             for candidate in candidates {
                 let id = candidate.id.parse().map_err(|_| invalid_response())?;
                 let details = self.get(provider, key, Operation::Details(id)).await?;
-                movies.push(data::details(candidate, &details)?);
+                if details.is_null() {
+                    // A missing candidate must not break a tie in the
+                    // remaining results or block unrelated films.
+                    movies.push(Movie {
+                        incomplete_search: true,
+                        ..candidate
+                    });
+                } else {
+                    movies.push(data::details(candidate, &details)?);
+                }
             }
-            Ok::<_, String>(movies)
+            Ok(movies)
         })
         .await
         .map_err(|_| {
             media::lookup(provider.tag(), "request", "timeout", None);
             unavailable()
         })?
-        .map_err(SearchError::Service)
     }
 
     pub(super) async fn poster(
@@ -429,9 +525,10 @@ impl Client {
         // Create a fresh, unauthenticated GET at each hop. API requests keep
         // their separate redirect policy, which never follows a Location.
         let http = self.http.clone();
+        let url = artwork::preferred_url(provider, url);
         timeout(
             Duration::from_secs(12),
-            artwork::download(provider, url, POSTER_LIMIT, async move |target| {
+            artwork::download(provider, &url, POSTER_LIMIT, async move |target| {
                 http.get(target)
                     .header(ACCEPT, "image/jpeg, image/png, image/webp")
                     .send()
@@ -457,13 +554,6 @@ fn title_matches(movie: &Movie, title: &str) -> bool {
     [&movie.original, &movie.title_ru, &movie.title_en]
         .into_iter()
         .any(|name| !name.is_empty() && scan::same_title(name, title))
-}
-
-pub(super) fn no_candidate(movies: &[Movie], title: &str, year: Option<i32>) -> bool {
-    !movies.iter().any(|movie| {
-        movie.incomplete_search
-            || (movie.year.zip(year).is_none_or(|(a, b)| a == b) && title_matches(movie, title))
-    })
 }
 
 pub(super) fn confident(movies: &[Movie], title: &str, year: Option<i32>) -> Option<usize> {

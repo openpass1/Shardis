@@ -3,11 +3,14 @@
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use super::confident;
 use super::{
-    Movie, Provider, TMDB_POSTERS, Value, allowed_poster, artwork, confident, invalid_response,
-    title_matches,
+    Movie, Provider, TMDB_POSTERS, Value, allowed_poster, artwork, invalid_response,
+    matching::{any_title, confident_titles},
 };
 use crate::library::{Rating, RatingSource};
+use crate::monitor::media;
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default().trim()
@@ -72,7 +75,7 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
             movie.original = title(&item["nameOriginal"]);
             (item["kinopoiskId"].as_u64()?, &item["year"])
         }
-        Provider::Local | Provider::Wikimedia => return None,
+        _ => return None,
     };
     if id == 0
         || (movie.title_ru.is_empty() && movie.title_en.is_empty() && movie.original.is_empty())
@@ -80,6 +83,9 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
         return None;
     }
     movie.id = id.to_string();
+    if provider == Provider::Tmdb {
+        movie.tmdb_id.clone_from(&movie.id);
+    }
     movie.year = year(date);
     // An omitted date may be supplied by the details endpoint. Invalid
     // values must not silently be treated as missing dates.
@@ -87,24 +93,48 @@ fn summary(provider: Provider, item: &Value) -> Option<Movie> {
         && !date.is_null()
         && !date.as_str().is_some_and(|s| s.trim().is_empty());
     if provider == Provider::Kinopoisk {
-        movie.poster_url = ["posterUrlPreview", "posterUrl"]
-            .into_iter()
-            .find_map(|field| artwork::kinopoisk_url(&movie.id, text(&item[field])))
-            .unwrap_or_default();
+        let link = |field: &str| artwork::kinopoisk_url(&movie.id, text(&item[field]));
+        // A numbered preview can be upgraded at download time. An opaque
+        // CDN path cannot, so prefer an explicitly supplied original there.
+        let preview = link("posterUrlPreview");
+        movie.poster_url = match preview {
+            Some(url) if !artwork::avatar(&url) => url,
+            other => link("posterUrl").or(other).unwrap_or_default(),
+        };
     }
     Some(movie)
 }
 
+#[cfg(test)]
 pub(super) fn candidates(
     provider: Provider,
     page: &Value,
     title: &str,
     year: Option<i32>,
 ) -> Result<Vec<Movie>, String> {
+    candidates_for(provider, page, title, year, &[])
+}
+
+pub(super) fn candidates_for(
+    provider: Provider,
+    page: &Value,
+    title: &str,
+    year: Option<i32>,
+    titles: &[String],
+) -> Result<Vec<Movie>, String> {
     let (list, total, pages) = match provider {
         Provider::Tmdb => ("results", "total_results", "total_pages"),
         Provider::Kinopoisk => ("items", "total", "totalPages"),
-        Provider::Local | Provider::Wikimedia => return Err(invalid_response()),
+        _ => return Err(invalid_response()),
+    };
+    // An interactive query has no catalog aliases. For every automatic
+    // request, including shortened keywords, use the original full names.
+    let manual;
+    let titles = if titles.is_empty() {
+        manual = [title.to_owned()];
+        &manual[..]
+    } else {
+        titles
     };
     let items = page[list]
         .as_array()
@@ -123,21 +153,36 @@ pub(super) fn candidates(
         && movies.iter().enumerate().all(|(i, m)| {
             !m.incomplete_search && !movies[..i].iter().any(|other| other.id == m.id)
         });
-    if complete && let Some(index) = confident(&movies, title, year) {
+    let report = |code| media::lookup(provider.tag(), "candidates", code, None);
+    if complete && let Some(index) = confident_titles(&movies, titles, year) {
+        report("unique");
         return Ok(vec![movies.swap_remove(index)]);
     }
     // A translated or original title may only appear in the details. Let
     // confident() re-evaluate the *whole* result after enrichment, but never
     // resolve an existing tie just because one title changes in the details.
-    let recheck = complete
-        && movies.len() <= DETAIL_LIMIT
-        && year.is_some()
-        && movies
-            .iter()
-            .filter(|m| (m.year.is_none() || m.year == year) && title_matches(m, title))
-            .count()
-            < 2;
-    movies.sort_by_key(|m| (!title_matches(m, title), m.year != year));
+    let ambiguous = movies
+        .iter()
+        .filter(|m| (m.year.is_none() || m.year == year) && any_title(m, titles))
+        .count()
+        > 1;
+    let recheck = complete && movies.len() <= DETAIL_LIMIT && year.is_some() && !ambiguous;
+    report(if items.is_empty() {
+        "raw_empty"
+    } else if movies.is_empty() {
+        "all_filtered"
+    } else if items.len() != movies.len() {
+        "filtered"
+    } else if !complete {
+        "incomplete"
+    } else if ambiguous {
+        "ambiguous"
+    } else if movies.len() > DETAIL_LIMIT {
+        "too_many"
+    } else {
+        "recheck"
+    });
+    movies.sort_by_key(|m| (!any_title(m, titles), m.year != year));
     movies.truncate(DETAIL_LIMIT);
     if !recheck {
         for candidate in &mut movies {
@@ -254,6 +299,7 @@ pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
     let (runtime, genre, imdb) = match movie.provider {
         Provider::Tmdb => {
             tmdb(&mut movie, item)?;
+            movie.tmdb_id = updated.tmdb_id;
             let imdb = text(&item["imdb_id"]);
             let external = text(&item["external_ids"]["imdb_id"]);
             (
@@ -276,7 +322,7 @@ pub(super) fn details(mut movie: Movie, item: &Value) -> Result<Movie, String> {
             kinopoisk(&mut movie, item);
             ("filmLength", "genre", text(&item["imdbId"]))
         }
-        Provider::Local | Provider::Wikimedia => return Err(invalid_response()),
+        _ => return Err(invalid_response()),
     };
     if imdb
         .strip_prefix("tt")

@@ -1,26 +1,52 @@
 //! Search aliases only. Never change the stored title or the grouping key.
-use super::names::release_mark;
+use super::names::{number, part, release_mark};
 
 pub(in super::super) fn lookup_titles(title: &str) -> Vec<String> {
     bilingual(title).unwrap_or_else(|| vec![title.to_owned()])
 }
 
-fn part(word: &str) -> bool {
-    matches!(
-        word.trim_end_matches('.').to_lowercase().as_str(),
-        "часть" | "глава" | "том" | "part" | "chapter" | "vol" | "volume"
-    )
+// Only the two complete names can establish a match. Allow at most one
+// extra discovery request, with a year, for a long series name or subtitle.
+pub(in super::super) fn lookup_queries(title: &str, year: Option<i32>) -> Vec<String> {
+    let mut queries = lookup_titles(title);
+    if year.is_some()
+        && let Some(prefix) = queries.iter().find_map(|s| series_query(s))
+    {
+        queries.push(prefix);
+    }
+    queries
 }
 
-fn number(word: &str) -> Option<u32> {
-    let word = word.trim_end_matches(['.', ':']);
-    if word.bytes().all(|c| c.is_ascii_digit()) {
-        return word.parse().ok();
+fn series_query(title: &str) -> Option<String> {
+    if title.contains(['/', '\\']) || title.chars().any(char::is_control) {
+        return None;
     }
-    ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"]
-        .iter()
-        .position(|&n| n == word)
-        .map(|n| n as u32 + 1)
+    let words = title.split_whitespace().collect::<Vec<_>>();
+    let article = usize::from(matches!(
+        words.first()?.to_ascii_lowercase().as_str(),
+        "a" | "an" | "the"
+    ));
+    let end = if let Some(i) = words.iter().position(|word| word.ends_with(':')) {
+        i + 1
+    } else {
+        // Dots in release names frequently replace the colon before a
+        // subtitle. Keep an article and at most two words in that case.
+        let part_at = words
+            .windows(2)
+            .position(|w| part(w[0]) && number(w[1]).is_some())
+            .unwrap_or(words.len());
+        let lead = words.get(article)?;
+        let single =
+            lead.contains('-') && lead.chars().filter(|ch| ch.is_alphabetic()).count() >= 6;
+        part_at.min(article + if single { 1 } else { 2 })
+    };
+    if end <= article || end >= words.len() {
+        return None;
+    }
+    let prefix = words[..end].join(" ");
+    let prefix = prefix.trim_end_matches([' ', ':', '-', '–', '—']);
+    let letters = prefix.chars().filter(|ch| ch.is_alphabetic()).count();
+    (letters >= 5 && !part(words[end - 1])).then(|| prefix.to_owned())
 }
 
 fn bilingual(title: &str) -> Option<Vec<String>> {
@@ -185,5 +211,55 @@ mod tests {
         ] {
             assert_eq!(lookup_titles(input), [input], "{input}");
         }
+    }
+
+    #[test]
+    fn only_a_dated_release_gets_one_extra_series_query() {
+        let name = "04 Снежный путь Лавина Часть II The Snow Trail Avalanche Part 2";
+        assert_eq!(
+            lookup_queries(name, Some(2018)),
+            [
+                "The Snow Trail Avalanche Part 2",
+                "Снежный путь Лавина Часть II",
+                "The Snow Trail"
+            ]
+        );
+        assert_eq!(lookup_queries(name, None), lookup_titles(name));
+        for (name, prefix) in [
+            ("Star Port: Light Beyond", "Star Port"),
+            ("Лунный луч Часть II", "Лунный луч"),
+            ("The Desert: A Journey", "The Desert"),
+            ("Hero-Knight Morning Sun", "Hero-Knight"),
+            ("The Desert Moon Tide: A Journey", "The Desert Moon Tide"),
+            ("Snow Trail Beyond", "Snow Trail"),
+        ] {
+            assert_eq!(lookup_queries(name, Some(2018)), [name, prefix]);
+        }
+        for title in [
+            "The",
+            "Star Port",
+            "I Remember",
+            "12",
+            "It Part 2",
+            "One/Two Three Four",
+        ] {
+            assert_eq!(lookup_queries(title, Some(2018)), [title]);
+        }
+    }
+
+    #[test]
+    fn part_numbers_are_equivalent_only_in_context() {
+        use super::super::names::same_title;
+
+        assert!(same_title("Лунный луч. Часть II", "Лунный луч — часть 2"));
+        assert!(same_title("Star Port: Part-II", "Star Port Part 2"));
+        assert!(same_title(
+            "Snow Trail III Chapter VII",
+            "Snow Trail III Chapter 7"
+        ));
+        assert!(!same_title("Лунный луч II", "Лунный луч 2"));
+        assert!(!same_title("I Remember", "1 Remember"));
+        assert!(!same_title("Snow Trail Part II", "Snow Trail Part I"));
+        assert!(!same_title("Star Port Chapter II", "Star Port Part 2"));
     }
 }

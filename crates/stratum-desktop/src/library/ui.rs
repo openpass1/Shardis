@@ -2,7 +2,7 @@
 //! on the UI thread, separate from both network requests and queue selection.
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::mpsc::{Receiver, Sender},
@@ -22,6 +22,8 @@ fn key_provider(value: &str) -> Option<Provider> {
     match value {
         "1" => Some(Provider::Tmdb),
         "2" => Some(Provider::Kinopoisk),
+        "4" => Some(Provider::Poiskkino),
+        "5" => Some(Provider::Fanart),
         _ => None,
     }
 }
@@ -29,7 +31,18 @@ fn key_provider(value: &str) -> Option<Provider> {
 fn provider(value: &str) -> Option<Provider> {
     match value {
         "3" => Some(Provider::Wikimedia),
-        _ => key_provider(value),
+        _ => key_provider(value).filter(|p| *p != Provider::Fanart),
+    }
+}
+
+fn ready(app: &App, provider: Provider) -> bool {
+    match provider {
+        Provider::Tmdb => app.get_library_tmdb(),
+        Provider::Kinopoisk => app.get_library_kp(),
+        Provider::Poiskkino => app.get_library_poiskkino(),
+        Provider::Wikimedia | Provider::Mixed => true,
+        Provider::Fanart => app.get_library_fanart(),
+        Provider::Local => false,
     }
 }
 
@@ -39,15 +52,22 @@ fn source(p: Provider) -> &'static str {
         Provider::Tmdb => "TMDB",
         Provider::Kinopoisk => text("Кинопоиск (неоф.)", "Kinopoisk (unofficial)"),
         Provider::Wikimedia => text("Википедия", "Wikipedia"),
+        Provider::Poiskkino => text("ПоискКино", "PoiskKino"),
+        Provider::Fanart => "Fanart.tv",
+        Provider::Mixed => text("Авто", "Auto"),
     }
 }
 
-fn poster_service(provider: Provider) -> &'static str {
+fn poster_service(provider: Provider, url: &str) -> &'static str {
     match provider {
         Provider::Kinopoisk => text(
             "Кинопоиск (неоф.) / Яндекс",
             "Kinopoisk (unofficial) / Yandex",
         ),
+        Provider::Poiskkino if url.starts_with("https://image.openmoviedb.com/") => {
+            text("ПоискКино / OpenMovieDB", "PoiskKino / OpenMovieDB")
+        }
+        Provider::Poiskkino => text("ПоискКино / Яндекс", "PoiskKino / Yandex"),
         Provider::Wikimedia => text("Викисклад", "Wikimedia Commons"),
         other => source(other),
     }
@@ -56,7 +76,10 @@ fn poster_service(provider: Provider) -> &'static str {
 // Neither Slint nor saved metadata can supply an arbitrary URL. The only
 // variable parts are a verified article title or the numeric Wikidata ID.
 fn article(movie: &Movie, target: &str) -> Option<String> {
-    if movie.provider != Provider::Wikimedia {
+    if movie.provider != Provider::Wikimedia
+        && movie.source_ru != Some(Provider::Wikimedia)
+        && movie.source_en != Some(Provider::Wikimedia)
+    {
         return None;
     }
     match target {
@@ -64,7 +87,7 @@ fn article(movie: &Movie, target: &str) -> Option<String> {
         "en" => super::provider::article_url(&movie.wiki_en, true),
         "license" => Some("https://creativecommons.org/licenses/by-sa/4.0/".into()),
         "data" => {
-            let id = movie.id.strip_prefix('Q')?;
+            let id = movie.wiki_id().strip_prefix('Q')?;
             if !(1..=12).contains(&id.len())
                 || id.starts_with('0')
                 || !id.bytes().all(|b| b.is_ascii_digit())
@@ -178,7 +201,12 @@ fn detail(movie: &Movie) -> String {
     lines.join("\n")
 }
 
-fn card_detail(movie: &Movie, has_poster: bool, provider: Option<Provider>) -> String {
+fn card_detail(
+    movie: &Movie,
+    text_provider: Provider,
+    has_poster: bool,
+    provider: Option<Provider>,
+) -> String {
     let mut info = detail(movie);
     if !has_poster {
         return info;
@@ -188,8 +216,9 @@ fn card_detail(movie: &Movie, has_poster: bool, provider: Option<Provider>) -> S
         text("Обложка с диска", "Local cover").to_owned()
     } else {
         let by = match provider {
-            Some(Provider::Wikimedia) => poster_service(Provider::Wikimedia),
-            Some(provider) if provider != movie.provider => poster_service(provider),
+            Some(provider) if provider == Provider::Wikimedia || provider != text_provider => {
+                poster_service(provider, key)
+            }
             _ => return info,
         };
         format!("{} · {by}", text("Обложка", "Cover"))
@@ -267,6 +296,22 @@ fn poster(thumbnail: Option<&Rc<Thumbnail>>) -> Image {
             Image::default()
         }
     }
+}
+
+// Only the selected movie uses the optional full-size local image. Shared
+// grid thumbnails never retain a decoded detail image or read a second file.
+fn detail_poster(thumbnail: Option<&Rc<Thumbnail>>) -> Image {
+    if let Some(thumbnail) = thumbnail
+        && let Some(path) = super::posters::detail_path(&thumbnail.path)
+        && let Ok(image) = Image::load_from_path(&path)
+        && image.size().width > 0
+    {
+        if !thumbnail.decoded.replace(true) {
+            crate::monitor::media::poster("local", "display", "decoded", None);
+        }
+        return image;
+    }
+    poster(thumbnail)
 }
 
 #[derive(Clone)]
@@ -363,20 +408,28 @@ impl Row {
             item.has_ru = !m.overview_ru.trim().is_empty();
             let english = if en { item.has_en } else { !item.has_ru };
             item.description = description(m, english);
-            item.source = source(m.provider).into();
-            item.wikimedia = m.provider == Provider::Wikimedia;
+            let text_provider =
+                if english { m.source_en } else { m.source_ru }.unwrap_or(m.provider);
+            item.source = source(text_provider).into();
+            item.wikimedia = text_provider == Provider::Wikimedia;
             item.article_ru = article(m, "ru").is_some();
             item.article_en = article(m, "en").is_some();
-            item.poster = poster(posters.get(&m.poster_url));
+            item.poster = detail_poster(posters.get(&m.poster_url));
             let poster_provider = self
                 .card
                 .poster_provider()
                 .or_else(|| super::provider::poster_source(&m.poster_url));
             item.poster_service = poster_provider
-                .map(poster_service)
+                .map(|p| poster_service(p, &m.poster_url))
                 .unwrap_or_default()
                 .into();
-            item.detail = card_detail(m, item.poster.size().width > 0, poster_provider).into();
+            item.detail = card_detail(
+                m,
+                text_provider,
+                item.poster.size().width > 0,
+                poster_provider,
+            )
+            .into();
             item.can_retry_poster =
                 item.poster.size().width == 0 && self.card.can_retry_poster(provider);
         } else {
@@ -512,21 +565,23 @@ impl Library {
         app.set_library_candidates(Default::default());
     }
 
-    fn prepare_batch(&mut self, app: &App) {
+    fn prepare_batch(&mut self, app: &App, lookups: &HashSet<(i64, i64)>) {
         // Freeze both recipient lists before showing the confirmation.
         // Discovering more files or links cannot expand the approved batch.
-        let ready = match self.provider {
-            Provider::Tmdb => app.get_library_tmdb(),
-            Provider::Kinopoisk => app.get_library_kp(),
-            Provider::Wikimedia => true,
-            Provider::Local => false,
-        };
+        let configured = ready(app, self.provider);
+        // Only the worker knows about backoffs, recent attempts and interrupted
+        // translations. A partial response may already satisfy needs_lookup.
         let mut targets = Vec::new();
         let mut posters = Vec::new();
         let mut services = Vec::new();
         for row in &self.rows {
             let card = &row.card;
-            if ready && card.needs_lookup(self.provider) {
+            if configured
+                && lookups.contains(&(card.id, card.revision))
+                && !card.private
+                && !card.manual
+                && card.files.iter().any(|file| file.available)
+            {
                 targets.push((card.id, card.revision));
             }
             if card.can_download_poster()
@@ -537,7 +592,7 @@ impl Library {
                     .get(&movie.poster_url)
                     .is_none_or(|t| t.failed.get())
             {
-                let service = poster_service(provider);
+                let service = poster_service(provider, &movie.poster_url);
                 if !services.contains(&service) {
                     services.push(service);
                 }
@@ -612,8 +667,11 @@ impl Library {
         if self.provider != data.provider
             || app.get_library_automatic() != data.automatic
             || app.get_library_wiki_posters() != data.wiki_posters
-            || (app.get_library_tmdb() && !data.tmdb_key)
-            || (app.get_library_kp() && !data.kp_key)
+            // The currently approved set of services in Auto must not expand.
+            || app.get_library_tmdb() != data.tmdb_key
+            || app.get_library_kp() != data.kp_key
+            || app.get_library_poiskkino() != data.poiskkino_key
+            || app.get_library_fanart() != data.fanart_key
         {
             self.reset_requests(app);
             if app.get_library_dialog() == 6 {
@@ -627,6 +685,8 @@ impl Library {
         app.set_library_shardis(data.downloads);
         app.set_library_tmdb(data.tmdb_key);
         app.set_library_kp(data.kp_key);
+        app.set_library_poiskkino(data.poiskkino_key);
+        app.set_library_fanart(data.fanart_key);
         app.set_library_folders(view::model(
             data.folders
                 .into_iter()
@@ -699,14 +759,14 @@ impl Library {
             }
             Event::Status(status) => app.set_library_status(status.into()),
             Event::Snapshot(data) => self.snapshot(app, data),
-            Event::Scanned => {
+            Event::Scanned { lookups } => {
                 if app.get_library_open()
                     && app.get_modal() == 0
                     && app.get_library_dialog() == 0
                     && self.provider != Provider::Local
                     && !app.get_library_automatic()
                 {
-                    self.prepare_batch(app);
+                    self.prepare_batch(app, &lookups);
                     if self.batch.is_some() {
                         app.set_library_dialog(6);
                     }
@@ -766,12 +826,7 @@ impl Library {
         let mut providers = Vec::new();
         let mut replies = Vec::new();
         for provider in services {
-            let ready = match provider {
-                Provider::Tmdb => app.get_library_tmdb(),
-                Provider::Kinopoisk => app.get_library_kp(),
-                Provider::Wikimedia => true,
-                Provider::Local => false,
-            };
+            let ready = ready(app, provider);
             if ready {
                 providers.push(provider);
             }
@@ -892,6 +947,9 @@ impl Library {
         c: &str,
     ) -> Result<Option<Request>> {
         let invalid = text("Выберите источник", "Select a provider");
+        if matches!(action, "save-key" | "remove-key" | "check-key" | "get-key") {
+            app.set_library_status(Default::default());
+        }
         let request = match action {
             "open" => Request::Opened,
             "sync" => Request::Sync {
@@ -980,10 +1038,10 @@ impl Library {
             "provider" => {
                 self.reset_requests(app);
                 Request::Configure {
-                    provider: if a == "0" {
-                        Provider::Local
-                    } else {
-                        provider(a).context(invalid)?
+                    provider: match a {
+                        "0" => Provider::Local,
+                        "6" => Provider::Mixed,
+                        _ => provider(a).context(invalid)?,
                     },
                     automatic: b == "1",
                     wiki_posters: c == "1",
@@ -1017,6 +1075,10 @@ impl Library {
                 request
             }
             "metadata" => {
+                ensure!(
+                    !matches!(self.provider, Provider::Mixed | Provider::Fanart),
+                    invalid
+                );
                 let card = &self
                     .current()
                     .context(text("Выберите фильм", "Select a movie"))?
@@ -1035,6 +1097,15 @@ impl Library {
             "lookup" => self.search(app, a, b, c)?,
             "apply" | "apply-poster" => self.apply(app, a, action == "apply-poster")?,
             "clear" => {
+                if app.get_library_busy() {
+                    return Ok(None);
+                }
+                // Both confirmation dialogs use the same path, including
+                // Settings when the library hasn't been opened this session.
+                app.set_library_busy(true);
+                app.set_library_status(Default::default());
+                app.set_library_query(Default::default());
+                app.set_library_filter(0);
                 self.reset_requests(app);
                 self.posters.clear();
                 Request::Clear

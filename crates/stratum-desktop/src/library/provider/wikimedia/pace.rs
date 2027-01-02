@@ -1,74 +1,224 @@
-//! One serial queue for every Wikimedia API. Different hosts can alternate
-//! more quickly, but share a long-run limit and all server-requested pauses.
-use super::{Error, Instant, Value, limited, message, unavailable};
+//! One serial queue for all Wikimedia API calls, including both Wikipedia
+//! editions and Commons. Count starts, not replies, so cancellations count too.
+use super::{Error, Instant, Value, limited, media::WikiRequest, message, unavailable};
 use std::{
-    collections::BTreeMap,
+    collections::VecDeque,
     time::{Duration, SystemTime},
 };
 
-const PER_SITE: Duration = Duration::from_millis(1100);
-const ANY_SITE: Duration = Duration::from_millis(650);
-// At most 60 starts in any minute, with up to two intervals of credit.
-const AVERAGE: Duration = Duration::from_millis(1050);
-const CREDIT: Duration = Duration::from_millis(2100);
-const DEFAULT_PAUSE: Duration = Duration::from_secs(60);
+const MINUTE: Duration = Duration::from_secs(60);
+const MAX_STARTS: usize = 190;
+const MIN_SPACING_MS: u64 = 316;
+const INITIAL_SPACING_MS: u64 = 500;
+const MAX_SPACING_MS: u64 = 2_500;
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Reason {
+    Rate,
+    Maxlag,
+    Unavailable,
+    Quota,
+    RetryAfter,
+}
+
+impl Reason {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Rate => "rate_limited",
+            Self::Maxlag => "maxlag",
+            Self::Unavailable => "service_unavailable",
+            Self::Quota => "quota_exhausted",
+            Self::RetryAfter => "retry_after",
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Rate => limited(),
+            Self::Maxlag => message(
+                "Викимедиа обновляет данные. Повторите позже",
+                "Wikimedia is catching up. Try again later",
+            ),
+            Self::Unavailable => unavailable(),
+            Self::Quota => message(
+                "Лимит запросов Викимедиа исчерпан",
+                "Wikimedia request quota exhausted",
+            ),
+            Self::RetryAfter => {
+                message("Викимедиа просит подождать", "Wikimedia requested a pause")
+            }
+        }
+    }
+
+    pub fn from_api(error: &Value) -> Option<Self> {
+        let code = error["code"]
+            .as_str()
+            .filter(|s| s.len() <= 128)?
+            .to_ascii_lowercase();
+        let contains = |keys: &[&str]| keys.iter().any(|key| code.contains(key));
+        if contains(&["maxlag"]) {
+            Some(Self::Maxlag)
+        } else if contains(&["quota"]) {
+            Some(Self::Quota)
+        } else if contains(&["ratelimit", "rate-limit", "throttl", "too-many"]) {
+            Some(Self::Rate)
+        } else if contains(&["busy"]) {
+            Some(Self::Unavailable)
+        } else {
+            None
+        }
+    }
+
+    fn fallback(self, failures: u32) -> Duration {
+        let base = match self {
+            Self::Maxlag => 5,
+            Self::Unavailable => 10,
+            Self::Rate | Self::Quota | Self::RetryAfter => 60,
+        };
+        // Add up to one second of jitter only to our own estimates.
+        let jitter = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_millis();
+        Duration::from_secs(base << failures.min(4)) + Duration::from_millis(jitter.into())
+    }
+}
+
+pub(super) fn denied() -> Error {
+    Error::Service(message(
+        "Доступ к Викимедиа запрещён",
+        "Wikimedia access denied",
+    ))
+}
+
+struct Pause {
+    start: Instant,
+    delay: Duration,
+    reason: Reason,
+}
+
+impl Pause {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.delay
+            .saturating_sub(now.saturating_duration_since(self.start))
+    }
+}
+
 pub(super) struct Pace {
-    site: BTreeMap<&'static str, Instant>,
-    any: Option<Instant>,
-    average: Option<Instant>,
-    pause: Option<(Instant, Duration)>,
+    starts: VecDeque<Instant>,
+    spacing_ms: u64,
+    pause: Option<Pause>,
+    failures: u32,
     unknown_search: bool,
 }
 
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            starts: VecDeque::with_capacity(MAX_STARTS),
+            spacing_ms: INITIAL_SPACING_MS,
+            pause: None,
+            failures: 0,
+            unknown_search: false,
+        }
+    }
+}
+
 impl Pace {
-    pub fn due(&self, site: &'static str, now: Instant) -> Option<Instant> {
-        if self
-            .pause
-            .is_some_and(|(start, delay)| now.saturating_duration_since(start) < delay)
+    pub fn paused(&self, now: Instant) -> Option<Error> {
+        let pause = self.pause.as_ref()?;
+        let delay = pause.remaining(now);
+        (!delay.is_zero()).then(|| Error::Paused {
+            message: pause.reason.message(),
+            delay,
+        })
+    }
+
+    pub fn due(&mut self, now: Instant) -> Result<Instant, Error> {
+        if let Some(err) = self.paused(now) {
+            return Err(err);
+        }
+        while self
+            .starts
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= MINUTE)
         {
-            return None;
+            self.starts.pop_front();
         }
-        let average = self.average.and_then(|t| t.checked_sub(CREDIT));
-        Some(
-            now.max(self.site.get(site).copied().unwrap_or(now))
-                .max(self.any.unwrap_or(now))
-                .max(average.unwrap_or(now)),
-        )
+        let mut due = now;
+        if let Some(last) = self.starts.back() {
+            due = due.max(*last + Duration::from_millis(self.spacing_ms));
+        }
+        // This is independent of the adaptive interval. Count the last 60
+        // seconds at every start, with no reset at a wall-clock boundary.
+        if self.starts.len() >= MAX_STARTS {
+            due = due.max(self.starts[0] + MINUTE);
+        }
+        Ok(due)
     }
 
-    pub fn started(&mut self, site: &'static str, now: Instant) {
-        self.any = Some(now + ANY_SITE);
-        self.site.insert(site, now + PER_SITE);
-        self.average = Some(now.max(self.average.unwrap_or(now)) + AVERAGE);
-    }
-
-    pub fn back_off(&mut self, now: Instant, wall: SystemTime, header: Option<&str>) {
-        let delay = super::super::retry_delay(wall, header)
-            .unwrap_or(DEFAULT_PAUSE)
-            .max(Duration::from_secs(2));
-        // A shorter subsequent instruction never cancels an active pause.
-        if self.pause.is_none_or(|(start, old)| {
-            old.saturating_sub(now.saturating_duration_since(start)) <= delay
-        }) {
-            self.pause = Some((now, delay));
+    pub fn started(&mut self, now: Instant, request: &'static str) -> WikiRequest {
+        debug_assert!(self.starts.len() < MAX_STARTS);
+        self.starts.push_back(now);
+        WikiRequest {
+            request,
+            started_last_60s: self.starts.len(),
+            spacing_ms: self.spacing_ms,
+            resumed_after: self.pause.take().map(|p| p.reason.tag()),
+            ..WikiRequest::default()
         }
     }
 
-    pub fn search_succeeded(&mut self) {
-        self.unknown_search = false;
+    pub fn hold(
+        &mut self,
+        now: Instant,
+        reason: Reason,
+        retry: Option<Duration>,
+        stats: &mut WikiRequest,
+    ) {
+        // Record the header immediately, before awaiting the response body.
+        // JSON (e.g. maxlag) may subsequently make the reason more precise.
+        if stats.pause_reason.is_some()
+            && let Some(pause) = &mut self.pause
+        {
+            pause.reason = reason;
+            stats.pause_reason = Some(reason.tag());
+            return;
+        }
+        let delay = retry
+            .unwrap_or_else(|| reason.fallback(self.failures))
+            .max(Duration::from_secs(1));
+        self.failures = self.failures.saturating_add(1);
+        self.spacing_ms = (self.spacing_ms * 2).min(MAX_SPACING_MS);
+        let previous = self
+            .pause
+            .as_ref()
+            .map(|p| p.remaining(now))
+            .unwrap_or_default();
+        let delay = delay.max(previous);
+        self.pause = Some(Pause {
+            start: now,
+            delay,
+            reason,
+        });
+        stats.pause_ms = Some(delay.as_millis());
+        stats.pause_reason = Some(reason.tag());
+    }
+
+    pub fn succeeded(&mut self, search: bool) {
+        if search {
+            self.unknown_search = false;
+        }
+        if self.pause.is_none() {
+            self.failures = 0;
+            self.spacing_ms = self.spacing_ms.saturating_sub(20).max(MIN_SPACING_MS);
+        }
     }
 
     // Never log a server-supplied code or message: either can echo the title.
     // Unknown HTTP 200 errors can be title-specific. Allow exactly one such
     // search failure until a valid wbsearchentities result follows.
-    pub fn api_failure(
-        &mut self,
-        search: bool,
-        error: &Value,
-        now: Instant,
-    ) -> (&'static str, Error) {
+    pub fn api_failure(&mut self, search: bool, error: &Value) -> (&'static str, Error) {
         let Some(code) = error["code"]
             .as_str()
             .filter(|s| (1..=128).contains(&s.len()))
@@ -77,23 +227,6 @@ impl Pace {
         };
         let code = code.to_ascii_lowercase();
         let contains = |keys: &[&str]| keys.iter().any(|key| code.contains(key));
-        if contains(&[
-            "maxlag",
-            "ratelimit",
-            "rate-limit",
-            "throttl",
-            "too-many",
-            "quota",
-            "busy",
-        ]) {
-            self.pause = Some((now, DEFAULT_PAUSE));
-            let reason = if code == "maxlag" {
-                "maxlag"
-            } else {
-                "rate_limited"
-            };
-            return (reason, Error::Service(limited()));
-        }
         if contains(&[
             "denied",
             "forbid",
@@ -117,7 +250,7 @@ impl Pace {
             "read-only",
             "writeapidisabled",
         ]) {
-            return ("api_denied", Error::Service(unavailable()));
+            return ("api_denied", denied());
         }
         if !search
             || contains(&[
@@ -184,68 +317,62 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn stagger_hosts_but_bound_all_requests_together() {
-        let start = Instant::now();
+    fn rolling_window_covers_every_api_host_and_cancelled_starts() {
         let mut pace = Pace::default();
-        let mut starts = Vec::new();
-        for site in ["wikidata", "wikidata", "wiki_ru", "wiki_en", "commons"]
-            .into_iter()
-            .cycle()
-            .take(180)
-        {
-            let now = starts.last().copied().unwrap_or(start);
-            let time = pace.due(site, now).unwrap();
-            // No hard minute boundary. A busy client will never stall
-            // for a long reset or use up a film's 25 s deadline waiting.
-            assert!(time - now <= PER_SITE);
-            pace.started(site, time);
-            starts.push(time);
+        let mut now = Instant::now();
+        let mut times = Vec::new();
+        for index in 0..1000 {
+            // Bypass even the adaptive interval to exercise the independent
+            // hard guard at 190 starts, including uncompleted requests.
+            pace.spacing_ms = 0;
+            now = pace.due(now).unwrap();
+            assert_eq!(pace.due(now).unwrap(), now);
+            let request = ["search", "entities", "article", "images", "labels"][index % 5];
+            let stats = pace.started(now, request);
+            assert_eq!(stats.started_last_60s, index % MAX_STARTS + 1);
+            times.push(now);
         }
-        assert_eq!(starts[1] - start, PER_SITE);
-        assert_eq!(starts[3] - start, PER_SITE + ANY_SITE * 2);
-        assert!(starts.windows(2).all(|s| s[1] - s[0] >= ANY_SITE));
-        assert!(
-            starts
-                .windows(61)
-                .all(|s| s[60] - s[0] >= Duration::from_secs(60))
-        );
+        assert_eq!(times[189], times[0]);
+        assert_eq!(times[190] - times[0], MINUTE);
+        assert!(times.windows(191).all(|s| s[190] - s[0] >= MINUTE));
     }
 
     #[test]
-    fn seconds_dates_and_maxlag_apply_to_every_site_even_after_partial_success() {
-        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
-        let now = Instant::now();
-        let date = httpdate::fmt_http_date(wall + Duration::from_secs(125));
-        for (header, seconds) in [
-            (Some("90"), 90),
-            (Some(date.as_str()), 125),
-            (Some("invalid"), 60),
-            (None, 60),
-        ] {
-            let mut pace = Pace::default();
-            pace.back_off(now, wall, header);
-            pace.back_off(now, wall, Some("2"));
-            pace.search_succeeded();
-            let deadline = now + Duration::from_secs(seconds);
-            for site in ["wiki_ru", "wiki_en", "wikidata", "commons"] {
-                assert!(
-                    pace.due(site, deadline - Duration::from_millis(1))
-                        .is_none()
-                );
-                assert_eq!(pace.due(site, deadline), Some(deadline));
-            }
-        }
+    fn adaptive_spacing_recovers_and_explicit_deadlines_apply_to_every_site() {
         let mut pace = Pace::default();
-        let response = json!({"code":"maxlag"});
-        let (tag, problem) = pace.api_failure(false, &response, now);
-        assert_eq!(tag, "maxlag");
-        assert!(matches!(problem, Error::Service(_)));
-        assert!(pace.due("wiki_en", now + Duration::from_secs(59)).is_none());
+        let start = Instant::now();
+        let mut now = start;
+        let mut times = Vec::new();
+        for _ in 0..600 {
+            now = pace.due(now).unwrap();
+            assert_eq!(pace.due(now).unwrap(), now);
+            pace.started(now, "search");
+            pace.succeeded(true);
+            times.push(now);
+        }
+        assert_eq!(pace.spacing_ms, MIN_SPACING_MS);
+        assert!(times.windows(191).all(|s| s[190] - s[0] >= MINUTE));
+        let delay = Duration::from_secs(125);
+        let mut stats = WikiRequest::default();
+        pace.hold(now, Reason::RetryAfter, Some(delay), &mut stats);
+        pace.hold(now, Reason::Maxlag, None, &mut stats);
+        pace.succeeded(true);
+        assert_eq!(stats.pause_reason, Some("maxlag"));
+        assert_eq!(pace.spacing_ms, MIN_SPACING_MS * 2);
+        let deadline = now + delay;
+        let remaining = Duration::from_millis(185);
+        assert!(
+            matches!(pace.due(deadline - remaining), Err(Error::Paused{delay,..}) if delay == remaining)
+        );
+        assert_eq!(pace.due(deadline).unwrap(), deadline);
+        let resumed = pace.started(deadline, "article");
+        assert_eq!(resumed.resumed_after, Some("maxlag"));
+        pace.succeeded(false);
+        assert_eq!(pace.spacing_ms, MIN_SPACING_MS * 2 - 20);
     }
 
     #[test]
     fn one_rejected_title_does_not_stop_a_batch_but_service_failures_do() {
-        let now = Instant::now();
         let mut pace = Pace::default();
         for code in [
             "badsearch",
@@ -253,32 +380,27 @@ mod tests {
             "search-too-long",
             "paramvalidator-stringtoolong",
         ] {
-            let (tag, err) = pace.api_failure(true, &json!({"code":code,"info":"PRIVATE"}), now);
+            let (tag, err) = pace.api_failure(true, &json!({"code":code,"info":"PRIVATE"}));
             assert_eq!(tag, "invalid_search");
             assert!(matches!(err, Error::Item(_)));
             assert!(!err.into_message().contains("PRIVATE"));
         }
         let unknown = json!({"code":"PRIVATE","info":"PRIVATE"});
         assert!(matches!(
-            pace.api_failure(false, &unknown, now).1,
+            pace.api_failure(false, &unknown).1,
             Error::Service(_)
         ));
-        let (tag, err) = pace.api_failure(true, &unknown, now);
+        let (tag, err) = pace.api_failure(true, &unknown);
         assert_eq!(tag, "search_error");
         assert!(matches!(err, Error::Item(_)));
         assert!(!err.into_message().contains("PRIVATE"));
         assert!(matches!(
-            pace.api_failure(true, &unknown, now).1,
+            pace.api_failure(true, &unknown).1,
             Error::Service(_)
         ));
-        pace.search_succeeded();
-        assert!(matches!(
-            pace.api_failure(true, &unknown, now).1,
-            Error::Item(_)
-        ));
+        pace.succeeded(true);
+        assert!(matches!(pace.api_failure(true, &unknown).1, Error::Item(_)));
         for code in [
-            "maxlag",
-            "ratelimited",
             "readonly",
             "readapidenied",
             "blocked",
@@ -287,7 +409,7 @@ mod tests {
             "permissiondenied",
         ] {
             let mut pace = Pace::default();
-            let (_, err) = pace.api_failure(true, &json!({"code":code}), now);
+            let (_, err) = pace.api_failure(true, &json!({"code":code}));
             assert!(matches!(err, Error::Service(_)), "{code}");
         }
     }

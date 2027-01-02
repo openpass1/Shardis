@@ -7,7 +7,9 @@ fn key_page(provider: Provider) -> Option<&'static str> {
     match provider {
         Provider::Tmdb => Some("https://www.themoviedb.org/settings/api"),
         Provider::Kinopoisk => Some("https://kinopoiskapiunofficial.tech/"),
-        Provider::Local | Provider::Wikimedia => None,
+        Provider::Poiskkino => Some("https://poiskkino.dev/"),
+        Provider::Fanart => Some("https://fanart.tv/get-an-api-key/"),
+        Provider::Local | Provider::Wikimedia | Provider::Mixed => None,
     }
 }
 
@@ -88,11 +90,20 @@ mod tests {
             key_page(Provider::Kinopoisk),
             Some("https://kinopoiskapiunofficial.tech/")
         );
+        assert_eq!(
+            key_page(Provider::Poiskkino),
+            Some("https://poiskkino.dev/")
+        );
+        assert_eq!(
+            key_page(Provider::Fanart),
+            Some("https://fanart.tv/get-an-api-key/")
+        );
     }
 
     #[test]
     fn keyless_sources_have_no_link() {
         assert_eq!(key_page(Provider::Local), None);
         assert_eq!(key_page(Provider::Wikimedia), None);
+        assert_eq!(key_page(Provider::Mixed), None);
     }
 }

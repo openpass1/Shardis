@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-// CRED_MAX_CREDENTIAL_BLOB_SIZE. Both providers use a single HTTP header token.
+// CRED_MAX_CREDENTIAL_BLOB_SIZE. Each provider has a separate credential.
 const MAX_BYTES: usize = 2560;
 
 pub(super) fn valid(key: &str) -> bool {
@@ -39,9 +39,11 @@ impl Keys {
 
     fn target(&self, provider: Provider) -> Option<String> {
         let name = match provider {
-            Provider::Local | Provider::Wikimedia => return None,
+            Provider::Local | Provider::Wikimedia | Provider::Mixed => return None,
             Provider::Tmdb => "tmdb",
             Provider::Kinopoisk => "kinopoisk",
+            Provider::Poiskkino => "poiskkino",
+            Provider::Fanart => "fanart",
         };
         Some(format!("Shardis:library:{name}:{}", self.profile))
     }
@@ -63,9 +65,9 @@ impl Keys {
     pub(super) fn save(&mut self, provider: Provider, key: &str) -> Result<()> {
         let Some(target) = self.target(provider) else {
             anyhow::bail!(if crate::i18n::english() {
-                "Local mode does not use a key."
+                "This source does not require an API key."
             } else {
-                "В локальном режиме ключ не используется."
+                "Для этого источника ключ не нужен."
             });
         };
         ensure!(valid(key), invalid_key());
@@ -181,7 +183,7 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Provider::{Kinopoisk, Local, Tmdb};
+    use Provider::{Fanart, Kinopoisk, Local, Mixed, Poiskkino, Tmdb, Wikimedia};
 
     #[test]
     fn targets_separate_profiles_and_providers() {
@@ -233,6 +235,26 @@ mod tests {
             assert!(bad.is_empty() || !format!("{err:?}").contains(bad));
         }
         assert!(keys.load(Tmdb)?.as_deref() == Some("valid.test-token_1"));
+        Ok(())
+    }
+
+    #[test]
+    fn auxiliary_credentials_are_independent_and_mixed_has_no_key() -> Result<()> {
+        let mut keys = Keys::new(Path::new("test"));
+        keys.save(Kinopoisk, "test-kp")?;
+        keys.save(Poiskkino, "test-poisk")?;
+        keys.save(Fanart, "test-project")?;
+        for source in [Mixed, Local, Wikimedia] {
+            assert!(keys.save(source, "unused").is_err());
+            assert!(keys.load(source)?.is_none());
+            keys.remove(source)?;
+        }
+        assert_eq!(keys.load(Poiskkino)?.as_deref(), Some("test-poisk"));
+        keys.remove(Poiskkino)?;
+        assert!(keys.load(Poiskkino)?.is_none());
+        assert_eq!(keys.load(Kinopoisk)?.as_deref(), Some("test-kp"));
+        assert_eq!(keys.load(Fanart)?.as_deref(), Some("test-project"));
+        assert!(keys.load(Tmdb)?.is_none());
         Ok(())
     }
 }

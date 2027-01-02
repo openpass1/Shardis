@@ -1,5 +1,5 @@
 import { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate } from "library-common.slint";
-import { LibraryToolbar, LibraryView, LibrarySettings } from "library.slint";
+import { LibraryToolbar, LibraryView, LibrarySettings, LibraryClearConfirmation } from "library.slint";
 import { LibraryDialog } from "library-dialog.slint";
 export { LibraryCard, LibraryFolder, LibraryFile, LibraryCandidate }
 
@@ -152,6 +152,8 @@ export component App inherits Window {
     in-out property <bool> library-shardis;
     in-out property <bool> library-tmdb;
     in-out property <bool> library-kp;
+    in-out property <bool> library-poiskkino;
+    in-out property <bool> library-fanart;
     in-out property <bool> library-busy;
     in-out property <bool> library-batch;
     in-out property <string> library-query;
@@ -271,6 +273,8 @@ export component App inherits Window {
     in property <float> update-progress;
     in-out property <Options> draft;
     private property <int> settings-tab;
+    private property <bool> confirm-library-clear;
+    private property <bool> show-clear-status;
     private property <bool> return-to-settings;
     private property <Options> appearance: modal == 4 || return-to-settings ? draft : prefs;
     private property <bool> change-engine: draft.engine != running-engine;
@@ -294,8 +298,12 @@ export component App inherits Window {
     }
     changed appearance => { style(); }
     init => { style(); }
-    public function show-settings() { draft = prefs; settings-tab = library-open ? 4 : 0; modal = 4; }
+    public function show-settings() {
+        draft = prefs; settings-tab = library-open ? 4 : 0;
+        confirm-library-clear = false; show-clear-status = false; modal = 4;
+    }
     public function cancel() {
+        if modal == 4 && confirm-library-clear { confirm-library-clear = false; return; }
         if modal == 16 { import-command("cancel", 0); return; }
         if modal == 14 && origin-committing { return; }
         if modal == 13 || modal == 14 { creator("cancel"); return; }
@@ -527,6 +535,7 @@ export component App inherits Window {
         folders: root.library-folders; downloads: root.library-shardis;
         automatic: root.library-automatic; wiki-posters: root.library-wiki-posters;
         tmdb: root.library-tmdb; kp: root.library-kp;
+        poiskkino: root.library-poiskkino; fanart: root.library-fanart;
         missing: root.library-missing; source: root.library-source;
         poster-count: root.library-poster-count; poster-services: root.library-poster-services;
         candidates: root.library-candidates; movie: root.library-current;
@@ -541,7 +550,8 @@ export component App inherits Window {
             width: root.modal == 13 || root.modal == 14 || root.add-dialog ? min(900px, root.width - 80px)
                 : root.modal == 3 ? min(900px, root.width - 130px)
                 : root.modal == 10 ? 726px : 596px;
-            height: root.modal == 15 ? min(514px, root.height - 42px)
+            height: root.modal == 4 && root.confirm-library-clear ? 338px
+                : root.modal == 15 ? min(514px, root.height - 42px)
                 : root.modal == 13 || root.modal == 14 || root.modal == 16 ? min(720px, root.height - 44px)
                 : root.modal == 3 ? min(720px, root.height - 56px) : root.modal == 10 || root.modal == 4 ? 520px : root.modal == 7 ? 365px : root.modal == 5 || root.modal == 8 || root.modal == 9 || root.modal == 11 ? 415px : root.modal == 6 ? 300px : 265px;
             TouchArea {}
@@ -561,7 +571,8 @@ export component App inherits Window {
                         }
                     }
                     if !root.add-dialog: Label {
-                        text: root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
+                        text: root.modal == 4 && root.confirm-library-clear ? @tr("Clear the library?")
+                            : root.modal == 15 ? @tr("Transfer rules") : root.modal == 14 ? @tr("Seed existing files")
                             : root.modal == 13 ? @tr("Create torrent") : root.modal == 11 ? @tr("Monitoring") : root.modal == 3 ? root.choice-title : root.modal == 10 ? @tr("Component licenses") : root.modal == 9 ? @tr("Who’s using this file?") : root.modal == 7 ? @tr("About") : root.modal == 4 ? @tr("Settings") : root.modal == 5 ? @tr("Updates") : root.modal == 6 && root.batch-remove ? (root.with-files ? @tr("Remove torrents and delete their files?") : @tr("Remove torrents from the list?"))
                             : root.modal == 6 ? (root.with-files ? @tr("Remove torrent and delete its files?") : @tr("Remove torrent from the list?")) : root.modal == 8 ? @tr("Files already exist") : @tr("Add torrent");
                         font-weight: 650; font-size: 20px; horizontal-stretch: 1;
@@ -754,7 +765,19 @@ export component App inherits Window {
                         }
                     }
                 }
-                if root.modal == 4: VerticalLayout {
+                // Replace the settings content in place, keeping the draft and the active tab.
+                if root.modal == 4 && root.confirm-library-clear: LibraryClearConfirmation {
+                    busy: root.library-busy;
+                    cancel => { root.cancel(); }
+                    confirm => {
+                        if !root.library-busy && root.confirm-library-clear {
+                            root.confirm-library-clear = false;
+                            root.show-clear-status = true;
+                            root.library-action("clear", "", "", "");
+                        }
+                    }
+                }
+                if root.modal == 4 && !root.confirm-library-clear: VerticalLayout {
                     spacing: 14px;
                     HorizontalLayout {
                         spacing: 5px; height: 35px;
@@ -929,7 +952,10 @@ export component App inherits Window {
                     if root.settings-tab == 4: LibrarySettings {
                         width: parent.width;
                         full: root.draft.library-full;
+                        busy: root.library-busy;
+                        status: root.show-clear-status ? root.library-status : "";
                         change(full) => { root.draft.library-full = full; }
+                        ask-clear => { if !root.library-busy { root.confirm-library-clear = true; } }
                     }
                     if root.settings-tab != 2: Rectangle { vertical-stretch: 1; }
                     Rule {}

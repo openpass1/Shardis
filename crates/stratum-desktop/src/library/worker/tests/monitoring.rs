@@ -143,6 +143,7 @@ async fn rate_limit_stops_other_poster_requests_in_the_batch() -> Result<()> {
     worker.jobs.push_back(Job::Poster(Poster {
         provider: Provider::Kinopoisk,
         url: "https://kinopoiskapiunofficial.tech/images/posters/kp_small/302.jpg".into(),
+        replacement: None,
         retry: None,
     }));
     worker.receive(Response::Poster(

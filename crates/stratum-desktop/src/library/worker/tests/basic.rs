@@ -149,6 +149,7 @@ async fn wiki_can_be_enriched_but_a_weaker_or_conflicting_match_is_not_saved() -
     apply_single(&mut worker, other)?;
     assert_eq!(worker.data.cards[0].movie.as_ref(), Some(&wiki));
     apply_single(&mut worker, tmdb.clone())?;
+    tmdb.wiki_id = wiki.id.clone();
     assert_eq!(worker.data.cards[0].movie.as_ref(), Some(&tmdb));
     assert!(!worker.data.cards[0].eligible(false, Provider::Tmdb));
     Ok(())

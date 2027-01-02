@@ -67,6 +67,7 @@ export component LibraryEdit inherits LineEdit {
 
 export component Poster inherits Rectangle {
     in property <image> picture;
+    in property <bool> show-whole;
     in property <string> title;
     in property <string> movie-id;
     in property <bool> selected;
@@ -76,7 +77,7 @@ export component Poster inherits Rectangle {
     if root.picture.width > 0: Image {
         source: root.picture;
         width: parent.width; height: parent.height;
-        image-fit: cover;
+        image-fit: root.show-whole ? contain : cover;
     }
     // Keep an offline cover recognizable when the list is sorted or filtered.
     // A real poster always replaces the generated title card.

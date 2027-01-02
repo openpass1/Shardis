@@ -17,6 +17,7 @@ use crate::monitor::media;
 const IPHONE: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_";
 const LARGE: &str = "https://st.kp.yandex.net/images/film_big/";
 const AVATARS: &str = "https://avatars.mds.yandex.net/get-kinopoisk-image/";
+const TMDB_PREVIEWS: &str = "https://image.tmdb.org/t/p/w342/";
 
 fn valid_id(id: &str) -> bool {
     (1..=12).contains(&id.len()) && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit())
@@ -30,7 +31,7 @@ fn film_id(url: &str) -> Option<&str> {
         .filter(|id| valid_id(id))
 }
 
-fn avatar(url: &str) -> bool {
+pub(super) fn avatar(url: &str) -> bool {
     let Some(path) = url.strip_prefix(AVATARS) else {
         return false;
     };
@@ -59,6 +60,8 @@ fn route(provider: Provider, url: &str) -> &'static str {
     match provider {
         Provider::Tmdb => "tmdb",
         Provider::Wikimedia => "commons",
+        Provider::Poiskkino => "poiskkino",
+        Provider::Fanart => "fanart",
         Provider::Kinopoisk if url.starts_with(KP_PREVIEWS) => "kp_preview",
         Provider::Kinopoisk if url.starts_with(KP_POSTERS) => "kp_full",
         Provider::Kinopoisk if url.starts_with(IPHONE) => "kp_iphone",
@@ -90,6 +93,7 @@ pub(in super::super) fn allowed_poster(provider: Provider, url: &str) -> bool {
     match provider {
         Provider::Tmdb => url
             .strip_prefix(TMDB_POSTERS)
+            .or_else(|| url.strip_prefix(TMDB_PREVIEWS))
             .and_then(|path| path.split_once('.'))
             .is_some_and(|(name, ext)| {
                 (1..=64).contains(&name.len())
@@ -98,8 +102,31 @@ pub(in super::super) fn allowed_poster(provider: Provider, url: &str) -> bool {
             }),
         Provider::Kinopoisk => film_id(url).is_some() || avatar(url),
         Provider::Wikimedia => super::wikimedia::allowed_poster(url),
-        Provider::Local => false,
+        Provider::Poiskkino | Provider::Fanart => super::extra::allowed_poster(provider, url),
+        Provider::Local | Provider::Mixed => false,
     }
+}
+
+// Pick a better rendition for the request only. The API's original URL
+// remains the cache key so existing cards and previews survive an upgrade.
+pub(super) fn preferred_url(provider: Provider, url: &str) -> String {
+    if provider == Provider::Kinopoisk
+        && let Some(id) = film_id(url)
+    {
+        if url.starts_with(KP_PREVIEWS) {
+            return format!("{KP_POSTERS}{id}.jpg");
+        }
+        if url.starts_with(IPHONE) {
+            return format!("{LARGE}{id}.jpg");
+        }
+    }
+    if provider == Provider::Tmdb
+        && let Some(file) = url.strip_prefix(TMDB_PREVIEWS)
+        && allowed_poster(provider, url)
+    {
+        return format!("{TMDB_POSTERS}{file}");
+    }
+    url.to_owned()
 }
 
 pub(in super::super) fn restore_poster(movie: &mut Movie) {
@@ -227,13 +254,26 @@ pub(super) async fn download(
         return Err(invalid_address().into());
     }
     let initial_budget = remaining;
-    let id = film_id(url);
-    let mut backup = id
-        .filter(|_| url.starts_with(KP_PREVIEWS))
-        .map(|id| format!("{KP_POSTERS}{id}.jpg"));
+    let id = if provider == Provider::Kinopoisk {
+        film_id(url)
+    } else {
+        None
+    };
+    let mut backup = match id {
+        Some(id) if url.starts_with(KP_PREVIEWS) => Some(format!("{KP_POSTERS}{id}.jpg")),
+        Some(id) if url.starts_with(KP_POSTERS) => Some(format!("{KP_PREVIEWS}{id}.jpg")),
+        _ => None,
+    };
     let mut thumbnail = id
-        .filter(|_| url.starts_with(KP_PREVIEWS) || url.starts_with(KP_POSTERS))
+        .filter(|_| !url.starts_with(IPHONE))
         .map(|id| format!("{IPHONE}{id}.jpg"));
+    if provider == Provider::Tmdb
+        && let Some(file) = url.strip_prefix(TMDB_POSTERS)
+    {
+        thumbnail = Some(format!("{TMDB_PREVIEWS}{file}"));
+    }
+    let started_large =
+        url.starts_with(KP_POSTERS) || url.starts_with(LARGE) || url.starts_with(TMDB_POSTERS);
     let mut current = url.to_owned();
     let mut redirects = 0;
     let mut visited = Vec::new();
@@ -313,18 +353,22 @@ pub(super) async fn download(
             Err(_) => Failure::Connection,
         };
         report(failure.code());
-        let full_size = current.starts_with(KP_POSTERS);
         visited.push(current);
-        // A missing preview may still have a full-size image. If the host
-        // itself cannot be reached, try the same ID on the known thumbnail
-        // host directly. Every attempt shares the time, byte and hop limits.
+        // A full KP request may already have followed two redirects. In that
+        // case use the thumbnail host directly: a second two-hop chain would
+        // exceed the common three-hop limit. All retries share the byte budget.
         let unused = |candidate: &String| !visited.contains(candidate);
         let next = match failure {
             // Only if the declared length was rejected before reading any
             // image bytes. A partially consumed budget must stay bounded.
-            Failure::Size if full_size && remaining == initial_budget => thumbnail.take(),
+            Failure::Size if started_large && remaining == initial_budget => thumbnail.take(),
             Failure::Connection | Failure::Dimensions => {
                 thumbnail.take().filter(unused).or_else(|| backup.take())
+            }
+            Failure::Format | Failure::Http(404 | 410 | 500..=599)
+                if started_large && redirects >= 2 =>
+            {
+                thumbnail.take()
             }
             Failure::Format | Failure::Http(404 | 410 | 500..=599) => {
                 backup.take().filter(unused).or_else(|| thumbnail.take())

@@ -26,7 +26,7 @@ fn next_poster(worker: &mut Worker) -> Poster {
 }
 
 #[tokio::test]
-async fn explicit_rescan_retries_unresolved_once_but_repeat_visits_are_silent() -> Result<()> {
+async fn rescan_and_repeat_visits_skip_recent_misses_until_expiry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut worker, rx) = setup(dir.path())?;
     worker
@@ -42,6 +42,15 @@ async fn explicit_rescan_retries_unresolved_once_but_repeat_visits_are_silent() 
     worker.request(Request::Sync {
         failed_posters: vec![],
     })?;
+    assert!(!worker.prepare_auto());
+    worker.store.remember_attempt(
+        worker.data.cards[0].id,
+        Provider::Wikimedia,
+        false,
+        Some(0),
+        AttemptReason::Empty,
+    )?;
+    worker.sync()?;
     assert!(worker.prepare_auto());
     let query = next_search(&mut worker);
     worker.receive(Response::Search(
@@ -55,7 +64,7 @@ async fn explicit_rescan_retries_unresolved_once_but_repeat_visits_are_silent() 
     assert!(!worker.prepare_auto());
     worker.request(wiki(false, false))?;
     worker.request(Request::Opened)?;
-    assert!(!rx.try_iter().any(|e| matches!(e, Event::Scanned)));
+    assert!(!rx.try_iter().any(|e| matches!(e, Event::Scanned { .. })));
     worker
         .queue
         .push(download(dir.path(), "Moon.2009.mkv", false)?);
@@ -64,7 +73,7 @@ async fn explicit_rescan_retries_unresolved_once_but_repeat_visits_are_silent() 
     })?;
     assert!(!worker.prepare_auto());
     let events = rx.try_iter().collect::<Vec<_>>();
-    assert!(matches!(events.last(), Some(Event::Scanned)));
+    assert!(matches!(events.last(), Some(Event::Scanned { .. })));
     assert!(
         events
             .iter()
@@ -74,7 +83,7 @@ async fn explicit_rescan_retries_unresolved_once_but_repeat_visits_are_silent() 
     worker.request(Request::Sync {
         failed_posters: vec![],
     })?;
-    assert!(!rx.try_iter().any(|e| matches!(e, Event::Scanned)));
+    assert!(!rx.try_iter().any(|e| matches!(e, Event::Scanned { .. })));
     assert!(!worker.prepare_auto());
     Ok(())
 }
@@ -106,7 +115,7 @@ async fn bilingual_titles_get_a_single_fallback_and_keep_part_and_year() -> Resu
     ))?;
     let second = next_search(&mut worker);
     assert_eq!(second.title, "Снежный путь Часть II");
-    assert!(second.alternative.is_none());
+    assert!(second.alternatives.is_empty());
     assert_eq!((second.id, second.year), (id, Some(2018)));
     worker.receive(Response::Search(
         second,

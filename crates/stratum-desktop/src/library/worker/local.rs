@@ -121,7 +121,7 @@ impl Worker {
         let Some(card) = self.data.cards.iter().find(|c| c.id == id) else {
             return;
         };
-        if self.auto.running || card.linked_poster {
+        if self.auto.running || card.linked_poster || self.data.provider == Provider::Mixed {
             if let Some(poster) = self.next_cover(card, false) {
                 if card.linked_poster {
                     crate::monitor::media::poster(poster.provider.tag(), "linked", "queued", None);
@@ -145,7 +145,9 @@ impl Worker {
         if new.provider != query.provider
             || (new.provider == Provider::Wikimedia
                 && !new.has_description()
+                && !self.blocked(Provider::Wikimedia)
                 && new.poster_url.is_empty()
+                && !(self.data.provider == Provider::Mixed && new.direct_lookup(Provider::Mixed))
                 && !(self.data.allow_linked_posters() && provider::linked_kp_url(new).is_some()))
         {
             return false;

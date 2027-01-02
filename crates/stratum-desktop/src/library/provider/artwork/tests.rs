@@ -6,6 +6,9 @@ const PREVIEW: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp_sma
 const FULL: &str = "https://kinopoiskapiunofficial.tech/images/posters/kp/301.jpg";
 const DIRECT: &str = "https://st.kp.yandex.net/images/film_iphone/iphone360_301.jpg";
 const AVATAR: &str = "https://avatars.mds.yandex.net/get-kinopoisk-image/1773646/a12b-34cd/300x450";
+const KP_LARGE: &str = "https://st.kp.yandex.net/images/film_big/301.jpg";
+const TMDB_GRID: &str = "https://image.tmdb.org/t/p/w342/a12B.jpg";
+const TMDB_DETAIL: &str = "https://image.tmdb.org/t/p/w780/a12B.jpg";
 const COMMONS: &str =
     "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Example.jpg/330px-Example.jpg";
 
@@ -15,6 +18,85 @@ fn bitmap(format: ImageFormat) -> Vec<u8> {
         .write_to(&mut buffer, format)
         .unwrap();
     buffer.into_inner()
+}
+
+#[tokio::test]
+async fn full_size_requests_fall_back_to_the_same_film() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    for (provider, small, full) in [
+        (Provider::Tmdb, TMDB_GRID, TMDB_DETAIL),
+        (Provider::Kinopoisk, PREVIEW, FULL),
+        (Provider::Kinopoisk, DIRECT, KP_LARGE),
+    ] {
+        assert!(allowed_poster(provider, small));
+        assert!(allowed_poster(provider, full));
+        let target = preferred_url(provider, small);
+        assert_eq!(target, full);
+        assert_eq!(preferred_url(provider, full), full);
+        let mut visited = Vec::new();
+        let result = download(provider, &target, jpeg.len(), async |url| {
+            visited.push(url.to_string());
+            if url.as_str() == full {
+                poster_response("404 Not Found", &[]).await
+            } else {
+                assert_eq!(url.as_str(), small);
+                poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(visited, [full, small]);
+        assert_eq!(result, jpeg);
+    }
+}
+
+#[test]
+fn upgraded_urls_do_not_accept_invalid_or_unrelated_sources() {
+    for (provider, url) in [
+        (
+            Provider::Tmdb,
+            "https://image.tmdb.org/t/p/w342/../a12B.jpg",
+        ),
+        (
+            Provider::Tmdb,
+            "https://image.tmdb.org/t/p/w780/a12B.jpg?x=1",
+        ),
+        (
+            Provider::Kinopoisk,
+            "https://kinopoiskapiunofficial.tech/images/posters/kp_small/301.jpg?x=1",
+        ),
+        (Provider::Mixed, PREVIEW),
+        (Provider::Local, TMDB_GRID),
+        (Provider::Tmdb, PREVIEW),
+    ] {
+        let requested = preferred_url(provider, url);
+        assert!(!allowed_poster(provider, &requested));
+    }
+}
+
+#[tokio::test]
+async fn large_kp_cdn_image_can_fall_back_within_three_redirects() {
+    let jpeg = bitmap(ImageFormat::Jpeg);
+    let too_large = vec![0u8; jpeg.len() + 1];
+    let original = "https://avatars.mds.yandex.net/get-kinopoisk-image/1773646/a12b-34cd/orig";
+    let mut visited = Vec::new();
+    let bytes = download(Provider::Kinopoisk, FULL, jpeg.len(), async |target| {
+        visited.push(target.to_string());
+        match target.as_str() {
+            FULL => poster_response(&format!("301 Moved\r\nLocation: {KP_LARGE}"), &[]).await,
+            KP_LARGE => poster_response(&format!("302 Found\r\nLocation: {original}"), &[]).await,
+            url if url == original => {
+                poster_response("200 OK\r\nContent-Type: image/jpeg", &too_large).await
+            }
+            DIRECT => poster_response(&format!("302 Found\r\nLocation: {AVATAR}"), &[]).await,
+            AVATAR => poster_response("200 OK\r\nContent-Type: image/jpeg", &jpeg).await,
+            _ => panic!("unexpected poster route"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(visited, [FULL, KP_LARGE, original, DIRECT, AVATAR]);
+    assert_eq!(bytes, jpeg);
 }
 
 #[tokio::test]

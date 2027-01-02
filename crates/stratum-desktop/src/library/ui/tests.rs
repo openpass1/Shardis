@@ -76,6 +76,8 @@ fn snapshot() -> Snapshot {
         provider: Provider::Tmdb,
         tmdb_key: true,
         kp_key: true,
+        poiskkino_key: false,
+        fanart_key: false,
         folders: vec![Folder {
             path: "D:/Movies".into(),
             recursive: true,
@@ -84,6 +86,18 @@ fn snapshot() -> Snapshot {
             count: 9,
         }],
         cards,
+    }
+}
+
+// A simple scan without interrupted translations, retries or paused services.
+fn scanned(data: &Snapshot) -> Event {
+    Event::Scanned {
+        lookups: data
+            .cards
+            .iter()
+            .filter(|card| card.needs_lookup(data.provider))
+            .map(|card| (card.id, card.revision))
+            .collect(),
     }
 }
 
@@ -173,6 +187,7 @@ fn rating_labels_preserve_source_scale_and_optional_vote_counts() {
     assert!(
         card_detail(
             &movie,
+            movie.provider,
             true,
             crate::library::provider::poster_source(&movie.poster_url)
         )
@@ -345,7 +360,7 @@ fn browsing_is_local_and_batch_excludes_newly_discovered_files() -> Result<()> {
         (7, "library-clear"),
     ] {
         if id == 6 {
-            events.send(Event::Scanned)?;
+            events.send(scanned(&data))?;
             tick();
             assert_eq!(app.get_library_dialog(), 6);
             // Matched, private, unavailable and undated movies are excluded.
@@ -412,7 +427,7 @@ fn browsing_is_local_and_batch_excludes_newly_discovered_files() -> Result<()> {
             .height,
         18
     );
-    events.send(Event::Scanned)?;
+    events.send(scanned(&data))?;
     tick();
     let mut new = data.cards[1].clone();
     new.id = 9;
@@ -467,14 +482,14 @@ fn one_batch_confirms_missing_descriptions_and_saved_links_across_sources() -> R
         events.send(Event::Snapshot(snapshot)).unwrap();
         tick();
     };
-    let rescan = || -> Result<()> {
+    let rescan = |data: &Snapshot| -> Result<()> {
         click(&app, 326., 44.);
         assert!(matches!(requests.try_recv(), Ok(Request::Sync { .. })));
         // No service request or prompt until the file scan is complete.
         assert_eq!(app.get_library_dialog(), 0);
         assert!(requests.try_recv().is_err());
         events.send(Event::Busy(true))?;
-        events.send(Event::Scanned)?;
+        events.send(scanned(data))?;
         tick();
         events.send(Event::Busy(false))?;
         tick();
@@ -501,7 +516,7 @@ fn one_batch_confirms_missing_descriptions_and_saved_links_across_sources() -> R
     data.cards[3].movie = Some(wiki.clone());
     data.provider = Provider::Local;
     show(data.clone());
-    rescan()?;
+    rescan(&data)?;
     assert_eq!(app.get_library_dialog(), 0);
     confirm();
     assert!(requests.try_recv().is_err());
@@ -510,7 +525,7 @@ fn one_batch_confirms_missing_descriptions_and_saved_links_across_sources() -> R
     show(data.clone());
     app.window().set_size(LogicalSize::new(1042., 600.));
     capture(&app, "library-posters")?;
-    rescan()?;
+    rescan(&data)?;
     assert_eq!(app.get_library_dialog(), 6);
     assert_eq!(app.get_library_poster_count(), 2);
     assert_eq!(app.get_library_missing(), 3);
@@ -534,7 +549,7 @@ fn one_batch_confirms_missing_descriptions_and_saved_links_across_sources() -> R
     ))?;
     tick();
     app.invoke_library_action("filter".into(), "1".into(), "".into(), "".into());
-    rescan()?;
+    rescan(&data)?;
     assert_eq!(app.get_library_dialog(), 6);
     assert_eq!(app.get_library_poster_count(), 1);
     assert!(!app.get_library_poster_services().contains("TMDB"));
@@ -568,7 +583,7 @@ fn one_batch_confirms_missing_descriptions_and_saved_links_across_sources() -> R
     assert!(matches!(requests.try_recv(), Ok(Request::CancelBatch)));
     events.send(Event::Busy(false))?;
     tick();
-    rescan()?;
+    rescan(&data)?;
     assert_eq!(app.get_library_poster_count(), 2);
     data.provider = Provider::Local;
     show(data);
@@ -593,7 +608,7 @@ fn missing_api_key_still_allows_confirmed_saved_links_without_a_title_lookup() -
     movie.kp_id = "987".into();
     movie.poster_url = crate::library::provider::linked_kp_url(movie).unwrap();
     data.cards[5].linked_poster = true;
-    state.snapshot(&app, data);
+    state.snapshot(&app, data.clone());
     state.command(&app, "select", "3", "", "")?;
     assert_eq!(
         app.get_library_current().source.as_str(),
@@ -601,10 +616,10 @@ fn missing_api_key_still_allows_confirmed_saved_links_without_a_title_lookup() -
     );
     assert_eq!(
         app.get_library_current().poster_service.as_str(),
-        poster_service(Provider::Kinopoisk)
+        poster_service(Provider::Kinopoisk, "")
     );
     assert!(app.get_library_current().can_retry_poster);
-    state.event(&app, Event::Scanned);
+    state.event(&app, scanned(&data));
     assert_eq!(app.get_library_dialog(), 6);
     assert_eq!(app.get_library_missing(), 0);
     assert_eq!(app.get_library_poster_count(), 1);
@@ -673,6 +688,10 @@ fn missing_poster_requires_an_explicit_click_for_the_selected_movie() -> Result<
     tick();
     assert_eq!(app.get_library_current().poster.size().width, 0);
     assert!(app.get_library_current().can_retry_poster);
+    app.invoke_library_action("sync".into(), "".into(), "".into(), "".into());
+    assert!(
+        matches!(requests.try_recv(), Ok(Request::Sync { failed_posters }) if failed_posters == [url])
+    );
     capture(&app, "library-retry-poster")?;
     events.send(Event::Busy(true))?;
     tick();
@@ -709,6 +728,10 @@ fn missing_poster_requires_an_explicit_click_for_the_selected_movie() -> Result<
         18
     );
     assert!(!app.get_library_current().can_retry_poster);
+    app.invoke_library_action("sync".into(), "".into(), "".into(), "".into());
+    assert!(
+        matches!(requests.try_recv(), Ok(Request::Sync { failed_posters }) if failed_posters.is_empty())
+    );
     assert!(requests.try_recv().is_err());
     app.hide()?;
     Ok(())
@@ -905,25 +928,25 @@ fn rescan_skips_completed_descriptions_and_only_prompts_in_manual_online_mode() 
     data.cards[5].movie.as_mut().unwrap().provider = Provider::Wikimedia;
     data.cards[5].manual = true;
     state.snapshot(&app, data.clone());
-    state.event(&app, Event::Scanned);
+    state.event(&app, scanned(&data));
     assert_eq!(app.get_library_dialog(), 0);
     data.automatic = false;
     state.snapshot(&app, data.clone());
     app.set_library_open(false);
-    state.event(&app, Event::Scanned);
+    state.event(&app, scanned(&data));
     assert_eq!(app.get_library_dialog(), 0);
     app.set_library_open(true);
     app.set_modal(4);
-    state.event(&app, Event::Scanned);
+    state.event(&app, scanned(&data));
     assert_eq!(app.get_library_dialog(), 0);
     app.set_modal(0);
     app.set_library_dialog(2);
-    state.event(&app, Event::Scanned);
+    state.event(&app, scanned(&data));
     assert_eq!(app.get_library_dialog(), 2);
     app.invoke_library_back();
     assert!(state.batch.is_none());
 
-    state.event(&app, Event::Scanned);
+    state.event(&app, scanned(&data));
     assert_eq!(app.get_library_dialog(), 6);
     assert_eq!(app.get_library_missing(), 2);
     let Some(Request::Metadata { targets, .. }) = state.command(&app, "metadata", "all", "", "")?
@@ -934,8 +957,8 @@ fn rescan_skips_completed_descriptions_and_only_prompts_in_manual_online_mode() 
     app.set_library_dialog(0);
     state.event(&app, Event::Busy(false));
     data.cards.truncate(6);
-    state.snapshot(&app, data);
-    state.event(&app, Event::Scanned);
+    state.snapshot(&app, data.clone());
+    state.event(&app, scanned(&data));
     assert_eq!(app.get_library_dialog(), 0);
     assert!(state.batch.is_none());
     app.hide()?;
@@ -951,32 +974,52 @@ fn key_links_send_only_the_selected_provider_without_opening_a_browser_in_tests(
     });
     app.window().set_size(LogicalSize::new(930., 600.));
     let mut state = Library::default();
-    for (provider, name) in [
-        (Provider::Tmdb, "library-tmdb-key"),
-        (Provider::Kinopoisk, "library-kp-key"),
+    state.snapshot(
+        &app,
+        Snapshot {
+            provider: Provider::Mixed,
+            automatic: false,
+            tmdb_key: false,
+            kp_key: false,
+            ..snapshot()
+        },
+    );
+    app.set_library_dialog(2);
+    capture(&app, "library-auto-no-keys")?;
+    click(&app, 659., 100.);
+    assert_eq!(app.get_library_dialog(), 9);
+    for (provider, x, name) in [
+        (Provider::Tmdb, 234., "library-tmdb-key"),
+        (Provider::Kinopoisk, 363., "library-kp-key"),
+        (Provider::Poiskkino, 530., "library-poiskkino-key"),
+        (Provider::Fanart, 674., "library-fanart-key"),
     ] {
-        state.snapshot(
-            &app,
-            Snapshot {
-                provider,
-                automatic: false,
-                tmdb_key: false,
-                kp_key: false,
-                ..snapshot()
-            },
-        );
-        app.set_library_dialog(2);
+        click(&app, x, 158.);
         capture(&app, name)?;
-        click(&app, 664., 273.);
+        click(&app, 664., 251.);
         let (action, selected, b, c) = actions.try_recv()?;
         assert_eq!(action.as_str(), "get-key");
         assert_eq!(selected.as_str(), (provider as i32).to_string());
         assert!(b.is_empty() && c.is_empty());
-        assert_eq!(app.get_library_dialog(), 2);
+        assert_eq!(app.get_library_dialog(), 9);
         assert!(actions.try_recv().is_err());
-        app.invoke_library_back();
-        tick();
     }
+    slint::select_bundled_translation("en").unwrap();
+    capture(&app, "library-fanart-key-en")?;
+    slint::select_bundled_translation("ru").unwrap();
+    click(&app, 644., 544.);
+    assert_eq!(app.get_library_dialog(), 2);
+    assert_eq!(app.get_library_source(), Provider::Mixed as i32);
+    assert!(actions.try_recv().is_err());
+    click(&app, 665., 544.);
+    let (action, service, automatic, linked) = actions.try_recv()?;
+    assert_eq!(action.as_str(), "provider");
+    assert_eq!(
+        (service.as_str(), automatic.as_str(), linked.as_str()),
+        ("6", "0", "0")
+    );
+    assert_eq!(app.get_library_dialog(), 0);
+    tick();
     state.snapshot(
         &app,
         Snapshot {
@@ -987,6 +1030,313 @@ fn key_links_send_only_the_selected_provider_without_opening_a_browser_in_tests(
     app.set_library_status("Соединение установлено.\nКлюч доступа сохранён.".into());
     app.set_library_dialog(2);
     capture(&app, "library-auto-kp-status")?;
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn mixed_mode_is_explicit_and_credentials_cannot_expand_a_confirmed_batch() -> Result<()> {
+    let app = example_app()?;
+    app.window().set_size(LogicalSize::new(930., 600.));
+    let mut state = Library::default();
+    let mut data = Snapshot {
+        provider: Provider::Mixed,
+        poiskkino_key: true,
+        fanart_key: true,
+        ..snapshot()
+    };
+    data.cards[5].manual = true;
+    data.cards[5].movie.as_mut().unwrap().poster_url =
+        "https://kinopoiskapiunofficial.tech/images/posters/kp_small/987.jpg".into();
+    state.snapshot(&app, data.clone());
+    assert!(app.get_library_poiskkino() && app.get_library_fanart());
+    app.set_library_dialog(2);
+    capture(&app, "library-mixed-source")?;
+    slint::select_bundled_translation("en").unwrap();
+    capture(&app, "library-mixed-source-en")?;
+    slint::select_bundled_translation("ru").unwrap();
+    app.invoke_library_back();
+    state.snapshot(
+        &app,
+        Snapshot {
+            kp_key: false,
+            wiki_posters: true,
+            ..data.clone()
+        },
+    );
+    app.set_library_status("Соединение установлено.\nКлюч доступа сохранён.".into());
+    app.set_library_dialog(2);
+    capture(&app, "library-mixed-linked-posters")?;
+    app.invoke_library_back();
+    app.set_library_status(Default::default());
+    assert!(matches!(
+        state.command(&app, "provider", "6", "0", "1")?,
+        Some(Request::Configure {
+            provider: Provider::Mixed,
+            automatic: false,
+            wiki_posters: true
+        })
+    ));
+    assert!(state.command(&app, "provider", "5", "1", "").is_err());
+    data.automatic = false;
+    state.snapshot(&app, data.clone());
+    state.event(&app, scanned(&data));
+    assert_eq!(app.get_library_dialog(), 6);
+    capture(&app, "library-mixed-confirm")?;
+    slint::select_bundled_translation("en").unwrap();
+    capture(&app, "library-mixed-confirm-en")?;
+    slint::select_bundled_translation("ru").unwrap();
+    let Some(Request::Metadata {
+        provider: Provider::Mixed,
+        targets,
+        posters,
+        single: false,
+    }) = state.command(&app, "metadata", "all", "", "")?
+    else {
+        panic!("expected a mixed batch");
+    };
+    assert!(targets.contains(&(7, 3)));
+    assert!(targets.iter().all(|(id, _)| ![6, 5, 4, 3].contains(id)));
+    assert_eq!(posters, [(3, 3)]);
+    app.set_library_dialog(0);
+    state.event(&app, Event::Busy(false));
+    data.fanart_key = false;
+    state.snapshot(&app, data.clone());
+    state.event(&app, scanned(&data));
+    assert_eq!(app.get_library_dialog(), 6);
+    data.fanart_key = true;
+    state.snapshot(&app, data);
+    assert_eq!(app.get_library_dialog(), 0);
+    assert!(state.command(&app, "metadata", "all", "", "")?.is_none());
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn confirmed_clear_works_before_open_and_completed_downloads_can_be_reconnected() -> Result<()> {
+    let app = example_app()?;
+    app.set_library_open(false);
+    app.set_modal(4);
+    let (tx, requests) = mpsc::channel();
+    let (events, rx) = mpsc::channel();
+    let _timer = bind(&app, tx, rx);
+    let action = |name: &str, a: &str| {
+        app.invoke_library_action(name.into(), a.into(), "".into(), "".into())
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Metropolis.1927.mkv");
+    std::fs::write(&path, b"video")?;
+    let queue = [crate::library::QueueFile {
+        root: dir.path().into(),
+        path: path.clone(),
+        ready: true,
+        size: 5,
+        ..Default::default()
+    }];
+    let mut store = crate::library::store::Store::open(dir.path())?;
+    store.downloads(true)?;
+    store.sync(&queue)?;
+    events.send(Event::Snapshot(store.snapshot()?))?;
+    tick();
+    assert_eq!(app.get_library_total(), 1);
+    app.set_library_status("Old message".into());
+    action("clear", "");
+    assert!(matches!(requests.try_recv(), Ok(Request::Clear)));
+    assert!(app.get_library_busy() && app.get_library_status().is_empty());
+    action("clear", "");
+    assert!(requests.try_recv().is_err());
+    store.clear()?;
+    events.send(Event::Snapshot(store.snapshot()?))?;
+    events.send(Event::Status("Library cleared".into()))?;
+    events.send(Event::Busy(false))?;
+    tick();
+    assert_eq!(app.get_library_total(), 0);
+    assert!(!app.get_library_busy() && !app.get_library_shardis());
+    assert_eq!(app.get_library_status().as_str(), "Library cleared");
+    assert!(path.exists());
+    app.set_modal(0);
+    app.set_library_open(true);
+    action("open", "");
+    assert!(matches!(requests.try_recv(), Ok(Request::Opened)));
+    assert!(!store.opened()?);
+    store.sync(&queue)?;
+    assert!(store.snapshot()?.cards.is_empty());
+    action("downloads", "1");
+    assert!(matches!(requests.try_recv(), Ok(Request::Downloads(true))));
+    store.downloads(true)?;
+    store.sync(&queue)?;
+    events.send(Event::Snapshot(store.snapshot()?))?;
+    tick();
+    assert_eq!(app.get_library_total(), 1);
+    assert!(app.get_library_shardis());
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn the_scan_plan_excludes_recent_attempts_paused_services_and_stale_revisions() -> Result<()> {
+    let app = example_app()?;
+    let mut state = Library::default();
+    let mut data = Snapshot {
+        provider: Provider::Mixed,
+        automatic: false,
+        ..snapshot()
+    };
+    data.cards[5].manual = true;
+    state.snapshot(&app, data);
+    state.event(
+        &app,
+        Event::Scanned {
+            lookups: HashSet::new(),
+        },
+    );
+    assert_eq!(app.get_library_dialog(), 0);
+    assert!(state.batch.is_none());
+
+    state.event(
+        &app,
+        Event::Scanned {
+            lookups: HashSet::from([(7, 2), (6, 3), (5, 3), (3, 3), (2, 3), (50, 3)]),
+        },
+    );
+    assert_eq!(app.get_library_dialog(), 6);
+    assert_eq!(app.get_library_missing(), 1);
+    let Some(Request::Metadata { targets, .. }) = state.command(&app, "metadata", "all", "", "")?
+    else {
+        panic!("expected a filtered batch");
+    };
+    assert_eq!(targets, [(2, 3)]);
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn a_planned_second_wikipedia_language_survives_the_first_saved_description() -> Result<()> {
+    let app = example_app()?;
+    let mut state = Library::default();
+    let mut data = Snapshot {
+        provider: Provider::Wikimedia,
+        automatic: false,
+        ..snapshot()
+    };
+    data.cards.truncate(1);
+    let movie = data.cards[0].movie.as_mut().unwrap();
+    movie.provider = Provider::Wikimedia;
+    movie.id = "Q123".into();
+    movie.overview_en.clear();
+    assert!(!data.cards[0].needs_lookup(Provider::Wikimedia));
+    state.snapshot(&app, data);
+    state.event(
+        &app,
+        Event::Scanned {
+            lookups: HashSet::from([(8, 3)]),
+        },
+    );
+    assert_eq!(app.get_library_dialog(), 6);
+    let Some(Request::Metadata { targets, .. }) = state.command(&app, "metadata", "all", "", "")?
+    else {
+        panic!("expected a resumed Wikipedia request");
+    };
+    assert_eq!(targets, [(8, 3)]);
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn only_configured_movie_providers_can_search_by_title() -> Result<()> {
+    let app = example_app()?;
+    app.window().set_size(LogicalSize::new(930., 600.));
+    let mut state = Library::default();
+    let mut data = Snapshot {
+        provider: Provider::Poiskkino,
+        ..snapshot()
+    };
+    state.snapshot(&app, data.clone());
+    state.command(&app, "select", "8", "", "")?;
+    assert!(state.search(&app, "Solaris", "1972", "4").is_err());
+    assert!(state.search(&app, "Solaris", "1972", "5").is_err());
+    assert!(state.search(&app, "Solaris", "1972", "6").is_err());
+    app.set_library_dialog(3);
+    capture(&app, "library-poiskkino-no-key")?;
+    click(&app, 665., 425.);
+    assert_eq!(app.get_library_dialog(), 9);
+    capture(&app, "library-poiskkino-keys-from-search")?;
+    click(&app, 645., 544.);
+    assert_eq!(app.get_library_dialog(), 3);
+    app.invoke_library_back();
+    data.poiskkino_key = true;
+    data.fanart_key = true;
+    state.snapshot(&app, data);
+    assert!(state.search(&app, "Solaris", "1972", "5").is_err());
+    assert!(state.search(&app, "Solaris", "1972", "6").is_err());
+    let Request::Lookup { providers, .. } = state.search(&app, "Solaris", "1972", "4")? else {
+        panic!("expected a manual title search");
+    };
+    assert_eq!(providers, [Provider::Poiskkino]);
+    for (value, provider) in [("4", Provider::Poiskkino), ("5", Provider::Fanart)] {
+        assert!(
+            matches!(state.command(&app, "save-key", value, " test ", "")?,
+            Some(Request::SaveKey(p, key)) if p == provider && key == "test")
+        );
+        assert!(matches!(state.command(&app, "check-key", value, "", "")?,
+            Some(Request::CheckKey(p, key)) if p == provider && key.is_empty()));
+        assert!(matches!(state.command(&app, "remove-key", value, "", "")?,
+            Some(Request::RemoveKey(p)) if p == provider));
+    }
+    for value in ["0", "3", "6"] {
+        assert!(state.command(&app, "save-key", value, "test", "").is_err());
+        assert!(state.command(&app, "remove-key", value, "", "").is_err());
+    }
+    app.hide()?;
+    Ok(())
+}
+
+#[test]
+fn selected_movie_uses_language_credit_and_large_cover_without_expanding_tiles() -> Result<()> {
+    let app = example_app()?;
+    let mut state = Library::default();
+    let mut data = snapshot();
+    let m = data.cards[0].movie.as_mut().unwrap();
+    m.source_ru = Some(Provider::Poiskkino);
+    m.source_en = Some(Provider::Wikimedia);
+    m.wiki_id = "Q123".into();
+    m.wiki_en = "The Lighthouse (2019 film)".into();
+    let url = "https://image.tmdb.org/t/p/w342/TheLighthouse.jpg";
+    m.poster_url = url.into();
+    assert_eq!(
+        article(m, "data").as_deref(),
+        Some("https://www.wikidata.org/wiki/Q123")
+    );
+    state.snapshot(&app, data);
+    let dir = tempfile::tempdir()?;
+    let cache = crate::library::posters::Cache::new(dir.path());
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(500, 750).write_to(&mut bytes, image::ImageFormat::Png)?;
+    let path = cache.put(url, bytes.get_ref())?;
+    let large = crate::library::posters::detail_path(&path).unwrap();
+    state.event(&app, Event::Poster(url.into(), path));
+    state.command(&app, "select", "8", "", "")?;
+    state.command(&app, "language", "ru", "", "")?;
+    let card = app.get_library_current();
+    assert_eq!(card.source.as_str(), source(Provider::Poiskkino));
+    assert!(!card.wikimedia);
+    assert_eq!(card.poster.size().width, 500);
+    assert!(card.detail.contains("TMDB"));
+    assert_eq!(
+        app.get_library_cards()
+            .row_data(0)
+            .unwrap()
+            .poster
+            .size()
+            .width,
+        300
+    );
+    std::fs::remove_file(large)?;
+    state.command(&app, "language", "en", "", "")?;
+    let card = app.get_library_current();
+    assert_eq!(card.source.as_str(), source(Provider::Wikimedia));
+    assert!(card.wikimedia && card.article_en);
+    assert_eq!(card.poster.size().width, 300);
     app.hide()?;
     Ok(())
 }

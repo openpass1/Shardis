@@ -85,7 +85,7 @@ async fn invalid_input_fails_without_network_or_echoing_sensitive_data() {
         "tab\ttitle",
     ] {
         let err = client
-            .search(Provider::Tmdb, "test-token", input, None)
+            .search_for(Provider::Tmdb, "test-token", input, None, &[], None)
             .await
             .unwrap_err()
             .into_message();
@@ -145,15 +145,17 @@ pub(super) async fn loopback<T>(response: &[u8], run: impl AsyncFnOnce(RequestBu
 
 #[tokio::test]
 async fn bounded_response_checks_chunked_bodies_and_drops_server_messages() {
-    async fn read(response: &str, limit: usize) -> Result<Vec<u8>, String> {
+    async fn read(response: &str, limit: usize) -> Result<Value, String> {
         loopback(response.as_bytes(), async |request| {
-            bounded(request, limit, "application/json", Provider::Tmdb, "search").await
+            fetch_json(request, limit, Provider::Tmdb, "search")
+                .await
+                .map_err(SearchError::into_message)
         })
         .await
     }
 
     let chunked = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n";
-    assert_eq!(read(chunked, 2).await.unwrap(), b"{}");
+    assert_eq!(read(chunked, 2).await.unwrap(), serde_json::json!({}));
     assert_eq!(read(chunked, 1).await.unwrap_err(), invalid_response());
     let bad_type = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\n{}";
     assert_eq!(read(bad_type, 2).await.unwrap_err(), invalid_response());
@@ -402,6 +404,8 @@ fn kinopoisk_checks_both_api_fields_and_preserves_a_valid_search_poster() {
     let candidates = data::candidates(Provider::Kinopoisk, &page, "Матрица", Some(1999)).unwrap();
     let url = |v: &Value| data::details(candidates[0].clone(), v).unwrap().poster_url;
     assert_eq!(url(&details), PREVIEW);
+    details["posterUrlPreview"] = json!(AVATAR);
+    assert_eq!(url(&details), FULL);
     details["posterUrlPreview"] =
         json!("https://kinopoiskapiunofficial.tech/images/posters/kp_small/999.jpg");
     details["posterUrl"] = json!("http://kinopoiskapiunofficial.tech/images/posters/kp/301.jpg");
@@ -464,6 +468,7 @@ fn tmdb_uses_each_translation_separately_and_keeps_original_title() {
     });
     let parse = |v: &Value| data::details(candidates[0].clone(), v);
     let movie = parse(&details).unwrap();
+    assert_eq!(movie.tmdb_id, "550");
     assert_eq!(movie.overview_ru, "Описание");
     assert_eq!(movie.overview_en, "American text");
     assert_eq!(movie.original, "Fight Club");
@@ -589,5 +594,44 @@ fn an_incomplete_or_ambiguous_search_never_autolinks() {
     assert_eq!(
         confident(&get(&page, Some(2021)), "Дюна", Some(2021)),
         Some(0)
+    );
+}
+
+#[test]
+fn series_search_checks_all_aliases_before_requesting_details() {
+    let titles = scan::lookup_titles("04 Снежный путь Часть II The Snow Trail Part 2");
+    let year = Some(2018);
+    let search = |items: Vec<Value>| {
+        let page = json!({"total":items.len(),"totalPages":1,"items":items});
+        data::candidates_for(Provider::Kinopoisk, &page, "The Snow Trail", year, &titles).unwrap()
+    };
+    let row =
+        |id: u64, name: &str| json!({"kinopoiskId":id, "type":"FILM","year":2018,"nameRu":name});
+    let base = row(10, "The Snow Trail");
+    let first = row(11, "The Snow Trail: Part 1");
+    let second = row(12, "Снежный путь. Часть 2");
+    let candidates = search(vec![base.clone(), first.clone(), second.clone()]);
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, "12");
+    assert_eq!(confident_titles(&candidates, &titles, year), Some(0));
+    assert_eq!(confident_titles(&candidates, &titles, Some(2017)), None);
+    assert_eq!(confident_titles(&candidates, &titles, None), None);
+    assert_eq!(
+        confident_titles(&search(vec![base, first]), &titles, year),
+        None
+    );
+
+    // Two different IDs matching the two translations still need review.
+    let other = row(13, "The Snow Trail: Part II");
+    let both = search(vec![second.clone(), other]);
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().all(|m| m.incomplete_search));
+    assert_eq!(confident_titles(&both, &titles, year), None);
+
+    let mut conflicting = second;
+    conflicting["nameOriginal"] = json!("The Snow Trail: Part I");
+    assert_eq!(
+        confident_titles(&search(vec![conflicting]), &titles, year),
+        None
     );
 }

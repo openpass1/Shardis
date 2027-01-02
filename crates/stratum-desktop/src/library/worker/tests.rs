@@ -5,8 +5,10 @@ use crate::library::Card;
 mod automatic;
 mod basic;
 mod fill;
+mod mixed;
 mod monitoring;
 mod preview;
+mod recovery;
 
 fn source(provider: Provider) -> Request {
     Request::Configure {

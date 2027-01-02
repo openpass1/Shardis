@@ -103,59 +103,66 @@ async fn checks_only_remaining_contenders_before_approving_a_noisy_result() {
         let page = serde_json::from_value(json!({"search":rows,"search-continue":20})).unwrap();
         let (ids, coverage) = data::select_ids(&page, "Solaris", Some(2026)).unwrap();
         let mut calls = 0;
-        let choices = check_candidates(&ids, coverage, "Solaris", Some(2026), |url, budget| {
-            calls += 1;
-            let attempt = calls;
-            async move {
-                assert!(attempt <= 2);
-                assert_eq!(
-                    budget,
-                    if attempt == 1 {
+        let choices = check_candidates(
+            &ids,
+            coverage,
+            &mut None,
+            "Solaris",
+            Some(2026),
+            |url, budget| {
+                calls += 1;
+                let attempt = calls;
+                async move {
+                    assert!(attempt <= 2);
+                    assert_eq!(
+                        budget,
+                        if attempt == 1 {
+                            ENTITIES_LIMIT
+                        } else {
+                            ENTITIES_LIMIT - 4000
+                        }
+                    );
+                    let params: BTreeMap<_, _> = url.query_pairs().collect();
+                    let requested: Vec<_> = params["ids"].split('|').collect();
+                    assert!((1..=6).contains(&requested.len()));
+                    if attempt == 2 && scenario == "failed" {
+                        return Err(Error::Service(unavailable()));
+                    }
+                    let mut entities = json!({});
+                    for id in requested {
+                        let year = match (id, scenario) {
+                            ("Q1", "wrong_year") => 2001,
+                            ("Q1", _) | ("Q2", "early_duplicate") | ("Q7", "duplicate") => 2026,
+                            _ => 1972,
+                        };
+                        let mut row = entity(id, year);
+                        match (id, scenario) {
+                            ("Q7", "missing") => continue,
+                            ("Q7", "untitled") => {
+                                row["claims"]["P1476"] = json!([]);
+                                row["labels"] = json!({});
+                                row["sitelinks"] = json!({});
+                            }
+                            ("Q7", "unknown_year") => row["claims"]["P577"] = json!([]),
+                            ("Q1", "no_id") => {
+                                row["claims"]["P345"] = json!([]);
+                                row["claims"]["P2603"] = json!([]);
+                            }
+                            _ => (),
+                        }
+                        entities[id] = row;
+                    }
+                    let mut reply: Reply =
+                        serde_json::from_value(json!({"entities":entities})).unwrap();
+                    reply.bytes_read = if scenario == "limit" {
                         ENTITIES_LIMIT
                     } else {
-                        ENTITIES_LIMIT - 4000
-                    }
-                );
-                let params: BTreeMap<_, _> = url.query_pairs().collect();
-                let requested: Vec<_> = params["ids"].split('|').collect();
-                assert!((1..=6).contains(&requested.len()));
-                if attempt == 2 && scenario == "failed" {
-                    return Err(Error::Service(unavailable()));
-                }
-                let mut entities = json!({});
-                for id in requested {
-                    let year = match (id, scenario) {
-                        ("Q1", "wrong_year") => 2001,
-                        ("Q1", _) | ("Q2", "early_duplicate") | ("Q7", "duplicate") => 2026,
-                        _ => 1972,
+                        4000
                     };
-                    let mut row = entity(id, year);
-                    match (id, scenario) {
-                        ("Q7", "missing") => continue,
-                        ("Q7", "untitled") => {
-                            row["claims"]["P1476"] = json!([]);
-                            row["labels"] = json!({});
-                            row["sitelinks"] = json!({});
-                        }
-                        ("Q7", "unknown_year") => row["claims"]["P577"] = json!([]),
-                        ("Q1", "no_id") => {
-                            row["claims"]["P345"] = json!([]);
-                            row["claims"]["P2603"] = json!([]);
-                        }
-                        _ => (),
-                    }
-                    entities[id] = row;
+                    Ok(reply)
                 }
-                let mut reply: Reply =
-                    serde_json::from_value(json!({"entities":entities})).unwrap();
-                reply.bytes_read = if scenario == "limit" {
-                    ENTITIES_LIMIT
-                } else {
-                    4000
-                };
-                Ok(reply)
-            }
-        })
+            },
+        )
         .await
         .unwrap();
         (calls, choices)
@@ -270,12 +277,12 @@ fn requests_use_fixed_hosts_and_encode_titles() {
 #[tokio::test]
 async fn invalid_input_and_cooldown_stop_before_network_access() {
     let client = Client::new().unwrap();
-    client
-        .next_wiki
-        .lock()
-        .await
-        .pace
-        .back_off(Instant::now(), SystemTime::now(), Some("60"));
+    client.next_wiki.lock().await.pace.hold(
+        Instant::now(),
+        pace::Reason::Rate,
+        Some(Duration::from_secs(60)),
+        &mut media::WikiRequest::default(),
+    );
     for bad in ["Private.mkv", r"C:\Private\Movie", "magnet:?xt=private"] {
         let error = search(&client, bad, None).await.unwrap_err();
         assert!(matches!(error, Error::Item(_)));
@@ -284,7 +291,9 @@ async fn invalid_input_and_cooldown_stop_before_network_access() {
     let error = search(&client, "Private query", Some(2000))
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Service(_)));
+    assert!(
+        matches!(error, Error::Paused{delay,..} if delay > Duration::from_secs(55) && delay <= Duration::from_secs(60))
+    );
     assert_eq!(error.into_message(), limited());
 }
 
@@ -329,6 +338,30 @@ fn ignores_deprecated_claims_conflicting_ids_and_wrong_languages() {
     assert!(m.kp_id.is_empty() && m.imdb.is_empty() && m.title_ru.is_empty());
     assert_eq!(m.year, None);
     assert!(m.incomplete_search);
+}
+
+#[test]
+fn tmdb_id_requires_one_unambiguous_active_movie_identifier() {
+    let mut deprecated = statement(json!("999"));
+    deprecated["rank"] = json!("deprecated");
+    let good = statement(json!("123456"));
+    for (claims, expected) in [
+        (json!([good, good, deprecated]), "123456"),
+        (json!([good, statement(json!("987"))]), ""),
+        (json!([deprecated]), ""),
+        (json!([statement(json!("0"))]), ""),
+        (json!([statement(json!("000123"))]), ""),
+        (json!([statement(json!("1234567890123"))]), ""),
+        (json!([statement(json!("tv/123"))]), ""),
+        (json!([statement(json!(123))]), ""),
+        (json!([]), ""),
+    ] {
+        let mut item = entity("Q1", 1972);
+        item["claims"]["P4947"] = claims;
+        item["claims"]["P4983"] = json!([statement(json!("345"))]);
+        let found = results(json!({"Q1":item}), true);
+        assert_eq!(found[0].movie.tmdb_id, expected);
+    }
 }
 
 #[test]
@@ -623,7 +656,7 @@ fn accepts_only_rasterized_svg_thumbnails_and_bounded_small_originals() {
         ("height", json!(2049)),
         ("size", json!(0)),
         ("mime", json!("image/svg+xml")),
-        ("size", json!(3 * 1024 * 1024)),
+        ("size", json!(super::super::POSTER_LIMIT + 1)),
         ("url", json!(original.replace("Example", "Other"))),
     ] {
         let mut bad = info.clone();
@@ -633,4 +666,172 @@ fn accepts_only_rasterized_svg_thumbnails_and_bounded_small_originals() {
     }
     images::apply(&mut items, &pages(&info));
     assert_eq!(items[0].movie.poster_url, original);
+}
+
+// A synthetic API that asks us to stop after *every* successful reply.
+// A real send during the pause would be rejected by the same pace gate.
+async fn interrupted(
+    client: &Client,
+    url: Url,
+    budget: usize,
+    step: usize,
+    empty: bool,
+) -> Result<Reply, Error> {
+    let mut state = client.next_wiki.lock().await;
+    let now = Instant::now();
+    state.pace.due(now)?;
+    let (stage, request) = Attempt::classify(&url)?;
+    let params: BTreeMap<_, _> = url.query_pairs().collect();
+    let data = if empty {
+        assert_eq!(request, "search");
+        assert_eq!(params["language"], if step == 0 { "en" } else { "ru" });
+        json!({"search":[]})
+    } else {
+        match step {
+            0 => {
+                assert_eq!(request, "search");
+                let rows = (1..=7)
+                    .map(|id| json!({"id":format!("Q{id}"),"label":"Solaris","description":"film"}))
+                    .collect::<Vec<_>>();
+                json!({"search":rows})
+            }
+            1 | 2 => {
+                assert_eq!(request, "entities");
+                if step == 1 {
+                    assert_eq!(params["ids"], "Q1|Q2|Q3|Q4|Q5|Q6");
+                    assert_eq!(budget, ENTITIES_LIMIT);
+                } else {
+                    assert_eq!(params["ids"], "Q7");
+                    assert!(budget < ENTITIES_LIMIT);
+                }
+                let mut entities = json!({});
+                for id in params["ids"].split('|') {
+                    let mut film = entity(id, if id == "Q1" { 1972 } else { 2001 });
+                    film["claims"]["P136"] = json!([statement(json!({"id":"Q20"}))]);
+                    entities[id] = film;
+                }
+                json!({"entities":entities})
+            }
+            3 | 4 => {
+                assert_eq!(request, "article");
+                let english = (step == 3) == crate::i18n::english();
+                assert_eq!(stage, if english { "wiki_en" } else { "wiki_ru" });
+                json!({"query":{"pages":[{"ns":0,"title":params["titles"],"pagelanguage":language(english),
+                      "pageprops":{"wikibase_item":"Q1"},"extract":format!("Article {step}")}]}})
+            }
+            5 | 6 => {
+                assert_eq!((stage, request), ("commons", "images"));
+                assert!(params["titles"].contains("File:Example.jpg"));
+                let mut info = commons_info(THUMB);
+                if step == 6 {
+                    info["extmetadata"]["AttributionRequired"]["value"] = json!("True");
+                }
+                json!({"query":{"pages":[{"ns":6,"title":"File:Example.jpg","imageinfo":[info]}]}})
+            }
+            _ => panic!("unexpected optional request"),
+        }
+    };
+    let mut attempt = Attempt::start(stage, state.pace.started(now, request));
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("retry-after", "5".parse().unwrap());
+    attempt.headers(
+        &mut state.pace,
+        StatusCode::OK,
+        &headers,
+        now,
+        SystemTime::now(),
+    );
+    attempt.finish(&mut state.pace, Ok(serde_json::to_vec(&data).unwrap()), now)
+}
+
+#[tokio::test]
+async fn paused_requests_resume_each_stage_once_through_commons() {
+    let client = Client::new().unwrap();
+    let year = Some(1972);
+    for step in 0..=5 {
+        // Simulate expiration without sleeping or making a real HTTP call.
+        client.next_wiki.lock().await.pace = pace::Pace::default();
+        let result = search_with(&client, "Solaris", year, |url, budget| {
+            interrupted(&client, url, budget, step, false)
+        })
+        .await;
+        assert!(paused(&client).await.is_some());
+        assert_eq!(has_resume(&client, "Solaris", year).await, step < 5);
+        assert!(!has_resume(&client, "Solaris", Some(2001)).await);
+        assert!(!has_resume(&client, "Another title", year).await);
+        if step < 2 {
+            assert!(matches!(result, Err(Error::Paused { .. })));
+            continue;
+        }
+        let movies = result.unwrap();
+        assert_eq!(movies.len(), 1);
+        let film = &movies[0];
+        assert!(!film.incomplete_search);
+        assert_eq!(film.id, "Q1");
+        let (preferred, fallback) = if crate::i18n::english() {
+            (&film.overview_en, &film.overview_ru)
+        } else {
+            (&film.overview_ru, &film.overview_en)
+        };
+        assert_eq!(preferred, if step >= 3 { "Article 3" } else { "" });
+        assert_eq!(fallback, if step >= 4 { "Article 4" } else { "" });
+        assert_eq!(film.poster_url, if step == 5 { THUMB } else { "" });
+    }
+}
+
+#[tokio::test]
+async fn no_commons_retry_without_candidates_or_after_a_restricted_result() {
+    let client = Client::new().unwrap();
+    for restricted in [false, true] {
+        let mut film = entity("Q1", 1972);
+        if !restricted {
+            film["claims"]["P3383"] = json!([]);
+            film["claims"]["P18"] = json!([]);
+        }
+        let mut progress = resume::Progress {
+            items: results(json!({"Q1":film}), true),
+            articles_done: [true; 2],
+            ..resume::Progress::default()
+        };
+        let step = if restricted {
+            6 // One Commons reply excludes this file, even with Retry-After.
+        } else {
+            progress.articles_done[usize::from(!crate::i18n::english())] = false;
+            4 // Final article adds no image. There is no work left.
+        };
+        {
+            let mut state = client.next_wiki.lock().await;
+            state.pace = pace::Pace::default();
+            state
+                .resume
+                .save("Solaris", Some(1972), Instant::now(), progress);
+        }
+        let movies = search_with(&client, "Solaris", Some(1972), |url, budget| {
+            interrupted(&client, url, budget, step, false)
+        })
+        .await
+        .unwrap();
+        assert!(movies[0].poster_url.is_empty());
+        assert!(paused(&client).await.is_some());
+        assert!(!has_resume(&client, "Solaris", Some(1972)).await);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_first_locale_resumes_in_the_other_locale_and_finishes_after_it() {
+    let client = Client::new().unwrap();
+    for step in 0..=1 {
+        client.next_wiki.lock().await.pace = pace::Pace::default();
+        let result = search_with(&client, "Solaris", None, |url, budget| {
+            interrupted(&client, url, budget, step, true)
+        })
+        .await;
+        if step == 0 {
+            assert!(matches!(result, Err(Error::Paused { .. })));
+            assert!(has_resume(&client, "Solaris", None).await);
+        } else {
+            assert!(result.unwrap().is_empty());
+            assert!(!has_resume(&client, "Solaris", None).await);
+        }
+    }
 }

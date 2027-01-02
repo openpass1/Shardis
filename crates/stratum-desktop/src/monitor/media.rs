@@ -49,6 +49,36 @@ pub(crate) struct Counts {
     pub no_cover_link: usize,
 }
 
+// Numbers and fixed local tags only. Never store raw response headers,
+// request parameters or the server-supplied error code in an observation.
+#[derive(Default, Serialize)]
+pub(crate) struct WikiRequest {
+    pub request: &'static str,
+    pub started_last_60s: usize,
+    pub spacing_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database_lag_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_window_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_remaining: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumed_after: Option<&'static str>,
+}
+
+enum Detail {
+    Counts(Counts),
+    Wiki(WikiRequest),
+}
+
 #[derive(Serialize)]
 pub(super) struct Observation {
     event: &'static str,
@@ -62,6 +92,8 @@ pub(super) struct Observation {
     http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     counts: Option<Box<Counts>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wiki: Option<Box<WikiRequest>>,
 }
 
 #[derive(Default)]
@@ -109,7 +141,7 @@ impl Sink {
         stage: &'static str,
         code: &'static str,
         http_status: Option<u16>,
-        counts: Option<Counts>,
+        detail: Option<Detail>,
     ) {
         let Ok(mut p) = self.pending.lock() else {
             return;
@@ -121,19 +153,32 @@ impl Sink {
             p.missed = p.missed.saturating_add(1);
             return;
         }
+        let (counts, wiki) = match detail {
+            Some(Detail::Counts(stats)) => (Some(Box::new(stats)), None),
+            Some(Detail::Wiki(mut stats)) => {
+                stats.request = tag(stats.request);
+                stats.pause_reason = stats.pause_reason.map(tag);
+                stats.resumed_after = stats.resumed_after.map(tag);
+                (None, Some(Box::new(stats)))
+            }
+            None => (None, None),
+        };
         p.rows.push(Observation {
             event: "library",
             elapsed_ms: self.started.elapsed().as_millis(),
             session: self.session,
             action,
             provider: match provider {
-                "local" | "tmdb" | "kinopoisk" | "wikimedia" => provider,
+                "local" | "tmdb" | "kinopoisk" | "wikimedia" | "mixed" | "fanart" | "poiskkino" => {
+                    provider
+                }
                 _ => "unknown",
             },
             stage: tag(stage),
             code: tag(code),
             http_status: http_status.filter(|s| (100..=599).contains(s)),
-            counts: counts.map(Box::new),
+            counts,
+            wiki,
         });
     }
 }
@@ -157,7 +202,14 @@ pub(crate) fn snapshot(
     counts: impl FnOnce() -> Counts,
 ) {
     if let Some(sink) = active() {
-        sink.push("scan", provider, stage, "snapshot", None, Some(counts()));
+        sink.push(
+            "scan",
+            provider,
+            stage,
+            "snapshot",
+            None,
+            Some(Detail::Counts(counts())),
+        );
     }
 }
 
@@ -189,9 +241,80 @@ pub(crate) fn poster(
     }
 }
 
+pub(crate) fn wiki(stage: &'static str, code: &'static str, http: Option<u16>, stats: WikiRequest) {
+    if let Some(sink) = active() {
+        let action = if stage == "commons" {
+            "poster"
+        } else {
+            "lookup"
+        };
+        sink.push(
+            action,
+            "wikimedia",
+            stage,
+            code,
+            http,
+            Some(Detail::Wiki(stats)),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiki_timing_is_numeric_and_the_only_strings_are_fixed_tags() {
+        let sink = Sink {
+            session: 8,
+            started: Instant::now(),
+            pending: Mutex::default(),
+        };
+        let stats = WikiRequest {
+            request: "https://SECRET",
+            started_last_60s: 127,
+            spacing_ms: 420,
+            retry_after_s: Some(5),
+            database_lag_s: Some(6.75),
+            observed_limit: Some(200),
+            observed_window_s: Some(60),
+            observed_remaining: Some(73),
+            pause_ms: Some(5000),
+            pause_reason: Some("maxlag"),
+            resumed_after: Some("SECRET-path"),
+        };
+        sink.push(
+            "lookup",
+            "wikimedia",
+            "wikidata",
+            "maxlag",
+            Some(200),
+            Some(Detail::Wiki(stats)),
+        );
+        for provider in ["mixed", "fanart", "poiskkino"] {
+            sink.push(
+                "lookup",
+                provider,
+                "find",
+                "service_unavailable",
+                None,
+                None,
+            );
+        }
+        let rows = serde_json::to_value(sink.take(false).0).unwrap();
+        assert!(!rows.to_string().contains("SECRET"));
+        let row = &rows[0];
+        assert_eq!(row["http_status"], 200);
+        assert_eq!(row["wiki"]["started_last_60s"], 127);
+        assert_eq!(row["wiki"]["retry_after_s"], 5);
+        assert_eq!(row["wiki"]["database_lag_s"], 6.75);
+        assert_eq!(row["wiki"]["pause_reason"], "maxlag");
+        assert_eq!(row["wiki"]["pause_ms"], 5000);
+        assert_eq!(rows[1]["provider"], "mixed");
+        assert_eq!(rows[2]["provider"], "fanart");
+        assert_eq!(rows[3]["provider"], "poiskkino");
+        assert_eq!(rows[1]["code"], "service_unavailable");
+    }
 
     #[test]
     fn bounded_buffer_rejects_untrusted_tags_and_closes_at_the_final_sample() {

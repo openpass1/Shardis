@@ -11,8 +11,8 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-pub(super) use names::same_title;
-pub(super) use titles::lookup_titles;
+pub(super) use names::{part_numbers, same_title};
+pub(super) use titles::{lookup_queries, lookup_titles};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Video {

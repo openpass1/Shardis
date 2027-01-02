@@ -73,7 +73,7 @@ async fn only_new_movies_trigger_search_and_cached_art_and_decisions_survive_res
         targets: vec![(id, card.revision)],
         single: false,
     })?;
-    assert_eq!(next_search(&mut worker).title, "Moon");
+    assert!(worker.jobs.is_empty());
     assert!(worker.client.is_none());
     Ok(())
 }

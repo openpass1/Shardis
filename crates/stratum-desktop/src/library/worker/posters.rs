@@ -1,6 +1,9 @@
 //! A confirmed poster batch can include several saved providers. It never
 //! issues a title search, uses a metadata key, or changes the matched film.
-use super::{Event, HashSet, Job, Poster, Provider, Result, Worker, ensure, media, text};
+use super::{
+    AttemptReason, Event, HashSet, Instant, Job, Poster, Provider, Result, Worker, changed, ensure,
+    media, provider, text,
+};
 
 #[derive(Default)]
 pub(super) struct Progress {
@@ -58,6 +61,7 @@ impl Worker {
             self.jobs.push_back(Job::Poster(Poster {
                 provider,
                 url: url.clone(),
+                replacement: None,
                 retry: Some(key),
             }));
         }
@@ -96,5 +100,94 @@ impl Worker {
             self.report("posters");
         }
         self.status(status.trim());
+    }
+
+    pub(super) fn receive_poster(
+        &mut self,
+        poster: Poster,
+        result: Result<Vec<u8>, provider::PosterError>,
+    ) -> Result<()> {
+        let result = result.map_err(|error| {
+            if let Some(delay) = error.pause {
+                // A CDN quota concerns that service's images only.
+                // Preserve text searches and independent providers.
+                self.jobs
+                    .retain(|job| !matches!(job, Job::Poster(p) if p.provider == poster.provider));
+                self.poster_pauses
+                    .insert(poster.provider, (Instant::now(), delay));
+                media::poster(poster.provider.tag(), "queue", "rate_limited", None);
+                return crate::tr_format!(
+                    "Загрузка приостановлена. {}",
+                    "Downloads paused. {}",
+                    error.message
+                );
+            }
+            error.message
+        });
+        if let Some((id, revision)) = poster.retry
+            && !self.current_poster(id, revision, &poster)
+        {
+            media::poster(poster.provider.tag(), "retry", "stale", None);
+            if self.retries.is_some() {
+                self.poster_finished(Some(changed()));
+                return Ok(());
+            }
+            anyhow::bail!(changed());
+        }
+        let saved = result
+            .inspect_err(|_| media::poster(poster.provider.tag(), "download", "failed", None))
+            .and_then(|bytes| {
+                self.posters.put(&poster.url, &bytes).map_err(|err| {
+                    let code = match err.downcast_ref::<image::ImageError>() {
+                        Some(image::ImageError::Limits(_)) => "image_too_large",
+                        Some(
+                            image::ImageError::Decoding(_) | image::ImageError::Unsupported(_),
+                        ) => "decode_error",
+                        _ => "write_failed",
+                    };
+                    media::poster(poster.provider.tag(), "cache", code, None);
+                    text(
+                        "Не удалось прочитать или сохранить постер",
+                        "Could not read or save the poster",
+                    )
+                    .to_owned()
+                })
+            });
+        if let Some((id, _)) = poster.retry {
+            let reason = if saved.is_ok() {
+                AttemptReason::Saved
+            } else {
+                AttemptReason::Unavailable
+            };
+            self.remember(id, poster.provider, true, reason)?;
+            if let Some(replacement) = poster.replacement.as_ref() {
+                self.finish_replacement(id, replacement, saved.is_ok())?;
+                return Ok(());
+            }
+            if saved.is_err() {
+                self.recover_missing(id);
+            }
+        }
+        match saved {
+            Ok(path) => {
+                media::poster(poster.provider.tag(), "cache", "saved", None);
+                self.shown.insert(poster.url.clone());
+                self.send(Event::Poster(poster.url, path));
+                if poster.retry.is_some() {
+                    self.poster_finished(None);
+                }
+            }
+            Err(message) if poster.retry.is_some() => self.poster_finished(Some(&message)),
+            Err(message) if self.lookup.is_none() && self.jobs.is_empty() => {
+                self.status(crate::tr_format!(
+                    "Постер не загружен. {}",
+                    "Poster unavailable. {}",
+                    message
+                ));
+            }
+            Err(_) => (),
+        }
+
+        Ok(())
     }
 }

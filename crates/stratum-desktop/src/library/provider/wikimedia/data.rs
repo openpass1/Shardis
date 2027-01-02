@@ -144,6 +144,9 @@ struct Claims {
     imdb: Vec<Statement>,
     #[serde(rename = "P2603")]
     kinopoisk: Vec<Statement>,
+    // TMDB movie ID. P4983 is for TV series and cannot be substituted.
+    #[serde(rename = "P4947")]
+    tmdb: Vec<Statement>,
     #[serde(rename = "P2047")]
     duration: Vec<Statement>,
     #[serde(rename = "P136")]
@@ -367,6 +370,7 @@ fn film(entity: &Entity, coverage: &mut Coverage) -> Option<Candidate> {
             })
         }),
         kp_id: unique(&claims.kinopoisk, number),
+        tmdb_id: unique(&claims.tmdb, number),
         original: values(&claims.title)
             .map(|v| text(&v["text"]))
             .find(|s| !s.is_empty())

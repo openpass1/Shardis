@@ -1,5 +1,131 @@
 use super::*;
+use slint::platform::{Key, WindowEvent};
 use stratum_core::Queue;
+
+fn test_app() -> Result<App> {
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        renderer_name: Some("software".into()),
+        mock_time: true,
+        threading: false,
+    })))
+    .unwrap();
+    let app = App::new()?;
+    slint::select_bundled_translation("ru").unwrap();
+    app.set_counts(view::model(vec![0; 6]));
+    Ok(app)
+}
+
+#[test]
+fn clearing_the_library_from_settings_requires_confirmation_and_keeps_the_draft() -> Result<()> {
+    let app = test_app()?;
+    let prefs = Options {
+        motion: false,
+        ..view::prefs(&stratum_core::Settings::default())
+    };
+    app.set_running_engine(prefs.engine);
+    app.set_prefs(prefs.clone());
+    let (tx, actions) = std::sync::mpsc::channel();
+    app.on_library_action(move |name, a, b, c| tx.send((name, a, b, c)).unwrap());
+    app.show()?;
+    app.window().set_size(LogicalSize::new(930., 600.));
+    let settings = || -> Result<()> {
+        app.invoke_show_settings();
+        app.window().take_snapshot()?;
+        click(&app, 685., 128.);
+        Ok(())
+    };
+    let ask = || click(&app, 280., 435.);
+    let confirm = || click(&app, 648., 427.);
+
+    // The global settings work before the first visit to the library.
+    settings()?;
+    app.set_library_busy(true);
+    capture(&app, "library-clear-busy")?;
+    ask();
+    app.invoke_cancel();
+    assert_eq!(app.get_modal(), 0);
+    app.set_library_busy(false);
+    settings()?;
+    click(&app, 590., 278.);
+    let draft = app.get_draft();
+    assert!(draft.library_full);
+    ask();
+    capture(&app, "library-settings-clear")?;
+    ask(); // A second click at the original position must not confirm.
+    click(&app, 490., 427.);
+    assert_eq!(app.get_modal(), 4);
+    assert_eq!(app.get_draft(), draft);
+    ask();
+    slint::select_bundled_translation("en").unwrap();
+    capture(&app, "library-settings-clear-en")?;
+    slint::select_bundled_translation("ru").unwrap();
+    app.invoke_cancel(); // Esc returns to the same settings tab.
+    assert_eq!(app.get_modal(), 4);
+    assert_eq!(app.get_library_dialog(), 0);
+    assert!(!app.get_library_open());
+    assert!(actions.try_recv().is_err());
+
+    // A scan can start while the confirmation is visible.
+    ask();
+    app.set_library_busy(true);
+    confirm();
+    assert!(actions.try_recv().is_err());
+    app.set_library_busy(false);
+    confirm();
+    let (name, a, b, c) = actions.try_recv()?;
+    assert_eq!(name, "clear");
+    assert!(a.is_empty() && b.is_empty() && c.is_empty());
+    assert_eq!(app.get_modal(), 4);
+    assert_eq!(app.get_draft(), draft);
+    assert_eq!(app.get_prefs(), prefs);
+    app.set_library_status("Медиатека очищена".into());
+    capture(&app, "library-settings-cleared")?;
+    confirm();
+    assert!(actions.try_recv().is_err());
+    app.invoke_cancel();
+    assert_eq!(app.get_modal(), 0);
+    assert_eq!(app.get_prefs(), prefs);
+    Ok(())
+}
+
+fn check_poster_edges(app: &App) -> Result<()> {
+    use slint::{Rgb8Pixel, SharedPixelBuffer};
+
+    // Both ends of a wide or tall poster must survive in the full view.
+    let original = app.get_library_current();
+    let edges = [Rgb8Pixel::new(251, 11, 101), Rgb8Pixel::new(8, 201, 97)];
+    for (width, height) in [(120, 35), (45, 140)] {
+        let mut pixels = SharedPixelBuffer::new(width, height);
+        for (i, pixel) in pixels.make_mut_slice().iter_mut().enumerate() {
+            let position = if width > height {
+                i % width as usize
+            } else {
+                i / width as usize
+            };
+            if position < 5 {
+                *pixel = edges[0];
+            } else if position >= width.max(height) as usize - 5 {
+                *pixel = edges[1];
+            }
+        }
+        app.set_library_current(LibraryCard {
+            poster: slint::Image::from_rgb8(pixels),
+            ..original.clone()
+        });
+        let screen = app.window().take_snapshot()?;
+        for edge in edges {
+            assert!(
+                screen
+                    .as_slice()
+                    .iter()
+                    .any(|p| (p.r, p.g, p.b) == (edge.r, edge.g, edge.b)),
+                "clipped poster edge at {width}×{height}"
+            );
+        }
+    }
+    app.set_library_current(original);
+    Ok(())
+}
 
 #[test]
 fn library_detail_layout() -> Result<()> {
@@ -17,19 +143,11 @@ fn library_detail_layout() -> Result<()> {
     prefs.motion = false;
     prefs.theme = 1;
 
-    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
-        renderer_name: Some("software".into()),
-        mock_time: true,
-        threading: false,
-    })))
-    .unwrap();
-    let app = App::new()?;
-    slint::select_bundled_translation("ru").unwrap();
+    let app = test_app()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     bind(&app, tx);
     app.set_running_engine(prefs.engine);
     app.set_prefs(prefs);
-    app.set_counts(view::model(vec![0; 6]));
     app.show()?;
     app.window().set_size(LogicalSize::new(1240., 762.));
 
@@ -44,6 +162,7 @@ fn library_detail_layout() -> Result<()> {
     assert!(!app.get_prefs().library_full);
 
     app.set_library_open(true);
+    app.set_library_source(6);
     app.set_library_query("Маяк".into());
     app.set_library_filter(1);
     app.set_library_order(2);
@@ -68,6 +187,8 @@ fn library_detail_layout() -> Result<()> {
             app.set_library_current(LibraryCard {
                 original: "The Lighthouse".into(),
                 source: "NFO".into(),
+                can_retry_poster: true,
+                poster_service: "Fanart.tv".into(),
                 detail: "Документальный · 52 мин".into(),
                 has_ru: true,
                 description: "На северном острове наступает полярная ночь. Смотрителям предстоит подготовить маяк к зиме и встретить последний корабль до весны.".into(),
@@ -117,12 +238,34 @@ fn library_detail_layout() -> Result<()> {
     let selected = app.get_library_current().id;
     assert!(!selected.is_empty() && selected != "1");
     capture(&app, "library-full")?;
-    click(&app, 270., 120.);
+    check_poster_edges(&app)?;
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(270., 120.),
+    });
+    capture(&app, "library-back-hover")?;
+    click(&app, 224., 120.);
     assert!(app.get_library_open() && !app.get_library_details());
     assert_eq!(app.get_library_query(), "Маяк");
     assert_eq!(app.get_library_filter(), 1);
     assert_eq!(app.get_library_order(), 2);
     assert_eq!(app.get_library_current().id, selected);
+
+    // Enter reopens the selected tile and gives keyboard focus to Back.
+    let enter = || {
+        app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        slint::platform::update_timers_and_animations();
+    };
+    enter();
+    assert!(app.get_library_details());
+    assert_eq!(app.get_library_current().id, selected);
+    capture(&app, "library-back-focus")?;
+    enter();
+    assert!(app.get_library_open() && !app.get_library_details());
     click(&app, 274., 269.);
     assert_eq!(app.get_library_current().id, selected);
 
@@ -141,6 +284,7 @@ fn library_detail_layout() -> Result<()> {
     assert_eq!(app.get_library_current().id, selected);
     capture(&app, "library-panel")?;
     app.window().set_size(LogicalSize::new(930., 600.));
+    app.set_library_source(4);
     capture(&app, "library-full-compact")?;
     app.invoke_library_back();
     assert!(app.get_library_open() && !app.get_library_details());
